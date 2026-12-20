@@ -142,8 +142,8 @@ EPIC = {
              'reference.'),
             ('E01.17', 'I/O performance against the reference', T, 'p3',
              'Loup: tools/bench/io. Sequential 1 GiB write and read, 4 KiB random pread over a .duckdb-sized file, '
-             'and directory listing of 10,000 files, against the reference\'s LocalFileSystem through a small C++ '
-             'driver on the same disk; plus benchmark/csv/read.benchmark end to end. Depends on: E35. Done when: '
+             'and directory listing of 10,000 files, against the reference duckdb CLI doing the '
+             'same reads and writes through SQL (read_blob, COPY ... TO, glob) on the same disk, no C++ (D12); plus benchmark/csv/read.benchmark end to end. Depends on: E35. Done when: '
              'raw I/O is within 1.1x of the reference and the CSV benchmark shows no platform-layer hot spot in a '
              'profile.'),
             ('E01.18', 'Native leak check of the platform layer', T, 'p3',

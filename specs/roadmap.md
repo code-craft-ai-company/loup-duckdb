@@ -175,7 +175,7 @@ Due 2028-12-31. Done when:
 
 - **E00.27** Upstream: scripts/run_tests_one_by_one.py. Loup: tests/harness/run.loup, tools/sqltest.sh. Run test files in parallel, one process each, with a per-file timeout, memory cap, crash detection (signal, abort, Loup panic), retries off, sharding and resume from a previous run; deterministic ordering of the report. Depends on: E01. Done when: the full suite runs on the reference backend in one command and a crashing or hanging file is reported without stopping the run.
 
-- **E00.28** Loup: tests/harness/backend/reference.loup. Drive the reference build through the reference backend (E00.10) and compare the runner's verdict per file with the baseline from unittest (E00.8); every difference is a runner bug. Depends on: E00.8. Done when: identical pass/skip/fail lists on all 4,870 files in the default config.
+- **E00.28** Loup: tests/harness/backend/reference.loup. No C++ (D12): drive the reference duckdb CLI, unchanged, one script per file through exec, and compare the runner's verdict per file with the baseline from unittest (E00.8); every difference is a runner bug. Files the CLI cannot run (named connections, restart, reconnect, concurrent loops) are listed and checked later on the Loup engine. Depends on: E00.8. Done when: identical pass/skip/fail lists on every file the CLI can run, in the default config.
 
 - **E00.29** Upstream: test/sqlite/select1.test_slow, test/sqlite/select2.test_slow, test/sqlite/select3.test_slow, test/sqlite/select4.test_slow, test/sqlite/tags/. Loup: tests/unit/harness/. Unit tests for the reader, comparisons, loops and conditions; the original sqlite select tests (integer_division on, floats rendered as integers, skipif postgresql semantics) and the tag fixtures as end-to-end checks. Done when: green in CI on the reference backend.
 
@@ -306,7 +306,7 @@ Due 2028-12-31. Done when:
 
 - **E01.16** Tests: test/sql/settings/allowed_directories.test, test/sql/settings/allowed_paths.test, test/sql/settings/test_disabled_file_systems.test, test/sql/copy/csv/glob, test/sql/copy/csv/test_copy_gzip.test, test/sql/storage/storage_enable_external_access.test. The SQL files whose behaviour is mostly the platform layer, run as a group so file-system regressions show up apart from the formats. Depends on: E21, E24. Done when: all pass under the Loup runner as on the reference.
 
-- **E01.17** Loup: tools/bench/io. Sequential 1 GiB write and read, 4 KiB random pread over a .duckdb-sized file, and directory listing of 10,000 files, against the reference's LocalFileSystem through a small C++ driver on the same disk; plus benchmark/csv/read.benchmark end to end. Depends on: E35. Done when: raw I/O is within 1.1x of the reference and the CSV benchmark shows no platform-layer hot spot in a profile.
+- **E01.17** Loup: tools/bench/io. Sequential 1 GiB write and read, 4 KiB random pread over a .duckdb-sized file, and directory listing of 10,000 files, against the reference duckdb CLI doing the same reads and writes through SQL (read_blob, COPY ... TO, glob) on the same disk, no C++ (D12); plus benchmark/csv/read.benchmark end to end. Depends on: E35. Done when: raw I/O is within 1.1x of the reference and the CSV benchmark shows no platform-layer hot spot in a profile.
 
 - **E01.18** Loup: tests/unit/platform/. A million open/read/close cycles, 10,000 thread start/join cycles and a million mutex/condition-variable round trips hold steady memory and file-descriptor counts under tools/leakcheck. Depends on: E35. Done when: no growth is reported.
 

@@ -242,10 +242,11 @@ EPIC = {
              'ordering of the report. Depends on: E01. Done when: the full suite runs on the reference backend in '
              'one command and a crashing or hanging file is reported without stopping the run.'),
             ('E00.28', 'Runner validation against the reference build', T, 'p1',
-             'Loup: tests/harness/backend/reference.loup. Drive the reference build through the reference backend '
-             '(E00.10) and compare the runner\'s verdict per file with the baseline from unittest (E00.8); every '
-             'difference is a runner bug. Depends on: E00.8. Done when: identical pass/skip/fail lists on all 4,870 '
-             'files in the default config.'),
+             'Loup: tests/harness/backend/reference.loup. No C++ (D12): drive the reference duckdb CLI, unchanged, '
+             'one script per file through exec, and compare the runner\'s verdict per file with the baseline from '
+             'unittest (E00.8); every difference is a runner bug. Files the CLI cannot run (named connections, '
+             'restart, reconnect, concurrent loops) are listed and checked later on the Loup engine. Depends on: '
+             'E00.8. Done when: identical pass/skip/fail lists on every file the CLI can run, in the default config.'),
             ('E00.29', 'Runner self-tests', T, 'p2',
              'Upstream: test/sqlite/select1.test_slow, test/sqlite/select2.test_slow, test/sqlite/select3.test_slow, '
              'test/sqlite/select4.test_slow, test/sqlite/tags/. Loup: tests/unit/harness/. Unit tests for the '

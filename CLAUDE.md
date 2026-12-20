@@ -11,6 +11,9 @@ Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions D
 
 ## Rules
 
+- **Only Loup code** (D12): every component is rewritten in Loup, and the project must eventually build and test on
+  a machine that runs only Loup code. Write no C or C++, not even host tools; checks against the reference build
+  drive upstream's own binaries (`unittest`, the `duckdb` CLI).
 - **No C, no FFI, no libc** (D2). Every OS call goes through `source/platform/`. A `third_party/` library is
   either provided by the Loup runtime (`specs/loup-runtime.md`), rewritten in `source/lib/<name>`, or dropped.
 - **Upstream is the reference, never edited.** `third_party/duckdb-1.5.6` is pinned by `tools/fetch-upstream.sh`

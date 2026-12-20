@@ -53,27 +53,26 @@ first use, `Query` with FORCE_MATERIALIZED as upstream does, `Restart` keeping w
 past the first failure.
 
 **Reference build (E00.28)**, `tests/harness/backend/reference.loup`, used to validate the runner before the engine
-exists (and afterwards as the oracle). A Loup program cannot link the C++ library (D2: no FFI), and in Loup 1.36.1
-the only native way to run a process is the prelude's `exec(argv)`: run it, wait, capture its output and exit code.
-`io.proc` does not build natively at all, not even plain `io.proc.run`: its body references `start`, whose
-`host_process_*` builtins the libOS lane lacks (loup#1119), and the build refuses the whole program. Probed on
-2026-12-20 with a native libOS program: `exec` (also of `executablePath()`, the runner itself), `env(name)`, the
-`io.fs` calls and `/usr/bin/timeout` as a wrapper all work; `system.env.get` and `system.env.cwd` do not build. So
-the reference backend is batch:
+exists. No C++ is written for it (D12: everything loup-duckdb needs is Loup code; the reference build is
+upstream's own, unchanged, and only ever runs on a development host). A Loup program cannot link the C++ library
+(D2: no FFI), and in Loup 1.36.1 the only native way to run a process is the prelude's `exec(argv)`: run it, wait,
+capture its output and exit code. `io.proc` does not build natively at all, not even plain `io.proc.run`: its body
+references `start`, whose `host_process_*` builtins the libOS lane lacks (loup#1119), and the build refuses the
+whole program. Probed on 2026-12-20 with a native libOS program: `exec` (also of `executablePath()`, the runner
+itself), `env(name)`, the `io.fs` calls and `/usr/bin/timeout` as a wrapper all work; `system.env.get` and
+`system.env.cwd` do not build. So the reference backend drives upstream's own binaries:
 
-- the runner writes the command list to `<testDir>/commands.json`;
-- it runs `tools/reference-driver/driver <commands.json> <outcomes.jsonl>` once, with `exec`;
-- the driver, a small host-only C++ program linked against the reference build's static library, executes the
-  commands in order, writing and flushing one JSON line per outcome; it applies the same VARCHAR and BIGINT casts
-  as `result_helper.cpp`, through the engine;
-- the runner reads the outcomes back. If the driver died, the outcomes stop early and the next one is `Crashed`.
+- **verdicts** come from upstream's `unittest`, run per file (the E00.8 baseline): pass, skip with its reason, or
+  fail. They are the target for both the runner and the engine;
+- **outcomes**, for checking the runner's statement and query logic, come from the reference `duckdb` CLI: the
+  runner writes the file's commands as one SQL script, runs `duckdb -batch -init /dev/null <db> < script` once with
+  `exec` (under `/usr/bin/timeout`), the script printing a marker line before each command and rendering results
+  in a fixed mode with NULL spelled `NULL`, and reads the outcomes back per marker. Values the runner casts to
+  VARCHAR (`result_helper.cpp`) are cast in the script itself, so the engine does the cast, as upstream does.
 
-The driver runs every command even after a failure the runner would stop at, since it cannot be told mid-run. That
-does not change a verdict: the runner still stops reading at the first failure. Commands after it run in a process
-nobody looks at any more.
-
-The driver is C++ against the reference build, like the reference build itself: host-only, never linked into or
-shipped with loup-duckdb (D2). It is about 400 lines and only marshals commands and results.
+The CLI has one connection and no restart, so files that use named connections, `restart`, `reconnect` or
+concurrent loops are not run on it; they are listed in the check's report and validated on the Loup engine (E24)
+once it runs them. Everything else must give the same verdict as `unittest`.
 
 ## 4. Processes and isolation
 
@@ -86,10 +85,10 @@ any of `io.proc`), so:
 
 - each child starts a watchdog thread that ends the process (`exit`) after the file's time limit, with a
   `timeout` verdict written first; this covers hangs in the Loup engine;
-- for the reference driver, the runner runs it under `timeout` and `prlimit` on the host (probed: `exec` of
+- for the reference CLI, the runner runs it under `timeout` and `prlimit` on the host (probed: `exec` of
   `/usr/bin/timeout 1 sleep 5` answers 124);
 - a native `io.proc.start` (pipes, timeouts, env) on the libOS lane is worth asking Loup for (a new ask), which
-  would replace both workarounds and the batch protocol's file round-trip.
+  would replace both workarounds and the CLI's script round-trip.
 
 Concurrent loops (E00.20) run inside the child, on threads with fresh connections, as upstream does.
 
@@ -106,11 +105,10 @@ Concurrent loops (E00.20) run inside the child, on threads with fresh connection
 | `sqllogictest/concurrent.loup`, `lifecycle.loup` | E00.20, E00.22 | `sqllogic_command.cpp` |
 | `sqllogictest/report.loup` | E00.26 | `sqllogic_test_logger.cpp` |
 | `backend/engine.loup`, `backend/reference.loup` | E24, E00.28 | |
-| `tools/reference-driver/` | E00.28 | host-only C++ |
 | `run.loup` | E00.27 | `scripts/run_tests_one_by_one.py` |
 
 ## 6. Open points for review
 
-1. The reference driver in C++ (section 3). The alternative, driving the reference `duckdb` CLI, cannot give the
-   engine's VARCHAR casts or the typed error data, so the verdicts would not match upstream's.
-2. Asking Loup for native `io.proc.start` (section 4), or living with the batch protocol and watchdogs.
+1. Settled 2026-12-20: no C++ reference driver (D12). The reference backend drives upstream's own `unittest` and
+   `duckdb` CLI (section 3).
+2. Asking Loup for native `io.proc.start` (section 4), or living with the CLI script round-trip and watchdogs.

@@ -72,7 +72,8 @@
 - Proposal rm_GVGV40PDHA86 accepted and linked; A6-A10 accepted by Loup (no timeline), A5 received.
 - E00.1 toolchain pin (`tools/toolchain-pin.txt`, checked by env.sh), E00.2 version line, E00.5 upstream pin (tree
   hash, no stray files), E00.6 reference build (`tools/build-reference.sh`, `$LOUP_DUCKDB_SCRATCH/reference`),
-  E00.11 file reader (`check-parser-dump.sh`: 4,870 files equal), E00.12 discovery (`check-test-list.sh`) resolved.
+  E00.11 file reader (`check-parser-dump.sh`: 4,870 files equal; the check and its C++ dump tool were removed
+  under D12 on 2026-12-20, after the reader passed), E00.12 discovery (`check-test-list.sh`) resolved.
   E00.3 conventions (`docs/conventions.md`) and E00.10 runner design (`specs/sqllogictest-runner.md`) await review.
 - E00.18/E00.19 expansion committed (`expand.loup`); `check-expand.sh` compares it with `unittest --output-sql`.
   The items stay open until the reference backend (E00.14/15/28).
@@ -86,9 +87,20 @@
   `env()`, `executablePath()`, `io.fs` and `/usr/bin/timeout` work. Recorded in the runner design.
 - Link-AI's live feed keeps answering HTTP 502; the bot's lease had lapsed (reclaimed with `persona claim`).
 
+## 2026-12-20: only Loup code (D12) (lead)
+
+- The user: the project rewrites every DuckDB component in Loup, and it must eventually build on a machine that runs
+  only Loup code. Recorded as D12 and in CLAUDE.md: no C or C++ of ours, tools included.
+- The C++ reference driver planned for E00.28 is dropped: the reference backend drives upstream's own `unittest`
+  (verdicts) and `duckdb` CLI (outcomes), one script per file through `exec`. E01.17's C++ I/O driver became the CLI.
+- Removed `tools/reference-driver/parse_dump.cpp` with `tools/check-parser-dump.sh` and the Loup dump it compared
+  against; E00.11 had passed it on all 4,870 files, and E00.28's verdicts cover the reader from here on.
+- Still on bash/Python: `tools/*.sh` (wrapping `loup build`/`loup test`), the host-only reference checks and the
+  roadmap tools. Only the first are in the build path; they move into Loup before E34.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
-2. E00: the reference driver (E00.28, pending review of the design's C++ driver),
+2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 PEG parser in parallel.
