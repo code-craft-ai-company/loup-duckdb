@@ -67,11 +67,28 @@
 - The 20 fallbacks are restored and reopened on the board, renamed 'If ask A6-A9 is declined' (p3); E29.s4 holds
   the codec fallbacks and the switch-over (E29.16). Roadmap: 1,094 items; proposal rm_GVGV40PDHA86 re-proposed.
 
+## 2026-12-20: E00, the toolchain, the reference build and the runner's front half (lead)
+
+- Proposal rm_GVGV40PDHA86 accepted and linked; A6-A10 accepted by Loup (no timeline), A5 received.
+- E00.1 toolchain pin (`tools/toolchain-pin.txt`, checked by env.sh), E00.2 version line, E00.5 upstream pin (tree
+  hash, no stray files), E00.6 reference build (`tools/build-reference.sh`, `$LOUP_DUCKDB_SCRATCH/reference`),
+  E00.11 file reader (`check-parser-dump.sh`: 4,870 files equal), E00.12 discovery (`check-test-list.sh`) resolved.
+  E00.3 conventions (`docs/conventions.md`) and E00.10 runner design (`specs/sqllogictest-runner.md`) await review.
+- E00.18/E00.19 expansion committed (`expand.loup`); `check-expand.sh` compares it with `unittest --output-sql`.
+  The items stay open until the reference backend (E00.14/15/28).
+- E00.47: patch 0001 seeds every unseeded RandomEngine from LOUP_DUCKDB_RANDOM_SEED: CSV and Parquet become
+  reproducible. `.duckdb` files still differed: upstream writes bytes it never initialised (the gap of an
+  uncompacted FSST segment, header padding). Patch 0002 zeroes buffers from LOUP_DUCKDB_ZERO_INITIALIZE (upstream's
+  `unittest --zero-initialize`, plus the encryption buffer that setting misses: 4 bytes per encrypted block header);
+  D4 now says loup-duckdb writes zeros there. `check-reference-determinism.sh`: all 9 files identical across runs.
+- E00.13 substitutions committed (`env.loup`): `check-expand.sh` now equals upstream's runner on all 4,870 files.
+- Native libOS probe: only the prelude's `exec(argv)` runs processes (all of `io.proc` fails to build, loup#1119);
+  `env()`, `executablePath()`, `io.fs` and `/usr/bin/timeout` work. Recorded in the runner design.
+- Link-AI's live feed keeps answering HTTP 502; the bot's lease had lapsed (reclaimed with `persona claim`).
+
 ## Next
 
-1. The user accepts proposal rm_GVGV40PDHA86; then `build_roadmap.py --link` puts E36 and E29.16 into their
-   segments. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
-2. Board built 2026-12-19: goal, 36 epics, 199 segments, 1,073 items (1,077 after the decisions) (ids in tools/roadmap/roadmap_ids.json);
-   roadmap proposal rm_6780D36CXTAV accepted by the user; every item linked into its segment (`--link`, done).
-3. E00: the Loup sqllogictest runner and a reference DuckDB v1.5.6 build; the first scoreboard (everything failing).
-4. E01 platform layer and E03 types/vectors (against the A1 adapter), E05 PEG parser in parallel.
+1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
+2. E00: the reference driver (E00.28, pending review of the design's C++ driver),
+   statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 PEG parser in parallel.

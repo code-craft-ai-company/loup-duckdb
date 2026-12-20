@@ -7,8 +7,9 @@
 # Out-of-source build into $LOUP_DUCKDB_SCRATCH/reference/<variant>, with the in-tree extensions this port targets
 # linked statically. The release variant builds third_party/duckdb-1.5.6 as it is (never edited). The deterministic
 # variant builds a copy under $LOUP_DUCKDB_SCRATCH/reference/src-deterministic with tools/reference-patches/*.patch
-# applied: there every unseeded RandomEngine takes its seed from LOUP_DUCKDB_RANDOM_SEED when that is set, so files
-# it writes are reproducible (byte-identical comparisons, D4; run them with threads=1).
+# applied: there every unseeded RandomEngine takes its seed from LOUP_DUCKDB_RANDOM_SEED when that is set, and
+# LOUP_DUCKDB_ZERO_INITIALIZE zeroes buffers (as unittest --zero-initialize), so files it writes are reproducible
+# (byte-identical comparisons, D4; run them with threads=1 and both variables set).
 #
 # cmake and ninja come from a virtualenv under $LOUP_DUCKDB_SCRATCH, so nothing is installed system-wide. The build
 # takes one of the machine's two native-build slots (shared with loup-postgresql, as tools/bin/loup does). The
