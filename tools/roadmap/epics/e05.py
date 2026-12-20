@@ -78,16 +78,16 @@ EPIC = {
              'Done when: the files are in the tree with a check that reports any divergence from upstream outside the '
              'recorded patches.'),
             ('E05.6', 'Generated inlined grammar and keyword maps (generated)', F, 'p1',
-             'Upstream: extension/autocomplete/inline_grammar.py, extension/autocomplete/include/inlined_grammar.gram, '
-             'extension/autocomplete/include/inlined_grammar.hpp, extension/autocomplete/keyword_map.cpp. '
-             'Loup: tools/peg/inline_grammar.py, source/parser/peg/inlined_grammar.loup, source/parser/peg/keyword_map.loup. '
-             'Generated code: port inline_grammar.py to emit the merged grammar text as a Loup constant and the four '
-             'keyword sets as Loup tables, with its validation (a keyword in exactly one list). Nothing in these outputs '
-             'is written by hand. '
-             'Depends on: E00. '
-             'Tests: test/sql/keywords. '
-             'Done when: the generated grammar text equals upstream inlined_grammar.gram byte for byte (before local '
-             'patches) and regenerating is part of tools/build.sh.'),
+             'Upstream: extension/autocomplete/inline_grammar.py, '
+             'extension/autocomplete/include/inlined_grammar.gram, '
+             'extension/autocomplete/include/inlined_grammar.hpp, extension/autocomplete/keyword_map.cpp. Loup: '
+             'tools/codegen/inline_grammar.loup, source/parser/peg/inlined_grammar.loup, '
+             'source/parser/peg/keyword_map.loup. Generated code: port inline_grammar.py to a Loup generator (D12)'
+             ' that emits the merged grammar text as a Loup constant and the four keyword sets as Loup tables, '
+             'with its validation (a keyword in exactly one list). Nothing in these outputs is written by hand. '
+             'Depends on: E00. Tests: test/sql/keywords. Done when: the generated grammar text equals upstream '
+             'inlined_grammar.gram byte for byte (before local patches) and regenerating is part of '
+             'tools/build.sh.'),
             ('E05.7', 'PEG grammar loader', F, 'p1',
              'Upstream: extension/autocomplete/parser/peg_parser.cpp, extension/autocomplete/include/parser/peg_parser.hpp. '
              'Loup: source/parser/peg/peg_parser.loup. '

@@ -35,17 +35,15 @@ EPIC = {
              'Done when: tests/unit/parquet/thrift encodes and decodes every compact-protocol type against byte '
              'vectors produced by the reference build, and the named tests pass unchanged.'),
             ('E23.3', 'Parquet format types generated from parquet.thrift (generated)', F, 'p1',
-             'Upstream: third_party/parquet/. '
-             'Loup: source/extension/parquet/format/parquet_types.loup. '
-             'Generated, not hand-ported: a generator (tools/gen/thrift_to_loup.py) reads '
-             'third_party/parquet/parquet.thrift (1,326 lines) and emits Loup structs, unions and enums with isset '
-             'flags, read and write over E23.2, and printTo strings identical to the Thrift-generated code '
+             'Upstream: third_party/parquet/. Loup: source/extension/parquet/format/parquet_types.loup. Generated,'
+             ' not hand-ported: a Loup generator (tools/codegen/thrift_to_loup.loup, D12) reads '
+             'third_party/parquet/parquet.thrift (1,326 lines) and emits Loup structs, unions and enums with isset'
+             ' flags, read and write over E23.2, and printTo strings identical to the Thrift-generated code '
              '(parquet_metadata() and error messages print them). This replaces parquet_types.cpp and '
              'parquet_types.h (13.4k generated lines). Fields are written in field-id order as the Thrift '
-             'generator does; unknown fields are skipped on read. '
-             'Depends on: E00, E23.2. '
-             'Done when: FileMetaData, PageHeader, BloomFilterHeader and FileCryptoMetaData of every file in '
-             'data/parquet-testing decode, and re-encoding a footer written by the reference yields identical bytes.'),
+             'generator does; unknown fields are skipped on read. Depends on: E00, E23.2. Done when: FileMetaData,'
+             ' PageHeader, BloomFilterHeader and FileCryptoMetaData of every file in data/parquet-testing decode, '
+             'and re-encoding a footer written by the reference yields identical bytes.'),
             ('E23.4', 'Thrift file transport, read-ahead buffers and prefetching', F, 'p1',
              'Upstream: extension/parquet/include/thrift_tools.hpp, extension/parquet/include/resizable_buffer.hpp. '
              'Loup: source/extension/parquet/thrift_tools.loup, source/extension/parquet/resizable_buffer.loup. '

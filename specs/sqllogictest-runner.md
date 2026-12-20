@@ -74,6 +74,9 @@ The CLI has one connection and no restart, so files that use named connections, 
 concurrent loops are not run on it; they are listed in the check's report and validated on the Loup engine (E24)
 once it runs them. Everything else must give the same verdict as `unittest`.
 
+Off the host (Helios is all Loup, D12) there is no reference to run. The same backend then reads the outcomes and
+verdicts recorded on the host (E00.49), so the runner's check against the reference works anywhere Loup runs.
+
 ## 4. Processes and isolation
 
 One process per test file, as upstream's `run_tests_one_by_one.py` does, so a crash or hang in one file does not

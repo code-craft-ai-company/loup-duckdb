@@ -27,10 +27,10 @@ EPIC = {
              'when an ask is declined promote its fallback items (p3 to p1 or p2). loup-duckdb does not contribute '
              'code to loup (D11). Depends on: E00.1. Done when: every ask is decided and the roadmap reflects it.'),
             ('E36.2', 'Use merged packages before they ship in Loup Lite (ask A10)', T, 'p1',
-             'Loup: tools/env.sh, tools/loup-packages.sh. Follow Loup\'s answer to A10: a prerelease channel or '
-             'point release to pin, or packages from a pinned loup commit on LOUPPATH after source/. Pin, check '
-             'the pin in tools/env.sh, refresh deliberately; the same for Helios builds (E34). Depends on: E36.1. '
-             'Done when: a unit test imports a merged package (loup.crypto.aead first) from the pinned source, '
+             "Loup: tools/env.sh, the package manifest. Follow Loup's answer to A10: a prerelease channel or point"
+             ' release to pin, or packages from a pinned loup commit on LOUPPATH after source/. Pin, check the pin'
+             ' in tools/env.sh, refresh deliberately; the same for Helios builds (E34). Depends on: E36.1. Done '
+             'when: a unit test imports a merged package (loup.crypto.aead first) from the pinned source, '
              'interpreted and native.'),
             ('E36.3', 'Review the shared table package spec (ask A6) with loup-sqlite and loup-postgresql', T, 'p1',
              'Loup: specs/loup-runtime.md (A1, A6). When Loup writes the spec, review it against DuckDB\'s needs: '

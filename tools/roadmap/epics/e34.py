@@ -19,15 +19,14 @@ EPIC = {
              'Depends on: E01. '
              'Done when: the note is reviewed and the capability matrix of E01 has a Helios column.'),
             ('E34.2', 'Thread hosts: the globals rule audit and lint', T, 'p1',
-             'Loup: tools/lint/thread_globals.py. '
-             'On Helios the Loup toolchain zero-initialises every module global in the @entry prologue and a '
-             'ring-3 thread starts at the process entry, so starting a TaskScheduler worker resets every module '
-             'global of the process (USERSPACE.md, the globals rule for thread hosts). Inventory every module '
-             '`var` in source/ (function registries, settings tables, caches, the default allocator, '
-             'logging), and add a lint like Helios\'s check-user-tools.py T6 that fails on a new one. The '
-             'Tier-2 Loup ask (an @entry attribute or image-initialised globals) is tracked with Helios. '
-             'Depends on: E34.1. '
-             'Done when: the inventory is complete and the lint runs in CI.'),
+             'Loup: tools/lint/thread_globals.loup. On Helios the Loup toolchain zero-initialises every module '
+             'global in the @entry prologue and a ring-3 thread starts at the process entry, so starting a '
+             'TaskScheduler worker resets every module global of the process (USERSPACE.md, the globals rule for '
+             'thread hosts). Inventory every module `var` in source/ (function registries, settings tables, '
+             "caches, the default allocator, logging), and add a lint like Helios's check-user-tools.py T6 that "
+             'fails on a new one. The Tier-2 Loup ask (an @entry attribute or image-initialised globals) is '
+             'tracked with Helios. Depends on: E34.1. Done when: the inventory is complete and the lint runs in '
+             'CI.'),
             ('E34.3', 'If the globals ask is not delivered: module state in a heap-anchored context', F, 'p3',
              'Loup: source/platform/helios/process_state.loup. '
              'If the Tier-2 Loup ask is declined or late: move every module global found by E34.2 into one '
@@ -115,12 +114,11 @@ EPIC = {
              'Done when: an interactive session on Helios creates a database, runs TPC-H Q1 and recalls it '
              'from history.'),
             ('E34.13', 'Test tree and data on a HeliosFS image; runner on Helios', T, 'p1',
-             'Loup: tools/helios/mkimage.py. '
-             'A script that builds a HeliosFS image holding third_party/duckdb-1.5.6/test, data/ and the runner, '
-             'and a launch manifest granting the test tree read-only, DATA_DIR, and a writable __TEST_DIR__; '
-             'results are copied back to the host scoreboard (E00). '
-             'Depends on: E34.4, E34.6. '
-             'Done when: a single test file runs on Helios under QEMU and reports to the scoreboard.'),
+             'Loup: tools/helios/mkimage.loup. A Loup program (D12) that builds a HeliosFS image holding '
+             'third_party/duckdb-1.5.6/test, data/ and the runner, and a launch manifest granting the test tree '
+             'read-only, DATA_DIR, and a writable __TEST_DIR__; results are copied back to the host scoreboard '
+             '(E00). Depends on: E34.4, E34.6. Done when: a single test file runs on Helios under QEMU and reports'
+             ' to the scoreboard.'),
             ('E34.14', 'sqllogictest suite on Helios', T, 'p1',
              'Loup: tests/harness. '
              'The full test/sql suite and the other corpora in the default configuration on Helios. '
@@ -129,12 +127,10 @@ EPIC = {
              'Done when: the pass list on Helios equals the host\'s (scoreboard Helios column) apart from '
              'tests needing capabilities Helios lacks, each listed with its ask.'),
             ('E34.15', 'Shell tests against the Helios shell', T, 'p2',
-             'Loup: tools/helios/shell_bridge.py. '
-             'Run the pytest shell tests on the host with --shell-binary pointing at a bridge that drives the '
-             'duckdb shell inside QEMU over the serial console. '
-             'Depends on: E34.12, E34.13. '
-             'Tests: tools/shell/tests/. '
-             'Done when: the host pass list of tools/shell/tests is reached on Helios.'),
+             'Loup: tests/shell/. Run the Loup port of the shell tests (E25.22) on Helios itself, where there is '
+             'no Python. The upstream pytest files keep running unchanged on the host only (E25.19). Depends on: '
+             'E34.12, E34.13, E25.22. Tests: tools/shell/tests/. Done when: the host pass list of '
+             'tools/shell/tests is reached on Helios.'),
             ('E34.16', 'Durability and file interchange between Helios and the host', T, 'p1',
              'Loup: tests/compat/helios. '
              'Database, WAL, CSV, JSON and Parquet files written on Helios open in the host reference build and '

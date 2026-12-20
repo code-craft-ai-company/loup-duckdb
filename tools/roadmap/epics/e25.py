@@ -206,6 +206,13 @@ EPIC = {
              'Tests: tools/shell/tests/. '
              'Done when: every test that passes with the reference binary passes with the Loup one, recorded in '
              'tests/compat.'),
+            ('E25.22', 'tests/shell: the shell tests in Loup, for Helios', T, 'p2',
+             'Upstream: tools/shell/tests/. Loup: tests/shell/. The upstream shell tests are pytest files and '
+             'Helios has no Python (D12), so each of the 30 files is ported to a Loup test that runs the shell '
+             'binary with the same input and checks the same output; expected outputs that the pytest computes '
+             'from the reference are taken from the recording (E00.49). Depends on: E25.19, E00.49. Done when: '
+             'every test that passes in E25.19 has a Loup counterpart that passes on the host against the same '
+             'binary.'),
             ('E25.20', 'Shell performance against the reference', T, 'p3',
              'Loup: tests/compat/perf. '
              'Measure start-up time, duckbox rendering of 1M rows with .maxrows -1 to a file, `.mode csv` export and '

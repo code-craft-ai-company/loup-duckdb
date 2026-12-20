@@ -217,17 +217,15 @@ EPIC = {
         ]},
         {"key": 'E35.s5', "title": 'Memory and leak checks', "items": [
             ('E35.22', 'tools/leakcheck: native leak harness for loup-duckdb', T, 'p1',
-             'Loup: tools/leakcheck.sh, tools/leakcheck/. '
-             'Port the loup-postgresql harness (tools/leakcheck.sh and tools/leakcheck/: wrap.py turning a '
-             'native check into a looped program printing RSS per pass, session.py measuring growth per '
-             'statement in a long session, census.patch for live-object counts in probe builds, dupfuncs.py for '
-             'Loup 1.36\'s same-name function leak, uw_scan.py for the raise-edge use-after-free shape, '
-             'queries.py for statement corpora). Subsystems for loup-duckdb: parser, binder/planner, execution '
-             'per operator family, storage checkpoint, CSV/Parquet/JSON readers, and the shell. Every epic\'s '
-             'leak item runs through it. '
-             'Depends on: E00. '
-             'Done when: the harness runs per subsystem with a pass/fail threshold (RSS growth from pass 2 to '
-             'the last below 64 KB by default) and documents the known Loup native pitfalls.'),
+             'Loup: tools/leakcheck/. Rewrite in Loup (D12) what the loup-postgresql harness does in shell and '
+             'Python (tools/leakcheck.sh and tools/leakcheck/: wrap.py turning a native check into a looped '
+             'program printing RSS per pass, session.py measuring growth per statement in a long session, '
+             "census.patch for live-object counts in probe builds, dupfuncs.py for Loup 1.36's same-name function "
+             'leak, uw_scan.py for the raise-edge use-after-free shape, queries.py for statement corpora). '
+             'Subsystems for loup-duckdb: parser, binder/planner, execution per operator family, storage '
+             "checkpoint, CSV/Parquet/JSON readers, and the shell. Every epic's leak item runs through it. Depends"
+             ' on: E00. Done when: the harness runs per subsystem with a pass/fail threshold (RSS growth from pass'
+             ' 2 to the last below 64 KB by default) and documents the known Loup native pitfalls.'),
             ('E35.23', 'Ported memory leak tests', T, 'p2',
              'Loup: tests/leak. '
              'The upstream memory leak tests (repeated appender use, temporary tables created and dropped, '

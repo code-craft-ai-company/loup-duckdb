@@ -100,6 +100,12 @@
 - The user asked for a reference extension showing how to extend loup-duckdb in Loup, as upstream's demo
   extensions do in C++: new items E24.40 (examples/extension-demo, docs/extending.md) and E24.41 (embedding
   examples). Not yet on the board (lead lease lost): `build_roadmap.py --sync E24.40 E24.41 E24.32 E35.13 E00.28 E01.17`.
+- "Helios is all Loup": D12 widened to every tool of ours. The code generators (E00.34-E00.40, E05.6, E23.3), CI
+  (E00.4), the scoreboard (E00.30), the Helios image builder and lint (E34.13, E34.2) and the leak harness (E35.22)
+  are now planned in Loup. New E00.49 records the reference's answers as data so comparisons run without it, and
+  E25.22 ports the pytest shell tests to Loup for Helios (E34.15). Board sync pending with the others:
+  `--sync E00.4 E00.9 E00.27 E00.30 E00.34 E00.35 E00.36 E00.37 E00.38 E00.39 E00.40 E05.6 E23.3 E34.2 E34.13
+  E34.15 E35.22 E36.2 E00.49 E25.22`.
 
 ## Next
 
