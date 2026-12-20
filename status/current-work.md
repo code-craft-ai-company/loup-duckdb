@@ -107,6 +107,14 @@
   `--sync E00.4 E00.9 E00.27 E00.30 E00.34 E00.35 E00.36 E00.37 E00.38 E00.39 E00.40 E05.6 E23.3 E34.2 E34.13
   E34.15 E35.22 E36.2 E00.49 E25.22`.
 
+## 2026-12-20: E00.46 MD5 (lead)
+
+- `source/common/crypto/md5.loup`: DuckDB's streaming MD5Context (add, addBytes, finish, finishHex) and md5Hex.
+  `tests/unit/common/md5_test.lpscr`: RFC 1321 suite, reference CLI values (UTF-8, padding boundaries 55-65,
+  1000 bytes), pieces across blocks, and the runner's result hash of test_repeat_function.test (10000 values
+  hashing to 532e2dcd...). Native probe ($LOUP_DUCKDB_SCRATCH/probe-md5) prints the same digests. Board resolve
+  pending (lease).
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
