@@ -97,6 +97,9 @@
   against; E00.11 had passed it on all 4,870 files, and E00.28's verdicts cover the reader from here on.
 - Still on bash/Python: `tools/*.sh` (wrapping `loup build`/`loup test`), the host-only reference checks and the
   roadmap tools. Only the first are in the build path; they move into Loup before E34.
+- The user asked for a reference extension showing how to extend loup-duckdb in Loup, as upstream's demo
+  extensions do in C++: new items E24.40 (examples/extension-demo, docs/extending.md) and E24.41 (embedding
+  examples). Not yet on the board (lead lease lost): `build_roadmap.py --sync E24.40 E24.41 E24.32 E35.13 E00.28 E01.17`.
 
 ## Next
 

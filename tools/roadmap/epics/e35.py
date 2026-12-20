@@ -144,7 +144,7 @@ EPIC = {
             ('E35.13', 'Port the remaining C++ tests: catalog, serialization, extensions, helpers', T, 'p3',
              'Loup: tests/unit/main. '
              'Catalog version counters, plan serialization round trips over the test queries, the extension '
-             'demos rebuilt as statically linked test extensions (D7), the C API tester helper used by E27 '
+             'demos (ported as the reference extension, E24.40), the C API tester helper used by E27 '
              'ports, and the unittest main and pid helper replaced by the Loup test runner. '
              'Depends on: E06, E24. '
              'Tests: test/catalog/test_catalog_version.cpp, test/serialize/serialization_test.cpp, '
