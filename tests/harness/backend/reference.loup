@@ -1,0 +1,267 @@
+@mode(host.dual)
+
+# The reference backend (E00.28): replays what upstream's own runner saw for each command, as recorded by
+# `tools/record-reference.loup outcomes` (E00.49). Design: specs/sqllogictest-runner.md section 3.
+# Upstream: test/sqlite/sqllogic_test_logger.cpp (OutputResult, PrintFileHeader, PrintSQLFormatted, PrintLineSep),
+# src/main/materialized_query_result.cpp (ToString: a failed result is GetError() and a newline),
+# src/common/types.cpp (ApproxEqual), test/sqlite/result_helper.cpp (SQLLogicTestConvertValue, undone here).
+#
+# A recording is the runner's stderr in mode output_result: for every statement and query it ran, an 80-character
+# rule, "File <path>:<line>)", "SQL Query", the SQL, a rule, then for a query the column names, the types, a rule
+# and one line per row (tab-separated, values already rendered), for a statement the result's ToString (the error
+# message when it failed). Commands upstream runs without printing (`set seed`) have no block: a command whose line
+# does not match the next block is given an empty success. Requirements come from the baseline (E00.8): a file it
+# lists as skipped for "require X" misses X. Values holding a tab or a newline cannot be told apart in a recording;
+# the parser keeps the line as it stands, and the file shows up as a verdict difference.
+
+import io.fs as fs;
+import system.text as text;
+from sqllogictest.backend import (Backend, OutcomeStream, EngineCommand, Outcome, QueryOutcome, EngineError,
+    FileContext);
+from sqllogictest.query import (TypedComparer, isNumericType);
+
+const RULE: string = "================================================================================";
+
+## One recorded command.
+pub class RecordedBlock {
+    ## The command's line in the original test file.
+    pub let line: int;
+    pub let isQuery: bool;
+    pub let outcome: QueryOutcome;
+
+    pub func constructor(line: int, isQuery: bool, outcome: QueryOutcome) {
+        this.line = line;
+        this.isQuery = isQuery;
+        this.outcome = outcome;
+    }
+}
+
+func trimTrailingBlank(ls: list[string]): list[string] {
+    var end = ls.length();
+    while (end > 0 and text.trim(ls[end - 1]) == "") {
+        end = end - 1;
+    }
+    return ls.slice(0, end);
+}
+
+## SQLLogicTestConvertValue undone: the engine's VARCHAR text that renders to `shown`.
+func unrender(shown: string, sqlType: string): Option[string] {
+    if (shown == "NULL") {
+        return None;
+    }
+    if (sqlType == "BOOLEAN") {
+        if (shown == "1") {
+            return Some("true");
+        }
+        return Some("false");
+    }
+    if (shown == "(empty)") {
+        return Some("");
+    }
+    return Some(shown.replace("\\0", "\u{0}"));
+}
+
+func payloadOutcome(isQuery: bool, payload: list[string]): QueryOutcome {
+    let noRows: list[list[Option[string]]] = [];
+    let none: list[string] = [];
+    if (isQuery) {
+        let names = payload[0].split("\t");
+        let types = payload[1].split("\t");
+        var rows: list[list[Option[string]]] = [];
+        for (var i = 3; i < payload.length(); i = i + 1) {
+            let shown = payload[i].split("\t");
+            var row: list[Option[string]] = [];
+            for (var c = 0; c < shown.length(); c = c + 1) {
+                var t = "VARCHAR";
+                if (c < types.length()) {
+                    t = types[c];
+                }
+                row.push(unrender(shown[c], t));
+            }
+            rows.push(row);
+        }
+        return QueryOutcome(names, types, rows, None);
+    }
+    if (payload.length() >= 3 and payload[2].starts_with("[ Rows: ")) {
+        return QueryOutcome(none, none, noRows, None);
+    }
+    let message = payload.join("\n");
+    var kind = "";
+    match (text.indexOf(message, " Error: ")) {
+        Some(i) => { kind = message.substring(0, i); }
+        None => { }
+    }
+    return QueryOutcome(none, none, noRows, Some(EngineError(kind, message, message + "\n")));
+}
+
+## The blocks of a recording. `shift` is how far the recorder moved the lines (0 or 1).
+pub func parseRecording(raw: string, shift: int): list[RecordedBlock] {
+    let ls = raw.split("\n");
+    var blocks: list[RecordedBlock] = [];
+    var i = 0;
+    let n = ls.length();
+    while (i < n) {
+        if (not (ls[i] == RULE and i + 2 < n and ls[i + 1].starts_with("File ") and ls[i + 2] == "SQL Query")) {
+            i = i + 1;
+            continue;
+        }
+        let header = ls[i + 1];
+        let colon = header.lastIndexOf(":");
+        var line = 0;
+        match (text.parseInt(header.substring(colon + 1, header.length() - 1))) {
+            Ok(x) => { line = x - shift; }
+            Err(e) => { }
+        }
+        # the SQL runs to the next rule
+        var j = i + 3;
+        while (j < n and ls[j] != RULE) {
+            j = j + 1;
+        }
+        # the payload runs to the next block's rule, or to the failure report ("1. <file>:<line>")
+        var k = j + 1;
+        var payload: list[string] = [];
+        while (k < n) {
+            if (ls[k] == RULE and k + 1 < n and ls[k + 1].starts_with("File ")) {
+                break;
+            }
+            if (k > j + 1 and text.trim(ls[k - 1]) == "" and ls[k].contains(". ") and ls[k].contains(".test")) {
+                break;
+            }
+            payload.push(ls[k]);
+            k = k + 1;
+        }
+        let isQuery = payload.length() >= 3 and payload[2] == RULE;
+        blocks.push(RecordedBlock(line, isQuery, payloadOutcome(isQuery, trimTrailingBlank(payload))));
+        i = k;
+    }
+    return blocks;
+}
+
+class ReplayStream implements OutcomeStream {
+    let commands: list[EngineCommand];
+    let blocks: list[RecordedBlock];
+    ## The requirement the baseline says is missing ("" when none).
+    let missing: string;
+    var position: int;
+    var block: int;
+    var closed: bool;
+
+    pub func constructor(commands: list[EngineCommand], blocks: list[RecordedBlock], missing: string) {
+        this.commands = commands;
+        this.blocks = blocks;
+        this.missing = missing;
+        this.position = 0;
+        this.block = 0;
+        this.closed = false;
+    }
+
+    pub modifier func next(): Option[Outcome] {
+        if (self.closed or self.position >= self.commands.length()) {
+            return None;
+        }
+        let cmd = self.commands[self.position];
+        self.position = self.position + 1;
+        match (cmd) {
+            EngineCommand.Query(connection, sql, line) => {
+                if (self.block < self.blocks.length() and self.blocks[self.block].line == line) {
+                    let b = self.blocks[self.block];
+                    self.block = self.block + 1;
+                    return Some(Outcome.Ran(b.outcome));
+                }
+                if (self.block >= self.blocks.length()) {
+                    return Some(Outcome.Crashed("no recorded outcome for line " + line.to_string()));
+                }
+                let none: list[string] = [];
+                let noRows: list[list[Option[string]]] = [];
+                return Some(Outcome.Ran(QueryOutcome(none, none, noRows, None)));
+            }
+            EngineCommand.Require(param, args, line) => {
+                if (self.missing != "" and (self.missing == "require " + param
+                    or self.missing.starts_with("require " + param + " "))) {
+                    return Some(Outcome.Missing(self.missing));
+                }
+                return Some(Outcome.Done);
+            }
+            EngineCommand.Concurrent(block, line) => {
+                return Some(Outcome.ConcurrentRan(-1, None));
+            }
+            _ => { return Some(Outcome.Done); }
+        }
+    }
+
+    pub modifier func close(): void {
+        self.closed = true;
+    }
+}
+
+## Replays recordings from `directory` (outcomes/raw); `shifts` and `skipReasons` are keyed by test path.
+pub class ReplayBackend implements Backend {
+    let directory: string;
+    let shifts: dict[string, int];
+    let skipReasons: dict[string, string];
+
+    pub func constructor(directory: string, shifts: dict[string, int], skipReasons: dict[string, string]) {
+        this.directory = directory;
+        this.shifts = shifts;
+        this.skipReasons = skipReasons;
+    }
+
+    pub func engineName(): string {
+        return "duckdb";
+    }
+
+    pub func run(ctx: FileContext, commands: list[EngineCommand]): OutcomeStream {
+        let path = self.directory + "/" + ctx.path.replace("/", "_") + ".err";
+        var blocks: list[RecordedBlock] = [];
+        if (fs.isFile(path)) {
+            var shift = 0;
+            match (self.shifts.get(ctx.path)) {
+                Some(s) => { shift = s; }
+                None => { }
+            }
+            blocks = parseRecording(fs.readText(path), shift);
+        }
+        var missing = "";
+        match (self.skipReasons.get(ctx.path)) {
+            Some(r) => { missing = r; }
+            None => { }
+        }
+        return ReplayStream(commands, blocks, missing);
+    }
+}
+
+## The engine's numeric comparison approximated in Loup for the replay: both strings parsed as numbers (a "NULL"
+## string is NULL), integers and decimals equal when the numbers are, FLOAT and DOUBLE under ApproxEqual
+## (|l - r| <= |r| * 0.01 + 1e-8). The real engine (E24) casts exactly; a difference here shows up as a verdict
+## difference to triage.
+pub class ReplayComparer implements TypedComparer {
+    pub func constructor() { }
+
+    pub func numericEqual(actual: string, expected: string, sqlType: string): bool {
+        if (actual == "NULL" or expected == "NULL") {
+            return actual == expected;
+        }
+        match (text.parseFloat(actual)) {
+            Ok(l) => {
+                match (text.parseFloat(expected)) {
+                    Ok(r) => {
+                        if (sqlType == "FLOAT" or sqlType == "DOUBLE") {
+                            var diff = l - r;
+                            if (diff < 0.0) {
+                                diff = 0.0 - diff;
+                            }
+                            var mag = r;
+                            if (mag < 0.0) {
+                                mag = 0.0 - mag;
+                            }
+                            return diff <= mag * 0.01 + 0.00000001;
+                        }
+                        return l == r;
+                    }
+                    Err(e) => { return false; }
+                }
+            }
+            Err(e) => { return false; }
+        }
+    }
+}

@@ -126,6 +126,13 @@
   upstream patterns compile. Still to do for E00.14: wire into the runner and the verdicts on recorded outcomes.
 - E00.8: `tools/record-reference.loup baseline` (Loup, D12) runs the reference unittest per file; full run under
   way into $LOUP_DUCKDB_SCRATCH/baseline/results.jsonl.
+- E00.15-E00.17 `sqllogictest/query.loup` (CheckQueryResult), E00.18/E00.21 `sqllogictest/run_file.loup` (the step
+  loop and the file verdict). E00.49/E00.28: `record-reference.loup outcomes` records upstream's runner in mode
+  output_result (the switch goes into the deterministic build's tree copy, restored after each file);
+  `tests/harness/backend/reference.loup` replays it; `tests/harness/check_runner.loup` compares verdicts with the
+  baseline. First sample (test/sql/error, test/sql/catalog): 124 of 124 files agree; 4 concurrent-loop files are
+  unsupported until E00.20. Note: a failed result's ToString is GetError() plus a newline, and <REGEX>: full-matches
+  that, so EngineError.text keeps the newline.
 
 ## Next
 
