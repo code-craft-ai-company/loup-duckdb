@@ -30,6 +30,7 @@ Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions D
   modules import by path: `from main.version import (...)`). Build: `tools/build.sh` → `build/duckdb`
   (`loup build --runtime libos`: static, no clang, no libc). Unit tests: `tests/unit/<area>/*_test.lpscr`,
   `@mode(host.scripted)`, `from debug.assert import (expectEq, expect)`; run `tools/test.sh`.
+- Conventions (where code goes, module headers, names Loup reserves, pitfalls): `docs/conventions.md`.
 - Module modes: shared engine logic is `@mode(host.dual)` (interpreted under `loup test`, compiled natively);
   constants without lists/classes may be `portable`; only entry points and `source/platform/host` are `host.native`.
 - Native builds: at most two at a time on this machine, shared with loup-postgresql (`tools/bin/loup` waits for a

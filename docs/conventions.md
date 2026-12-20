@@ -1,0 +1,95 @@
+# Coding conventions (E00.3)
+
+How code in this repository maps to DuckDB v1.5.6 and how it is written. The decisions these rest on are in
+`specs/compatibility-target.md` (D1-D11); the runtime pieces in `specs/loup-runtime.md`.
+
+## Where code goes
+
+| Upstream (`third_party/duckdb-1.5.6/`) | Here |
+|---|---|
+| `src/<area>/<path>.cpp` and `src/include/duckdb/<area>/<path>.hpp` | `source/<area>/<path>.loup` (one module for the pair) |
+| `extension/<name>/...` (core_functions, json, parquet, icu, tpch, tpcds, autocomplete) | `source/extension/<name>/...`; the PEG grammar (`extension/autocomplete/grammar`, D3) goes to `source/parser/peg/grammar` |
+| `tools/shell/` | `source/shell/` (entry point `source/shell/main.lphc`) |
+| `third_party/<lib>/` | the Loup runtime (`specs/loup-runtime.md`), else `source/lib/<name>/`, else dropped |
+| OS calls (files, threads, time, memory, environment) | `source/platform/` only (D2) |
+| `test/` and `data/` | run in place, never copied or edited; our own tests are `tests/unit/<area>/*_test.lpscr` |
+
+A large upstream file may become several modules in a directory named after it
+(`source/planner/binder/statement/bind_create/`); a small header with no `.cpp` goes into the module that uses it most.
+Module files and functions use upstream's names converted to Loup style: files and modules `snake_case` as upstream,
+classes `PascalCase` as upstream, methods and functions `camelCase` (`BindCreateTable` -> `bindCreateTable`), constants
+`UPPER_CASE`. Keep upstream's names otherwise, so a grep for the upstream name finds the port.
+
+## The module header
+
+Every module starts with its mode, then a comment naming the upstream files it ports, and anything it leaves out:
+
+```loup
+@mode(host.dual)
+
+# Binder for CREATE TABLE.
+# Upstream: src/planner/binder/statement/bind_create_table.cpp, src/include/duckdb/planner/binder.hpp (BindCreateTableInfo).
+# Not ported here: ...
+```
+
+`tools/roadmap/coverage.py` counts an upstream path as covered when a roadmap item names it; the header is how a
+reader finds the upstream behaviour to match. Read the upstream file before writing the port, and match what users can
+see byte for byte (results, error text, EXPLAIN, settings, system views, CLI output, file bytes: D4).
+
+## Module modes
+
+| Mode | For |
+|---|---|
+| `@mode(host.dual)` | all shared engine logic: runs interpreted under `loup test` and compiles natively |
+| `@mode(portable)` | constants and pure functions without lists or classes (`source/main/version.loup`) |
+| `@mode(host.native)` | only entry points (`source/shell/main.lphc`) and `source/platform/host/` |
+| `@mode(host.scripted)` | unit tests (`tests/unit/**/*_test.lpscr`) |
+
+Modules import each other by their path under `source/` (`from main.version import (DUCKDB_VERSION);`):
+`tools/env.sh` sets `LOUPPATH`.
+
+## Names Loup reserves
+
+A Loup class may never take a Loup built-in type name (`String`, `List`, `Exception`, `Result`, `Option`, `Map`,
+`Array`, `Tuple`, `Dict`, `Thread`, ...): it shadows the built-in, and natively some of those names miscompile or leak
+(loup-postgresql's list is `LOUP_BUILTIN_TYPE_NAMES` in `../loup-postgresql/tools/nodes/node_model.py`). Upstream
+v1.5.6 (src and the targeted extensions) has three such classes:
+
+| Upstream | Here | Why this name |
+|---|---|---|
+| `duckdb::Exception` (`common/exception.hpp`) | `DuckDBException` | the base of every DuckDB exception; subclasses keep their names (`CatalogException`, `BinderException`, ...) and derive from it. Error text comes from `ExceptionTypeToString`, never from the class name |
+| `duckdb::String` (`common/types/string.hpp`) | `StringRef` | owning-or-borrowed string with inline short strings; `string_t` stays `StringT` |
+| `Serializer::List`, `Deserializer::List` (`common/serializer/`) | `SerializerList`, `DeserializerList` | the list writer and reader of a serializer |
+
+Upstream's names stay wherever they are visible (error messages, `typeof`, EXPLAIN, serialized type names).
+`Value` and `Vector` are free in Loup and keep their names.
+
+## Loup 1.36 pitfalls
+
+loup-postgresql met these first; the repros are in `../loup-postgresql/status/loup-asks/`. Read the full list in
+`../loup-postgresql/CLAUDE.md` before writing per-row code. The ones that shape everyday code here:
+
+- `int` arithmetic is checked: overflow throws. Decide SQL overflow first (`TryAddOperator` and friends) and never
+  rely on wrap-around; `bnot INT64_MIN` throws under `loup run` (write `-1 - x`).
+- Lists are values: `var xs = o.items;` is a copy, so store changes back (`o.items = xs;`).
+- `from`, `func`, `borrow`, `safe`, `unique`, `gen`, `del`, `portal` and `final` are keywords; `for (x in xs)` needs
+  the parentheses; lists use `.length()`.
+- Natively a value taken with `x!` that is stored anywhere must be bound to a `let` with its type written
+  (`let c: T = x!;`); never assign a cast to an existing variable.
+- A method that writes a `var` field is a `modifier`; calling one on anything but `self` needs `safe { }`.
+- A module-level `let` initialised from an imported const sees `None`: build such tables lazily.
+- Natively every `Result`/`Option` return heap-allocates: keep them off per-row paths.
+- Floats: never call `core.math` directly; go through the libm adapter (`source/lib/libm`, ask A5, E18.24).
+- Native leaks: bind a call's result before using it, do not pass a struct field straight to a method, no closures
+  that capture lists or objects, no two top-level functions with the same name in different modules.
+
+When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
+
+## Tests and the reference
+
+- Unit tests: `tests/unit/<area>/<module>_test.lpscr`, `@mode(host.scripted)`,
+  `from debug.assert import (expectEq, expect);`, run with `tools/test.sh`.
+- Expected values come from the reference build (`tools/build-reference.sh`, E00.6), never from memory: run the
+  statement on the reference `duckdb` and paste its output.
+- Upstream's sqllogictest files run in place against `build/duckdb` (E00.s4); a failing upstream test is fixed in
+  the engine, never in the test.
