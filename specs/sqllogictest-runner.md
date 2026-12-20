@@ -74,8 +74,11 @@ itself), `env(name)`, the `io.fs` calls and `/usr/bin/timeout` as a wrapper all 
   (sqllogic_test_logger.cpp OutputResult) it prints, for every query, the column names, the types and every value
   rendered through the engine's VARCHAR cast. Copies of the test files with that mode switched on are run by the
   reference build from its own copy of the source tree (`$LOUP_DUCKDB_SCRATCH/reference/src-deterministic`, never
-  `third_party/`), and the result is stored as data. A replay backend serves those outcomes to the runner, and the
-  casts the comparison needs are recorded with them.
+  `third_party/`), and the result is stored as data. A replay backend (`tests/harness/backend/reference.loup`) serves
+  those outcomes to the runner. The numeric comparison, which needs the engine's casts, is approximated there in
+  Loup (integers and decimals exactly, FLOAT and DOUBLE under ApproxEqual); the Loup engine does it exactly. Files with concurrent loops cannot be replayed: their threads
+  print interleaved (a header, then another thread's header, then a result), so a result cannot be tied to its
+  command. They are checked on the Loup engine only.
 
 The runner is checked twice: its statement, query and comparison logic against the replayed outcomes (unit
 fixtures first, then whole directories), and its verdicts on the Loup engine against the baseline once E24 runs
