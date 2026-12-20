@@ -105,7 +105,8 @@ loup-postgresql's libm there.
 
 **Superseded 2026-12-20:** the user decided loup-duckdb does not contribute code to loup. Asks A6 (tables),
 A7 (JSON document API), A8 (codecs), A9 (loup#3479 and ciphers in Lite) and A10 (packages before a release) ask
-Loup to build these instead; the A5 thread was corrected the same way (`status/loup-asks/FILED.md`).
+Loup to build these instead; the A5 thread was corrected the same way (`status/loup-asks/FILED.md`). Loup's maintainer
+accepted A6-A10 on 2026-12-20 (no timeline given yet); A5 is received and open.
 
 Reworked the same day: E36 tracks asks A5-A10, reviews Loup's specs, supplies test data and accepts each package; the
 'If ask A6-A9 is declined' fallbacks are restored. The earlier, superseded plan was: E36.s1 contribution workflow, unreleased packages and the

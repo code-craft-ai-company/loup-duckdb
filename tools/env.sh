@@ -1,14 +1,24 @@
 # Source this file: `. tools/env.sh`
 # Puts the project's pinned Loup toolchain (Loup Lite 1.36.1, installed in ~/.loup) first on PATH.
-LOUP_DUCKDB_LOUP_VERSION="1.36.1"
+_LOUP_DUCKDB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
-if ! loup --version 2>/dev/null | grep -q "^loup ${LOUP_DUCKDB_LOUP_VERSION} "; then
-    echo "tools/env.sh: expected Loup ${LOUP_DUCKDB_LOUP_VERSION} in ${LOUP_HOME}; install with:" >&2
-    echo "  sh loup-install.sh --version ${LOUP_DUCKDB_LOUP_VERSION} --no-modify-path   (from code-craft-ai-company/loup-releases)" >&2
+# The pin (E00.1): every field of tools/toolchain-pin.txt must equal the installed build's BUILDINFO.txt.
+_loup_duckdb_pin_ok=1
+while IFS=': ' read -r _k _v; do
+    case "$_k" in ''|'#'*) continue ;; esac
+    if ! grep -qx "${_k}: ${_v}" "$LOUP_HOME/BUILDINFO.txt" 2>/dev/null; then
+        echo "tools/env.sh: the Loup in $LOUP_HOME does not match tools/toolchain-pin.txt (${_k}: ${_v})." >&2
+        _loup_duckdb_pin_ok=0
+    fi
+done < "${_LOUP_DUCKDB_ROOT}/tools/toolchain-pin.txt"
+if [ "$_loup_duckdb_pin_ok" != 1 ]; then
+    echo "  install with: sh loup-install.sh --version $(sed -n 's/^version: //p' "${_LOUP_DUCKDB_ROOT}/tools/toolchain-pin.txt") --no-modify-path   (from code-craft-ai-company/loup-releases)" >&2
+    unset _k _v _loup_duckdb_pin_ok
+    return 1 2>/dev/null || exit 1
 fi
+unset _k _v _loup_duckdb_pin_ok
 # Modules import each other by their path under source/ (e.g. `from main.version import (...)`).
-_LOUP_DUCKDB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 export LOUPPATH="${_LOUP_DUCKDB_ROOT}/source${LOUPPATH:+:${LOUPPATH}}"
 # Working space lives on /mnt/data, never on /tmp (a RAM-backed tmpfs on this machine).
 export LOUP_DUCKDB_SCRATCH="${LOUP_DUCKDB_SCRATCH:-/mnt/data/myron/scratch/loup-duckdb}"
