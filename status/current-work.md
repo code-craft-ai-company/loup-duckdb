@@ -124,8 +124,10 @@
   substituted error text, ignore_error_messages as skip-rest or skip-mark) and `sqllogictest/regex.loup`
   (system.regex with `.` rewritten to `[\s\S]`, full match). `tests/harness/regex_sweep.loup`: all 1,718
   upstream patterns compile. Still to do for E00.14: wire into the runner and the verdicts on recorded outcomes.
-- E00.8: `tools/record-reference.loup baseline` (Loup, D12) runs the reference unittest per file; full run under
-  way into $LOUP_DUCKDB_SCRATCH/baseline/results.jsonl.
+- E00.8: `tools/record-reference.loup baseline` (Loup, D12) runs the reference unittest per file into
+  `tests/compat/reference-baseline.json`. Default set (4,120 files): 4,066 pass, 53 skip, 1 fail
+  (attach_fsspec: an artefact of the absolute --test-temp-dir, to triage). The 750 hidden files (.test_slow) are
+  being recorded and will be added to the same file; the full outcome recording (E00.49) runs alongside.
 - E00.15-E00.17 `sqllogictest/query.loup` (CheckQueryResult), E00.18/E00.21 `sqllogictest/run_file.loup` (the step
   loop and the file verdict). E00.49/E00.28: `record-reference.loup outcomes` records upstream's runner in mode
   output_result (the switch goes into the deterministic build's tree copy, restored after each file);
