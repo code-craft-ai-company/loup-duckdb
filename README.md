@@ -5,12 +5,14 @@ A complete port of [DuckDB](https://github.com/duckdb/duckdb) **v1.5.6** to Loup
 language, `code-craft-ai-company/loup`). The end target is **Helios**, the Loup operating system, which has
 no libc, so the port uses no C libraries on any target.
 
-**Goal:** the same SQL, the same results and errors, and the same `.duckdb` files as DuckDB v1.5.6. This is
+**Goal:** 
+- The same SQL, the same results and errors, and the same `.duckdb` files as DuckDB v1.5.6. This is
 measured by DuckDB's own sqllogictest suite, run unchanged. Decisions are in
 [`specs/compatibility-target.md`](specs/compatibility-target.md); the work is broken down in
 [`specs/epic-breakdown.md`](specs/epic-breakdown.md) and planned on the Link-AI board of project
 `loup-duckdb` ([`specs/roadmap.md`](specs/roadmap.md)).
-
+- Stress the language syntax and semantics and show it capabilities and help form the foundations of the Loup language.
+- 
 ## Layout
 
 | Path | What it holds |
