@@ -1,0 +1,60 @@
+# Current work
+
+## 2026-12-19: repository set up (lead)
+
+- Upstream DuckDB v1.5.6 cloned and pinned (`tools/fetch-upstream.sh`); codebase analysed into 36 epics
+  (`specs/epic-breakdown.md`).
+- Decisions D1–D8 recorded (`specs/compatibility-target.md`): complete port, Helios with no libc, PEG parser,
+  byte-compatible `.duckdb` files, JSON/codecs/tables from the Loup runtime, static extensions, host first.
+- Scaffold: `loup-duckdb.lppkg`, `tools/{env,build,test,fetch-upstream}.sh`, the CLI stub
+  (`build/duckdb -version` prints upstream's version line), one unit test.
+- Runtime asks A1 (tables), A2 (JSON), A3 (codecs) drafted in `status/loup-asks/`, to be filed with project `loup`.
+- Link-AI: workspace paired (tc-app-server:loup-duckdb), `loup-duckdb:lead` enrolled and holds the lead; liaison of `loup` approved (ar_WSFA889QDECA); asks filed 2026-12-19: A1 tables ak_04XH9802KRNA, A2 JSON ak_NGCBGS0FXJCM, A3 codecs ak_N49F02WTRCVJ, A4 AES-GCM ak_WX649SEZ09JR (status/loup-asks/FILED.md).
+
+## 2026-12-19: roadmap deep pass (lead + 8 agents)
+
+- Every epic rewritten into its full task list: 36 epics, 199 segments, 1,073 items (777 features, 296 tasks;
+  p1 770, p2 243, p3 58, p4 2), in `tools/roadmap/epics/eNN.py`; rendered to `specs/roadmap.md`.
+- `tools/roadmap/coverage.py --check`: all 2,399 in-scope upstream paths (source files, third_party libraries,
+  test/sql directories) are named by some item. `--sizes 1500`: 21 items over 1,500 upstream lines, all generated
+  code/data tables or single upstream files split by content across several items.
+- `tools/roadmap/validate.py`: keys dense, references resolve; 53 files named by two epics reconciled to one owner
+  (2 deliberate shares: printf.cpp, data_table.cpp).
+- Open points for the user (decided 2026-12-19, below): byte-identical vs interchangeable
+  `.duckdb` output; libm as a runtime ask; MD5 and regex needed by the test runner in E00, months before E28/E33;
+  corrections to asks A2 (core dependency), A3 (LZ4 block only, gzip framing, XXH64), A4 (no CTR/PBKDF2 needed).
+
+## 2026-12-19: decisions and Loup's answers (lead)
+
+- The user decided the deep-pass open points (D4, D9, D10 in `specs/compatibility-target.md`): byte-identical files
+  (new E00.47, deterministic reference build); libm asked of Loup as A5 (`ak_3FT9NFEWQJTR`; E18.24 is an adapter,
+  E18.65 the fallback); MD5 moved into E00 (E00.46) and the runner uses `system.regex` directly (E00.14, E00.17);
+  scope corrections posted in the A2, A3 and A4 threads (A3 now also asks for XXH64).
+- Loup answered A1–A4 (decision M-16-23, D11): yes to tables (one Arrow table shared with loup-sqlite and
+  loup-postgresql), JSON (a document API in `system.json`) and codecs (a package), but **loup-duckdb builds them**,
+  spec PR first, as PRs to loup. AES-GCM/CTR already exist in the loup repository's `loup.crypto`, not shipped in
+  Lite 1.36.1; the gaps (constant-time AES, streaming AEAD, loup#3479) are ours too. `specs/loup-runtime.md`.
+- Roadmap: 1,077 items (4 new, 10 changed), on the board (`build_roadmap.py --board`, `--link`, `--sync`).
+  Keys are now permanent: a new item takes the next free number in its epic (validate.py checks 1..N, any order).
+
+## 2026-12-20: Loup runtime work planned (lead)
+
+- New epic E36 (user's direction): 7 segments, 38 items, 2026-12-21 to 2028-01-14, ordered by when the engine
+  needs each piece: contribution workflow, unreleased packages and the joint table spec; the table package; libm
+  (A5) and loup#3479; the system.json document API; the codec package in three parts. Large libraries are split
+  to the roadmap's item size (zstd into 10 items, Brotli into 5).
+- 20 'If ask A1-A4 is declined' items retired (`RETIRED` in roadmap_data.py: resolved wont_fix on the board, keys
+  kept). E00.24 and E13.12 stay as interim measures until the codec package lands. E29.s4 became the switch-over
+  (E29.16). E00.41-43 and E00.45 record Loup's answers.
+- build_roadmap.py gained `--segments` (rename and redate in the draft), `--retire`, a standalone `--propose`
+  and per-segment dates; `tools/roadmap/linkai_api.py` makes API calls the bot CLI lacks.
+
+## Next
+
+1. The user accepts the roadmap proposal that adds E36 and the segment renames; then `build_roadmap.py --link`.
+   Then E36.1 (contribution workflow) and E36.3 (joint table spec, with loup-sqlite:lead). Follow A5
+   (`ak_3FT9NFEWQJTR`) and the A4 Lite-shipping question.
+2. Board built 2026-12-19: goal, 36 epics, 199 segments, 1,073 items (1,077 after the decisions) (ids in tools/roadmap/roadmap_ids.json);
+   roadmap proposal rm_6780D36CXTAV accepted by the user; every item linked into its segment (`--link`, done).
+3. E00: the Loup sqllogictest runner and a reference DuckDB v1.5.6 build; the first scoreboard (everything failing).
+4. E01 platform layer and E03 types/vectors (against the A1 adapter), E05 PEG parser in parallel.

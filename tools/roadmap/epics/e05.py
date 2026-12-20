@@ -1,0 +1,736 @@
+"""E05 SQL parser: PEG grammar, engine and transformer (roadmap source; see tools/roadmap/roadmap_data.py for the conventions)."""
+
+from epics._common import F, T
+
+_PEG = 'extension/autocomplete/transformer/'
+_PG = 'src/parser/transform/'
+
+EPIC = {
+    "key": 'E05', "title": 'E05 SQL parser: PEG grammar, engine and transformer',
+    "start": '2027-02-01', "end": '2027-08-13',
+    "segments": [
+        {"key": 'E05.s1', "title": 'Design, tokenizer and keywords', "items": [
+            ('E05.1', 'Design: the parsed AST in Loup', T, 'p1',
+             'Upstream: src/include/duckdb/parser/. '
+             'Loup: source/parser/. '
+             'The AST is four class hierarchies (ParsedExpression, TableRef, QueryNode, SQLStatement) plus ParseInfo '
+             'and Constraint, each with Copy, Equals, Hash, ToString and Serialize/Deserialize. Fix in Loup: single-owner '
+             'child fields for unique_ptr, Cast<T> as a checked downcast, enum-tagged dispatch where upstream switches '
+             'on ExpressionClass/TableReferenceType, and class names that do not shadow Loup built-ins (Result, List, '
+             'String, Option: see the loup-postgresql naming rule). Generate the field lists and the Serialize/Deserialize '
+             'bodies from the upstream specs src/include/duckdb/storage/serialization/parsed_expression.json, '
+             'query_node.json, tableref.json, statement.json, parse_info.json, create_info.json, constraint.json and '
+             'result_modifier.json with the E00 generator, so field order and property ids match the reference. '
+             'Depends on: E00, E02, E03. '
+             'Tests: test/sql/parser. '
+             'Done when: the generator emits the classes of E05.10 to E05.22 and a hand-written ConstantExpression and '
+             'SelectNode prototype round-trips Copy/Equals/Serialize on both lanes.'),
+            ('E05.2', 'Design: PEG transformer dispatch and parse results in Loup', T, 'p1',
+             'Upstream: extension/autocomplete/include/transformer/. '
+             'Loup: source/parser/peg/transformer/. '
+             'Upstream registers about 600 transform functions by grammar-rule name (REGISTER_TRANSFORM strips the '
+             '"Transform" prefix) and calls them through Transform<T>, whose results are heterogeneous (expressions, '
+             'statements, QualifiedName, vectors, enums registered with RegisterEnum). Fix the Loup form: rule ids '
+             'assigned at grammar load, a generated dispatch table from rule id to function, a tagged transform-result '
+             'value, parse results in an arena freed per statement, and a recursion-depth guard (the PEG path has no '
+             'StackCheck; deep expressions must raise the max_expression_depth error, not overflow the Loup stack). Port '
+             'scripts/generate_peg_transformer.py as a check that every rule has a transform, an enum mapping or an '
+             'explicit exclusion. '
+             'Depends on: E00. '
+             'Tests: test/sql/parser/expression_depth_limit.test, test/sql/overflow/expression_tree_depth.test. '
+             'Done when: the dispatch prototype transforms SELECT 1 and the rule check runs in tools/peg.'),
+            ('E05.3', 'Tokenizer with libpg_query lexical behaviour', F, 'p1',
+             'Upstream: extension/autocomplete/tokenizer.cpp, extension/autocomplete/include/tokenizer.hpp, '
+             'extension/autocomplete/include/parser/special_string_utils.hpp, third_party/libpg_query/scan.l. '
+             'Loup: source/parser/peg/tokenizer.loup. '
+             "String forms ('', E'' with backslash escapes, N'', X'', B'', U&'' and dollar quotes with tags), quoted "
+             'identifiers with doubled quotes, -- and nested /* */ comments, numbers (digit separators, exponents, '
+             'leading dot, trailing junk), multi-character operators (::, ->>, **, //, <=>, ^@) and statement splitting '
+             'on semicolons. Each token keeps its byte offset (error positions). scan.l is the reference for every case '
+             'the PEG tokenizer handles differently. '
+             'Depends on: E02. '
+             'Tests: test/sql/parser/digit_separators.test, test/sql/parser/dollar_quotes_internal_issue2224.test, '
+             'test/sql/peg_parser/parser/dollar_quoted.test, test/sql/peg_parser/parser/scientific_notation.test, '
+             'test/sql/peg_parser/transformer/special_string.test, test/sql/keywords/escaped_quotes_expressions.test. '
+             'Done when: those tests pass and unit tests in tests/unit/parser give the token streams of scan.l for its '
+             'edge cases.'),
+            ('E05.4', 'Keyword lists, categories and identifier quoting', F, 'p1',
+             'Upstream: extension/autocomplete/keyword_helper.cpp, extension/autocomplete/include/keyword_helper.hpp, '
+             'src/parser/keyword_helper.cpp, third_party/libpg_query/include/parser/kwlist.hpp. '
+             'Loup: source/parser/keyword_helper.loup, source/parser/peg/keyword_helper.loup. '
+             'Keyword categories (reserved, unreserved, column name, type/function name) from '
+             'extension/autocomplete/grammar/keywords and checked equal to libpg_query\'s kwlist, which v1.5.6 still '
+             'reports through duckdb_keywords(); KeywordHelper::RequiresQuotes/WriteOptionallyQuoted, used by every '
+             'ToString, must quote exactly as upstream (case, reserved words, non-identifier characters). '
+             'Depends on: E02. '
+             'Tests: test/sql/keywords, test/sql/parser/unreserved_keyword_casing.test, '
+             'test/sql/peg_parser/parser/support_unreserved_keywords.test. '
+             'Done when: duckdb_keywords() equals the reference row for row and those tests pass.'),
+        ]},
+        {"key": 'E05.s2', "title": 'PEG grammar and matcher', "items": [
+            ('E05.5', 'PEG grammar sources in the tree', F, 'p1',
+             'Upstream: extension/autocomplete/grammar/statements/*.gram. '
+             'Loup: source/parser/peg/grammar/. '
+             'Copy the 37 grammar files and the keyword lists verbatim (D3); every later change for libpg_query parity '
+             '(E05.50) is kept as a recorded patch against upstream so the diff stays reviewable. '
+             'Depends on: E00. '
+             'Tests: test/sql/peg_parser/parser. '
+             'Done when: the files are in the tree with a check that reports any divergence from upstream outside the '
+             'recorded patches.'),
+            ('E05.6', 'Generated inlined grammar and keyword maps (generated)', F, 'p1',
+             'Upstream: extension/autocomplete/inline_grammar.py, extension/autocomplete/include/inlined_grammar.gram, '
+             'extension/autocomplete/include/inlined_grammar.hpp, extension/autocomplete/keyword_map.cpp. '
+             'Loup: tools/peg/inline_grammar.py, source/parser/peg/inlined_grammar.loup, source/parser/peg/keyword_map.loup. '
+             'Generated code: port inline_grammar.py to emit the merged grammar text as a Loup constant and the four '
+             'keyword sets as Loup tables, with its validation (a keyword in exactly one list). Nothing in these outputs '
+             'is written by hand. '
+             'Depends on: E00. '
+             'Tests: test/sql/keywords. '
+             'Done when: the generated grammar text equals upstream inlined_grammar.gram byte for byte (before local '
+             'patches) and regenerating is part of tools/build.sh.'),
+            ('E05.7', 'PEG grammar loader', F, 'p1',
+             'Upstream: extension/autocomplete/parser/peg_parser.cpp, extension/autocomplete/include/parser/peg_parser.hpp. '
+             'Loup: source/parser/peg/peg_parser.loup. '
+             'Parse the grammar text into rules: rule references, quoted literals (case-insensitive keywords), regex '
+             'character classes (<[a-z_]i[a-z0-9_]i*>), parameterised rules (List(D), Parens(D)), grouping, ?, *, + and '
+             'negative lookahead (parsed, then ignored by the matcher as upstream does). Errors in the grammar name the '
+             'rule. Loaded once per process. '
+             'Depends on: E05.6. '
+             'Tests: test/sql/peg_parser/parser. '
+             'Done when: the loaded rule set equals upstream\'s (rule names and token sequences dumped and compared).'),
+            ('E05.8', 'Matcher combinators, match state and parse results', F, 'p1',
+             'Upstream: extension/autocomplete/matcher.cpp, extension/autocomplete/include/matcher.hpp, '
+             'extension/autocomplete/include/transformer/parse_result.hpp. '
+             'Loup: source/parser/peg/matcher.loup, source/parser/peg/parse_result.loup. '
+             'Keyword, List, Optional, Choice and Repeat matchers with ordered choice and backtracking, MatchState '
+             '(token index, max token index reached: the error position), suggestion collection for autocomplete, '
+             'MatcherFactory building matchers from rules (recursive rules cached before expansion, parameter '
+             'substitution, keyword and rule overrides), the parse-result node kinds and their allocator. No '
+             'memoisation upstream: measure worst cases (E05.58) before adding any. '
+             'Depends on: E05.7. '
+             'Tests: test/sql/parser/giant_query.test_slow, test/sql/peg_parser/peg_syntax_error.test. '
+             'Done when: every statement of test/sql/peg_parser matches to the same parse tree shape as upstream (rule '
+             'names dumped by both builds).'),
+            ('E05.9', 'Matcher token classes: identifiers, literals, operators', F, 'p1',
+             'Upstream: extension/autocomplete/matcher.cpp. '
+             'Loup: source/parser/peg/matcher.loup. '
+             'IdentifierMatcher and ReservedIdentifierMatcher (keyword categories decide what may be a column, type, '
+             'function or table name; quoted identifiers; preserve_identifier_case), StringLiteralMatcher, '
+             'NumberLiteralMatcher, OperatorMatcher and ArithmeticOperatorMatcher, and the typed name matchers '
+             '(CatalogName, SchemaName, TableName, ColumnName, TypeName, ScalarFunctionName, PragmaName, SettingName, '
+             'CopyOptionName) that also drive autocomplete. '
+             'Depends on: E05.4. '
+             'Tests: test/sql/peg_parser/parser/support_unreserved_keywords.test, '
+             'test/sql/peg_parser/parser/struct_identifier.test, test/sql/peg_parser/parser/custom_operator.test, '
+             'test/sql/settings/setting_preserve_identifier_case.test. '
+             'Done when: those tests pass.'),
+        ]},
+        {"key": 'E05.s3', "title": 'Parsed AST classes', "items": [
+            ('E05.10', 'ParsedExpression base, iterator and expression utilities', F, 'p1',
+             'Upstream: src/parser/base_expression.cpp, src/parser/parsed_expression.cpp, '
+             'src/parser/parsed_expression_iterator.cpp, src/parser/expression_util.cpp, '
+             'src/include/duckdb/parser/expression_map.hpp, src/include/duckdb/parser/base_expression.hpp, '
+             'src/include/duckdb/parser/parsed_expression.hpp, src/include/duckdb/parser/expression/list.hpp. '
+             'Loup: source/parser/parsed_expression.loup (and siblings). '
+             'IsAggregate/IsWindow/HasSubquery, Equals and Hash (alias and query_location excluded exactly as '
+             'upstream), ListEquals/SetEquals, the child enumerators over expressions, table refs and query-node '
+             'modifiers that the binder and macro expansion use, the expression map. '
+             'Depends on: E05.1. '
+             'Tests: test/sql/parser/test_columns.test. '
+             'Done when: unit tests in tests/unit/parser cover Equals/Hash/enumeration for every expression class.'),
+            ('E05.11', 'Expression classes: operators, references and constants', F, 'p1',
+             'Upstream: src/parser/expression/between_expression.cpp, src/parser/expression/case_expression.cpp, '
+             'src/parser/expression/cast_expression.cpp, src/parser/expression/collate_expression.cpp, '
+             'src/parser/expression/columnref_expression.cpp, src/parser/expression/comparison_expression.cpp, '
+             'src/parser/expression/conjunction_expression.cpp, src/parser/expression/constant_expression.cpp, '
+             'src/parser/expression/default_expression.cpp, src/parser/expression/operator_expression.cpp, '
+             'src/parser/expression/parameter_expression.cpp, src/parser/expression/positional_reference_expression.cpp, '
+             'src/include/duckdb/parser/expression/operator_expression.hpp. '
+             'Loup: source/parser/expression/. '
+             'Constructors, Copy, Equals, ToString and serialization for each. The ToString templates live in the '
+             'headers (operator_expression.hpp prints IN lists, array slices, struct extraction and unary operators); '
+             'they also serve the bound expressions (E07), so port them generically. Output must equal upstream byte for '
+             'byte: views, macros and query verification reparse it. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/parser/test_operator_precedence.test, test/sql/parser/indirection.test. '
+             'Done when: unit tests round-trip each class through ToString, the parser and Equals.'),
+            ('E05.12', 'Expression classes: functions, windows, lambdas, star, subquery, type', F, 'p1',
+             'Upstream: src/parser/expression/function_expression.cpp, src/parser/expression/lambda_expression.cpp, '
+             'src/parser/expression/lambdaref_expression.cpp, src/parser/expression/star_expression.cpp, '
+             'src/parser/expression/subquery_expression.cpp, src/parser/expression/type_expression.cpp, '
+             'src/parser/expression/window_expression.cpp, src/include/duckdb/parser/expression/function_expression.hpp, '
+             'src/include/duckdb/parser/expression/window_expression.hpp. '
+             'Loup: source/parser/expression/. '
+             'FunctionExpression ToString (operators printed infix, DISTINCT, ORDER BY inside aggregates, FILTER, '
+             'export_state), window ToString with frames, EXCLUDE, IGNORE NULLS and named windows, lambda (both arrow and '
+             'Python-style syntax), star with EXCLUDE/REPLACE/RENAME and COLUMNS(), subquery types (EXISTS, ANY, ALL, '
+             'scalar), TypeExpression for parameterised types. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/parser/star_expression.test, test/sql/peg_parser/parser/window_function.test, '
+             'test/sql/peg_parser/parser/lambda_functions.test. '
+             'Done when: unit tests round-trip each class through ToString, the parser and Equals.'),
+            ('E05.13', 'Query nodes, CTEs and result modifiers', F, 'p1',
+             'Upstream: src/parser/query_node.cpp, src/parser/query_node/select_node.cpp, '
+             'src/parser/query_node/set_operation_node.cpp, src/parser/query_node/recursive_cte_node.cpp, '
+             'src/parser/query_node/cte_node.cpp, src/parser/query_node/statement_node.cpp, src/parser/result_modifier.cpp, '
+             'src/include/duckdb/parser/common_table_expression_info.hpp, src/include/duckdb/parser/group_by_node.hpp, '
+             'src/include/duckdb/parser/query_node/list.hpp. '
+             'Loup: source/parser/query_node/, source/parser/result_modifier.loup. '
+             'SelectNode with grouping sets, QUALIFY, sample and the FROM-first forms; set operations (UNION BY NAME, '
+             'ALL/DISTINCT); recursive CTE with USING KEY; CTE maps with MATERIALIZED flags; LIMIT, LIMIT PERCENT, ORDER '
+             'and DISTINCT ON modifiers; ToString that prints them back in the upstream order. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/parser/from_first.test, test/sql/peg_parser/parser/recursive.test. '
+             'Done when: unit tests round-trip each class.'),
+            ('E05.14', 'Table references', F, 'p1',
+             'Upstream: src/parser/tableref.cpp, src/parser/tableref/basetableref.cpp, src/parser/tableref/joinref.cpp, '
+             'src/parser/tableref/subqueryref.cpp, src/parser/tableref/table_function.cpp, '
+             'src/parser/tableref/expressionlistref.cpp, src/parser/tableref/emptytableref.cpp, '
+             'src/parser/tableref/column_data_ref.cpp, src/parser/tableref/delimgetref.cpp, '
+             'src/parser/tableref/bound_ref_wrapper.cpp, src/parser/tableref/showref.cpp, src/parser/tableref/at_clause.cpp, '
+             'src/include/duckdb/parser/tableref/table_function_ref.hpp, src/include/duckdb/parser/tableref/list.hpp. '
+             'Loup: source/parser/tableref/. '
+             'Aliases with column aliases, sample clauses, joins (NATURAL, USING, ASOF, POSITIONAL, LATERAL, '
+             'SEMI/ANTI), VALUES lists, table functions WITH ORDINALITY, AT (VERSION/TIMESTAMP), SHOW/DESCRIBE refs, '
+             'ColumnDataRef for relations. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/parser/join_alias.test, test/sql/parser/table_at_clause.test. '
+             'Done when: unit tests round-trip each class.'),
+            ('E05.15', 'PivotRef', F, 'p1',
+             'Upstream: src/parser/tableref/pivotref.cpp. '
+             'Loup: source/parser/tableref/pivotref.loup. '
+             'PIVOT and UNPIVOT table references: pivot columns with IN lists, enum-sourced pivots, GROUP BY, INCLUDE '
+             'NULLS, unpivot names; ToString in both the SQL-standard and the simplified DuckDB forms. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/peg_parser/parser/pivot_statement.test, test/sql/pivot/optional_pivots.test. '
+             'Done when: unit tests round-trip every pivot form.'),
+            ('E05.16', 'Statements: SELECT, DML and COPY', F, 'p1',
+             'Upstream: src/parser/statement/select_statement.cpp, src/parser/statement/insert_statement.cpp, '
+             'src/parser/statement/update_statement.cpp, src/parser/statement/delete_statement.cpp, '
+             'src/parser/statement/merge_into_statement.cpp, src/parser/statement/copy_statement.cpp, '
+             'src/parser/statement/copy_database_statement.cpp. '
+             'Loup: source/parser/statement/. '
+             'INSERT (OR REPLACE/IGNORE, BY NAME, DEFAULT VALUES, ON CONFLICT targets and actions, RETURNING), UPDATE '
+             'with FROM, DELETE with USING, MERGE INTO actions, COPY in both directions with options; ToString and Copy '
+             'for each. '
+             'Depends on: E05.13, E05.14. '
+             'Tests: test/sql/peg_parser/parser/insert_statement.test, test/sql/peg_parser/parser/merge_into.test. '
+             'Done when: unit tests round-trip each statement.'),
+            ('E05.17', 'Statements: DDL, utility and transaction', F, 'p1',
+             'Upstream: src/parser/statement/alter_statement.cpp, src/parser/statement/attach_statement.cpp, '
+             'src/parser/statement/call_statement.cpp, src/parser/statement/create_statement.cpp, '
+             'src/parser/statement/detach_statement.cpp, src/parser/statement/drop_statement.cpp, '
+             'src/parser/statement/execute_statement.cpp, src/parser/statement/explain_statement.cpp, '
+             'src/parser/statement/export_statement.cpp, src/parser/statement/extension_statement.cpp, '
+             'src/parser/statement/load_statement.cpp, src/parser/statement/multi_statement.cpp, '
+             'src/parser/statement/pragma_statement.cpp, src/parser/statement/prepare_statement.cpp, '
+             'src/parser/statement/relation_statement.cpp, src/parser/statement/set_statement.cpp, '
+             'src/parser/statement/transaction_statement.cpp, src/parser/statement/update_extensions_statement.cpp, '
+             'src/parser/statement/vacuum_statement.cpp, src/include/duckdb/parser/statement/logical_plan_statement.hpp, '
+             'src/include/duckdb/parser/statement/list.hpp, src/include/duckdb/parser/sql_statement.hpp. '
+             'Loup: source/parser/statement/. '
+             'SQLStatement base (query text, stmt_location/length, named parameter map) and the remaining statement '
+             'kinds with ToString and Copy. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/peg_parser/transformer/statement_length.test. '
+             'Done when: unit tests round-trip each statement.'),
+            ('E05.18', 'Column definitions, column lists and constraints', F, 'p1',
+             'Upstream: src/parser/column_definition.cpp, src/parser/column_list.cpp, src/parser/constraint.cpp, '
+             'src/parser/constraints/check_constraint.cpp, src/parser/constraints/foreign_key_constraint.cpp, '
+             'src/parser/constraints/not_null_constraint.cpp, src/parser/constraints/unique_constraint.cpp, '
+             'src/include/duckdb/parser/constraints/list.hpp. '
+             'Loup: source/parser/column_definition.loup, source/parser/constraints/. '
+             'Logical vs physical column indexes (generated columns have no storage), name map with '
+             'case-insensitive lookup, defaults, compression and comments; CHECK, NOT NULL, UNIQUE/PRIMARY KEY (by '
+             'index or by name) and FOREIGN KEY with its primary/foreign sides; ToString as used by duckdb_tables().sql. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/peg_parser/parser/create_table.test, '
+             'test/sql/peg_parser/parser/support_optional_not_null_constraint.test. '
+             'Done when: unit tests round-trip each class.'),
+            ('E05.19', 'CREATE parse infos', F, 'p1',
+             'Upstream: src/parser/parsed_data/create_info.cpp, src/parser/parsed_data/create_table_info.cpp, '
+             'src/parser/parsed_data/create_view_info.cpp, src/parser/parsed_data/create_index_info.cpp, '
+             'src/parser/parsed_data/create_macro_info.cpp, src/parser/parsed_data/create_schema_info.cpp, '
+             'src/parser/parsed_data/create_sequence_info.cpp, src/parser/parsed_data/create_type_info.cpp, '
+             'src/parser/parsed_data/create_secret_info.cpp, src/parser/parsed_data/create_function_info.cpp, '
+             'src/parser/parsed_data/create_scalar_function_info.cpp, src/parser/parsed_data/create_aggregate_function_info.cpp, '
+             'src/parser/parsed_data/create_table_function_info.cpp, src/parser/parsed_data/create_pragma_function_info.cpp, '
+             'src/parser/parsed_data/create_copy_function_info.cpp, src/parser/parsed_data/create_collation_info.cpp, '
+             'src/parser/parsed_data/create_coordinate_system_info.cpp. '
+             'Loup: source/parser/parsed_data/. '
+             'Every CreateInfo with Copy and ToString (CREATE TABLE/VIEW/INDEX/MACRO/SEQUENCE/TYPE ToString is what '
+             'duckdb_tables(), duckdb_views(), duckdb_indexes() and EXPORT DATABASE print), OR REPLACE/IF NOT EXISTS/'
+             'TEMPORARY flags, view column aliases and the view binding check in CreateViewInfo::FromSelect. '
+             'Depends on: E05.18. '
+             'Tests: test/sql/catalog/view/test_view_sql.test, test/sql/export/export_database.test. '
+             'Done when: unit tests round-trip each info and those tests pass once E06 and E16 run them.'),
+            ('E05.20', 'ALTER parse infos', F, 'p1',
+             'Upstream: src/parser/parsed_data/alter_info.cpp, src/parser/parsed_data/alter_table_info.cpp, '
+             'src/parser/parsed_data/alter_scalar_function_info.cpp, src/parser/parsed_data/alter_table_function_info.cpp, '
+             'src/parser/parsed_data/alter_database_info.cpp. '
+             'Loup: source/parser/parsed_data/alter_info.loup (and siblings). '
+             'The ALTER family: rename table/view/column/field, add/drop column and struct field, set default, '
+             'set/drop NOT NULL, change type with USING, add/drop constraint, SET/RESET partitioned and sorted by, '
+             'SET COMMENT, sequence options, function overload additions, database rename; ToString for each '
+             '(the WAL stores some of them). '
+             'Depends on: E05.18. '
+             'Tests: test/sql/peg_parser/parser/alter.test, test/sql/peg_parser/transformer/alter_statement.test. '
+             'Done when: unit tests round-trip each alter kind.'),
+            ('E05.21', 'Other parse infos', F, 'p1',
+             'Upstream: src/parser/parsed_data/attach_info.cpp, src/parser/parsed_data/detach_info.cpp, '
+             'src/parser/parsed_data/comment_on_column_info.cpp, src/parser/parsed_data/copy_info.cpp, '
+             'src/parser/parsed_data/drop_info.cpp, src/parser/parsed_data/extra_drop_info.cpp, '
+             'src/parser/parsed_data/exported_table_data.cpp, src/parser/parsed_data/load_info.cpp, '
+             'src/parser/parsed_data/parse_info.cpp, src/parser/parsed_data/pragma_info.cpp, '
+             'src/parser/parsed_data/sample_options.cpp, src/parser/parsed_data/transaction_info.cpp, '
+             'src/parser/parsed_data/vacuum_info.cpp, src/include/duckdb/parser/parsed_data/bound_pragma_info.hpp, '
+             'src/include/duckdb/parser/parsed_data/copy_database_info.hpp, '
+             'src/include/duckdb/parser/parsed_data/show_select_info.hpp, '
+             'src/include/duckdb/parser/parsed_data/update_extensions_info.hpp. '
+             'Loup: source/parser/parsed_data/. '
+             'ATTACH options, DROP (CASCADE, IF EXISTS, secret storage), COPY options with format and partitioning, '
+             'LOAD/INSTALL with repository and version, PRAGMA, sample options (method, seed, percentage), '
+             'transaction modes, VACUUM/ANALYZE, COMMENT ON COLUMN, EXPORT table data; ToString where upstream has one. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/peg_parser/transformer/attach_statement.test, test/sql/peg_parser/transformer/drop_statement.test, '
+             'test/sql/peg_parser/parser/sample.test. '
+             'Done when: unit tests round-trip each info.'),
+            ('E05.22', 'Qualified names and error context', F, 'p1',
+             'Upstream: src/parser/qualified_name.cpp, src/include/duckdb/parser/qualified_name_set.hpp, '
+             'src/parser/query_error_context.cpp. '
+             'Loup: source/parser/qualified_name.loup, source/parser/query_error_context.loup. '
+             'Parsing and printing of dotted catalog.schema.name strings with quoting; QueryErrorContext::Format, '
+             'which renders "LINE n: ..." with the caret under the error position and truncates long lines exactly as '
+             'upstream (every positioned error of every epic goes through it). '
+             'Depends on: E05.4. '
+             'Tests: test/sql/parser/test_long_error.test, test/sql/error/error_position.test. '
+             'Done when: those tests pass and unit tests compare Format output with reference strings.'),
+            ('E05.23', 'Unit tests: every AST class round-trips', T, 'p1',
+             'Upstream: src/parser/. '
+             'Loup: tests/unit/parser/. '
+             'For each class of E05.10 to E05.22: Copy is deep and Equals to the original, Hash agrees with Equals, '
+             'ToString reparses to an Equal tree, Serialize/Deserialize (binary) round-trips. '
+             'Depends on: E05.10. '
+             'Tests: test/sql/parser. '
+             'Done when: tests/unit/parser passes on both lanes and lists no class without a test.'),
+        ]},
+        {"key": 'E05.s4', "title": 'PEG transformer: core, expressions and queries', "items": [
+            ('E05.24', 'Transformer state: parameters, pivots, windows, locations', F, 'p1',
+             'Upstream: ' + _PEG + 'peg_transformer.cpp, extension/autocomplete/include/ast/*.hpp, '
+             'src/parser/transformer.cpp, src/include/duckdb/parser/transformer.hpp. '
+             'Loup: source/parser/peg/transformer/peg_transformer.loup. '
+             'Prepared parameters ($1, ?, $name) with the mixing errors, the pivot entries collected while '
+             'transforming and turned into CREATE TYPE ... AS ENUM statements (CreatePivotStatement), named WINDOW '
+             'lookup, query_location on expressions and table refs, and the small AST helper structs; '
+             'src/parser/transformer.cpp (the libpg_query transformer) is the behavioural reference. '
+             'Depends on: E05.2, E05.13. '
+             'Tests: test/sql/peg_parser/parser/prepare_statement.test, test/sql/parser/position_prepare.test. '
+             'Done when: those tests pass.'),
+            ('E05.25', 'Transformer factory: rule registry, enums and entry point', F, 'p1',
+             'Upstream: ' + _PEG + 'peg_transformer_factory.cpp, extension/autocomplete/include/transformer/peg_transformer.hpp, '
+             'extension/autocomplete/include/transformer/transform_result.hpp, '
+             'extension/autocomplete/include/transformer/transform_enum_result.hpp. '
+             'Loup: source/parser/peg/transformer/peg_transformer_factory.loup. '
+             'Transform(tokens): run the root matcher, raise "syntax error at or near" at the furthest token reached, '
+             'then dispatch rule by rule; the registry of every transform function and enum mapping per grammar file '
+             '(generated per E05.2). '
+             'Depends on: E05.2, E05.8. '
+             'Tests: test/sql/peg_parser/transformer/peg_transformer.test. '
+             'Done when: the rule check of E05.2 reports no rule without a transform.'),
+            ('E05.26', 'Transformer: identifiers, types and literals', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_common.cpp, ' + _PG + 'helpers/transform_typename.cpp, '
+             + _PG + 'helpers/transform_alias.cpp, ' + _PG + 'expression/transform_constant.cpp, '
+             + _PG + 'expression/transform_interval.cpp. '
+             'Loup: source/parser/peg/transformer/transform_common.loup. '
+             'Type names with modifiers and array bounds (INT[3][], DECIMAL(18,3), TIMESTAMP WITH TIME ZONE, '
+             'STRUCT/MAP/UNION/ROW, SETOF), number literals (integer widths, hugeint, decimals, exponents, the '
+             'width at which a literal becomes DECIMAL or DOUBLE as in libpg_query), string literals, INTERVAL literals '
+             'with units and the YEAR TO MONTH forms. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/peg_parser/parser/type.test, test/sql/peg_parser/parser/scientific_notation.test, '
+             'test/sql/types/interval, test/sql/types/decimal. '
+             'Done when: every type and literal of those tests transforms to the reference AST (E05.56).'),
+            ('E05.27', 'Transformer: operators and precedence', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_expression.cpp, ' + _PG + 'expression/transform_operator.cpp, '
+             + _PG + 'expression/transform_bool_expr.cpp, ' + _PG + 'expression/transform_boolean_test.cpp, '
+             + _PG + 'expression/transform_is_null.cpp. '
+             'Loup: source/parser/peg/transformer/transform_expression.loup. '
+             'The precedence levels of expression.gram: OR/AND/NOT, IS [NOT] (NULL, TRUE, DISTINCT FROM), comparisons, '
+             'BETWEEN/IN/LIKE/ILIKE/GLOB/SIMILAR TO with ESCAPE, ANY/ALL, custom and qualified OPERATOR(), JSON and '
+             'list operators, bitwise, + -, * / // %, ^ and **, COLLATE, unary prefix operators; the AST must equal '
+             'libpg_query\'s (which operators become functions, how NOT IN and chained comparisons are built). '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/test_operator_precedence.test, test/sql/parser/division_operator_precedence.test, '
+             'test/sql/peg_parser/transformer/unary_expression.test, test/sql/peg_parser/parser/collate.test. '
+             'Done when: those tests pass and their expressions transform to the reference AST.'),
+            ('E05.28', 'Transformer: column references, parameters and indirection', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_expression.cpp, ' + _PG + 'expression/transform_columnref.cpp, '
+             + _PG + 'expression/transform_param_ref.cpp, ' + _PG + 'expression/transform_positional_reference.cpp, '
+             + _PG + 'expression/transform_array_access.cpp. '
+             'Loup: source/parser/peg/transformer/transform_expression.loup. '
+             'Qualified column references with reserved-word qualification, #n positional references, parameters, '
+             'list/struct/map literals, subscripts and slices with steps, dot access versus function chaining '
+             '(x.f() is a method call), struct field access on expressions. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/indirection.test, test/sql/peg_parser/parser/list_slices.test, '
+             'test/sql/peg_parser/parser/struct_identifier.test, test/sql/peg_parser/parser/map.test, '
+             'test/sql/peg_parser/parser/empty_map.test, test/sql/peg_parser/parser/named_parameters.test. '
+             'Done when: those tests pass.'),
+            ('E05.29', 'Transformer: function calls, aggregates and windows', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_expression.cpp, ' + _PG + 'expression/transform_function.cpp, '
+             + _PG + 'expression/transform_coalesce.cpp, ' + _PG + 'expression/transform_grouping_function.cpp. '
+             'Loup: source/parser/peg/transformer/transform_expression.loup. '
+             'Function calls with schema qualification, DISTINCT, ORDER BY in arguments, WITHIN GROUP, FILTER, '
+             'IGNORE/RESPECT NULLS, named arguments (:= and =>), OVER with PARTITION/ORDER/frames (ROWS, RANGE, '
+             'GROUPS, EXCLUDE), named windows; the special forms TRIM, EXTRACT, POSITION, SUBSTRING, NULLIF, COALESCE, '
+             'GROUPING, ROW, TRY, and the libpg_query errors for misuse ("RESPECT/IGNORE NULLS is not supported for '
+             'non-window functions", "Unknown ordered aggregate"). '
+             'Depends on: E05.25. '
+             'Tests: test/sql/peg_parser/parser/window_function.test, test/sql/peg_parser/parser/ignore_nulls.test, '
+             'test/sql/peg_parser/parser/dotted_functions.test, test/sql/parser/function_chaining.test, '
+             'test/sql/peg_parser/transformer/trim.test, test/sql/parser/test_value_functions.test. '
+             'Done when: those tests pass.'),
+            ('E05.30', 'Transformer: CASE, CAST, subqueries, lambdas and star expressions', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_expression.cpp, ' + _PG + 'expression/transform_case.cpp, '
+             + _PG + 'expression/transform_cast.cpp, ' + _PG + 'expression/transform_subquery.cpp, '
+             + _PG + 'expression/transform_lambda.cpp, ' + _PG + 'expression/transform_multi_assign_reference.cpp, '
+             + _PG + 'expression/transform_expression.cpp. '
+             'Loup: source/parser/peg/transformer/transform_expression.loup. '
+             'CASE (simple and searched), CAST/TRY_CAST/:: chains, typed literals (DATE \'...\'), EXISTS/ANY/ALL/ARRAY '
+             'subqueries, lambdas (x -> e and lambda x: e), *, COLUMNS(*), COLUMNS(lambda), *COLUMNS unpacking with '
+             'EXCLUDE/REPLACE/RENAME, multi-column SET (a, b) = (..). The upstream PEG file transform_expression.cpp '
+             '(2,840 lines) is one unit split over E05.27 to E05.30. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/star_expression.test, test/sql/parser/test_columns.test, '
+             'test/sql/parser/test_columns_lists.test, test/sql/parser/test_columns_order.test, '
+             'test/sql/parser/test_columns_unpacked.test, test/sql/parser/test_columns_where.test, '
+             'test/sql/parser/columns_aliases.test, test/sql/parser/switch_case.test, '
+             'test/sql/peg_parser/parser/support_try.test, test/sql/peg_parser/parser/select_star.test, '
+             'test/sql/peg_parser/parser/array_subquery.test. '
+             'Done when: those tests pass.'),
+            ('E05.31', 'Transformer: SELECT core, VALUES and set operations', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_select.cpp, ' + _PG + 'statement/transform_select.cpp, '
+             + _PG + 'statement/transform_select_node.cpp. '
+             'Loup: source/parser/peg/transformer/transform_select.loup. '
+             'SELECT lists with aliases (including colon aliases), DISTINCT/DISTINCT ON, FROM-first, WHERE, VALUES '
+             'with and without brackets, TABLE t, set-operation chains with UNION/EXCEPT/INTERSECT [ALL|DISTINCT] [BY '
+             'NAME] and their precedence, trailing commas, parenthesised selects. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/from_first.test, test/sql/parser/trailing_commas.test, '
+             'test/sql/parser/values_list_without_brackets.test, test/sql/peg_parser/parser/colon_alias.test, '
+             'test/sql/setops. '
+             'Done when: those tests pass.'),
+            ('E05.32', 'Transformer: FROM clause, joins and table functions', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_select.cpp, ' + _PG + 'tableref/transform_base_tableref.cpp, '
+             + _PG + 'tableref/transform_from.cpp, ' + _PG + 'tableref/transform_join.cpp, '
+             + _PG + 'tableref/transform_subquery.cpp, ' + _PG + 'tableref/transform_table_function.cpp, '
+             + _PG + 'tableref/transform_tableref.cpp. '
+             'Loup: source/parser/peg/transformer/transform_select.loup. '
+             'Base tables with catalog/schema qualification and AT clauses, joins of every kind and their '
+             'associativity, LATERAL, table functions with named parameters and WITH ORDINALITY, subqueries in FROM, '
+             'replacement-scan strings (FROM \'file.csv\'). '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/join_alias.test, test/sql/parser/table_at_clause.test, '
+             'test/sql/peg_parser/parser/nested_join.test, test/sql/peg_parser/parser/with_ordinality.test. '
+             'Done when: those tests pass.'),
+            ('E05.33', 'Transformer: ORDER/LIMIT, GROUP BY, HAVING, QUALIFY, WITH and SAMPLE', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_select.cpp, ' + _PG + 'helpers/transform_cte.cpp, '
+             + _PG + 'helpers/transform_groupby.cpp, ' + _PG + 'helpers/transform_orderby.cpp, '
+             + _PG + 'helpers/transform_sample.cpp. '
+             'Loup: source/parser/peg/transformer/transform_select.loup. '
+             'ORDER BY ALL and NULLS FIRST/LAST, LIMIT/OFFSET in both orders with percentages and the "LIMIT #,#" '
+             'error, GROUP BY ALL/ROLLUP/CUBE/GROUPING SETS with the same unfolding, HAVING, QUALIFY, WINDOW clause, '
+             'WITH [RECURSIVE] with MATERIALIZED and USING KEY and the "Duplicate CTE name" error, USING SAMPLE and '
+             'TABLESAMPLE with REPEATABLE. The upstream PEG file transform_select.cpp (1,845 lines) is one unit split '
+             'over E05.31 to E05.33. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/peg_parser/parser/sample.test, test/sql/peg_parser/parser/recursive.test, test/sql/cte, '
+             'test/sql/sample. '
+             'Done when: those tests pass.'),
+        ]},
+        {"key": 'E05.s5', "title": 'PEG transformer: statements', "items": [
+            ('E05.34', 'Transformer: PIVOT and UNPIVOT', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_pivot.cpp, ' + _PG + 'statement/transform_pivot_stmt.cpp, '
+             + _PG + 'tableref/transform_pivot.cpp. '
+             'Loup: source/parser/peg/transformer/transform_pivot.loup. '
+             'PIVOT/UNPIVOT statements and table refs, PIVOT without IN (enum types generated per E05.24), the '
+             'standard and simplified syntaxes, INCLUDE/EXCLUDE NULLS. '
+             'Depends on: E05.24, E05.15. '
+             'Tests: test/sql/peg_parser/parser/pivot_statement.test, test/sql/pivot. '
+             'Done when: those tests pass.'),
+            ('E05.35', 'Transformer: INSERT, UPDATE, DELETE and ON CONFLICT', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_insert.cpp, ' + _PEG + 'transform_update.cpp, ' + _PEG + 'transform_delete.cpp, '
+             + _PG + 'statement/transform_insert.cpp, ' + _PG + 'statement/transform_upsert.cpp, '
+             + _PG + 'statement/transform_update.cpp, ' + _PG + 'statement/transform_delete.cpp. '
+             'Loup: source/parser/peg/transformer/transform_insert.loup (and siblings). '
+             'INSERT OR REPLACE/IGNORE, BY NAME/POSITION, column lists, DEFAULT VALUES, ON CONFLICT (cols) WHERE ... DO '
+             'UPDATE SET/NOTHING, RETURNING, UPDATE ... FROM, DELETE ... USING, the "Qualified column names in UPDATE .. '
+             'SET not supported" error. '
+             'Depends on: E05.31. '
+             'Tests: test/sql/peg_parser/parser/insert.test, test/sql/peg_parser/parser/insert_statement.test, '
+             'test/sql/peg_parser/parser/on_conflict.test, test/sql/peg_parser/parser/update_statement.test, '
+             'test/sql/peg_parser/parser/delete_from.test, test/sql/peg_parser/transformer/delete_statement.test. '
+             'Done when: those tests pass.'),
+            ('E05.36', 'Transformer: MERGE INTO', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_merge_into.cpp, ' + _PG + 'statement/transform_merge_into.cpp. '
+             'Loup: source/parser/peg/transformer/transform_merge_into.loup. '
+             'USING source, ON or USING condition, WHEN [NOT] MATCHED [BY SOURCE|TARGET] [AND cond] THEN UPDATE/DELETE/'
+             'INSERT (by name, star, values)/ERROR/DO NOTHING, RETURNING. '
+             'Depends on: E05.35. '
+             'Tests: test/sql/peg_parser/parser/merge_into.test, test/sql/merge. '
+             'Done when: those tests pass.'),
+            ('E05.37', 'Transformer: COPY, COPY DATABASE, EXPORT and IMPORT', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_copy.cpp, ' + _PEG + 'transform_export.cpp, ' + _PEG + 'transform_import.cpp, '
+             + _PG + 'statement/transform_copy.cpp, ' + _PG + 'statement/transform_copy_database.cpp, '
+             + _PG + 'statement/transform_export.cpp, ' + _PG + 'statement/transform_import.cpp. '
+             'Loup: source/parser/peg/transformer/transform_copy.loup. '
+             'COPY table/query TO/FROM with the generic option list and the legacy PostgreSQL forms (DELIMITER AS, '
+             'NULL AS, FORCE QUOTE, ENCODING, PARTITION_BY), format taken from the file extension, COPY FROM DATABASE '
+             '(SCHEMA|DATA), EXPORT DATABASE options, IMPORT DATABASE. '
+             'Depends on: E05.31. '
+             'Tests: test/sql/peg_parser/parser/copy_expression.test, test/sql/export, test/sql/copy_database. '
+             'Done when: those tests pass.'),
+            ('E05.38', 'Transformer: CREATE TABLE, CREATE TABLE AS and constraints', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_create_table.cpp, ' + _PG + 'statement/transform_create_table.cpp, '
+             + _PG + 'statement/transform_create_table_as.cpp, ' + _PG + 'constraint/transform_constraint.cpp. '
+             'Loup: source/parser/peg/transformer/transform_create_table.loup. '
+             'Column definitions (types, DEFAULT, generated columns VIRTUAL/STORED, COLLATE with the "Only VARCHAR '
+             'columns can have collations" error, compression), column and table constraints, FK actions, ON COMMIT, '
+             'CTAS WITH [NO] DATA, PARTITIONED BY/SORTED BY options, OR REPLACE/IF NOT EXISTS/TEMPORARY. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/parser/create_table.test, '
+             'test/sql/peg_parser/parser/support_optional_not_null_constraint.test, test/sql/create. '
+             'Done when: those tests pass.'),
+            ('E05.39', 'Transformer: CREATE VIEW, SCHEMA, SEQUENCE, TYPE and INDEX', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_create_view.cpp, ' + _PEG + 'transform_create_schema.cpp, '
+             + _PEG + 'transform_create_sequence.cpp, ' + _PEG + 'transform_create_type.cpp, ' + _PEG + 'transform_create_index.cpp, '
+             + _PG + 'statement/transform_create_view.cpp, ' + _PG + 'statement/transform_create_schema.cpp, '
+             + _PG + 'statement/transform_create_sequence.cpp, ' + _PG + 'statement/transform_create_type.cpp, '
+             + _PG + 'statement/transform_create_index.cpp. '
+             'Loup: source/parser/peg/transformer/transform_create_view.loup (and siblings). '
+             'Views with column aliases and RECURSIVE, schemas with catalog, sequence options with the "should be '
+             'passed at most once" errors, ENUM/struct/alias types including AS ENUM (SELECT ...), indexes with USING, '
+             'expressions and WITH options. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/parser/index.test, test/sql/peg_parser/parser/create_type.test, '
+             'test/sql/catalog/sequence, test/sql/catalog/view, test/sql/types/enum/standalone_enum.test. '
+             'Done when: those tests pass.'),
+            ('E05.40', 'Transformer: CREATE MACRO/FUNCTION and CREATE SECRET', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_create_macro.cpp, ' + _PEG + 'transform_create_secret.cpp, '
+             + _PG + 'statement/transform_create_function.cpp, ' + _PG + 'statement/transform_secret.cpp. '
+             'Loup: source/parser/peg/transformer/transform_create_macro.loup, '
+             'source/parser/peg/transformer/transform_create_secret.loup. '
+             'Scalar and table macros with overloads, default parameters and typed parameters; CREATE [PERSISTENT] '
+             'SECRET with IN storage and expression options. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/parser/create_macro.test, test/sql/catalog/function, '
+             'test/sql/secrets/create_secret_expression.test. '
+             'Done when: those tests pass.'),
+            ('E05.41', 'Transformer: ALTER statements', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_alter.cpp, ' + _PG + 'statement/transform_alter_table.cpp, '
+             + _PG + 'statement/transform_alter_sequence.cpp, ' + _PG + 'statement/transform_alter_database.cpp, '
+             + _PG + 'statement/transform_rename.cpp. '
+             'Loup: source/parser/peg/transformer/transform_alter.loup. '
+             'ALTER TABLE/VIEW/SCHEMA/DATABASE/SEQUENCE, multi-command ALTER TABLE turned into a multi-statement the '
+             'way upstream does (and the "Only one ALTER command per statement is supported" error where it applies), '
+             'struct field paths, SET/RESET options. '
+             'Depends on: E05.38. '
+             'Tests: test/sql/peg_parser/parser/alter.test, test/sql/peg_parser/transformer/alter_statement.test, '
+             'test/sql/alter. '
+             'Done when: those tests pass.'),
+            ('E05.42', 'Transformer: DROP, COMMENT ON, ATTACH, DETACH and USE', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_drop.cpp, ' + _PEG + 'transform_comment.cpp, ' + _PEG + 'transform_attach.cpp, '
+             + _PEG + 'transform_detach.cpp, ' + _PEG + 'transform_use.cpp, ' + _PG + 'statement/transform_drop.cpp, '
+             + _PG + 'statement/transform_comment_on.cpp, ' + _PG + 'statement/transform_attach.cpp, '
+             + _PG + 'statement/transform_detach.cpp, ' + _PG + 'statement/transform_use.cpp. '
+             'Loup: source/parser/peg/transformer/transform_drop.loup (and siblings). '
+             'DROP of every entry kind with CASCADE/RESTRICT and secrets FROM storage, COMMENT ON table/view/column/'
+             'macro/sequence/type/index, ATTACH [OR REPLACE] [IF NOT EXISTS] with options, DETACH, USE db[.schema]. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/transformer/drop_statement.test, test/sql/peg_parser/transformer/attach_statement.test, '
+             'test/sql/peg_parser/parser/attach_or_replace.test, test/sql/peg_parser/parser/use_statement.test, '
+             'test/sql/peg_parser/transformer/use_statement.test, test/sql/catalog/comment_on.test. '
+             'Done when: those tests pass.'),
+            ('E05.43', 'Transformer: SET/RESET, PRAGMA, CALL, LOAD/INSTALL and UPDATE EXTENSIONS', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_set.cpp, ' + _PEG + 'transform_pragma.cpp, ' + _PEG + 'transform_call.cpp, '
+             + _PEG + 'transform_load.cpp, ' + _PG + 'statement/transform_set.cpp, ' + _PG + 'statement/transform_pragma.cpp, '
+             + _PG + 'statement/transform_call.cpp, ' + _PG + 'statement/transform_load.cpp. '
+             'Loup: source/parser/peg/transformer/transform_set.loup (and siblings). '
+             'SET [SESSION|GLOBAL|LOCAL|VARIABLE] x = / TO, RESET, PRAGMA name, PRAGMA name(args), PRAGMA name=value '
+             '(rewritten to SET where upstream does), CALL, LOAD/INSTALL/FORCE INSTALL with FROM and VERSION, UPDATE '
+             'EXTENSIONS. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/transformer/set_statement.test, test/sql/peg_parser/transformer/call_statement.test, '
+             'test/sql/peg_parser/transformer/load_statement.test, test/sql/peg_parser/parser/load_extension.test, '
+             'test/sql/peg_parser/transformer/update_extensions.test. '
+             'Done when: those tests pass.'),
+            ('E05.44', 'Transformer: PREPARE/EXECUTE/DEALLOCATE, EXPLAIN, DESCRIBE/SHOW/SUMMARIZE', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_prepare.cpp, ' + _PEG + 'transform_execute.cpp, ' + _PEG + 'transform_deallocate.cpp, '
+             + _PEG + 'transform_explain.cpp, ' + _PEG + 'transform_describe.cpp, ' + _PG + 'statement/transform_prepare.cpp, '
+             + _PG + 'statement/transform_explain.cpp, ' + _PG + 'statement/transform_show.cpp, '
+             + _PG + 'statement/transform_show_select.cpp. '
+             'Loup: source/parser/peg/transformer/transform_prepare.loup (and siblings). '
+             'PREPARE with parameter handling, EXECUTE with positional and named values, DEALLOCATE [PREPARE], EXPLAIN '
+             '[ANALYZE] with options and FORMAT, DESCRIBE/SHOW tables/all tables/a query, SUMMARIZE. '
+             'Depends on: E05.31. '
+             'Tests: test/sql/peg_parser/parser/prepare_statement.test, test/sql/peg_parser/parser/show_table.test, '
+             'test/sql/show_select, test/sql/explain. '
+             'Done when: those tests pass.'),
+            ('E05.45', 'Transformer: transactions, CHECKPOINT, VACUUM and ANALYZE', F, 'p1',
+             'Upstream: ' + _PEG + 'transform_transaction.cpp, ' + _PEG + 'transform_checkpoint.cpp, '
+             + _PEG + 'transform_vacuum.cpp, ' + _PEG + 'transform_analyze.cpp, ' + _PG + 'statement/transform_transaction.cpp, '
+             + _PG + 'statement/transform_checkpoint.cpp, ' + _PG + 'statement/transform_vacuum.cpp. '
+             'Loup: source/parser/peg/transformer/transform_transaction.loup (and siblings). '
+             'BEGIN/START TRANSACTION [READ ONLY|READ WRITE], COMMIT/END, ROLLBACK/ABORT, [FORCE] CHECKPOINT [db], '
+             'VACUUM [ANALYZE] [table (cols)], ANALYZE. '
+             'Depends on: E05.26. '
+             'Tests: test/sql/peg_parser/transformer/transaction_statement.test, '
+             'test/sql/peg_parser/parser/analyze_vacuum.test, test/sql/vacuum. '
+             'Done when: those tests pass.'),
+        ]},
+        {"key": 'E05.s6', "title": 'Parser entry points and libpg_query parity', "items": [
+            ('E05.46', 'Parser::ParseQuery on the PEG parser', F, 'p1',
+             'Upstream: src/parser/parser.cpp, src/include/duckdb/parser/parser_options.hpp, '
+             'src/include/duckdb/parser/parser_extension.hpp. '
+             'Loup: source/parser/parser.loup. '
+             'The PEG parser is the only parser (D3): ParseQuery strips Unicode spaces outside strings and comments, '
+             'tokenizes, splits statements, transforms each and assembles stmt_location/stmt_length, the per-statement '
+             'query text and CreateInfo.sql as both upstream paths do; empty statements are skipped. '
+             'allow_parser_override_extension (default/fallback/strict) is accepted and reported like v1.5.6, and every '
+             'value parses with the PEG parser. '
+             'Depends on: E05.25. '
+             'Tests: test/sql/parser/invisible_spaces.test, test/sql/peg_parser/parser/invisible_space.test, '
+             'test/sql/peg_parser/transformer/statement_length.test, test/sql/peg_parser/enable_peg_parser.test. '
+             'Done when: those tests pass.'),
+            ('E05.47', 'Tokenize for highlighting, keyword API and the Parse* helpers', F, 'p1',
+             'Upstream: src/parser/parser.cpp, src/include/duckdb/parser/simplified_token.hpp, '
+             'src/include/duckdb/parser/tokens.hpp. '
+             'Loup: source/parser/parser.loup. '
+             'Parser::Tokenize and TokenizeError (SimplifiedToken stream the shell highlighter uses, E25), '
+             'Parser::KeywordList and IsKeyword (duckdb_keywords(), E20, and KeywordHelper), and ParseExpressionList, '
+             'ParseOrderList, ParseGroupByList, ParseUpdateList, ParseValuesList, ParseColumnList and '
+             'ParseColumnDefinition used by the Relation API (E24), default macros (E06) and create_sort_key (E04): all '
+             'on the PEG tokenizer and grammar instead of libpg_query. '
+             'Depends on: E05.46. '
+             'Tests: test/sql/keywords, test/sql/function/autocomplete. '
+             'Done when: token categories for the shell tests equal the reference and the helpers pass their E24 tests.'),
+            ('E05.48', 'Syntax errors: text and position as the default v1.5.6 parser', F, 'p1',
+             'Upstream: third_party/libpg_query/scan.l, third_party/libpg_query/grammar/grammar.y. '
+             'Loup: source/parser/peg/transformer/peg_transformer_factory.loup. '
+             'v1.5.6 reports libpg_query\'s errors: "syntax error at or near X", "syntax error at end of input", '
+             '"unterminated quoted string", "unterminated /* comment", "zero-length delimited identifier", trailing junk '
+             'after numbers, at the byte position libpg_query gives, rendered by QueryErrorContext (E05.22). The PEG '
+             'error token (furthest token reached) differs in places; map those cases. pg_err_pos_reset.test is the one '
+             'test upstream skips in strict PEG mode; here it must pass. '
+             'Depends on: E05.25, E05.22. '
+             'Tests: test/sql/peg_parser/peg_syntax_error.test, test/sql/parser/test_long_error.test, '
+             'test/sql/parser/pg_err_pos_reset.test, test/sql/error/incorrect_sql.test, '
+             'test/sql/error/error_position.test. '
+             'Done when: those tests pass and the differential run of E05.50 shows no error text or position difference.'),
+            ('E05.49', 'Parser-level semantic errors of the libpg_query grammar', F, 'p1',
+             'Upstream: third_party/libpg_query/grammar/statements/, third_party/libpg_query/grammar/grammar.cpp. '
+             'Loup: source/parser/peg/transformer/. '
+             'The grammar actions and src/parser/transform raise errors the PEG transformer must raise identically: '
+             '"SELECT clause without selection list", "Expected a constant as type modifier", "Array size must be '
+             'greater than 0", "Duplicate CTE name", "Start/Increment/Minvalue/Maxvalue/Owned by value should be passed '
+             'at most once", "PIVOT statements without explicit IN clauses ...", "Unsupported comparison". List every '
+             'ParserException of both sources and check each with a test statement. '
+             'Depends on: E05.30, E05.45. '
+             'Tests: test/sql/parser, test/sql/peg_parser. '
+             'Done when: the list is in tests/unit/parser with one statement per error and all agree with the reference.'),
+            ('E05.50', 'Close the PEG grammar gaps against the reference default parser', F, 'p1',
+             'Upstream: extension/autocomplete/grammar/statements/*.gram. '
+             'Loup: source/parser/peg/grammar/. '
+             'Run every statement of the suite (test/sql, test/extension, test/issues, test/fuzzer, test/optimizer) '
+             'through the reference with its default parser and through loup-duckdb, compare accept/reject, error text '
+             'and the AST (E05.56); fix grammar and transformer. Upstream CI runs the strict PEG config '
+             '(test/configs/peg_parser_strict.json) with only core_functions and autocomplete loaded, so tests that '
+             'require json, parquet, icu, tpch or tpcds have never been parsed by PEG upstream: expect gaps there. '
+             'Depends on: E00, E05.48. '
+             'Tests: test/sql/parser, test/sql/peg_parser, test/sql/json, test/sql/tpch, test/sql/tpcds. '
+             'Done when: no statement in the suite differs from the reference default parser.'),
+            ('E05.51', 'Autocomplete extension: sql_auto_complete and the PEG table functions', F, 'p2',
+             'Upstream: extension/autocomplete/autocomplete_extension.cpp, '
+             'extension/autocomplete/include/autocomplete_extension.hpp. '
+             'Loup: source/extension/autocomplete/autocomplete_extension.loup. '
+             'sql_auto_complete(): suggestions from the matcher plus catalog names, types, settings, pragmas, '
+             'functions and file names, ranked and cased like upstream; check_peg_parser(), enable_peg_parser() and '
+             'disable_peg_parser(); statically linked, LOAD autocomplete a no-op (D7). The shell (E25) uses it for tab '
+             'completion. '
+             'Depends on: E05.9, E06, E20. '
+             'Tests: test/sql/function/autocomplete. '
+             'Done when: test/sql/function/autocomplete (22 files) passes unchanged.'),
+            ('E05.52', 'Parser extension hooks for in-tree use', F, 'p3',
+             'Upstream: src/include/duckdb/parser/parser_extension.hpp, src/parser/statement/extension_statement.cpp. '
+             'Loup: source/parser/parser_extension.loup. '
+             'ParserExtension parse_function/plan_function/parser_override with ExtensionStatement and the '
+             'split-and-retry path of ParseQuery, kept for statically linked extensions. '
+             'Depends on: E05.46. '
+             'Tests: test/extension/loadable_parser_override.test. '
+             'Done when: an in-tree test extension parses a custom statement through the hooks.'),
+            ('E05.53', 'libpg_query and its transformer are not ported', T, 'p2',
+             'Upstream: third_party/libpg_query/, src/parser/transform/helpers/nodetype_to_string.cpp. '
+             'Loup: none. '
+             'Record that libpg_query (Bison grammar, scanner, node types) and the code that walks its nodes are '
+             'dropped under D3; src/parser/transform/ stays the behavioural reference, cited next to each PEG '
+             'transformer item. NodetypeToString only names libpg_query nodes in "not implemented" errors that the PEG '
+             'path cannot reach. '
+             'Depends on: E05.50. '
+             'Tests: test/sql/parser. '
+             'Done when: no module under source/ refers to libpg_query.'),
+        ]},
+        {"key": 'E05.s7', "title": 'Tests, differential oracle and performance', "items": [
+            ('E05.54', 'Unit tests: tokenizer, grammar loader, matcher and transformer', T, 'p1',
+             'Upstream: extension/autocomplete/. '
+             'Loup: tests/unit/parser/. '
+             'Token streams for every scan.l edge case, rule-level matcher tests (accept, reject, furthest position), '
+             'transformer tests per grammar file, and the rule-coverage check of E05.2 in CI. '
+             'Depends on: E00. '
+             'Tests: test/sql/peg_parser. '
+             'Done when: tests/unit/parser passes on both lanes.'),
+            ('E05.55', 'Sweep: test/sql/parser, test/sql/peg_parser and test/sql/keywords pass unchanged', T, 'p1',
+             'Upstream: src/parser/. '
+             'Loup: source/parser/. '
+             'test/sql/parser (29 files), test/sql/peg_parser (61) and test/sql/keywords (2). The require autocomplete '
+             'and call enable_peg_parser() lines of the peg_parser tests must succeed (static extension, D7). '
+             'Depends on: E07, E09. '
+             'Tests: test/sql/parser, test/sql/peg_parser, test/sql/keywords. '
+             'Done when: every file the reference passes, passes.'),
+            ('E05.56', 'AST oracle: parse results equal the reference', T, 'p1',
+             "Loup: tools/oracle/ast_diff. For SELECT statements compare loup-duckdb's serialized AST with the "
+             "reference's json_serialize_sql() (it only serialises SELECT); for other statements compare what "
+             'the reference exposes (duckdb_views().sql, duckdb_tables().sql, duckdb_functions() macro text, '
+             'EXPLAIN of the bound plan) and run query verification (ToString, Copy and Serialize round-trips, '
+             'E35) on loup-duckdb. Uses the differential harness of E00. Depends on: E00, E22, E35. Tests: '
+             'test/sql/parser, test/sql/peg_parser, test/sql/select. Done when: the oracle runs over the whole '
+             'suite and reports per statement.'),
+            ('E05.57', 'Parser fuzz parity', T, 'p2',
+             'Upstream: third_party/libpg_query/. '
+             'Loup: tools/oracle/parse_fuzz. '
+             'Feed the fuzzer corpora and mutated suite statements to the reference default parser and to '
+             'loup-duckdb; compare accept/reject, error class, text and position. '
+             'Depends on: E05.56. '
+             'Tests: test/fuzzer/sqlsmith, test/fuzzer/afl, test/fuzzer/duckfuzz, test/fuzzer/pedro, test/fuzzer/public. '
+             'Done when: no differences on the corpora, and none in 10^6 mutated statements.'),
+            ('E05.58', 'Performance: parse and transform time against the reference', T, 'p2',
+             'Upstream: extension/autocomplete/. '
+             'Loup: source/parser/peg/. '
+             'Time tokenize + match + transform over the 22 TPC-H and 99 TPC-DS query texts, a 10,000-row VALUES list '
+             'and the giant query, against the reference default (libpg_query) parser; find backtracking blow-ups '
+             '(the matcher has no memoisation). '
+             'Depends on: E35. '
+             'Tests: test/sql/parser/giant_query.test_slow, benchmark/micro/view/many_values.benchmark, '
+             'benchmark/tpch, benchmark/tpcds. '
+             'Done when: total parse time is within 2x of the reference (proposed factor) and no statement of the suite '
+             'takes more than 10x its reference time.'),
+            ('E05.59', 'Leak check: parsing in a long-running process', T, 'p2',
+             'Upstream: extension/autocomplete/transformer/. '
+             'Loup: source/parser/. '
+             'Parse and transform every statement of test/sql 100 times in one native process under tools/leakcheck '
+             '(E35), including statements that fail; parse-result arenas, matcher state and ASTs must be released. '
+             'Depends on: E35. '
+             'Tests: test/sql/parser. '
+             'Done when: no memory growth between the 10th and the 100th pass.'),
+        ]},
+    ],
+}
