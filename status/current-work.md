@@ -115,6 +115,18 @@
   hashing to 532e2dcd...). Native probe ($LOUP_DUCKDB_SCRATCH/probe-md5) prints the same digests. Board resolve
   pending (lease).
 
+## 2026-12-20: E00.28 rethought; E00.14 statement verdicts; E00.8 baseline running (lead)
+
+- E00.28: the duckdb CLI cannot stand in for the engine (no column types; errors on stderr not tied to commands).
+  Outcomes will be recorded from upstream's own runner in mode output_result (probed: names, types, rendered
+  values and error text per command) and replayed (E00.49). Runner design section 3 rewritten.
+- E00.14: `sqllogictest/statement.loup` (CheckStatementResult: ok/error/maybe/debug, internal errors, raw and
+  substituted error text, ignore_error_messages as skip-rest or skip-mark) and `sqllogictest/regex.loup`
+  (system.regex with `.` rewritten to `[\s\S]`, full match). `tests/harness/regex_sweep.loup`: all 1,718
+  upstream patterns compile. Still to do for E00.14: wire into the runner and the verdicts on recorded outcomes.
+- E00.8: `tools/record-reference.loup baseline` (Loup, D12) runs the reference unittest per file; full run under
+  way into $LOUP_DUCKDB_SCRATCH/baseline/results.jsonl.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
