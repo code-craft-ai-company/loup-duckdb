@@ -1,0 +1,110 @@
+# The sqllogictest runner (E00.10)
+
+The Loup runner that runs upstream's test files (`third_party/duckdb-1.5.6/test`, 4,870 files) in place, against
+loup-duckdb and, for its own validation, against the reference build. It ports `test/sqlite/` (4,509 lines of C++)
+and replaces Catch (`third_party/catch`): the runner is its own driver and reporter.
+
+Code: `tests/harness/sqllogictest/` (imported as `sqllogictest.<module>`; `tools/env.sh` puts `tests/harness` on
+`LOUPPATH`). The engine interface is `tests/harness/sqllogictest/backend.loup`.
+
+## 1. The observation the design rests on
+
+A test file's control flow never depends on what a query returns. Loops and `foreach` iterate over literals and
+the runner's token sets (`<compression>`, `<all_types_columns>`, ...); `skipif`/`onlyif` test the engine name or a
+loop variable (`onlyif col=union` before `continue`); `mode`, `halt`, `hash-threshold`, `set` and `tags` are read
+from the file. Only three things come from the engine, and none of them branches:
+
+- a statement's or query's outcome, which decides the verdict (the first failure ends the file);
+- `require`, which either lets the file go on or skips the rest of it;
+- `restart`'s force-reload check (CanRestart), which the engine side decides.
+
+So the runner works in two phases:
+
+1. **Expand**: read and tokenize the file (E00.11), apply substitutions (E00.13), unroll loops (E00.19), drop what
+   skipif/onlyif/mode exclude (E00.18), and produce a list of `EngineCommand`s, each with its source line, plus a
+   parallel list of the expectations to check (statement ok/error/maybe, query header, expected values, labels).
+2. **Run and compare**: hand the commands to a `Backend`, which yields one `Outcome` per command in order. The
+   runner compares each outcome as it arrives (E00.14-E00.17) and closes the stream at the first failure, a
+   `Missing` requirement, or an ignored error message (`HTTP`, `Unable to connect`), exactly where upstream stops.
+
+## 2. The engine interface
+
+`backend.loup` defines it; `stub_backend.loup` implements it for the runner's own unit tests.
+
+| Type | What it is | Upstream |
+|---|---|---|
+| `EngineCommand` | `Open`, `Query` (named connection, SQL), `Require`, `Restart`, `Reconnect`, `Sleep`, `Unzip`, `Concurrent` | `LoadDatabase`, `Command::ExecuteQuery`, `CheckRequire`, `Restart`, `Reconnect`, ... |
+| `Outcome` | `Ran(QueryOutcome)`, `Done`, `Missing(reason)`, `ConcurrentRan(iteration, failure)`, `Crashed(detail)` | |
+| `QueryOutcome` | column names, column types, row-major values cast to VARCHAR by the engine (`None` is NULL), or an `EngineError` | `MaterializedQueryResult` as `result_helper.cpp` reads it |
+| `EngineError` | kind (ExceptionTypeToString), message (what `statement error` matches), text (the result's `ToString()`, what `<REGEX>:` matches) | `ErrorData` |
+| `FileContext` | file path, per-file test directory, config options, `originalSqliteTest` (floats and decimals cast to BIGINT) | `SQLLogicTestRunner` fields |
+| `Backend.run(ctx, commands)` | returns an `OutcomeStream` (`next()`, `close()`) | |
+
+The engine does the VARCHAR cast, not the runner: upstream renders each value with
+`Value::CastAs(VARCHAR).ToString()` (and the BIGINT cast for the sqlite tests), so the rendering of every type is
+the engine's own and is tested by these files too. The runner then applies upstream's rules on top (NULL,
+`(empty)`, booleans as 1/0, `\0` for NUL bytes), and computes hashes (MD5, E00.46) and sort modes (E00.16).
+
+## 3. The two backends
+
+**In-process loup-duckdb (E24)**, `tests/harness/backend/engine.loup`. Runs each command when its outcome is asked
+for, on the E24 Connection API: a `DuckDB` instance opened with the file's config, connections by name created on
+first use, `Query` with FORCE_MATERIALIZED as upstream does, `Restart` keeping what upstream keeps. Nothing runs
+past the first failure.
+
+**Reference build (E00.28)**, `tests/harness/backend/reference.loup`, used to validate the runner before the engine
+exists (and afterwards as the oracle). A Loup program cannot link the C++ library (D2: no FFI), and in Loup 1.36.1
+only plain `io.proc.run(argv)` is available natively: `io.proc.start` with pipes, `timeoutMs` and `env` work only
+under the interpreter ("Lanes: s0.run so far" in `io_proc.loup`). So the reference backend is batch:
+
+- the runner writes the command list to `<testDir>/commands.json`;
+- it runs `tools/reference-driver/driver <commands.json> <outcomes.jsonl>` once, with plain `io.proc.run`;
+- the driver, a small host-only C++ program linked against the reference build's static library, executes the
+  commands in order, writing and flushing one JSON line per outcome; it applies the same VARCHAR and BIGINT casts
+  as `result_helper.cpp`, through the engine;
+- the runner reads the outcomes back. If the driver died, the outcomes stop early and the next one is `Crashed`.
+
+The driver runs every command even after a failure the runner would stop at, since it cannot be told mid-run. That
+does not change a verdict: the runner still stops reading at the first failure. Commands after it run in a process
+nobody looks at any more.
+
+The driver is C++ against the reference build, like the reference build itself: host-only, never linked into or
+shipped with loup-duckdb (D2). It is about 400 lines and only marshals commands and results.
+
+## 4. Processes and isolation
+
+One process per test file, as upstream's `run_tests_one_by_one.py` does, so a crash or hang in one file does not
+end the run. `tests/harness/run.loup` (E00.27) runs N files at a time, each file in a thread that calls
+`io.proc.run([runner, --file, path, ...])` and waits. The child writes its verdict as one JSON line.
+
+Timeouts and memory caps: `ProcOptions.timeoutMs` and `memoryLimit` are not available natively in 1.36.1, so:
+
+- each child starts a watchdog thread that ends the process (`exit`) after the file's time limit, with a
+  `timeout` verdict written first; this covers hangs in the Loup engine;
+- for the reference driver, the runner runs it under `timeout` and `prlimit` on the host;
+- a native `io.proc.start` (pipes, timeouts, env) on the libOS lane is worth asking Loup for (a new ask), which
+  would replace both workarounds and the batch protocol's file round-trip.
+
+Concurrent loops (E00.20) run inside the child, on threads with fresh connections, as upstream does.
+
+## 5. Where things live
+
+| Module | Item | Ports |
+|---|---|---|
+| `sqllogictest/backend.loup` | E00.10 | the engine interface |
+| `sqllogictest/parser.loup` | E00.11 | `sqllogic_parser.cpp` |
+| `sqllogictest/discover.loup` | E00.12 | `test_sqllogictest.cpp`, `unittest.cpp` |
+| `sqllogictest/env.loup` | E00.13 | `test_helpers.cpp`, `test_config.cpp` |
+| `sqllogictest/statement.loup`, `query.loup`, `compare.loup` | E00.14-E00.17 | `sqllogic_command.cpp`, `result_helper.cpp` |
+| `sqllogictest/expand.loup` | E00.18, E00.19, E00.21 | `sqllogic_test_runner.cpp` (ExecuteFile) |
+| `sqllogictest/concurrent.loup`, `lifecycle.loup` | E00.20, E00.22 | `sqllogic_command.cpp` |
+| `sqllogictest/report.loup` | E00.26 | `sqllogic_test_logger.cpp` |
+| `backend/engine.loup`, `backend/reference.loup` | E24, E00.28 | |
+| `tools/reference-driver/` | E00.28 | host-only C++ |
+| `run.loup` | E00.27 | `scripts/run_tests_one_by_one.py` |
+
+## 6. Open points for review
+
+1. The reference driver in C++ (section 3). The alternative, driving the reference `duckdb` CLI, cannot give the
+   engine's VARCHAR casts or the typed error data, so the verdicts would not match upstream's.
+2. Asking Loup for native `io.proc.start` (section 4), or living with the batch protocol and watchdogs.
