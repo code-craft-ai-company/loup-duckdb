@@ -64,18 +64,23 @@ itself), `env(name)`, the `io.fs` calls and `/usr/bin/timeout` as a wrapper all 
 
 - **verdicts** come from upstream's `unittest`, run per file (the E00.8 baseline): pass, skip with its reason, or
   fail. They are the target for both the runner and the engine;
-- **outcomes**, for checking the runner's statement and query logic, come from the reference `duckdb` CLI: the
-  runner writes the file's commands as one SQL script, runs `duckdb -batch -init /dev/null <db> < script` once with
-  `exec` (under `/usr/bin/timeout`), the script printing a marker line before each command and rendering results
-  in a fixed mode with NULL spelled `NULL`, and reads the outcomes back per marker. Values the runner casts to
-  VARCHAR (`result_helper.cpp`) are cast in the script itself, so the engine does the cast, as upstream does.
+- **outcomes**, for checking the runner's statement and query logic, cannot come from the reference `duckdb`
+  CLI. Studied on 2026-12-20 (tools/shell, v1.5.6) and set aside: errors go to stderr with nothing that ties them
+  to a command (the `.log` command opens a file nothing writes to, and an error-raising marker statement would
+  abort the test's open transaction); no row mode reports column types, which the runner needs for its numeric
+  and boolean comparisons (result_helper.cpp casts both sides to the column's type, through the engine, only when
+  the strings differ, so a batch run cannot do it afterwards); and the CLI has one connection and no restart;
+- so outcomes are recorded from upstream's own runner instead (E00.49): in `mode output_result`
+  (sqllogic_test_logger.cpp OutputResult) it prints, for every query, the column names, the types and every value
+  rendered through the engine's VARCHAR cast. Copies of the test files with that mode switched on are run by the
+  reference build from its own copy of the source tree (`$LOUP_DUCKDB_SCRATCH/reference/src-deterministic`, never
+  `third_party/`), and the result is stored as data. A replay backend serves those outcomes to the runner, and the
+  casts the comparison needs are recorded with them.
 
-The CLI has one connection and no restart, so files that use named connections, `restart`, `reconnect` or
-concurrent loops are not run on it; they are listed in the check's report and validated on the Loup engine (E24)
-once it runs them. Everything else must give the same verdict as `unittest`.
-
-Off the host (Helios is all Loup, D12) there is no reference to run. The same backend then reads the outcomes and
-verdicts recorded on the host (E00.49), so the runner's check against the reference works anywhere Loup runs.
+The runner is checked twice: its statement, query and comparison logic against the replayed outcomes (unit
+fixtures first, then whole directories), and its verdicts on the Loup engine against the baseline once E24 runs
+files, where every difference is triaged as a runner or an engine bug. The replay reads only files, so it works
+anywhere Loup runs (Helios is all Loup, D12).
 
 ## 4. Processes and isolation
 
@@ -88,10 +93,10 @@ any of `io.proc`), so:
 
 - each child starts a watchdog thread that ends the process (`exit`) after the file's time limit, with a
   `timeout` verdict written first; this covers hangs in the Loup engine;
-- for the reference CLI, the runner runs it under `timeout` and `prlimit` on the host (probed: `exec` of
-  `/usr/bin/timeout 1 sleep 5` answers 124);
+- the recorder (E00.8, E00.49) runs the reference unittest under `/usr/bin/timeout` on the host (probed: `exec`
+  of `/usr/bin/timeout 1 sleep 5` answers 124);
 - a native `io.proc.start` (pipes, timeouts, env) on the libOS lane is worth asking Loup for (a new ask), which
-  would replace both workarounds and the CLI's script round-trip.
+  would replace both workarounds.
 
 Concurrent loops (E00.20) run inside the child, on threads with fresh connections, as upstream does.
 
@@ -112,6 +117,7 @@ Concurrent loops (E00.20) run inside the child, on threads with fresh connection
 
 ## 6. Open points for review
 
-1. Settled 2026-12-20: no C++ reference driver (D12). The reference backend drives upstream's own `unittest` and
-   `duckdb` CLI (section 3).
-2. Asking Loup for native `io.proc.start` (section 4), or living with the CLI script round-trip and watchdogs.
+1. Settled 2026-12-20: no C++ reference driver (D12). Verdicts come from upstream's own `unittest`, outcomes from
+   its runner's `output_result` mode, replayed from a recording (section 3); the `duckdb` CLI was studied and set
+   aside.
+2. Asking Loup for native `io.proc.start` (section 4), or living with `exec` and watchdogs.
