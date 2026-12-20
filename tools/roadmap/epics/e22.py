@@ -235,6 +235,24 @@ EPIC = {
              'and to_json over TPC-H SF1 in a loop for 30 minutes; arena allocators must release per chunk. '
              'Depends on: E35, E22.20. '
              'Done when: no leaks are reported and resident memory stays flat after warm-up.'),
+            ('E22.23', 'If ask A7 is declined: JSON reader in source/lib/json', F, 'p3',
+             'Loup: source/lib/json/reader.loup. '
+             'A one-pass parser into a compact read-only tree with values read in place, the yyjson flags of '
+             'E22.2, exact numbers (raw bignums), duplicate keys kept in order, and errors with byte offsets. '
+             'Depends on: E32. '
+             'Done when: E22.2 passes over it instead of the runtime library.'),
+            ('E22.24', 'If ask A7 is declined: mutable document and writer in source/lib/json', F, 'p3',
+             'Loup: source/lib/json/writer.loup. '
+             'Mutable documents built value by value, compact and pretty writing with escaping as yyjson, '
+             'shortest-round-trip doubles and NaN/Infinity. '
+             'Depends on: E22.23, E32. '
+             'Done when: E22.7 and E22.18 pass over it.'),
+            ('E22.25', 'If ask A7 is declined: incremental NDJSON and split-array parsing in source/lib/json', F, 'p3',
+             'Loup: source/lib/json/stream.loup. '
+             'Stop-when-done parsing of one value from a buffer and resumable parsing of top-level arrays '
+             'split across buffers, as read_json needs. '
+             'Depends on: E22.23. '
+             'Done when: E22.12 passes over it.'),
         ]},
     ],
 }

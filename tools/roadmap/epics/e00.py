@@ -205,7 +205,7 @@ EPIC = {
             ('E00.24', 'Minimal inflate in the test harness until the codec package lands', T, 'p2',
              'Loup: tests/harness/sqllogictest/inflate.loup. A small RFC 1951/1952 decoder (stored, fixed and '
              'dynamic Huffman blocks, CRC-32 check, multi-member), used only by unzip (E00.23). The codec package '
-             '(E36.18) arrives in 2027-08, months after the runner. E29.16 removes it. Done when: E00.23 '
+             '(ask A8) is wanted by 2027-07, months after the runner. E29.16 removes it. Done when: E00.23 '
              'passes without the codec package.'),
             ('E00.25', 'Test configuration files (test/configs)', F, 'p2',
              'Upstream: test/helpers/test_config.cpp, test/include/test_config.hpp, test/configs/, '
@@ -329,24 +329,24 @@ EPIC = {
              '2026-12-19 as ak_04XH9802KRNA): a pandas-style table type with an Arrow-compatible layout incl. '
              'Utf8View/ListView, dictionary and run-end encodings, raw buffer access, freestanding and native on '
              'libOS. Gates E03.s1 and E27. Answered 2026-12-19 (M-16-23): yes, one Arrow-compatible table package '
-             'shared with loup-sqlite and loup-postgresql, built by us as PRs to loup: E36.s1 and E36.s2. Done when: '
-             'the answer is recorded (specs/loup-runtime.md) and the work planned (E36).'),
+             'shared with loup-sqlite and loup-postgresql, but built by us. The user chose to ask Loup to build it '
+             'instead (A6, D11), tracked in E36.s2. Done when: the answer is recorded (specs/loup-runtime.md).'),
             ('E00.42', 'Ask Loup: A2 JSON library in the runtime', T, 'p1',
              'Loup: status/loup-asks/A2-runtime-json.md. File and track ask A2 (ak_NGCBGS0FXJCM): read-only '
              'compact document, mutable document, exact numbers, duplicate-key/comment/NaN/UTF-8 options with byte '
              'offsets, streaming NDJSON, JSON Pointer. Not only E22 needs it: the core uses yyjson too '
              '(StringUtil JSON maps and errors_as_json, the JSON EXPLAIN renderer, GEOMETRY CRS PROJJSON, VARIANT '
              'to JSON, the profiler output, Arrow extension types). Answered 2026-12-19 (M-16-23): yes, a document '
-             'API in system.json, built by us as PRs to loup: E36.s4. Done when: the answer is recorded '
-             '(specs/loup-runtime.md) and the work planned (E36).'),
+             'API in system.json, but built by us; asked of Loup instead as A7 (D11), tracked in E36.s4. Done when: '
+             'the answer is recorded (specs/loup-runtime.md).'),
             ('E00.43', 'Ask Loup: A3 compression codecs in the runtime', T, 'p1',
              'Loup: status/loup-asks/A3-runtime-codecs.md. File and track ask A3 (ak_N49F02WTRCVJ): '
              'DEFLATE/zlib/gzip, zstd, LZ4 (block format only), Snappy, Brotli and XXH64; one-shot and streaming, '
              'levels, output byte-identical to the reference libraries (zstd 1.5.6, miniz 10.0.3, snappy 1.2.1, '
              'brotli 1.1.0). Answered 2026-12-19 (M-16-23): yes, as a codec package that loup-duckdb writes and '
              'Loup\'s lead reviews (spec PR, then one PR per codec); scope corrections posted in the thread. '
-             'Gates E02.s6, E14, E21, E23, E29; the package is E36.s5 and E36.s6. '
-             'Done when: the answer is recorded (specs/loup-runtime.md) and the work planned (E36).'),
+             'Gates E02.s6, E14, E21, E23, E29. Asked of Loup to build instead as A8 (D11), tracked in E36.s5 to '
+             'E36.s7. Done when: the answer is recorded (specs/loup-runtime.md).'),
             ('E00.44', 'Ask Loup: confirm system.regex is native, freestanding and RE2-compatible', T, 'p1',
              'Loup: status/loup-asks/. The open question in specs/loup-runtime.md: does system.regex lower '
              'natively on libOS and freestanding, does it accept RE2 syntax with RE2 capture semantics, error text '
@@ -361,14 +361,15 @@ EPIC = {
              '(E23). Answered 2026-12-19: AES-GCM, AES-CTR, HMAC and the DRBGs exist in the loup repository\'s '
              'loup.crypto (Lite 1.36.1 ships only its hash and util parts); the gaps, constant-time AES and '
              'streaming AEAD (loup#3479), are ours to build as PRs to loup. MD5 is E00.46; SHA-1 and RSA '
-             'verification stay E33 work. The gaps are E36.11 and E36.12. Done when: the answer is recorded '
-             '(specs/loup-runtime.md) and the work planned (E36).'),
+             'verification stay E33 work. The gaps and Lite shipping are asked of Loup as A9 (D11), tracked in '
+             'E36.11. Done when: the answer is recorded (specs/loup-runtime.md).'),
             ('E00.48', 'Ask Loup: A5 glibc-identical libm in the runtime', T, 'p1',
              'Loup: status/loup-asks/A5-runtime-libm.md. File and track ask A5 (decided 2026-12-19): the C '
              'math functions DuckDB calls, with results equal bit for bit to glibc on x86-64 and AArch64, '
              'native on libOS and freestanding; offer the pure-Loup libm of loup-postgresql as a starting '
              'point. Gates E18.24 (and E14 ALP, E19, E32 through it). Done when: accepted with a version, or '
-             'declined (then E18.65 applies); if Loup answers as for A1-A3 (M-16-23), we build it in E36.10.'),
+             'declined (then E18.65 applies); we ask Loup to build it, not us (D11; follow-up posted 2026-12-20). '
+             'Acceptance is E36.10.'),
         ]},
     ],
 }

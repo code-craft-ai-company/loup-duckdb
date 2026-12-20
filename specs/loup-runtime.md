@@ -107,7 +107,8 @@ loup-postgresql's libm there.
 A7 (JSON document API), A8 (codecs), A9 (loup#3479 and ciphers in Lite) and A10 (packages before a release) ask
 Loup to build these instead; the A5 thread was corrected the same way (`status/loup-asks/FILED.md`).
 
-Earlier plan, 2026-12-20, epic E36 (`specs/roadmap.md`), to be reworked into ask tracking: E36.s1 contribution workflow, unreleased packages and the
+Reworked the same day: E36 tracks asks A5-A10, reviews Loup's specs, supplies test data and accepts each package; the
+'If ask A6-A9 is declined' fallbacks are restored. The earlier, superseded plan was: E36.s1 contribution workflow, unreleased packages and the
 joint table spec; E36.s2 the table package; E36.s3 the libm (A5) and loup#3479; E36.s4 the system.json document
 API; E36.s5 to E36.s7 the codec package. Until a package is reachable (E36.2), consumers code against their
 adapters in `source/lib/`.

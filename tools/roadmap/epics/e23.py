@@ -554,6 +554,26 @@ EPIC = {
              'loops with each codec, encrypted read/write, the metadata cache on and off, and cancelled scans. '
              'Depends on: E35. '
              'Done when: no growth in native memory after warm-up over 1,000 iterations.'),
+            ('E23.47', 'If ask A8 is declined: Snappy, LZ4 block and Brotli in source/lib', T, 'p3',
+             'Upstream: third_party/snappy/, third_party/lz4/, third_party/brotli/. '
+             'Loup: source/lib/snappy/, source/lib/lz4/, source/lib/brotli/. '
+             'Parquet needs only the Snappy raw format, the LZ4 block format (LZ4_RAW) and Brotli with its static '
+             'dictionary (a data table converted from third_party/brotli); encoders byte-identical to the bundled '
+             'libraries at DuckDB\'s settings. gzip and zstd fall back through E29. '
+             'Depends on: E29. '
+             'Done when: E23.8 and E23.21 tests pass on these codecs.'),
+            ('E23.48', 'If ask A7 is declined: GeoParquet metadata through source/lib/json', T, 'p3',
+             'Loup: source/extension/parquet/parquet_geometry.loup. '
+             'GeoParquet reads and writes its "geo" metadata with the JSON library that E22 writes under '
+             'source/lib/json when A7 is declined; output byte-identical (key order, number formatting). '
+             'Depends on: E22. '
+             'Done when: E23.31 passes on it.'),
+            ('E23.49', 'If ask A9 is declined: AES-GCM for Parquet encryption from E33', T, 'p3',
+             'Loup: source/extension/parquet/parquet_crypto.loup. '
+             'Use the AES-GCM (128/192/256, streaming and one-shot) that E33 writes under source/lib when A4 is '
+             'declined; Parquet needs GCM only (AES_GCM_CTR_V1 files are rejected by v1.5.6, so no AES-CTR). '
+             'Depends on: E33. '
+             'Done when: E23.36 passes on it and files encrypt and decrypt interchangeably with the reference.'),
         ]},
     ],
 }

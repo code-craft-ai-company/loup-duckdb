@@ -42,6 +42,12 @@ EPIC = {
              'append it through the Appender (E24) in chunk-sized pieces. Depends on ask A1. '
              'Depends on: E27.2. '
              'Done when: the tests of E27.6 for these paths pass.'),
+            ('E27.5', 'If ask A6 is declined: copy-based conversion to the Loup table type', F, 'p3',
+             'Loup: source/lib/table/. '
+             'If ask A6 is declined: converters between DuckDB vectors and whatever columnar type Loup offers (or a '
+             'minimal one in source/lib/table), with copies, behind the same interface as E27.2-E27.4. '
+             'Depends on: E27.1. '
+             'Done when: E27.2-E27.4 pass their tests, slower, with the copy cost recorded.'),
             ('E27.6', 'tests/unit/interop, scan performance and leak check', T, 'p2',
              'Loup: tests/unit/interop, tools/leakcheck. '
              'Round-trip tests per type and per vector kind (flat, constant, dictionary, sequence, nested), '

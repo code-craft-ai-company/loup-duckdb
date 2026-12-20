@@ -176,6 +176,10 @@ EPIC = {
              "yyjson; here the runtime's JSON library (depends on ask A2, through E22). Depends on: E18.15, E22. "
              'Tests: test/sql/function/variant/variant_extract_try_cast.test, test/sql/types/variant. Done when: '
              'those files pass unchanged.'),
+            ('E18.17', 'If ask A7 is declined: VARIANT and JSON casts on the E22 fallback JSON library', T, 'p3',
+             "Loup: source/function/cast/variant/. Point E18.16's JSON reading and writing at the source/lib JSON "
+             'reader and writer E22 writes when ask A7 is declined; number text and escaping must stay '
+             'byte-identical. Depends on: E22. Done when: E18.16 passes on the fallback library.'),
             ('E18.18', 'Cast suite and cast performance', T, 'p1',
              'Tests: test/sql/cast. Done when: test/sql/cast (30 files) passes unchanged, and '
              'benchmark/micro/cast/*.benchmark (31) run by tools/bench (E35) are within 2x of the reference '

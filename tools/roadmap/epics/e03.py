@@ -45,6 +45,10 @@ EPIC = {
              'strings, constant and dictionary vectors). Depends on ask A1. Done when: the E03 unit tests and the '
              'types sweeps pass on the runtime backend with no copies on the agreed paths (checked by '
              'allocation counters).'),
+            ('E03.5', 'If ask A6 is declined: own Arrow-layout column buffers', F, 'p3',
+             'Loup: source/lib/columnar/. Keep the pure-Loup adapter implementation as the permanent one, with '
+             'the Arrow-compatible layout from specs/loup-runtime.md, so E27 can still convert to Arrow cheaply. '
+             'Done when: the E03 sweeps pass without the runtime table type and the adapter has no TODOs left.'),
         ]},
         {"key": 'E03.s2', "title": 'Logical types', "items": [
             ('E03.6', 'LogicalType core', F, 'p1',

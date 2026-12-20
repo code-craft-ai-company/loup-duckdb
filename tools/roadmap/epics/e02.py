@@ -263,6 +263,10 @@ EPIC = {
              'Upstream: src/common/pipe_file_system.cpp. Loup: source/common/pipe_file_system.loup. Reading and '
              'writing pipes and /dev/stdin, /dev/stdout (COPY ... TO \'/dev/stdout\'), no seeking, size unknown. '
              'Depends on: E01. Done when: the shell\'s stdin/stdout tests (E25) pass.'),
+            ('E02.30', 'If ask A8 is declined: DEFLATE and gzip in source/lib/deflate', F, 'p3',
+             'Upstream: third_party/miniz. Loup: source/lib/deflate/. Inflate and deflate with the zlib and gzip '
+             'containers, CRC-32 and Adler-32, multi-member gzip, byte-compatible with miniz at the levels '
+             'DuckDB uses. Done when: E02.28\'s tests pass without the runtime codec.'),
         ]},
         {"key": 'E02.s7', "title": 'Renderers, progress bar and encryption hooks', "items": [
             ('E02.31', 'Render tree and renderer selection', F, 'p1',

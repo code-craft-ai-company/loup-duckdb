@@ -22,9 +22,9 @@ Due 2028-12-31. Done when:
 | --- | --- | --- | --- | --- |
 | E00 Foundation: toolchain, upstream reference, sqllogictest runner, runtime asks | 2026-12-21 | 2027-02-26 | 6 | 48 |
 | E01 Platform layer: one OS interface, host backend now, Helios later | 2026-12-28 | 2027-03-26 | 3 | 19 |
-| E02 Common runtime: errors, strings, serializer, hashing, renderers | 2027-01-04 | 2027-04-16 | 7 | 40 |
-| E03 Core types and vectors | 2027-01-11 | 2027-05-14 | 7 | 44 |
-| E04 Vectorized kernels and row layout | 2027-02-15 | 2027-06-11 | 6 | 38 |
+| E02 Common runtime: errors, strings, serializer, hashing, renderers | 2027-01-04 | 2027-04-16 | 7 | 41 |
+| E03 Core types and vectors | 2027-01-11 | 2027-05-14 | 7 | 45 |
+| E04 Vectorized kernels and row layout | 2027-02-15 | 2027-06-11 | 6 | 39 |
 | E05 SQL parser: PEG grammar, engine and transformer | 2027-02-01 | 2027-08-13 | 7 | 59 |
 | E06 Catalog: schemas, entries, dependencies, default views | 2027-03-01 | 2027-06-25 | 5 | 26 |
 | E07 Binder and logical planner | 2027-03-15 | 2027-09-24 | 9 | 52 |
@@ -33,30 +33,30 @@ Due 2028-12-31. Done when:
 | E10 Aggregation: hash tables and aggregate operators | 2027-05-17 | 2027-09-17 | 3 | 16 |
 | E11 Joins | 2027-06-01 | 2027-10-29 | 5 | 24 |
 | E12 Sorting, TopN and window functions | 2027-06-14 | 2027-11-26 | 5 | 26 |
-| E13 Storage engine: byte-compatible .duckdb files, WAL, buffers | 2027-05-03 | 2027-12-31 | 9 | 57 |
-| E14 Compression and statistics: byte-compatible column segments | 2027-07-05 | 2028-02-25 | 7 | 31 |
+| E13 Storage engine: byte-compatible .duckdb files, WAL, buffers | 2027-05-03 | 2027-12-31 | 9 | 58 |
+| E14 Compression and statistics: byte-compatible column segments | 2027-07-05 | 2028-02-25 | 7 | 32 |
 | E15 Transactions and MVCC | 2027-06-07 | 2027-11-12 | 4 | 20 |
 | E16 DML and DDL execution | 2027-06-21 | 2027-11-26 | 5 | 19 |
 | E17 Indexes: ART and the index framework | 2027-08-02 | 2028-01-28 | 4 | 20 |
-| E18 Scalar functions and casts | 2027-05-03 | 2028-01-28 | 8 | 64 |
+| E18 Scalar functions and casts | 2027-05-03 | 2028-01-28 | 8 | 65 |
 | E19 Aggregate functions | 2027-07-05 | 2027-12-17 | 6 | 27 |
 | E20 Table functions, PRAGMAs and system views | 2027-07-19 | 2027-12-17 | 5 | 18 |
-| E21 CSV and multi-file I/O: reader, sniffer, writer, COPY, EXPORT | 2027-08-16 | 2028-03-31 | 8 | 33 |
-| E22 JSON extension on the runtime's JSON library | 2027-10-04 | 2028-03-31 | 5 | 22 |
-| E23 Parquet extension: Thrift codec, reader, writer | 2027-10-04 | 2028-05-26 | 7 | 46 |
+| E21 CSV and multi-file I/O: reader, sniffer, writer, COPY, EXPORT | 2027-08-16 | 2028-03-31 | 8 | 34 |
+| E22 JSON extension on the runtime's JSON library | 2027-10-04 | 2028-03-31 | 5 | 25 |
+| E23 Parquet extension: Thrift codec, reader, writer | 2027-10-04 | 2028-05-26 | 7 | 49 |
 | E24 Client API and session: database, connection, settings, extensions | 2027-04-05 | 2028-02-25 | 9 | 39 |
 | E25 Command-line shell | 2027-11-01 | 2028-04-28 | 5 | 21 |
 | E26 TPC-H and TPC-DS extensions | 2027-07-05 | 2028-02-25 | 3 | 24 |
-| E27 Loup tables and interop: runtime tables, Arrow, C ABI | 2028-01-03 | 2028-07-28 | 4 | 25 |
+| E27 Loup tables and interop: runtime tables, Arrow, C ABI | 2028-01-03 | 2028-07-28 | 4 | 26 |
 | E28 Regex: system.regex adapter or a Loup RE2 | 2027-04-05 | 2027-07-16 | 3 | 12 |
-| E29 Codec integration: runtime codecs into files, storage and Parquet | 2027-08-02 | 2028-01-28 | 4 | 11 |
+| E29 Codec integration: runtime codecs into files, storage and Parquet | 2027-08-02 | 2028-01-28 | 4 | 16 |
 | E30 Unicode: normalization, case mapping, graphemes (replaces utf8proc) | 2027-02-01 | 2027-05-07 | 3 | 9 |
 | E31 ICU replacement: time zones, TIMESTAMPTZ, collations | 2027-08-02 | 2028-03-31 | 5 | 18 |
 | E32 Number formatting and parsing (replaces fmt and fast_float) | 2027-01-18 | 2027-04-30 | 3 | 11 |
-| E33 Cryptography: digests, AES for encrypted files, signatures | 2027-05-03 | 2027-08-27 | 3 | 12 |
+| E33 Cryptography: digests, AES for encrypted files, signatures | 2027-05-03 | 2027-08-27 | 3 | 13 |
 | E34 Helios port: platform backend, CLI and the suite on Helios | 2028-03-06 | 2028-11-30 | 3 | 17 |
 | E35 Conformance and performance | 2027-01-04 | 2028-12-31 | 6 | 26 |
-| E36 Loup runtime packages built here (M-16-23): tables, JSON, codecs, crypto, libm | 2026-12-21 | 2028-01-14 | 7 | 38 |
+| E36 Loup runtime packages: asks A5-A10, spec reviews, test data and acceptance | 2026-12-21 | 2028-01-14 | 7 | 16 |
 
 ## E00 Foundation: toolchain, upstream reference, sqllogictest runner, runtime asks
 
@@ -153,7 +153,7 @@ Due 2028-12-31. Done when:
 
 - **E00.23** Upstream: test/sqlite/sqllogic_test_runner.cpp, test/sqlite/validate_tags_usage.sh, test/sqlite/tags/. Loup: tests/harness/sqllogictest/misc.loup. sleep N second(s)/milli/micro/nano; unzip <file.gz> [target|NULL] into __TEST_DIR__ (21 files, gzip through E00.24 until the codec package lands); tags declared once, before any test command, plus implicit tags (slow, coverage, env[...]); select-tag, select-tag-set, skip-tag, skip-tag-set with OR between sets and AND inside a set, selects before skips. Depends on: E00.24. Done when: test/sqlite/validate_tags_usage.sh passes against the Loup runner and the unzip files reach their first statement.
 
-- **E00.24** Loup: tests/harness/sqllogictest/inflate.loup. A small RFC 1951/1952 decoder (stored, fixed and dynamic Huffman blocks, CRC-32 check, multi-member), used only by unzip (E00.23). The codec package (E36.18) arrives in 2027-08, months after the runner. E29.16 removes it. Done when: E00.23 passes without the codec package.
+- **E00.24** Loup: tests/harness/sqllogictest/inflate.loup. A small RFC 1951/1952 decoder (stored, fixed and dynamic Huffman blocks, CRC-32 check, multi-member), used only by unzip (E00.23). The codec package (ask A8) is wanted by 2027-07, months after the runner. E29.16 removes it. Done when: E00.23 passes without the codec package.
 
 - **E00.25** Upstream: test/helpers/test_config.cpp, test/include/test_config.hpp, test/configs/, scripts/test_config_compare.py. Loup: tests/harness/sqllogictest/config.loup. Read the 42 JSON configs (system.json is enough here): extends and inherit_skip_tests, skip_tests with reasons, settings, on_init, on_load (incl. skip), on_new_connection, on_cleanup, initial_db with {TEST_DIR}/{BASE_TEST_NAME}, force_restart, max_threads, max_test_threads, block_size, checkpoint_wal_size, statically_loaded_extensions, sort_style, skip_error_messages, test_env, select/skip tags, verify_vector, debug_initialize, storage_version, autoloading; the command-line equivalents (--force-storage, --force-reload, ...). Done when: every config loads, and the runs of force_storage.json and peg_parser_strict.json on the reference backend equal unittest --test-config.
 
@@ -224,17 +224,17 @@ Due 2028-12-31. Done when:
 | E00.45 | Ask Loup: A4 AES-GCM in the runtime | task | p1 | wi_P7FKB6WY6CEF |
 | E00.48 | Ask Loup: A5 glibc-identical libm in the runtime | task | p1 | wi_QD0H9THCNH0J |
 
-- **E00.41** Loup: status/loup-asks/A1-runtime-tables.md. File and track ask A1 (specs/loup-runtime.md, filed 2026-12-19 as ak_04XH9802KRNA): a pandas-style table type with an Arrow-compatible layout incl. Utf8View/ListView, dictionary and run-end encodings, raw buffer access, freestanding and native on libOS. Gates E03.s1 and E27. Answered 2026-12-19 (M-16-23): yes, one Arrow-compatible table package shared with loup-sqlite and loup-postgresql, built by us as PRs to loup: E36.s1 and E36.s2. Done when: the answer is recorded (specs/loup-runtime.md) and the work planned (E36).
+- **E00.41** Loup: status/loup-asks/A1-runtime-tables.md. File and track ask A1 (specs/loup-runtime.md, filed 2026-12-19 as ak_04XH9802KRNA): a pandas-style table type with an Arrow-compatible layout incl. Utf8View/ListView, dictionary and run-end encodings, raw buffer access, freestanding and native on libOS. Gates E03.s1 and E27. Answered 2026-12-19 (M-16-23): yes, one Arrow-compatible table package shared with loup-sqlite and loup-postgresql, but built by us. The user chose to ask Loup to build it instead (A6, D11), tracked in E36.s2. Done when: the answer is recorded (specs/loup-runtime.md).
 
-- **E00.42** Loup: status/loup-asks/A2-runtime-json.md. File and track ask A2 (ak_NGCBGS0FXJCM): read-only compact document, mutable document, exact numbers, duplicate-key/comment/NaN/UTF-8 options with byte offsets, streaming NDJSON, JSON Pointer. Not only E22 needs it: the core uses yyjson too (StringUtil JSON maps and errors_as_json, the JSON EXPLAIN renderer, GEOMETRY CRS PROJJSON, VARIANT to JSON, the profiler output, Arrow extension types). Answered 2026-12-19 (M-16-23): yes, a document API in system.json, built by us as PRs to loup: E36.s4. Done when: the answer is recorded (specs/loup-runtime.md) and the work planned (E36).
+- **E00.42** Loup: status/loup-asks/A2-runtime-json.md. File and track ask A2 (ak_NGCBGS0FXJCM): read-only compact document, mutable document, exact numbers, duplicate-key/comment/NaN/UTF-8 options with byte offsets, streaming NDJSON, JSON Pointer. Not only E22 needs it: the core uses yyjson too (StringUtil JSON maps and errors_as_json, the JSON EXPLAIN renderer, GEOMETRY CRS PROJJSON, VARIANT to JSON, the profiler output, Arrow extension types). Answered 2026-12-19 (M-16-23): yes, a document API in system.json, but built by us; asked of Loup instead as A7 (D11), tracked in E36.s4. Done when: the answer is recorded (specs/loup-runtime.md).
 
-- **E00.43** Loup: status/loup-asks/A3-runtime-codecs.md. File and track ask A3 (ak_N49F02WTRCVJ): DEFLATE/zlib/gzip, zstd, LZ4 (block format only), Snappy, Brotli and XXH64; one-shot and streaming, levels, output byte-identical to the reference libraries (zstd 1.5.6, miniz 10.0.3, snappy 1.2.1, brotli 1.1.0). Answered 2026-12-19 (M-16-23): yes, as a codec package that loup-duckdb writes and Loup's lead reviews (spec PR, then one PR per codec); scope corrections posted in the thread. Gates E02.s6, E14, E21, E23, E29; the package is E36.s5 and E36.s6. Done when: the answer is recorded (specs/loup-runtime.md) and the work planned (E36).
+- **E00.43** Loup: status/loup-asks/A3-runtime-codecs.md. File and track ask A3 (ak_N49F02WTRCVJ): DEFLATE/zlib/gzip, zstd, LZ4 (block format only), Snappy, Brotli and XXH64; one-shot and streaming, levels, output byte-identical to the reference libraries (zstd 1.5.6, miniz 10.0.3, snappy 1.2.1, brotli 1.1.0). Answered 2026-12-19 (M-16-23): yes, as a codec package that loup-duckdb writes and Loup's lead reviews (spec PR, then one PR per codec); scope corrections posted in the thread. Gates E02.s6, E14, E21, E23, E29. Asked of Loup to build instead as A8 (D11), tracked in E36.s5 to E36.s7. Done when: the answer is recorded (specs/loup-runtime.md).
 
 - **E00.44** Loup: status/loup-asks/. The open question in specs/loup-runtime.md: does system.regex lower natively on libOS and freestanding, does it accept RE2 syntax with RE2 capture semantics, error text and the options DuckDB sets (dot_nl, case-insensitive, longest match)? Gates whether E28 is an adapter or an RE2 port, and the runner's <REGEX>: matching, which uses system.regex directly (E00.14). Done when: answered.
 
-- **E00.45** Loup: status/loup-asks/A4-runtime-aes-gcm.md. Track ask A4 (filed 2026-12-19 as ak_WX649SEZ09JR): AES-128/192/256-GCM (NIST SP 800-38D), one-shot and streaming, AAD, constant-time tag check, native on libOS and freestanding, and confirmation that runtime.entropy() is a CSPRNG; optionally AES-CTR, SHA-256 HMAC and PBKDF2. Gates encrypted database files (E13, E33) and Parquet modular encryption (E23). Answered 2026-12-19: AES-GCM, AES-CTR, HMAC and the DRBGs exist in the loup repository's loup.crypto (Lite 1.36.1 ships only its hash and util parts); the gaps, constant-time AES and streaming AEAD (loup#3479), are ours to build as PRs to loup. MD5 is E00.46; SHA-1 and RSA verification stay E33 work. The gaps are E36.11 and E36.12. Done when: the answer is recorded (specs/loup-runtime.md) and the work planned (E36).
+- **E00.45** Loup: status/loup-asks/A4-runtime-aes-gcm.md. Track ask A4 (filed 2026-12-19 as ak_WX649SEZ09JR): AES-128/192/256-GCM (NIST SP 800-38D), one-shot and streaming, AAD, constant-time tag check, native on libOS and freestanding, and confirmation that runtime.entropy() is a CSPRNG; optionally AES-CTR, SHA-256 HMAC and PBKDF2. Gates encrypted database files (E13, E33) and Parquet modular encryption (E23). Answered 2026-12-19: AES-GCM, AES-CTR, HMAC and the DRBGs exist in the loup repository's loup.crypto (Lite 1.36.1 ships only its hash and util parts); the gaps, constant-time AES and streaming AEAD (loup#3479), are ours to build as PRs to loup. MD5 is E00.46; SHA-1 and RSA verification stay E33 work. The gaps and Lite shipping are asked of Loup as A9 (D11), tracked in E36.11. Done when: the answer is recorded (specs/loup-runtime.md).
 
-- **E00.48** Loup: status/loup-asks/A5-runtime-libm.md. File and track ask A5 (decided 2026-12-19): the C math functions DuckDB calls, with results equal bit for bit to glibc on x86-64 and AArch64, native on libOS and freestanding; offer the pure-Loup libm of loup-postgresql as a starting point. Gates E18.24 (and E14 ALP, E19, E32 through it). Done when: accepted with a version, or declined (then E18.65 applies); if Loup answers as for A1-A3 (M-16-23), we build it in E36.10.
+- **E00.48** Loup: status/loup-asks/A5-runtime-libm.md. File and track ask A5 (decided 2026-12-19): the C math functions DuckDB calls, with results equal bit for bit to glibc on x86-64 and AArch64, native on libOS and freestanding; offer the pure-Loup libm of loup-postgresql as a starting point. Gates E18.24 (and E14 ALP, E19, E32 through it). Done when: accepted with a version, or declined (then E18.65 applies); we ask Loup to build it, not us (D11; follow-up posted 2026-12-20). Acceptance is E36.10.
 
 ## E01 Platform layer: one OS interface, host backend now, Helios later
 
@@ -426,12 +426,15 @@ Due 2028-12-31. Done when:
 | E02.27 | Compressed file system framework | feature | p2 | wi_7ZSCAPD07WDP |
 | E02.28 | Gzip file system | feature | p2 | wi_6VMT5QNFPKJ1 |
 | E02.29 | Pipe file system | feature | p2 | wi_CV9WKYFSQ13X |
+| E02.30 | If ask A8 is declined: DEFLATE and gzip in source/lib/deflate | feature | p3 | wi_2NJYV62VR4RB |
 
 - **E02.27** Upstream: src/common/compressed_file_system.cpp, src/include/duckdb/common/compressed_file_system.hpp. Loup: source/common/compressed_file_system.loup. A stream wrapper over a FileHandle with a codec interface (read buffer, write buffer, flush), Reset-based seeking for re-reads, the file-size estimate, and the errors for seeking backwards in a pipe. Depends on: E01. Done when: unit tests with an identity codec pass.
 
 - **E02.28** Upstream: src/common/gzip_file_system.cpp. Loup: source/common/gzip_file_system.loup. Gzip header parsing (FEXTRA, FNAME, FCOMMENT, FHCRC flags), multi-member streams, writing with the reference's header bytes, and the error texts ('Input is not a GZIP stream'), on the runtime DEFLATE codec instead of miniz. Depends on ask A3. Depends on: E29. Tests: test/sql/copy/csv/test_copy_gzip.test, test/sql/copy/csv/test_lineitem_gz.test, test/sql/copy/csv/test_bgzf_read.test. Done when: these pass and gzip output is byte-identical to the reference's.
 
 - **E02.29** Upstream: src/common/pipe_file_system.cpp. Loup: source/common/pipe_file_system.loup. Reading and writing pipes and /dev/stdin, /dev/stdout (COPY ... TO '/dev/stdout'), no seeking, size unknown. Depends on: E01. Done when: the shell's stdin/stdout tests (E25) pass.
+
+- **E02.30** Upstream: third_party/miniz. Loup: source/lib/deflate/. Inflate and deflate with the zlib and gzip containers, CRC-32 and Adler-32, multi-member gzip, byte-compatible with miniz at the levels DuckDB uses. Done when: E02.28's tests pass without the runtime codec.
 
 ### E02.s7 · Renderers, progress bar and encryption hooks (2027-04-02 to 2027-04-16)
 
@@ -483,6 +486,7 @@ Due 2028-12-31. Done when:
 | E03.2 | Design: physical values and typed buffer access in Loup | task | p1 | wi_9SAX96XRSPFN |
 | E03.3 | Columnar adapter in source/lib (pre-A1) | feature | p1 | wi_A7Z3YN69XQKV |
 | E03.4 | Switch the adapter to Loup runtime tables | feature | p2 | wi_75V3K90AXVB7 |
+| E03.5 | If ask A6 is declined: own Arrow-layout column buffers | feature | p3 | wi_Y385W5ZN8WXA |
 
 - **E03.1** Upstream: src/include/duckdb/common/types/vector.hpp, src/include/duckdb/common/types/vector_buffer.hpp, src/include/duckdb/common/types/data_chunk.hpp, src/include/duckdb/common/types/arrow_string_view_type.hpp, src/include/duckdb/common/types/arrow_aux_data.hpp. Loup: docs/design/vectors.md. Map each DuckDB vector form onto the A1 table layout (specs/loup-runtime.md): flat fixed-width = primitive array, validity words = Arrow bitmap, string_t = Utf8View/BinaryView except that a long string holds a pointer where Arrow holds buffer index and offset (decide: keep pointers internally and convert at the boundary, or adopt index+offset and adapt StringVector, FSST and the row layout of E04), list_entry_t = LargeListView, struct = child arrays, dictionary = selection vector over a child, constant and sequence vectors stay DuckDB-only. Also: who owns a buffer (VectorBuffer reference counting vs runtime column ownership), zero-copy slicing, mutation of a shared buffer, the 2,048-row chunk and capacity growth, and what crosses to E27 without copies. Depends on ask A1. Depends on: E27 (owns the shared files). Done when: the note is reviewed with the Loup answer to A1 and with E04's and E13's needs.
 
@@ -491,6 +495,8 @@ Due 2028-12-31. Done when:
 - **E03.3** Loup: source/lib/columnar/. The small interface the vector code is written against while A1 is open (CLAUDE.md: runtime first, adapter meanwhile): typed fixed-width buffers, validity bitmaps, string-view buffers with an overflow heap, list-view offsets and sizes, child arrays, slicing and reference counting, with a pure-Loup implementation in the Arrow layout. Depends on: E03.1, E03.2. Done when: unit tests pass natively and interpreted, and E03.s5 builds on it.
 
 - **E03.4** Loup: source/lib/columnar/. When A1 lands, back the adapter with the runtime table type: a runtime column becomes a flat, string or list vector without copying where the layouts agree, and a DataChunk becomes a runtime table batch; conversion only where the design (E03.1) says so (long strings, constant and dictionary vectors). Depends on ask A1. Done when: the E03 unit tests and the types sweeps pass on the runtime backend with no copies on the agreed paths (checked by allocation counters).
+
+- **E03.5** Loup: source/lib/columnar/. Keep the pure-Loup adapter implementation as the permanent one, with the Arrow-compatible layout from specs/loup-runtime.md, so E27 can still convert to Arrow cheaply. Done when: the E03 sweeps pass without the runtime table type and the adapter has no TODOs left.
 
 ### E03.s2 · Logical types (2027-01-28 to 2027-02-14)
 
@@ -741,6 +747,7 @@ Due 2028-12-31. Done when:
 | E04.26 | ColumnDataCollection | feature | p1 | wi_J9FQFMESZ22C |
 | E04.27 | ColumnDataConsumer, PartitionedColumnData and BatchedDataCollection | feature | p1 | wi_3PTA1RVB97M3 |
 | E04.28 | ColumnDataCollection as a runtime table (ask A1) | task | p2 | wi_8Z9CC43Y91HB |
+| E04.29 | If ask A6 is declined: kernels and collections over E03 buffers | task | p3 | wi_DRCJSP3K371D |
 
 - **E04.25** Upstream: src/common/types/column/column_data_allocator.cpp, src/common/types/column/column_data_collection_segment.cpp, src/include/duckdb/common/types/column/column_data_scan_states.hpp, src/include/duckdb/common/types/column/column_data_collection_iterators.hpp. Loup: source/common/types/column/column_data_allocator.loup (and siblings). Buffer-manager, in-memory and arena allocators, block metadata, string pointer swizzling and unswizzling, vector metadata chains per column, scan states and chunk/row iterators. Depends on: E03, E13. Tests: test/sql/settings/block_allocator_memory.test. Done when: unit tests append and scan through each allocator type.
 
@@ -749,6 +756,8 @@ Due 2028-12-31. Done when:
 - **E04.27** Upstream: src/common/types/column/column_data_consumer.cpp, src/common/types/column/partitioned_column_data.cpp, src/common/types/batched_data_collection.cpp. Loup: source/common/types/column/column_data_consumer.loup (and siblings). Consuming scans that free blocks as they go (used by hash join probe side), hash/radix partitioned columnar buffers (partitioned COPY, E21), batch-indexed collections for order-preserving inserts and batched results. Depends on: E03, E13. Tests: test/sql/copy/partitioned/hive_partitioned_write.test, test/sql/insert/insert_non_order_preserving.test_slow. Done when: E11 and E21 use them.
 
 - **E04.28** Upstream: src/include/duckdb/common/types/column/. Loup: source/common/types/column/runtime_table.loup. Expose a ColumnDataCollection as a Loup runtime table and build one from a runtime table without copying the columns whose layouts agree (fixed-width, validity, Utf8View strings). This is what E27 returns as a query result. Depends on ask A1. Depends on: E03, E27. Tests: test/sql/types/test_all_types.test_slow. Done when: every type of test_all_types round-trips through a runtime table.
+
+- **E04.29** Upstream: src/include/duckdb/common/types/column/. Loup: source/common/vector_operations/, source/common/types/column/. Write the unified-format view of E04.2 over the vector buffers E03 then owns (source/lib fallback of E03), and drop E04.28. Depends on: E03. Tests: test/sql/vector_types. Done when: E04.3 to E04.9 pass their tests on E03 buffers.
 
 ### E04.s5 · Sort primitives and sort keys (2027-05-04 to 2027-05-22)
 
@@ -1986,7 +1995,7 @@ Due 2028-12-31. Done when:
 
 - **E13.11** Upstream: src/storage/temporary_memory_manager.cpp. Loup: source/storage/temporary_memory_manager.loup. Memory reservations that hash join, aggregate, sort and window states request and give back, with the fair-share optimisation over the active states and the minimum reservation rules. Depends on: E13.8. Tests: test/common/test_temporary_memory_manager.cpp, test/sql/outofcore/out_of_core_hash_join.test_slow, test/sql/outofcore/out_of_core_aggregation.test_slow. Done when: the unit test port passes and the out-of-core tests pass unchanged.
 
-- **E13.12** Upstream: src/storage/temporary_file_manager.cpp. Loup: source/storage/temporary_file_manager.loup. Until the codec package's zstd (E36.24) is reachable, write temporary buffers uncompressed. The format is process-private, so this is allowed. E29.16 then switches to zstd. Depends on: E13.10. Tests: test/sql/storage/temp_directory. Done when: the temp_directory and outofcore tests pass without the codec.
+- **E13.12** Upstream: src/storage/temporary_file_manager.cpp. Loup: source/storage/temporary_file_manager.loup. Until the codec package's zstd (ask A8, accepted in E36.24) is reachable, write temporary buffers uncompressed. The format is process-private, so this is allowed. E29.16 then switches to zstd. Depends on: E13.10. Tests: test/sql/storage/temp_directory. Done when: the temp_directory and outofcore tests pass without the codec.
 
 ### E13.s3 · Metadata and partial blocks (2027-06-26 to 2027-07-22)
 
@@ -2107,6 +2116,7 @@ Due 2028-12-31. Done when:
 | E13.44 | read_duckdb table function | feature | p2 | wi_WB6H76FD5R6E |
 | E13.45 | Encryption at rest: encrypted database files and blocks | feature | p2 | wi_HBAD0BFJE7BA |
 | E13.46 | Encryption at rest: encrypted WAL and temporary files | feature | p2 | wi_JP9N6MNQXP12 |
+| E13.47 | If ask A9 is declined: AES-GCM from source/lib/crypto (E33) | feature | p3 | wi_XX5BJRRPV41R |
 | E13.48 | External file cache and caching file system | feature | p3 | wi_6KWJHKSF7BA2 |
 | E13.49 | Lazy loading, concurrent loading and corruption errors | feature | p2 | wi_720PW7WQGWP6 |
 
@@ -2121,6 +2131,8 @@ Due 2028-12-31. Done when:
 - **E13.45** Upstream: src/include/duckdb/storage/single_file_block_manager.hpp, src/include/duckdb/storage/storage_manager.hpp. Loup: source/storage/single_file_block_manager.loup. The encryption paths of the block manager and storage manager: ATTACH ... (ENCRYPTION_KEY, ENCRYPTION_CIPHER), key derivation with SHA-256 salted by the db identifier, the encrypted canary in the main header (V0_0 with a zero nonce, V0_1 with IV and tag), 40-byte encrypted block headers (nonce and tag) around AES-GCM blocks (CTR when asked), the plaintext main header, and the downgrade-prevention and wrong-key errors. Depends on ask A4 (AES-GCM). Nonces are random, so byte comparison is after decryption. Depends on: E13.5, E02, E33. Tests: test/sql/storage/encryption, test/sql/attach/attach_encrypted_db_key_test.test, test/sql/attach/attach_encryption_block_header.test, test/sql/attach/attach_encryption_downgrade_prevention.test, test/sql/attach/attach_encryption_fallback_readonly.test, test/configs/encryption.json. Done when: encrypted files written by either side open in the other with the same key, decrypted blocks are byte-identical for storage versions 65-68, and the tests pass unchanged.
 
 - **E13.46** Upstream: src/include/duckdb/storage/write_ahead_log.hpp, src/include/duckdb/storage/temporary_file_manager.hpp. Loup: source/storage/write_ahead_log.loup. Encrypted WAL entries (WAL version 3: per-entry nonce, ciphertext of length plus payload, tag, checksum over the plaintext) written and replayed, and encrypted temporary buffers when the database is encrypted (temp_file_encryption). Depends on ask A4 (AES-GCM). Depends on: E13.45, E13.38, E13.39, E13.10. Tests: test/sql/storage/encryption, test/configs/encryption.json. Done when: encrypted WALs written by either side replay in the other, and the suite passes under encryption.json.
+
+- **E13.47** Loup: source/lib/crypto/. Wire E13.45 and E13.46 to the Loup AES-GCM written in E33 instead of the runtime (constant-time, streaming and one-shot, 12-byte nonces, 16-byte tags), with the CSPRNG from the platform layer for nonces and salts. Depends on: E33, E01. Tests: test/sql/storage/encryption. Done when: E13.45 and E13.46 pass on the fallback cipher, including files written by the reference.
 
 - **E13.48** Upstream: src/storage/external_file_cache.cpp, src/storage/external_file_cache_util.cpp, src/storage/caching_file_system.cpp, src/storage/caching_file_system_wrapper.cpp, src/include/duckdb/storage/caching_mode.hpp. Loup: source/storage/external_file_cache.loup. Buffer-managed caching of ranges read from external files (Parquet, CSV) with validation by modification time or etag, enable_external_file_cache, and duckdb_external_file_cache(). Depends on: E13.8, E01. Tests: test/sql/storage/external_file_cache, test/common/test_external_file_cache.cpp, test/common/test_caching_file_system_wrapper.cpp, test/api/test_object_cache.cpp. Done when: the tests pass unchanged and the C++ tests pass as Loup unit tests.
 
@@ -2212,6 +2224,7 @@ Due 2028-12-31. Done when:
 | E14.14 | DICT_FSST analysis and compression | feature | p1 | wi_94Y7BF635CY0 |
 | E14.15 | DICT_FSST scan and decompression | feature | p1 | wi_3V3VBECFJNP5 |
 | E14.16 | ZSTD segment compression | feature | p2 | wi_C2YCMCGK74MR |
+| E14.17 | If ask A8 is declined: zstd in source/lib/zstd | feature | p3 | wi_3XWXT2EYZC6C |
 
 - **E14.11** Upstream: src/storage/compression/dictionary_compression.cpp, src/storage/compression/dictionary/. Loup: source/storage/compression/dictionary/. Bit-packed selection indexes into a per-segment dictionary with offsets, analysis by distinct count, dictionary vectors emitted on scan. From serialization version 5 the method is read-only and DICT_FSST is written instead. Depends on: E14.8, E14.4. Tests: test/sql/storage/compression/dictionary. Done when: byte compatibility with the reference DuckDB v1.5.6 for storage version 64 at serialization versions 1-4 (write) and all versions (read), checked by round-tripping files both ways (written by the reference and read by loup-duckdb, written by loup-duckdb and read by the reference) and identical segment bytes under tools/storage-diff (E13), and the named tests pass unchanged.
 
@@ -2224,6 +2237,8 @@ Due 2028-12-31. Done when:
 - **E14.15** Upstream: src/storage/compression/dict_fsst.cpp, src/storage/compression/dict_fsst/decompression.cpp. Loup: source/storage/compression/dict_fsst/. Function registration, scans that emit dictionary vectors (or FSST vectors for late decompression), fetch row, skip, and the select/filter hooks. Depends on: E14.14. Tests: test/sql/storage/compression/dict_fsst, test/sql/storage/update/dictionary_update_null.test. Done when: byte compatibility with the reference DuckDB v1.5.6 for serialization versions 5-7 (storage versions 66-68), checked by round-tripping files both ways (written by the reference and read by loup-duckdb, written by loup-duckdb and read by the reference) and identical segment bytes under tools/storage-diff (E13), and the named tests pass unchanged.
 
 - **E14.16** Upstream: src/storage/compression/zstd.cpp, src/include/duckdb/storage/compression/zstd/zstd.hpp. Loup: source/storage/compression/zstd.loup. Strings compressed per vector (2048 rows) with streaming zstd at the library default level (ZSTD_defaultCLevel, 3), string lengths before the compressed stream, page-spanning output across segment and overflow blocks, and analysis that only picks it for long strings. Offered from serialization version 4. Depends on ask A3 (zstd, which must produce frames byte-identical to libzstd 1.5.6 at level 3 through the streaming API). Depends on: E14.4, E29. Tests: test/sql/storage/compression/zstd, test/sql/storage/memory/in_memory_disabled_zstd.test. Done when: byte compatibility with the reference DuckDB v1.5.6 for serialization versions 4-7 (storage versions 65-68), checked by round-tripping files both ways (written by the reference and read by loup-duckdb, written by loup-duckdb and read by the reference) and identical segment bytes under tools/storage-diff (E13), and the named tests pass unchanged.
+
+- **E14.17** Upstream: third_party/zstd/. Loup: source/lib/zstd/. A Loup Zstandard port (frame format, streaming compression at the levels DuckDB uses including negative levels for temporary files, decompression with checksums), byte-compatible with libzstd 1.5.6. Shared with E13 (temporary files), E23 and E29. Depends on: E14.1. Tests: test/sql/storage/compression/zstd. Done when: E14.16 passes on the Loup port and its frames equal libzstd's for the same input and level.
 
 ### E14.s4 · Floating-point codecs (2027-10-14 to 2027-11-15)
 
@@ -2587,6 +2602,7 @@ Due 2028-12-31. Done when:
 | E18.14 | UNION casts | feature | p2 | wi_X5HBYGPA7V72 |
 | E18.15 | Casts into VARIANT | feature | p2 | wi_HYJ201HADCPR |
 | E18.16 | Casts out of VARIANT and VARIANT to and from JSON | feature | p2 | wi_GEPBAHCBPTC5 |
+| E18.17 | If ask A7 is declined: VARIANT and JSON casts on the E22 fallback JSON library | task | p3 | wi_4KTJR26W1YD5 |
 | E18.18 | Cast suite and cast performance | task | p1 | wi_522KPXV6BR6F |
 
 - **E18.8** Upstream: src/include/duckdb/function/cast/default_casts.hpp, src/include/duckdb/function/cast/cast_function_set.hpp. Loup: docs/design/casts.md. How BoundCastInfo (function, cast data, local-state init) and CastParameters (strict, error_message, nullify_parent, cast source location) map to Loup; TRY_CAST and implicit casts share one kernel with an error slot instead of a per-row Result; how the conversion error text and its query location reach the client. Depends on: E04, E18.1. Done when: reviewed and E18.9 is written on it.
@@ -2606,6 +2622,8 @@ Due 2028-12-31. Done when:
 - **E18.15** Upstream: src/function/cast/variant/to_variant.cpp, src/include/duckdb/function/cast/variant/to_variant_fwd.hpp, src/include/duckdb/function/cast/variant/primitive_to_variant.hpp, src/include/duckdb/function/cast/variant/array_to_variant.hpp, src/include/duckdb/function/cast/variant/list_to_variant.hpp, src/include/duckdb/function/cast/variant/struct_to_variant.hpp, src/include/duckdb/function/cast/variant/union_to_variant.hpp, src/include/duckdb/function/cast/variant/variant_to_variant.hpp. Loup: source/function/cast/variant/. Every type to VARIANT: the keys, children and values dictionaries and the binary value encoding exactly as v1.5.6 lays them out, because VARIANT columns are stored on disk and in Parquet. Depends on: E03. Tests: test/sql/types/variant. Done when: test/sql/types/variant passes and variant bytes equal the reference for a seeded value set.
 
 - **E18.16** Upstream: src/function/cast/variant/from_variant.cpp, src/function/cast/variant/to_json.cpp, src/include/duckdb/function/cast/variant/json_to_variant.hpp. Loup: source/function/cast/variant/. VARIANT to every type with TRY semantics, VARIANT to JSON text and JSON to VARIANT. Upstream uses yyjson; here the runtime's JSON library (depends on ask A2, through E22). Depends on: E18.15, E22. Tests: test/sql/function/variant/variant_extract_try_cast.test, test/sql/types/variant. Done when: those files pass unchanged.
+
+- **E18.17** Loup: source/function/cast/variant/. Point E18.16's JSON reading and writing at the source/lib JSON reader and writer E22 writes when ask A7 is declined; number text and escaping must stay byte-identical. Depends on: E22. Done when: E18.16 passes on the fallback library.
 
 - **E18.18** Tests: test/sql/cast. Done when: test/sql/cast (30 files) passes unchanged, and benchmark/micro/cast/*.benchmark (31) run by tools/bench (E35) are within 2x of the reference DuckDB v1.5.6 build on the same machine and thread count.
 
@@ -3110,6 +3128,7 @@ Due 2028-12-31. Done when:
 | E21.31 | test/sql/copy (outside csv and parquet), export and copy_database pass unchanged | task | p1 | wi_H74545Z9CF73 |
 | E21.32 | CSV and COPY performance against the reference | task | p2 | wi_VY3A07RJMFV1 |
 | E21.33 | Native leak and memory check of long CSV and COPY runs | task | p2 | wi_ZNKB4DTXK573 |
+| E21.34 | If ask A8 is declined: gzip and zstd for CSV from source/lib | task | p3 | wi_4SVHWEABYGT9 |
 
 - **E21.29** Loup: tests/unit/csv/, tests/unit/multi_file/. Unit tests where sqllogictest cannot reach: state-machine tables against reference dumps, values split across buffers at every offset, encoder carry-over bytes, boundary SetStart on adversarial quoting, column mapper cases, filename patterns, hive path parsing; the port of test/parallel_csv/test_parallel_csv.cpp. Depends on: E00. Tests: test/parallel_csv/test_parallel_csv.cpp. Done when: `loup test --strict tests/unit/csv tests/unit/multi_file` passes in CI.
 
@@ -3120,6 +3139,8 @@ Due 2028-12-31. Done when:
 - **E21.32** Run the CSV benchmarks under tools/bench (E35) on the same machine and thread count as reference DuckDB v1.5.6; profile and fix the scanner inner loop, casting and the writer until the target is met. Benchmarks: benchmark/csv/*.benchmark (read, sniffer, sniffer_quotes, projection_pushdown, null_padding, multiple_small_files, glob_reorder, ignore_errors), benchmark/tpch/csv/read_lineitem_csv.benchmark, benchmark/tpch/csv/write_lineitem_csv.benchmark, benchmark/tpch/csv/lineitem_csv_gzip.benchmark, benchmark/tpch/partition/partition_pushdown_csv.benchmark. Depends on: E21.30, E35. Done when: each named benchmark runs within 2x of the reference, and read_lineitem_csv within 1.5x.
 
 - **E21.33** Under tools/leakcheck (E35): read_csv over 1,000 files in a loop, rejects tables, COPY TO with PARTITION_BY and file rotation, and EXPORT/IMPORT DATABASE of TPC-H SF1, each for 30 minutes. Depends on: E35, E21.30. Done when: no leaks are reported and resident memory stays flat after warm-up.
+
+- **E21.34** Loup: source/lib/miniz/, source/lib/zstd/. Wire the source/lib codecs written by the E29 and E14 fallbacks into the compressed file system used by the CSV handle and the CSV writer; nothing CSV-specific changes. Depends on: E29, E14. Done when: E21.28 passes on them.
 
 ## E22 JSON extension on the runtime's JSON library
 
@@ -3205,6 +3226,9 @@ Due 2028-12-31. Done when:
 | E22.20 | test/sql/json passes unchanged | task | p1 | wi_QWAR6T8CBSW8 |
 | E22.21 | JSON performance against the reference | task | p2 | wi_MH7NKQRNCG3K |
 | E22.22 | Native leak check of long JSON runs | task | p2 | wi_C0FDHWXGZJ43 |
+| E22.23 | If ask A7 is declined: JSON reader in source/lib/json | feature | p3 | wi_AY6D3HHCGH95 |
+| E22.24 | If ask A7 is declined: mutable document and writer in source/lib/json | feature | p3 | wi_VDZYDXEBTYVD |
+| E22.25 | If ask A7 is declined: incremental NDJSON and split-array parsing in source/lib/json | feature | p3 | wi_YKYW5TSQABRC |
 
 - **E22.18** Loup: tests/unit/json/fidelity.loup. Integers beyond 64 bits and decimals keep their source text where the reference does (BIGNUM_AS_RAW), doubles parse and print exactly as yyjson (shortest round trip, exponent format), string escaping and \u handling identical, invalid UTF-8 rejected with the same error. A corpus generated by the reference build (tools/) is compared byte for byte. Depends on ask A2 (exact numbers). Depends on: E22.2, E32. Done when: the corpus comparison has no differences.
 
@@ -3215,6 +3239,12 @@ Due 2028-12-31. Done when:
 - **E22.21** Run benchmark/micro/json/inconsistent_schema.benchmark and a read_json/COPY TO json of TPC-H SF1 lineitem (NDJSON, added under tools/bench) against reference DuckDB v1.5.6 on the same machine and threads; profile the adapter and the transform path. Depends on: E22.20, E35. Done when: each runs within 2x of the reference.
 
 - **E22.22** Under tools/leakcheck (E35): read_json over many NDJSON files with ignore_errors, json_transform and to_json over TPC-H SF1 in a loop for 30 minutes; arena allocators must release per chunk. Depends on: E35, E22.20. Done when: no leaks are reported and resident memory stays flat after warm-up.
+
+- **E22.23** Loup: source/lib/json/reader.loup. A one-pass parser into a compact read-only tree with values read in place, the yyjson flags of E22.2, exact numbers (raw bignums), duplicate keys kept in order, and errors with byte offsets. Depends on: E32. Done when: E22.2 passes over it instead of the runtime library.
+
+- **E22.24** Loup: source/lib/json/writer.loup. Mutable documents built value by value, compact and pretty writing with escaping as yyjson, shortest-round-trip doubles and NaN/Infinity. Depends on: E22.23, E32. Done when: E22.7 and E22.18 pass over it.
+
+- **E22.25** Loup: source/lib/json/stream.loup. Stop-when-done parsing of one value from a buffer and resumable parsing of top-level arrays split across buffers, as read_json needs. Depends on: E22.23. Done when: E22.12 passes over it.
 
 ## E23 Parquet extension: Thrift codec, reader, writer
 
@@ -3374,6 +3404,9 @@ Due 2028-12-31. Done when:
 | E23.44 | Cross-suite: files that require parquet elsewhere (152 files) | task | p2 | wi_MEYXTHJT6ZH0 |
 | E23.45 | Performance: TPC-H SF1 on Parquet and Parquet read/write benchmarks | task | p2 | wi_3J7DYBD0WM26 |
 | E23.46 | Native leak check of long-running Parquet paths | task | p2 | wi_9P1N631HRF5Z |
+| E23.47 | If ask A8 is declined: Snappy, LZ4 block and Brotli in source/lib | task | p3 | wi_G22FT00Z0VNG |
+| E23.48 | If ask A7 is declined: GeoParquet metadata through source/lib/json | task | p3 | wi_YRRK892KHCT0 |
+| E23.49 | If ask A9 is declined: AES-GCM for Parquet encryption from E33 | task | p3 | wi_MGD733Y3D000 |
 
 - **E23.38** Loup: tests/unit/parquet/. Unit tests where sqllogictest cannot see the bytes: Thrift compact protocol, RLE/bit-packing, delta and byte-stream-split encoders and decoders, bloom filter and XXH64, decimal byte arrays, VARIANT binary, encryption module framing; golden vectors produced by the reference build (E00). Depends on: E00. Done when: the unit tests run in CI and cover every encoding, codec and Thrift type the extension uses.
 
@@ -3392,6 +3425,12 @@ Due 2028-12-31. Done when:
 - **E23.45** Tests: benchmark/tpch/sf1-parquet, benchmark/parquet, benchmark/tpch/parquet, benchmark/micro/copy. Run with the E35 benchmark runner on the same machine and thread count as the reference. Depends on: E35. Done when: TPC-H SF1 on Parquet (22 queries) total time within 2x of reference DuckDB v1.5.6, and dictionary_read, write_lineitem_parquet and from_parquet_*_row_groups each within 2x.
 
 - **E23.46** Loup: tests/leak/parquet/. tools/leakcheck (E35) over repeated read_parquet of every data/parquet-testing file, COPY TO parquet loops with each codec, encrypted read/write, the metadata cache on and off, and cancelled scans. Depends on: E35. Done when: no growth in native memory after warm-up over 1,000 iterations.
+
+- **E23.47** Upstream: third_party/snappy/, third_party/lz4/, third_party/brotli/. Loup: source/lib/snappy/, source/lib/lz4/, source/lib/brotli/. Parquet needs only the Snappy raw format, the LZ4 block format (LZ4_RAW) and Brotli with its static dictionary (a data table converted from third_party/brotli); encoders byte-identical to the bundled libraries at DuckDB's settings. gzip and zstd fall back through E29. Depends on: E29. Done when: E23.8 and E23.21 tests pass on these codecs.
+
+- **E23.48** Loup: source/extension/parquet/parquet_geometry.loup. GeoParquet reads and writes its "geo" metadata with the JSON library that E22 writes under source/lib/json when A7 is declined; output byte-identical (key order, number formatting). Depends on: E22. Done when: E23.31 passes on it.
+
+- **E23.49** Loup: source/extension/parquet/parquet_crypto.loup. Use the AES-GCM (128/192/256, streaming and one-shot) that E33 writes under source/lib when A4 is declined; Parquet needs GCM only (AES_GCM_CTR_V1 files are rejected by v1.5.6, so no AES-CTR). Depends on: E33. Done when: E23.36 passes on it and files encrypt and decrypt interchangeably with the reference.
 
 ## E24 Client API and session: database, connection, settings, extensions
 
@@ -3754,6 +3793,7 @@ Due 2028-12-31. Done when:
 | E27.2 | Query Loup runtime tables in place | feature | p1 | wi_805SQC51GGQR |
 | E27.3 | Return results as runtime tables | feature | p1 | wi_5337A69HPGJR |
 | E27.4 | Register, append and create tables from runtime tables | feature | p2 | wi_7DQHRGNGSMRR |
+| E27.5 | If ask A6 is declined: copy-based conversion to the Loup table type | feature | p3 | wi_Z9BRPYPG4KS0 |
 | E27.6 | tests/unit/interop, scan performance and leak check | task | p2 | wi_CDE2XV31ASND |
 
 - **E27.1** Loup: source/main/interop/runtime_table.loup. A design note on top of the E03 vector design: which DuckDB layouts hand over to a runtime table without copying (flat fixed-width columns, validity words, hugeint and decimal storage, list and struct children, string_t if the runtime has a Utf8View-like column) and which must be converted (constant and sequence vectors, dictionary vectors without a runtime dictionary encoding, FSST vectors, interval_t micros versus nanos, enum and union types, BIGNUM, VARIANT, GEOMETRY); how long result buffers stay pinned while a runtime table refers to them; how a runtime table column that is modified while a scan runs is handled; type mapping both ways, with the error for an unsupported type. Depends on ask A1. Depends on: E03, E24. Done when: the note is reviewed and its type mapping table is the spec of E27.6.
@@ -3763,6 +3803,8 @@ Due 2028-12-31. Done when:
 - **E27.3** Loup: source/main/interop/runtime_table_result.loup. Fetch a materialized or streaming result (E24) as a runtime table over the result chunks (the fetchdf()/fetch_arrow_table() counterpart), chunk by chunk for streaming results, with the type mapping of E27.1. Depends on ask A1. Depends on: E27.1, E24. Done when: every type of test/sql/types round-trips through a runtime table, value for value.
 
 - **E27.4** Loup: source/main/interop/runtime_table_register.loup. Register a runtime table as a view, CREATE TABLE ... AS SELECT from it, INSERT INTO from it, and append it through the Appender (E24) in chunk-sized pieces. Depends on ask A1. Depends on: E27.2. Done when: the tests of E27.6 for these paths pass.
+
+- **E27.5** Loup: source/lib/table/. If ask A6 is declined: converters between DuckDB vectors and whatever columnar type Loup offers (or a minimal one in source/lib/table), with copies, behind the same interface as E27.2-E27.4. Depends on: E27.1. Done when: E27.2-E27.4 pass their tests, slower, with the copy cost recorded.
 
 - **E27.6** Loup: tests/unit/interop, tools/leakcheck. Round-trip tests per type and per vector kind (flat, constant, dictionary, sequence, nested), pinned-buffer lifetime tests, a scan benchmark of a 100M-row runtime table against the same data in a DuckDB table, and a leak check (E35) of 10,000 query-to-runtime-table round trips. Depends on: E27.2, E27.3, E27.4, E35. Done when: tests pass, the scan is within 1.2x of the native table scan, and no bytes leak.
 
@@ -3908,9 +3950,9 @@ Due 2028-12-31. Done when:
 | E29.2 | xxHash64 for Parquet bloom filters | feature | p1 | wi_ET6AYST43V2G |
 | E29.3 | tests/unit/codec: vectors, stream boundaries and large inputs | task | p1 | wi_7Y5DS1XJC21V |
 
-- **E29.1** Upstream: third_party/miniz/miniz_wrapper.hpp, third_party/zstd/include/zstd.h, third_party/lz4/lz4.hpp, third_party/snappy/snappy.h, third_party/brotli/include/. Loup: source/lib/codec/codec.loup. A design note and the adapter interface every caller uses, so the switch from interim code to the codec package that E36 writes (ask A3, M-16-23) is local (E29.16). It lists exactly what DuckDB calls: raw DEFLATE streaming inflate/deflate and CRC-32 (DuckDB writes and parses the gzip header and trailer itself); zstd one-shot compress/decompress, streaming CCtx/DCtx with reset_session_only and compression level, DStream/CStream with ZSTD_e_continue/ZSTD_e_end, bounds and error names; LZ4 block compress_default and decompress_safe; Snappy RawCompress, RawUncompress and GetUncompressedLength; Brotli one-shot encode at default quality, window and mode and streaming decode. Byte compatibility is against the vendored versions: miniz 10.0.3 (not zlib: gzip output from DuckDB is miniz output), zstd 1.5.6, lz4 1.9.4, the vendored snappy and brotli; the note records which outputs must be byte-identical (zstd storage segments and Parquet pages for D4 and file round trips) and which only need to decode both ways (temporary files). Depends on ask A3. Depends on: E00. Done when: the note is reviewed, the interface compiles against a stub, and its version requirements are sent to the A3 thread by the lead.
+- **E29.1** Upstream: third_party/miniz/miniz_wrapper.hpp, third_party/zstd/include/zstd.h, third_party/lz4/lz4.hpp, third_party/snappy/snappy.h, third_party/brotli/include/. Loup: source/lib/codec/codec.loup. A design note and the adapter interface every caller uses, so the switch from interim code to the codec package Loup builds (ask A8) or the source/lib fallbacks (E29.s4) is local (E29.16). It lists exactly what DuckDB calls: raw DEFLATE streaming inflate/deflate and CRC-32 (DuckDB writes and parses the gzip header and trailer itself); zstd one-shot compress/decompress, streaming CCtx/DCtx with reset_session_only and compression level, DStream/CStream with ZSTD_e_continue/ZSTD_e_end, bounds and error names; LZ4 block compress_default and decompress_safe; Snappy RawCompress, RawUncompress and GetUncompressedLength; Brotli one-shot encode at default quality, window and mode and streaming decode. Byte compatibility is against the vendored versions: miniz 10.0.3 (not zlib: gzip output from DuckDB is miniz output), zstd 1.5.6, lz4 1.9.4, the vendored snappy and brotli; the note records which outputs must be byte-identical (zstd storage segments and Parquet pages for D4 and file round trips) and which only need to decode both ways (temporary files). Depends on ask A3. Depends on: E00. Done when: the note is reviewed, the interface compiles against a stub, and its version requirements are sent to the A3 thread by the lead.
 
-- **E29.2** Loup: source/lib/codec/xxhash.loup. Parquet bloom filters hash values with duckdb_zstd::XXH64 (seed 0) in extension/parquet/parquet_statistics.cpp and extension/parquet/include/writer/parquet_write_operators.hpp (E23). XXH64 itself is written in the codec package (E36.20); this is the adapter entry and the bloom-filter checks. Depends on: E29.1, E36.20. Done when: the XXH64 reference test vectors pass and bloom filters written by the reference are probed correctly.
+- **E29.2** Upstream: third_party/zstd/common/xxhash.cpp. Loup: source/lib/codec/xxhash.loup. Parquet bloom filters hash values with duckdb_zstd::XXH64 (seed 0) in extension/parquet/parquet_statistics.cpp and extension/parquet/include/writer/parquet_write_operators.hpp (E23). XXH64 comes from the codec package (ask A8, accepted in E36.19); until then, or if A8 is declined, it is ported here (one-shot, little-endian, with the exact handling of the 1-31 byte tails). Depends on: E29.1. Done when: the XXH64 reference test vectors pass and bloom filters written by the reference are probed correctly.
 
 - **E29.3** Loup: tests/unit/codec. Per codec through the E29.1 interface: RFC and upstream test vectors, streaming with 1-byte input and output buffers, multi-member gzip, empty inputs, inputs over 4 GiB in streaming mode, and decoding output of the reference build (files generated once by the E00 oracle and checked in by hash). Depends on: E29.1. Done when: all pass on the host.
 
@@ -3945,13 +3987,28 @@ Due 2028-12-31. Done when:
 
 - **E29.10** Loup: tests/compat/perf, tools/leakcheck. Reading and writing gzip CSV and Parquet with each codec against the reference; a leak check (E35) of 10,000 compressed file open/read/close cycles and of a session spilling zstd-compressed temporary files. Depends on: E29.8, E35. Tests: benchmark/csv/, benchmark/parquet/. Done when: within 1.5x of the reference (runtime codec speed included) and zero leaked bytes.
 
-### E29.s4 · Switch-over to the loup codec package (2027-12-15 to 2028-01-28)
+### E29.s4 · Codecs in source/lib if ask A8 is declined, and the switch-over (2027-12-15 to 2028-01-28)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E29.16 | Codec adapter onto the loup codec package | task | p1 | wi_S146R0W8S5TG |
+| E29.11 | If ask A8 is declined: DEFLATE and CRC-32 compatible with miniz 10.0.3 | feature | p3 | wi_MPQ7H11QN9M8 |
+| E29.12 | If ask A8 is declined: zstd decompressor | feature | p3 | wi_7VBDAV6ACRMX |
+| E29.13 | If ask A8 is declined: zstd compressor at the levels DuckDB uses | feature | p3 | wi_K3ZTA3TTNYN4 |
+| E29.14 | If ask A8 is declined: LZ4 and Snappy block codecs | feature | p3 | wi_WE17PE1N6D5D |
+| E29.15 | If ask A8 is declined: Brotli decoder and encoder | feature | p3 | wi_4600HFND0KVB |
+| E29.16 | Codec adapter onto Loup's codec package | task | p1 | wi_S146R0W8S5TG |
 
-- **E29.16** Loup: source/lib/codec/. Point the E29.1 interface at the codec package that E36 writes in the loup repository (pinned through E36.2 until a Loup Lite release ships it). Remove the interim code: the test harness inflate (E00.24) and uncompressed temporary files (E13.12). Then run the codec unit tests and the file, storage and Parquet sweeps on the package. Depends on: E36.38, E29.1, E36.2. Done when: E29.3 and E29.8 pass on the package, interpreted and native.
+- **E29.11** Upstream: third_party/miniz/. Loup: source/lib/deflate/. If ask A8 is declined: inflate (all block types) and deflate with the miniz tdefl compressor's exact parsing and Huffman choices at the default level, so gzip output stays byte-identical, plus CRC-32. Replaces third_party/miniz. Depends on: E29.1. Done when: E29.3 and the gzip part of E29.8 pass on it.
+
+- **E29.12** Upstream: third_party/zstd/decompress/, third_party/zstd/common/. Loup: source/lib/zstd/decompress/. If ask A8 is declined: frame and block decoding, FSE and Huffman tables, dictionaries by id (not used by DuckDB but required by RFC 8878 frames), skippable frames, checksums, streaming. Depends on: E29.1, E29.2. Done when: every zstd stream in the E29.3 corpus decodes.
+
+- **E29.13** Upstream: third_party/zstd/compress/. Loup: source/lib/zstd/compress/. If ask A8 is declined: the zstd 1.5.6 compressor for levels -5 to 22 with its block splitter, match finders (fast, double-fast, lazy, opt) and entropy coding, producing the same bytes as the C library; multithreaded compression (zstdmt), the dictionary builder (third_party/zstd/dict/) and the deprecated zbuff API (third_party/zstd/deprecated/) are dropped. Depends on: E29.12. Done when: the zstd part of E29.8 passes on it.
+
+- **E29.14** Upstream: third_party/lz4/, third_party/snappy/. Loup: source/lib/lz4/, source/lib/snappy/. If ask A8 is declined: LZ4 block compress_default and decompress_safe, Snappy raw format, both byte-identical to the vendored versions. Depends on: E29.1. Done when: the LZ4 and Snappy parts of E29.8 pass on them.
+
+- **E29.15** Upstream: third_party/brotli/. Loup: source/lib/brotli/. If ask A8 is declined: the decoder with the built-in static dictionary (data tables, generated from the vendored dictionary), and the encoder at default quality and window producing the vendored library's bytes. Depends on: E29.1. Done when: the Brotli part of E29.8 passes on it.
+
+- **E29.16** Loup: source/lib/codec/. Point the E29.1 interface at the codec package Loup builds (ask A8, accepted in E36.19, E36.24 and E36.31; reached through E36.2 until a Loup Lite release ships it), or at E29.11-E29.15 for any codec Loup declines. Remove the interim code: the test harness inflate (E00.24) and uncompressed temporary files (E13.12). Then run the codec unit tests and the file, storage and Parquet sweeps. Depends on: E36.31, E29.1, E36.2. Done when: E29.3 and E29.8 pass, interpreted and native.
 
 ## E30 Unicode: normalization, case mapping, graphemes (replaces utf8proc)
 
@@ -4163,13 +4220,16 @@ Due 2028-12-31. Done when:
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
 | E33.6 | AES-GCM adapter over the runtime and secure randomness | feature | p1 | wi_XCE3MKDQNE0R |
+| E33.7 | If ask A9 is declined: AES-GCM in source/lib/crypto | feature | p3 | wi_7SJ1ZQ98MVN1 |
 | E33.8 | AES-CTR for CTR-encrypted databases | feature | p1 | wi_57RAAG42E1GE |
 | E33.9 | Encryption provider selection and force_mbedtls_unsafe | feature | p1 | wi_SCTQPQ0XZWWX |
 | E33.10 | RSA signature verification for extension signing | feature | p3 | wi_J7SAWF3051AT |
 
-- **E33.6** Loup: source/lib/crypto/aes_gcm.loup. AESStateMBEDTLS for GCM on loup.crypto's AES-GCM (ask A4; constant-time and streaming from E36.11 and E36.12, reached through E36.2): InitializeEncryption/Decryption with nonce, key and AAD, streaming Process, Finalize writing the 16-byte tag and constant-time tag check on decryption, the reference errors for wrong keys; GenerateRandomData from the runtime CSPRNG, and the insecure RandomEngine fallback allowed only under force_mbedtls_unsafe (InternalException otherwise). Consumers: block encryption in src/storage/single_file_block_manager.cpp, the WAL (src/storage/write_ahead_log.cpp, src/storage/wal_replay.cpp), temporary files, and Parquet modular encryption (extension/parquet/parquet_crypto.cpp, nonce then ciphertext then tag). Ciphertext and tags must equal the reference byte for byte for the same key, nonce and AAD. Depends on ask A4. Depends on: E33.1, E33.5. Done when: NIST GCM vectors pass and E33.12 interchange holds for GCM.
+- **E33.6** Loup: source/lib/crypto/aes_gcm.loup. AESStateMBEDTLS for GCM on loup.crypto's AES-GCM (constant-time and streaming asked of Loup as A9, accepted in E36.11, reached through E36.2; E33.7 if declined): InitializeEncryption/Decryption with nonce, key and AAD, streaming Process, Finalize writing the 16-byte tag and constant-time tag check on decryption, the reference errors for wrong keys; GenerateRandomData from the runtime CSPRNG, and the insecure RandomEngine fallback allowed only under force_mbedtls_unsafe (InternalException otherwise). Consumers: block encryption in src/storage/single_file_block_manager.cpp, the WAL (src/storage/write_ahead_log.cpp, src/storage/wal_replay.cpp), temporary files, and Parquet modular encryption (extension/parquet/parquet_crypto.cpp, nonce then ciphertext then tag). Ciphertext and tags must equal the reference byte for byte for the same key, nonce and AAD. Depends on ask A4. Depends on: E33.1, E33.5. Done when: NIST GCM vectors pass and E33.12 interchange holds for GCM.
 
-- **E33.8** Loup: source/lib/crypto/aes_ctr.loup. ENCRYPTION_CIPHER 'CTR' (accepted by src/storage/storage_manager.cpp, handled in src/storage/wal_replay.cpp): CTR with a 16-byte IV and mbedtls's 128-bit big-endian counter increment, no tag. On loup.crypto's cipher/aesctr, streaming over bytes from E36.12; check that its counter increment equals mbedtls's. Depends on ask A4. Depends on: E33.6. Done when: NIST CTR vectors pass and E33.12 interchange holds for CTR.
+- **E33.7** Upstream: third_party/mbedtls/library/aes.cpp, third_party/mbedtls/library/gcm.cpp, third_party/mbedtls/library/cipher.cpp, third_party/mbedtls/library/cipher_wrap.cpp, third_party/mbedtls/library/constant_time.cpp, third_party/mbedtls/library/platform_util.cpp. Loup: source/lib/crypto/aes.loup, source/lib/crypto/gcm.loup. If ask A9 is declined: AES-128/192/256 key schedules and block encryption without secret-dependent table lookups, GHASH, GCM with streaming and AAD, a CSPRNG over platform entropy (E01), behind the E33.6 interface. Depends on: E33.6. Done when: NIST GCM vectors pass and E33.12 interchange holds on this implementation.
+
+- **E33.8** Loup: source/lib/crypto/aes_ctr.loup. ENCRYPTION_CIPHER 'CTR' (accepted by src/storage/storage_manager.cpp, handled in src/storage/wal_replay.cpp): CTR with a 16-byte IV and mbedtls's 128-bit big-endian counter increment, no tag. On loup.crypto's cipher/aesctr, streaming over bytes (ask A9), or E33.7's AES if A9 is declined; check that its counter increment equals mbedtls's. Depends on ask A4. Depends on: E33.6. Done when: NIST CTR vectors pass and E33.12 interchange holds for CTR.
 
 - **E33.9** Loup: source/main/encryption_provider.loup. DatabaseInstance::GetEncryptionUtil and GetMbedTLSUtil (src/main/database.cpp, E24) on the E33.1 decision: without an OpenSSL-class provider a write to an encrypted database or Parquet file raises the reference InvalidConfigurationException ("DuckDB currently has a read-only crypto module loaded ...") unless READ_ONLY or SET force_mbedtls_unsafe = true; the force_mbedtls_unsafe setting (src/main/settings/custom_settings.cpp); and a documented option to register the runtime AES-GCM as the secure provider. Depends on: E33.6, E24. Tests: test/sql/attach/attach_encryption_fallback_readonly.test. Done when: the read-only, forced and secure-provider paths behave as the reference without and with httpfs respectively.
 
@@ -4371,158 +4431,92 @@ Due 2028-12-31. Done when:
 
 - **E35.26** Loup: docs/release. Final sweep of every goal criterion on the host and on Helios (E34): suites and configurations, file compatibility, performance targets, leak checks. Depends on: E35.s2, E35.s3, E35.s4, E35.s5, E34. Done when: each criterion has a recorded, reproducible result.
 
-## E36 Loup runtime packages built here (M-16-23): tables, JSON, codecs, crypto, libm
+## E36 Loup runtime packages: asks A5-A10, spec reviews, test data and acceptance
 
 2026-12-21 to 2028-01-14 · `wi_V5M8JXVB8WEX`
 
-### E36.s1 · Contribution process, unreleased packages and the joint table spec (2026-12-21 to 2027-01-29)
+### E36.s1 · Asks, spec reviews and packages before a release (2026-12-21 to 2027-01-29)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.1 | Contribution workflow for the loup repository | task | p1 | wi_53H9CXPCY62A |
-| E36.2 | Building against loup packages before they ship in Loup Lite | task | p1 | wi_1060DS19X901 |
-| E36.3 | Joint spec PR: one Arrow-compatible table package with loup-sqlite and loup-postgresql | task | p1 | wi_YES9JZ2C6419 |
+| E36.1 | Track asks A5-A10 and adapt the plan to Loup's answers | task | p1 | wi_53H9CXPCY62A |
+| E36.2 | Use merged packages before they ship in Loup Lite (ask A10) | task | p1 | wi_1060DS19X901 |
+| E36.3 | Review the shared table package spec (ask A6) with loup-sqlite and loup-postgresql | task | p1 | wi_YES9JZ2C6419 |
 
-- **E36.1** Loup: specs/loup-contributing.md. How loup-duckdb contributes under M-16-23, from ../loup/CLAUDE.md and its specs conventions: one branch and PR per change, spec folders (specs/<n>-<area>-<n>-<name>/{requirements,design,tasks}.md) before code, stdlib modules written in the language subset Stage0 compiles and gen_stdlib_snapshot.py rerun after editing source/stdloup, packages under source/packages/loup/, loup CI green, review and merge by loup:lead, status in the ask threads and status/loup-asks/FILED.md. Licences of ported code recorded per package (zstd, lz4 and snappy BSD; miniz, brotli, yyjson and CORE-MATH MIT; ARM optimized-routines MIT or Apache-2.0); no LGPL code. Depends on: E00.1. Done when: the note is reviewed by the user and the first spec PR (E36.3) follows it.
+- **E36.1** Loup: status/loup-asks/FILED.md, specs/loup-runtime.md. Follow A5 libm (ak_3FT9NFEWQJTR), A6 tables (ak_0VWM8SNRVYKJ), A7 JSON document API (ak_C3FSHTN1TS4C), A8 codecs (ak_W6AV2BKYAAJR), A9 loup#3479 and ciphers in Lite (ak_MTBRD33RQND5) and A10 packages before a release (ak_2SFVGVS5C03W) through Link-AI as the liaison of loup. Record each answer and its version, move the consuming epics' dates, and when an ask is declined promote its fallback items (p3 to p1 or p2). loup-duckdb does not contribute code to loup (D11). Depends on: E00.1. Done when: every ask is decided and the roadmap reflects it.
 
-- **E36.2** Loup: tools/env.sh, tools/loup-packages.sh. A package merged into loup main reaches Loup Lite only with a release, but loup-duckdb needs it on LOUPPATH for loup test and loup build --runtime libos as soon as it merges (or while its PR is open). Pin a loup commit, fetch only the packages used into $LOUP_DUCKDB_SCRATCH, put them on LOUPPATH after source/, and refuse a stale pin; the same for Helios builds (E34). Settle with loup:lead whether Lite will ship loup.crypto's aead/, cipher/ and random/ (Lite 1.36.1 ships only hash/ and util/; question asked in the A4 thread). Depends on: E36.1. Done when: a unit test imports loup.crypto.aead from the pinned commit, interpreted and native.
+- **E36.2** Loup: tools/env.sh, tools/loup-packages.sh. Follow Loup's answer to A10: a prerelease channel or point release to pin, or packages from a pinned loup commit on LOUPPATH after source/. Pin, check the pin in tools/env.sh, refresh deliberately; the same for Helios builds (E34). Depends on: E36.1. Done when: a unit test imports a merged package (loup.crypto.aead first) from the pinned source, interpreted and native.
 
-- **E36.3** Loup: loup:specs/4-packages-<n>-loup-data-table/{requirements,design,tasks}.md. One spec, written with loup-sqlite:lead (its dataframe-bridge note, section 1) and leaving room for loup-postgresql (results and COPY, scanning tables in place from SQL, the PostgreSQL type mapping). The package name is settled here (loup.data.table proposed). Content from specs/loup-runtime.md A1: Arrow layout with validity bitmaps, fixed-width columns, Utf8View/BinaryView (DuckDB string_t), LargeListView (list_entry_t), FixedSizeList (ARRAY), Struct, Map, Union, Dictionary and Run-End, Decimal128 (hugeint storage) and MonthDayNano (interval_t); chunked columns, schemas with nullability and metadata, builders, slicing, raw-buffer access for zero-copy use, libOS and freestanding, no C. Records how each DuckDB type maps (UHUGEINT, BIT, BIGNUM, TIME_TZ, ENUM, UUID, VARIANT, GEOMETRY). Depends on: E36.1, E03.1. Done when: merged by loup:lead with loup-sqlite's and loup-postgresql's sign-off.
+- **E36.3** Loup: specs/loup-runtime.md (A1, A6). When Loup writes the spec, review it against DuckDB's needs: the Arrow layouts of A6 (view types, list views, Decimal128, MonthDayNano, Dictionary and Run-End), raw-buffer access, and a written mapping of every DuckDB type (UHUGEINT, BIT, BIGNUM, TIME_TZ, ENUM, UUID, VARIANT, GEOMETRY), coordinated with loup-sqlite:lead and loup-postgres:lead so one spec serves all three engines. Depends on: E36.1, E03.1. Done when: our review is posted in the A6 thread and the spec Loup merges covers E03's needs, or the gaps are listed as follow-up asks.
 
-### E36.s2 · The shared table package (A1) (2027-02-01 to 2027-04-16)
-
-| Key | Item | Tag | Priority | Board id |
-| --- | --- | --- | --- | --- |
-| E36.4 | Buffers, validity bitmaps, fixed-width and boolean columns | feature | p1 | wi_37SMMR76QB5K |
-| E36.5 | String and binary columns: offsets and view layouts | feature | p1 | wi_GY01HRTNJ50S |
-| E36.6 | Nested columns: lists, list views, fixed-size lists, structs, maps and unions | feature | p1 | wi_Z6FCGM6VNSTP |
-| E36.7 | Dictionary and run-end columns, decimals and temporal types | feature | p2 | wi_G7SNNYDHQDWK |
-| E36.8 | Tables, schemas, chunking and builders | feature | p1 | wi_VKY7TZDME2C8 |
-| E36.9 | Table package conformance, performance and merge | task | p1 | wi_KY19HHAK38BW |
-
-- **E36.4** Loup: loup:source/packages/loup/data/table/ (name per E36.3). Aligned buffers with raw access, validity bitmaps with null counts, primitive columns of every width, bit-packed booleans, slicing without copies. Shared with loup-sqlite: split the work with it per the spec's tasks.md. Depends on: E36.3. Done when: the package tests pass interpreted and native, with the Arrow layout checked byte for byte against spec examples.
-
-- **E36.5** Loup: loup:source/packages/loup/data/table/. Utf8/Binary and LargeUtf8/LargeBinary with offsets, and Utf8View/BinaryView with 12-byte inline strings, 4-byte prefixes and variadic data buffers, which is DuckDB's string_t layout, so E03 vectors can share them. Depends on: E36.4. Done when: package tests pass, including views over buffers owned elsewhere.
-
-- **E36.6** Loup: loup:source/packages/loup/data/table/. List/LargeList, ListView/LargeListView (DuckDB's list_entry_t offset and length), FixedSizeList (ARRAY), Struct, Map and sparse/dense Union, nested to any depth. Depends on: E36.5. Done when: package tests pass for every nesting the E03 type suite uses.
-
-- **E36.7** Loup: loup:source/packages/loup/data/table/. Dictionary-encoded columns (DuckDB dictionary vectors), Run-End encoded columns (constant and RLE vectors), Decimal128 and Decimal256, Date32/Date64, Time32/Time64, Timestamp with units and zone, Duration and Interval MonthDayNano. Depends on: E36.4. Done when: package tests pass.
-
-- **E36.8** Loup: loup:source/packages/loup/data/table/. Schemas with field metadata (extension types such as arrow.uuid and DuckDB's own), chunked columns and tables, record-batch views, typed builders with reserve and append, and the pandas-style surface the spec agrees (select, slice, head, column access). Depends on: E36.6, E36.7. Done when: loup-duckdb's E03 adapter and loup-sqlite's bridge both run their tests on it.
-
-- **E36.9** Loup: loup:source/packages/loup/data/table/tests/. Arrow layout conformance (the columnar format specification's examples), the leak check on native builds, scan and build throughput against DuckDB's own vectors, and the PRs merged by loup:lead. Depends on: E36.8. Done when: merged and reachable through E36.2.
-
-### E36.s3 · glibc-compatible libm (A5) and the loup.crypto gaps (loup#3479) (2027-04-19 to 2027-05-28)
+### E36.s2 · Shared table package (A6): test data and acceptance (2027-02-01 to 2027-04-16)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.10 | glibc-compatible libm next to libos_math (A5) | feature | p1 | wi_RAR0G6EXWKRK |
-| E36.11 | Constant-time AES in loup.crypto (loup#3479, part 1) | feature | p1 | wi_2T9G7SJVFPQP |
-| E36.12 | Streaming AEAD over bytes in loup.crypto (loup#3479, part 2) | feature | p1 | wi_BBWMD3ZW9TTF |
+| E36.4 | Table test data: DuckDB vectors as Arrow arrays from the reference build | task | p1 | wi_37SMMR76QB5K |
+| E36.5 | Prerelease testing: the E03 adapter over the table package | task | p1 | wi_GY01HRTNJ50S |
+| E36.9 | Accept the table package | task | p1 | wi_KY19HHAK38BW |
 
-- **E36.10** Loup: loup:source/runtime/libos/ or a package, per Loup's answer to A5 (ak_3FT9NFEWQJTR). Loup main already has libos_math (CORE-MATH, correctly rounded). What DuckDB still needs is glibc's bits where glibc is not correctly rounded: exp, log and pow (ARM optimized-routines) and log10, sinh, cosh and tanh (fdlibm-derived), the same on the interpreted lane. With loup-postgresql's agreement, contribute its port/libm_aor.loup and port/libm_fdlibm.loup, with the exact fma of port/libm_fp.loup. If Loup builds it itself, this item tracks it. Depends on: E36.1, E00.48. Done when: merged, and E18.24's differential test passes on it interpreted and native.
+- **E36.4** Loup: tests/compat/arrow-corpus/. With the reference build's Arrow export, record every DuckDB type and vector kind (flat, constant, dictionary, nested, NULL patterns, views of long strings) as Arrow IPC files with their expected buffers, and offer the corpus to Loup for the A6 package tests. Depends on: E00.6, E36.3. Done when: the corpus is published and Loup has it.
 
-- **E36.11** Upstream: third_party/mbedtls/library/aes.cpp, third_party/mbedtls/library/constant_time.cpp, third_party/mbedtls/library/platform_util.cpp. Loup: loup:source/packages/loup/crypto/cipher/. loup.crypto's AES indexes its S-box table with secret bytes, which its own spec (section 7.2) forbids. Replace it with a bitsliced or computed AES for 128/192/256-bit keys, key schedules included, and wipe key material after use. mbedtls is the behaviour reference only. Depends on: E36.1. Done when: the NIST AES vectors pass, a timing test shows no key- or data-dependent variation, and loup:lead merges it.
+- **E36.5** Loup: source/lib/columnar/ (E03 adapter). Run E03's vector and chunk tests and the E36.4 corpus on each prerelease of the table package reached through E36.2, and report what fails in the A6 thread with a minimal repro. Depends on: E36.2, E36.4, E03.4. Done when: E03's tests pass on a prerelease, interpreted and native.
 
-- **E36.12** Upstream: third_party/mbedtls/library/gcm.cpp, third_party/mbedtls/library/cipher.cpp, third_party/mbedtls/library/cipher_wrap.cpp. Loup: loup:source/packages/loup/crypto/aead/. GCM today is one-shot over list[int]. Add init/update/finalize over bytes, with AAD, 12-byte nonces, 16-byte tags, a constant-time, fail-closed tag check, and streaming CTR, matching the calls DuckDB makes for blocks, WAL, temporary files and Parquet pages (E33.6). Depends on: E36.11. Done when: the NIST GCM vectors pass with 1-byte updates, and loup:lead merges it.
+- **E36.9** Loup: tests/compat/. Layout conformance against the E36.4 corpus, zero-copy round trips, no leaks on native builds, and scan and build throughput against DuckDB's own vectors on the reference build. Record the accepted version in specs/loup-runtime.md, then E03.4 switches over. If A6 is declined, E03.5, E04.29 and E27.5 apply instead. Depends on: E36.5. Done when: accepted or declined, and recorded.
 
-### E36.s4 · system.json document API (A2) (2027-06-01 to 2027-07-30)
-
-| Key | Item | Tag | Priority | Board id |
-| --- | --- | --- | --- | --- |
-| E36.13 | Spec PR: the system.json document API | task | p1 | wi_4R79X02N02C3 |
-| E36.14 | Tape document reader: one pass, read in place, exact numbers | feature | p1 | wi_G882E2617PCY |
-| E36.15 | Mutable documents and the writer | feature | p1 | wi_4R5E83CNBG4Q |
-| E36.16 | Streaming NDJSON, arrays split across buffers and JSON Pointer | feature | p1 | wi_JX8P814EKTJB |
-
-- **E36.13** Loup: loup:specs/loup-stdlib-reference-v1_20.md, plus a spec folder. A document API next to the value API, from what DuckDB calls in third_party/yyjson (the inventory of E22.1): the engine core (profiler output, the JSON EXPLAIN renderer, VARIANT casts, GEOMETRY CRS, Arrow extension types, StringUtil JSON maps) and the JSON extension. Reader flags, exact numbers, mutable documents, writer options, NDJSON and streaming, JSON Pointer. Stage0 subset; any fast path that needs more goes to a package, so the spec says which. Depends on: E36.1. Done when: merged by loup:lead.
-
-- **E36.14** Loup: loup:source/stdloup/system/json/. A one-pass parser into a compact read-only tape or arena with strings read in place, the yyjson reader flags DuckDB sets (comments, trailing commas, Inf/NaN, invalid Unicode allowed, stop when done), big integers and decimals kept as source text, correctly rounded doubles, duplicate keys kept in order, and errors with byte offsets and yyjson's messages. Depends on: E36.13. Done when: JSONTestSuite and yyjson's reader cases pass, and loup:lead merges it.
-
-- **E36.15** Loup: loup:source/stdloup/system/json/. Mutable documents built value by value or copied from a tape document, compact and pretty writing with yyjson's escaping options (slashes, Unicode), shortest-round-trip doubles, NaN and Infinity as DuckDB writes them, and exact numbers written back unchanged. Depends on: E36.14. Done when: output equals yyjson's byte for byte on a corpus recorded from the reference, and loup:lead merges it.
-
-- **E36.16** Loup: loup:source/stdloup/system/json/. Parsing one value and stopping where it ends, resumable parsing of top-level arrays and newline-delimited documents split across buffers (read_json), and JSON Pointer (RFC 6901) lookups as json_extract uses them. Then conformance, the native leak check and a performance comparison with yyjson. Depends on: E36.14. Done when: merged, and E22.2's adapter runs on it through E36.2.
-
-### E36.s5 · Codec package I: spec, DEFLATE, XXH64 and zstd decoding (A3) (2027-08-02 to 2027-09-30)
+### E36.s3 · libm (A5) and crypto (A9): test data and acceptance (2027-04-19 to 2027-05-28)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.17 | Spec PR: the codec package | task | p1 | wi_46PQGJXBQMEQ |
-| E36.18 | DEFLATE decoding: inflate, CRC-32, Adler-32, zlib and gzip containers | feature | p1 | wi_NE2JXMB97VD6 |
-| E36.19 | DEFLATE encoding identical to miniz's tdefl | feature | p1 | wi_2BERASDY3048 |
-| E36.20 | XXH64 | feature | p1 | wi_3FCXV3ZVN8HK |
-| E36.21 | zstd frame decoding, decompression contexts and streaming | feature | p1 | wi_12ZPKW1NREYD |
-| E36.22 | zstd block decoding: literals, sequences and FSE | feature | p1 | wi_YJMZQEE01BZT |
-| E36.23 | zstd Huffman decoding | feature | p1 | wi_PP8JMCKBFGY2 |
+| E36.10 | libm differential corpus and acceptance (ask A5) | task | p1 | wi_RAR0G6EXWKRK |
+| E36.11 | Crypto vectors and acceptance of loup.crypto (ask A9) | task | p1 | wi_2T9G7SJVFPQP |
 
-- **E36.17** Loup: loup:specs/4-packages-<n>-loup-codec/. One codec package (zstd and DEFLATE first, then Snappy, LZ4 and Brotli). Each codec gets one-shot and streaming compress and decompress, with levels. Output must be byte-identical to the versions DuckDB bundles (zstd 1.5.6, miniz 10.0.3, lz4 1.9.4, snappy 1.2.1, brotli 1.1.0) and must work on libOS and freestanding. It also gives XXH64 and CRC-32/Adler-32. The call inventory and the byte-identical list come from E29.1. Depends on: E36.1, E29.1. Done when: merged by loup:lead.
+- **E36.10** Loup: tests/compat/libm-corpus/. For every function of A5, 10^6 seeded arguments in 8 classes plus specials, with glibc's results recorded on the reference machine, offered to Loup. Run Loup's libm through the E18.24 adapter on it, interpreted and native, and report differences in the A5 thread. If A5 is declined, E18.65 applies. Depends on: E36.1, E00.48. Done when: Loup's libm matches the corpus (with the documented exceptions), or A5 is declined.
 
-- **E36.18** Upstream: third_party/miniz/miniz.cpp, third_party/miniz/miniz.hpp. Loup: loup:source/packages/loup/codec/deflate/. The tinfl part of miniz: inflate for stored, fixed and dynamic Huffman blocks, one-shot and streaming with any buffer sizes, CRC-32 and Adler-32, the zlib and gzip containers with multi-member gzip. DuckDB writes and parses its own gzip header and trailer around raw DEFLATE (E02.28). The zip-archive half of miniz is not used and is dropped. Depends on: E36.17. Done when: everything in the E29.3 corpus inflates, and loup:lead merges it.
+- **E36.11** Loup: tests/compat/crypto-corpus/. NIST AES, GCM and CTR vectors plus ciphertexts and tags recorded from the reference build (mbedtls) for block, WAL and Parquet-page shapes, streamed in 1-byte updates, offered to Loup. Check the constant-time AES and streaming AEAD of loup#3479 on them through the E33.6 adapter, and that Lite ships aead/, cipher/ and random/. If A9 is declined, E33.7, E13.47 and E23.49 apply. Depends on: E36.1, E36.2. Done when: loup.crypto passes the corpus in a Lite release, or A9 is declined.
 
-- **E36.19** Upstream: third_party/miniz/miniz.cpp, third_party/miniz/miniz.hpp. Loup: loup:source/packages/loup/codec/deflate/. The tdefl compressor with its exact hash chains, lazy matching, block boundaries and Huffman table choices at the levels DuckDB uses, one-shot and streaming (flush modes), so gzip output equals miniz's byte for byte. Depends on: E36.18. Done when: the output equals miniz's on the E29.3 corpus at every level used, and loup:lead merges it.
-
-- **E36.20** Upstream: third_party/zstd/common/xxhash.cpp. Loup: loup:source/packages/loup/codec/xxhash/. XXH64, one-shot and streaming, little-endian, with the exact handling of 1- to 31-byte tails. zstd frame checksums use it, and so do Parquet bloom filters (seed 0, E29.2). Depends on: E36.17. Done when: the reference vectors pass, and loup:lead merges it.
-
-- **E36.21** Upstream: third_party/zstd/decompress/zstd_decompress.cpp, third_party/zstd/decompress/zstd_ddict.cpp, third_party/zstd/common/zstd_common.cpp, third_party/zstd/common/error_private.cpp. Loup: loup:source/packages/loup/codec/zstd/. Frame headers, skippable frames, window sizes, content checksums (XXH64), DCtx reuse, the streaming decompressor with any buffer sizes, error codes and names, and dictionaries by ID, which RFC 8878 requires though DuckDB does not use them. Depends on: E36.20, E36.22. Done when: every zstd frame in the E29.3 corpus decodes one-shot and streaming, and loup:lead merges it.
-
-- **E36.22** Upstream: third_party/zstd/decompress/zstd_decompress_block.cpp, third_party/zstd/common/fse_decompress.cpp, third_party/zstd/common/entropy_common.cpp. Loup: loup:source/packages/loup/codec/zstd/. Raw, RLE and compressed blocks, literal sections, FSE table decoding and the sequence decoder with repeat offsets and long offsets. Depends on: E36.23. Done when: block-level vectors from the reference library pass.
-
-- **E36.23** Upstream: third_party/zstd/decompress/huf_decompress.cpp. Loup: loup:source/packages/loup/codec/zstd/. Huffman table reading and the single-stream and 4-stream decoders (X1 and X2). The decoded output must be identical; speed comes from table layout, and the C code's assembly paths are dropped. Depends on: E36.17. Done when: literal-section vectors pass.
-
-### E36.s6 · Codec package II: zstd compression byte-identical to libzstd 1.5.6 (A3) (2027-10-01 to 2027-11-26)
+### E36.s4 · system.json document API (A7): review, corpora and acceptance (2027-06-01 to 2027-07-30)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.24 | zstd compressor: parameters, level tables, compression contexts and streaming | feature | p1 | wi_Q7JYVE396X1S |
-| E36.25 | zstd compressor: block compression, sequence store and repeat offsets | feature | p1 | wi_PXN40JWH99MD |
-| E36.26 | zstd entropy coding I: Huffman compression, histograms and literals | feature | p1 | wi_PGCAMF02ZQYD |
-| E36.27 | zstd entropy coding II: FSE compression, sequences and superblocks | feature | p1 | wi_4VV5AJJPY3ZS |
-| E36.28 | zstd match finders: fast and double-fast | feature | p1 | wi_55BYZ3R6C1G9 |
-| E36.29 | zstd match finders: greedy, lazy, lazy2 and btlazy2 | feature | p2 | wi_5KMVBGC0QJ96 |
-| E36.30 | zstd optimal parsing (btopt, btultra) and long-distance matching | feature | p2 | wi_MCB7YXP768NA |
+| E36.13 | Review the system.json document API spec (ask A7) | task | p1 | wi_4R79X02N02C3 |
+| E36.14 | JSON corpora from the reference build (ask A7) | task | p1 | wi_G882E2617PCY |
+| E36.15 | Prerelease testing and acceptance of the document API | task | p1 | wi_4R5E83CNBG4Q |
 
-- **E36.24** Upstream: third_party/zstd/compress/zstd_compress.cpp. Loup: loup:source/packages/loup/codec/zstd/. The first half of zstd_compress.cpp: compression parameters and the default level tables (levels -5 to 22, by source size), CCtx and CCtx_params, reset_session_only reuse, the streaming API with ZSTD_e_continue, ZSTD_e_flush and ZSTD_e_end, and frame headers and checksums. Storage segments use level 3 streaming; temporary files use -5 to 5 one-shot. Depends on: E36.21. Done when: frames for the E29.3 corpus equal libzstd's, once E36.25 to E36.30 are in.
+- **E36.13** Loup: specs/loup-runtime.md (A2, A7). Review Loup's spec against the yyjson call inventory of E22.1 and the core uses (profiler, JSON renderer, VARIANT casts, GEOMETRY CRS, Arrow extension types, StringUtil): reader flags, exact numbers, writer options, streaming and JSON Pointer, reachable from engine code on every lane. Depends on: E36.1. Done when: our review is posted in the A7 thread.
 
-- **E36.25** Upstream: third_party/zstd/compress/zstd_compress.cpp. Loup: loup:source/packages/loup/codec/zstd/. The second half of zstd_compress.cpp: the match-state window and its updates, the sequence store, repeat-offset bookkeeping, the block compressor dispatching to the strategy of the level (E36.28 to E36.30), and raw and RLE block fallbacks with their exact thresholds. Depends on: E36.24. Done when: block outputs equal libzstd's for each strategy as it lands.
+- **E36.14** Loup: tests/compat/json-corpus/. Reader cases with the flags DuckDB sets and their expected trees and errors; writer output recorded from yyjson through the reference build (to_json, json_serialize_sql, EXPLAIN (FORMAT JSON), the profiler); NDJSON and split-array streams. Offered to Loup. Depends on: E00.6, E36.13. Done when: the corpus is published and Loup has it.
 
-- **E36.26** Upstream: third_party/zstd/compress/huf_compress.cpp, third_party/zstd/compress/hist.cpp, third_party/zstd/compress/zstd_compress_literals.cpp. Loup: loup:source/packages/loup/codec/zstd/. Histogram counting, Huffman tree building with the library's exact depth limiting and table reuse decisions, and literal-section encoding (raw, RLE, compressed, treeless). Depends on: E36.25. Done when: literal sections equal libzstd's on the corpus.
+- **E36.15** Loup: source/lib/yyjson/ (E22.2 adapter). Run the E36.14 corpus and E22's adapter tests on each prerelease reached through E36.2; report failures in the A7 thread; accept a version when writer output is byte-identical to yyjson's. If A7 is declined, E22.23-E22.25, E18.17 and E23.48 apply. Depends on: E36.2, E36.14. Done when: accepted or declined, and recorded.
 
-- **E36.27** Upstream: third_party/zstd/compress/fse_compress.cpp, third_party/zstd/compress/zstd_compress_sequences.cpp, third_party/zstd/compress/zstd_compress_superblock.cpp. Loup: loup:source/packages/loup/codec/zstd/. FSE normalization and table building, the choice between predefined, RLE, repeat and new tables by estimated cost, sequence encoding, and target-cblock-size superblocks. Depends on: E36.26. Done when: sequence sections equal libzstd's on the corpus.
-
-- **E36.28** Upstream: third_party/zstd/compress/zstd_fast.cpp, third_party/zstd/compress/zstd_double_fast.cpp. Loup: loup:source/packages/loup/codec/zstd/. The strategies of the negative levels and levels 1 to 4, including level 3 that storage segments use, with dictionary-match-state variants only as far as DuckDB reaches them. Depends on: E36.25. Done when: whole frames at levels -5 to 4 equal libzstd's on the corpus.
-
-- **E36.29** Upstream: third_party/zstd/compress/zstd_lazy.cpp. Loup: loup:source/packages/loup/codec/zstd/. Hash chains, the row-based match finder and the binary trees of the lazy strategies (levels 5 to 15), with the row-hash choice exactly as libzstd makes it. Depends on: E36.28. Done when: whole frames at levels 5 to 15 equal libzstd's on the corpus.
-
-- **E36.30** Upstream: third_party/zstd/compress/zstd_opt.cpp, third_party/zstd/compress/zstd_ldm.cpp. Loup: loup:source/packages/loup/codec/zstd/. The optimal parsers of levels 16 to 22 with their price models, and long-distance matching where the parameters enable it. Multithreaded compression (zstdmt_compress.cpp), the dictionary builder (dict/) and the deprecated zbuff API (deprecated/) are dropped: DuckDB does not use them. Depends on: E36.29. Done when: whole frames at levels 16 to 22 equal libzstd's on the corpus.
-
-### E36.s7 · Codec package III: LZ4, Snappy and Brotli, and conformance (A3) (2027-11-29 to 2028-01-14)
+### E36.s5 · Codec package (A8) stage 1: review, corpus and acceptance (2027-08-02 to 2027-09-30)
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.31 | LZ4 block format | feature | p1 | wi_94P9JQP565AN |
-| E36.32 | Snappy raw format | feature | p1 | wi_2T37QBSDNPRS |
-| E36.33 | Brotli shared data: static dictionary, transforms and context tables | task | p2 | wi_EETWDGW8MR36 |
-| E36.34 | Brotli decoder | feature | p2 | wi_XW20P5DR2SAH |
-| E36.35 | Brotli encoder at quality 11: Zopfli backward references and the static dictionary | feature | p2 | wi_YASGRW2972GR |
-| E36.36 | Brotli encoder: block splitting, clustering, metablocks and the bit stream | feature | p2 | wi_5SQRT3W4MDM1 |
-| E36.37 | Brotli encoder driver and one-shot API | feature | p2 | wi_QX084PFXT1M8 |
-| E36.38 | Codec package conformance, performance and leak check | task | p1 | wi_NN8TD5X9D0BR |
+| E36.17 | Review the codec package spec (ask A8) | task | p1 | wi_46PQGJXBQMEQ |
+| E36.18 | Byte-identical codec corpus from the C libraries (ask A8) | task | p1 | wi_NE2JXMB97VD6 |
+| E36.19 | Acceptance of stage 1: DEFLATE, XXH64 and zstd decoding | task | p1 | wi_2BERASDY3048 |
 
-- **E36.31** Upstream: third_party/lz4/lz4.cpp. Loup: loup:source/packages/loup/codec/lz4/. LZ4_compress_default (acceleration 1, with the hash table and skip strategy exactly as lz4 1.9.4) and LZ4_decompress_safe with its bounds checks. Parquet's LZ4 and LZ4_RAW need no frame format. Depends on: E36.17. Done when: the output equals lz4's on the E29.3 corpus, and loup:lead merges it.
+- **E36.17** Loup: specs/loup-runtime.md (A3, A8). Review Loup's spec against E29.1's call inventory and the byte-identical list: miniz 10.0.3 deflate, zstd 1.5.6 at every level DuckDB uses, the LZ4 block format, Snappy raw, Brotli at quality 11, XXH64 and CRC-32. Depends on: E36.1, E29.1. Done when: our review is posted in the A8 thread.
 
-- **E36.32** Upstream: third_party/snappy/. Loup: loup:source/packages/loup/codec/snappy/. RawCompress (fragment size, hash table sizing and emit rules of snappy 1.2.1), RawUncompress, GetUncompressedLength and MaxCompressedLength; the sink/source plumbing and the C++ platform stubs are not ported. Depends on: E36.17. Done when: the output equals snappy's on the E29.3 corpus, and loup:lead merges it.
+- **E36.18** Loup: tests/compat/codec-corpus/. For each codec and each setting DuckDB uses, inputs (DuckDB storage segments, CSV, Parquet pages, text, binary, incompressible, empty, over 4 GiB in streaming form) with the C library's output recorded on the reference build, offered to Loup. Shared with E29.3. Depends on: E00.6, E36.17. Done when: the corpus is published and Loup has it.
 
-- **E36.33** Upstream: third_party/brotli/common/. Loup: loup:source/packages/loup/codec/brotli/. The 122 KiB static dictionary, the transform list and the context lookup tables, as data generated from the bundled sources by a script (never typed by hand), with a check that regenerating gives identical bytes. Depends on: E36.17. Done when: the generated tables equal the C ones byte for byte.
+- **E36.19** Loup: source/lib/codec/ (E29.1 adapter). Run the E36.18 corpus and E29.3 on each prerelease reached through E36.2; report failures in the A8 thread; accept a version. If A8 is declined, E29.11, E29.12, E02.30 and E14.17 apply. Depends on: E36.2, E36.18. Done when: accepted or declined, and recorded.
 
-- **E36.34** Upstream: third_party/brotli/dec/, third_party/brotli/include/brotli/decode.h. Loup: loup:source/packages/loup/codec/brotli/. The bit reader, Huffman and prefix-code tables, the metablock state machine with context modeling, distance codes, ring buffer and dictionary references with transforms, and streaming input. It must decode any valid stream, not only DuckDB's. Depends on: E36.33. Done when: the brotli test-data streams and the E29.3 corpus decode, and loup:lead merges it.
+### E36.s6 · Codec package (A8) stage 2: zstd compression acceptance (2027-10-01 to 2027-11-26)
 
-- **E36.35** Upstream: third_party/brotli/enc/backward_references_hq.cpp, third_party/brotli/enc/brotli_hash.h, third_party/brotli/enc/static_dict.cpp, third_party/brotli/enc/static_dict_lut.h, third_party/brotli/enc/dictionary_hash.cpp, third_party/brotli/enc/literal_cost.cpp, third_party/brotli/enc/find_match_length.h. Loup: loup:source/packages/loup/codec/brotli/. DuckDB writes Brotli only at BROTLI_DEFAULT_QUALITY (11) and window 22, which takes the HQ Zopfli path: the binary-tree hasher, static-dictionary matches and the iterative cost model. The lower-quality paths (compress_fragment, compress_fragment_two_pass, and backward_references.cpp for qualities 2 to 9) are dropped unless the spec review keeps them. Depends on: E36.33. Done when: commands for the E29.3 corpus equal the C encoder's at quality 11.
+| Key | Item | Tag | Priority | Board id |
+| --- | --- | --- | --- | --- |
+| E36.24 | Acceptance of stage 2: zstd compression byte-identical to libzstd 1.5.6 | task | p1 | wi_Q7JYVE396X1S |
 
-- **E36.36** Upstream: third_party/brotli/enc/block_splitter.cpp, third_party/brotli/enc/cluster.cpp, third_party/brotli/enc/cluster.h, third_party/brotli/enc/metablock.cpp, third_party/brotli/enc/brotli_bit_stream.cpp, third_party/brotli/enc/histogram.cpp, third_party/brotli/enc/bit_cost.cpp, third_party/brotli/enc/entropy_encode.cpp. Loup: loup:source/packages/loup/codec/brotli/. HQ block splitting and context modeling, histogram clustering, metablock building and the bit-stream writer with its Huffman code storage. Depends on: E36.35. Done when: metablocks equal the C encoder's at quality 11 on the corpus.
+- **E36.24** Loup: source/lib/codec/. zstd frames equal to libzstd's on the E36.18 corpus at level 3 streaming (storage segments), -5 to 5 one-shot (temporary files) and every level the compression settings allow, then the storage byte-compatibility sweep (E14.30) on it. If A8 is declined, E29.13 applies. Depends on: E36.19. Done when: accepted or declined, and recorded.
 
-- **E36.37** Upstream: third_party/brotli/enc/encode.cpp, third_party/brotli/include/brotli/encode.h. Loup: loup:source/packages/loup/codec/brotli/. BrotliEncoderCompress and BrotliEncoderMaxCompressedSize at DuckDB's quality, window and mode: parameter sanitizing, the ring buffer, metablock decisions and last-block handling, with the small helpers (command, memory, fast_log, utf8_util). Depends on: E36.36. Done when: the output equals brotli 1.1.0's on the E29.3 corpus, and loup:lead merges it.
+### E36.s7 · Codec package (A8) stage 3: LZ4, Snappy and Brotli acceptance (2027-11-29 to 2028-01-14)
 
-- **E36.38** Loup: loup:source/packages/loup/codec/tests/. Per codec: the reference libraries' test vectors, streaming with 1-byte buffers, inputs over 4 GiB, and the byte-identical corpus. Then the native leak check and throughput against the C libraries on the reference build. Depends on: E36.19, E36.30, E36.32, E36.37. Done when: all of it is in loup CI, and E29.16 switches loup-duckdb over.
+| Key | Item | Tag | Priority | Board id |
+| --- | --- | --- | --- | --- |
+| E36.31 | Acceptance of stage 3: LZ4, Snappy and Brotli | task | p1 | wi_94P9JQP565AN |
+
+- **E36.31** Loup: source/lib/codec/. LZ4 block, Snappy raw and Brotli at quality 11 equal to the C libraries on the E36.18 corpus, then Parquet page round trips with the reference (E29.7). If A8 is declined, E29.14, E29.15 and E23.47 apply. Depends on: E36.24. Done when: accepted or declined, and recorded; E29.16 then switches loup-duckdb over.
 
 ## Retired items
 
@@ -4530,23 +4524,25 @@ Taken off the roadmap after they were on the board; their keys stay used.
 
 | Key | Board id | Why |
 | --- | --- | --- |
-| E02.30 | wi_2NJYV62VR4RB | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). DEFLATE and gzip are E36.18 and E36.19 in the codec package. |
-| E03.5 | wi_Y385W5ZN8WXA | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). The table package is E36.s2; E03's adapter (E03.1, E03.4) covers the time until it ships. |
-| E04.29 | wi_DRCJSP3K371D | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Kernels run over the table package's columns (E04.2, E04.28). |
-| E13.47 | wi_XX5BJRRPV41R | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). AES-GCM comes from loup.crypto (E36.11, E36.12) through E33.6. |
-| E14.17 | wi_3XWXT2EYZC6C | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). zstd is E36.21 to E36.30 in the codec package. |
-| E18.17 | wi_4KTJR26W1YD5 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). VARIANT/JSON casts use the system.json document API (E36.s4) through E22.2. |
-| E21.34 | wi_4SVHWEABYGT9 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). CSV compression uses the codec package (E36.s5 to E36.s7) through E29.16. |
-| E22.23 | wi_AY6D3HHCGH95 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). The reader is E36.14 in system.json. |
-| E22.24 | wi_VDZYDXEBTYVD | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Mutable documents and the writer are E36.15 in system.json. |
-| E22.25 | wi_YKYW5TSQABRC | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Streaming NDJSON and split arrays are E36.16 in system.json. |
-| E23.47 | wi_G22FT00Z0VNG | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Snappy, LZ4 and Brotli are E36.31 to E36.37 in the codec package. |
-| E23.48 | wi_YRRK892KHCT0 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). GeoParquet metadata uses the system.json document API (E36.s4). |
-| E23.49 | wi_MGD733Y3D000 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Parquet encryption uses loup.crypto (E36.11, E36.12) through E33.6. |
-| E27.5 | wi_Z9BRPYPG4KS0 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Runtime tables are the shared table package (E36.s2); no copy-based fallback. |
-| E29.11 | wi_MPQ7H11QN9M8 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Moved to E36.18 and E36.19 (DEFLATE in the codec package). |
-| E29.12 | wi_7VBDAV6ACRMX | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Moved to E36.21 to E36.23 (zstd decoding in the codec package). |
-| E29.13 | wi_K3ZTA3TTNYN4 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Moved to E36.24 to E36.30 (zstd compression in the codec package). |
-| E29.14 | wi_WE17PE1N6D5D | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Moved to E36.31 and E36.32 (LZ4 and Snappy in the codec package). |
-| E29.15 | wi_4600HFND0KVB | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Moved to E36.33 to E36.37 (Brotli in the codec package). |
-| E33.7 | wi_7SJ1ZQ98MVN1 | Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). Constant-time and streaming AES-GCM are E36.11 and E36.12 in loup.crypto. |
+| E36.6 | wi_Z6FCGM6VNSTP | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; nested columns are part of ask A6 (accepted in E36.9; fallback E03.5). |
+| E36.7 | wi_G7SNNYDHQDWK | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; dictionary, run-end, decimal and temporal columns are part of ask A6 (E36.9; fallback E03.5). |
+| E36.8 | wi_VKY7TZDME2C8 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; tables, schemas and builders are part of ask A6 (E36.9; fallback E03.5, E27.5). |
+| E36.12 | wi_BBWMD3ZW9TTF | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; streaming AEAD is part of ask A9 (accepted in E36.11; fallback E33.7). |
+| E36.16 | wi_JX8P814EKTJB | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; streaming and JSON Pointer are part of ask A7 (E36.15; fallback E22.25). |
+| E36.20 | wi_3FCXV3ZVN8HK | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; XXH64 is part of ask A8 (E36.19; fallback E29.2). |
+| E36.21 | wi_12ZPKW1NREYD | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd frame decoding is part of ask A8 (E36.19; fallback E29.12). |
+| E36.22 | wi_YJMZQEE01BZT | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd block decoding is part of ask A8 (E36.19; fallback E29.12). |
+| E36.23 | wi_PP8JMCKBFGY2 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd Huffman decoding is part of ask A8 (E36.19; fallback E29.12). |
+| E36.25 | wi_PXN40JWH99MD | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd block compression is part of ask A8 (E36.24; fallback E29.13). |
+| E36.26 | wi_PGCAMF02ZQYD | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd Huffman compression is part of ask A8 (E36.24; fallback E29.13). |
+| E36.27 | wi_4VV5AJJPY3ZS | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd FSE and sequence coding is part of ask A8 (E36.24; fallback E29.13). |
+| E36.28 | wi_55BYZ3R6C1G9 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd fast and double-fast are part of ask A8 (E36.24; fallback E29.13). |
+| E36.29 | wi_5KMVBGC0QJ96 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd lazy strategies are part of ask A8 (E36.24; fallback E29.13). |
+| E36.30 | wi_MCB7YXP768NA | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; zstd optimal parsing is part of ask A8 (E36.24; fallback E29.13). |
+| E36.32 | wi_2T37QBSDNPRS | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; Snappy is part of ask A8 (E36.31; fallback E29.14). |
+| E36.33 | wi_EETWDGW8MR36 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; Brotli's data tables are part of ask A8 (E36.31; fallback E29.15). |
+| E36.34 | wi_XW20P5DR2SAH | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; the Brotli decoder is part of ask A8 (E36.31; fallback E29.15). |
+| E36.35 | wi_YASGRW2972GR | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; the Brotli encoder is part of ask A8 (E36.31; fallback E29.15). |
+| E36.36 | wi_5SQRT3W4MDM1 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; the Brotli encoder is part of ask A8 (E36.31; fallback E29.15). |
+| E36.37 | wi_QX084PFXT1M8 | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; the Brotli encoder is part of ask A8 (E36.31; fallback E29.15). |
+| E36.38 | wi_NN8TD5X9D0BR | Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). E36 now tracks the ask, supplies test data and accepts the result; codec conformance is E36.19, E36.24 and E36.31 (fallback E29.11-E29.15). |

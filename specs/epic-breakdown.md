@@ -132,15 +132,16 @@ Grouped by layer and ordered roughly by dependency. "Tests" names the `test/sql/
 | E34 | **Helios port**: Helios backend of the platform layer (E01), build profile, file and thread services, a CLI on the Helios shell, running the test suite on Helios | coordinates with `../helios` (Loup Asks / Helios Asks) | the sqllogictest suite on Helios |
 | E35 | **Conformance and performance**: full sqllogictest sweep and scoreboard, query verification, fuzzer and issue corpora, benchmarks against reference DuckDB, memory/leak checks | `src/verification`, `benchmark/`, `test/fuzzer` (282), `test/issues` (221) | everything |
 
-### Loup runtime packages built here (added 2026-12-20)
+### Loup runtime packages (added 2026-12-20)
 
-Loup answered asks A1-A3 with decision M-16-23 (D11): yes, but loup-duckdb builds them, spec PR first, as PRs to
-the loup repository. The library ports that the roadmap had as "If ask A<n> is declined" fallbacks became this
-epic; the fallback items were retired (`RETIRED` in `tools/roadmap/roadmap_data.py`).
+Loup answered asks A1-A3 with decision M-16-23: yes, but loup-duckdb builds them. The user decided loup-duckdb does
+not contribute code to loup (D11), so follow-up asks A6-A10 ask Loup to build them, and E36 tracks the asks,
+reviews Loup's specs, supplies test data from the reference build and accepts each result. The 'If ask A<n> is
+declined' fallbacks (now named for A6-A9) write a piece under `source/lib/` if Loup declines it.
 
 | # | Epic | Builds (in the loup repository) | Needed by |
 | --- | --- | --- | --- |
-| E36 | **Loup runtime packages**: the contribution workflow and building against unreleased packages; the shared Arrow-compatible table package (joint spec with loup-sqlite and loup-postgresql); a glibc-compatible libm (A5) and loup.crypto's constant-time AES and streaming AEAD (loup#3479); the system.json document API; the codec package (DEFLATE identical to miniz, XXH64, zstd identical to libzstd 1.5.6, LZ4 block, Snappy raw, Brotli at quality 11) | miniz 9k, zstd 28k (decoder and compressor; zstdmt, dict and zbuff dropped), lz4 2.6k, snappy 4.3k, brotli 45k (quality-11 encoder path), mbedtls AES/GCM (behaviour reference) | E03 and E27 (tables), E02, E18 and E22 (JSON), E13, E14, E21, E23 and E29 (codecs), E13, E23 and E33 (AES), E18 (libm) |
+| E36 | **Loup runtime packages, asked of Loup**: track asks A5-A10; review Loup's specs (tables with loup-sqlite and loup-postgresql, JSON document API, codecs); supply test data from the reference build (Arrow vectors, libm results, crypto vectors, JSON and codec corpora); test prereleases and accept each package; use merged packages before a Lite release (A10) | nothing (the fallbacks in E02, E03, E04, E13, E14, E18, E21, E22, E23, E27, E29 and E33 port the libraries if Loup declines) | E03 and E27 (tables), E02, E18 and E22 (JSON), E13, E14, E21, E23 and E29 (codecs), E13, E23 and E33 (AES), E18 (libm) |
 
 ## Decisions
 

@@ -129,6 +129,12 @@ EPIC = {
              'Depends on ask A3 (zstd, which must produce frames byte-identical to libzstd 1.5.6 at level 3 through '
              'the streaming API). Depends on: E14.4, E29. Tests: test/sql/storage/compression/zstd, '
              'test/sql/storage/memory/in_memory_disabled_zstd.test. ' + rt('serialization versions 4-7 (storage versions 65-68)')),
+            ('E14.17', 'If ask A8 is declined: zstd in source/lib/zstd', F, 'p3',
+             'Upstream: third_party/zstd/. Loup: source/lib/zstd/. A Loup Zstandard port (frame format, streaming '
+             'compression at the levels DuckDB uses including negative levels for temporary files, decompression with '
+             'checksums), byte-compatible with libzstd 1.5.6. Shared with E13 (temporary files), E23 and E29. Depends on: '
+             'E14.1. Tests: test/sql/storage/compression/zstd. Done when: E14.16 passes on the Loup port and its frames '
+             'equal libzstd\'s for the same input and level.'),
         ]},
         {"key": 'E14.s4', "title": 'Floating-point codecs', "items": [
             ('E14.18', 'ALP', F, 'p1',

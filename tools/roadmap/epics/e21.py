@@ -411,6 +411,12 @@ EPIC = {
              'PARTITION_BY and file rotation, and EXPORT/IMPORT DATABASE of TPC-H SF1, each for 30 minutes. '
              'Depends on: E35, E21.30. '
              'Done when: no leaks are reported and resident memory stays flat after warm-up.'),
+            ('E21.34', 'If ask A8 is declined: gzip and zstd for CSV from source/lib', T, 'p3',
+             'Loup: source/lib/miniz/, source/lib/zstd/. '
+             'Wire the source/lib codecs written by the E29 and E14 fallbacks into the compressed file system '
+             'used by the CSV handle and the CSV writer; nothing CSV-specific changes. '
+             'Depends on: E29, E14. '
+             'Done when: E21.28 passes on them.'),
         ]},
     ],
 }

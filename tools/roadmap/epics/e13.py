@@ -115,7 +115,7 @@ EPIC = {
              'tests pass unchanged.'),
             ('E13.12', 'Temporary files uncompressed until the codec package\'s zstd lands', F, 'p2',
              'Upstream: src/storage/temporary_file_manager.cpp. Loup: source/storage/temporary_file_manager.loup. Until '
-             'the codec package\'s zstd (E36.24) is reachable, write temporary buffers uncompressed. The format is '
+             'the codec package\'s zstd (ask A8, accepted in E36.24) is reachable, write temporary buffers uncompressed. The format is '
              'process-private, so this is allowed. E29.16 then switches to zstd. Depends on: E13.10. Tests: '
              'test/sql/storage/temp_directory. Done when: the temp_directory and outofcore tests pass without the codec.'),
         ]},
@@ -383,6 +383,11 @@ EPIC = {
              'Depends on: E13.45, E13.38, E13.39, E13.10. Tests: test/sql/storage/encryption, test/configs/encryption.json. '
              'Done when: encrypted WALs written by either side replay in the other, and the suite passes under '
              'encryption.json.'),
+            ('E13.47', 'If ask A9 is declined: AES-GCM from source/lib/crypto (E33)', F, 'p3',
+             'Loup: source/lib/crypto/. Wire E13.45 and E13.46 to the Loup AES-GCM written in E33 instead of the runtime '
+             '(constant-time, streaming and one-shot, 12-byte nonces, 16-byte tags), with the CSPRNG from the platform '
+             'layer for nonces and salts. Depends on: E33, E01. Tests: test/sql/storage/encryption. Done when: E13.45 and '
+             'E13.46 pass on the fallback cipher, including files written by the reference.'),
             ('E13.48', 'External file cache and caching file system', F, 'p3',
              'Upstream: src/storage/external_file_cache.cpp, src/storage/external_file_cache_util.cpp, '
              'src/storage/caching_file_system.cpp, src/storage/caching_file_system_wrapper.cpp, '

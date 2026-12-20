@@ -310,6 +310,14 @@ EPIC = {
              'Depends on: E03, E27. '
              'Tests: test/sql/types/test_all_types.test_slow. '
              'Done when: every type of test_all_types round-trips through a runtime table.'),
+            ('E04.29', 'If ask A6 is declined: kernels and collections over E03 buffers', T, 'p3',
+             'Upstream: src/include/duckdb/common/types/column/. '
+             'Loup: source/common/vector_operations/, source/common/types/column/. '
+             'Write the unified-format view of E04.2 over the vector buffers E03 then owns (source/lib fallback of '
+             'E03), and drop E04.28. '
+             'Depends on: E03. '
+             'Tests: test/sql/vector_types. '
+             'Done when: E04.3 to E04.9 pass their tests on E03 buffers.'),
         ]},
         {"key": 'E04.s5', "title": 'Sort primitives and sort keys', "items": [
             ('E04.30', 'pdqsort in Loup (replaces third_party/pdqsort)', F, 'p2',

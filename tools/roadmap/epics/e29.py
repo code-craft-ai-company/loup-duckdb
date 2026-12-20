@@ -12,7 +12,7 @@ EPIC = {
              'third_party/snappy/snappy.h, third_party/brotli/include/. '
              'Loup: source/lib/codec/codec.loup. '
              'A design note and the adapter interface every caller uses, so the switch from interim code to the codec '
-             'package that E36 writes (ask A3, M-16-23) is local (E29.16). It lists exactly what DuckDB calls: raw DEFLATE streaming '
+             'package Loup builds (ask A8) or the source/lib fallbacks (E29.s4) is local (E29.16). It lists exactly what DuckDB calls: raw DEFLATE streaming '
              'inflate/deflate and CRC-32 (DuckDB writes and parses the gzip header and trailer itself); zstd '
              'one-shot compress/decompress, streaming CCtx/DCtx with reset_session_only and compression level, '
              'DStream/CStream with ZSTD_e_continue/ZSTD_e_end, bounds and error names; LZ4 block compress_default '
@@ -26,12 +26,14 @@ EPIC = {
              'Done when: the note is reviewed, the interface compiles against a stub, and its version '
              'requirements are sent to the A3 thread by the lead.'),
             ('E29.2', 'xxHash64 for Parquet bloom filters', F, 'p1',
+             'Upstream: third_party/zstd/common/xxhash.cpp. '
              'Loup: source/lib/codec/xxhash.loup. '
              'Parquet bloom filters hash values with duckdb_zstd::XXH64 (seed 0) in '
              'extension/parquet/parquet_statistics.cpp and extension/parquet/include/writer/parquet_write_operators.hpp '
-             '(E23). XXH64 itself is written in the codec package (E36.20); this is the adapter entry and the '
-             'bloom-filter checks. '
-             'Depends on: E29.1, E36.20. '
+             '(E23). XXH64 comes from the codec package (ask A8, accepted in E36.19); until then, or if A8 is '
+             'declined, it is ported here (one-shot, little-endian, with the exact handling of the 1-31 byte '
+             'tails). '
+             'Depends on: E29.1. '
              'Done when: the XXH64 reference test vectors pass and bloom filters written by the reference are '
              'probed correctly.'),
             ('E29.3', 'tests/unit/codec: vectors, stream boundaries and large inputs', T, 'p1',
@@ -117,13 +119,53 @@ EPIC = {
              'Tests: benchmark/csv/, benchmark/parquet/. '
              'Done when: within 1.5x of the reference (runtime codec speed included) and zero leaked bytes.'),
         ]},
-        {"key": 'E29.s4', "title": 'Switch-over to the loup codec package', "items": [
-            ('E29.16', 'Codec adapter onto the loup codec package', T, 'p1',
-             'Loup: source/lib/codec/. Point the E29.1 interface at the codec package that E36 writes in the loup '
-             'repository (pinned through E36.2 until a Loup Lite release ships it). Remove the interim code: the '
-             'test harness inflate (E00.24) and uncompressed temporary files (E13.12). Then run the codec unit tests '
-             'and the file, storage and Parquet sweeps on the package. Depends on: E36.38, E29.1, E36.2. Done when: '
-             'E29.3 and E29.8 pass on the package, interpreted and native.'),
+        {"key": 'E29.s4', "title": 'Codecs in source/lib if ask A8 is declined, and the switch-over', "items": [
+            ('E29.11', 'If ask A8 is declined: DEFLATE and CRC-32 compatible with miniz 10.0.3', F, 'p3',
+             'Upstream: third_party/miniz/. '
+             'Loup: source/lib/deflate/. '
+             'If ask A8 is declined: inflate (all block types) and deflate with the miniz tdefl compressor\'s '
+             'exact parsing and Huffman choices at the default level, so gzip output stays byte-identical, plus '
+             'CRC-32. Replaces third_party/miniz. '
+             'Depends on: E29.1. '
+             'Done when: E29.3 and the gzip part of E29.8 pass on it.'),
+            ('E29.12', 'If ask A8 is declined: zstd decompressor', F, 'p3',
+             'Upstream: third_party/zstd/decompress/, third_party/zstd/common/. '
+             'Loup: source/lib/zstd/decompress/. '
+             'If ask A8 is declined: frame and block decoding, FSE and Huffman tables, dictionaries by id (not '
+             'used by DuckDB but required by RFC 8878 frames), skippable frames, checksums, streaming. '
+             'Depends on: E29.1, E29.2. '
+             'Done when: every zstd stream in the E29.3 corpus decodes.'),
+            ('E29.13', 'If ask A8 is declined: zstd compressor at the levels DuckDB uses', F, 'p3',
+             'Upstream: third_party/zstd/compress/. '
+             'Loup: source/lib/zstd/compress/. '
+             'If ask A8 is declined: the zstd 1.5.6 compressor for levels -5 to 22 with its block splitter, match '
+             'finders (fast, double-fast, lazy, opt) and entropy coding, producing the same bytes as the C '
+             'library; multithreaded compression (zstdmt), the dictionary builder (third_party/zstd/dict/) and '
+             'the deprecated zbuff API (third_party/zstd/deprecated/) are dropped. '
+             'Depends on: E29.12. '
+             'Done when: the zstd part of E29.8 passes on it.'),
+            ('E29.14', 'If ask A8 is declined: LZ4 and Snappy block codecs', F, 'p3',
+             'Upstream: third_party/lz4/, third_party/snappy/. '
+             'Loup: source/lib/lz4/, source/lib/snappy/. '
+             'If ask A8 is declined: LZ4 block compress_default and decompress_safe, Snappy raw format, both '
+             'byte-identical to the vendored versions. '
+             'Depends on: E29.1. '
+             'Done when: the LZ4 and Snappy parts of E29.8 pass on them.'),
+            ('E29.15', 'If ask A8 is declined: Brotli decoder and encoder', F, 'p3',
+             'Upstream: third_party/brotli/. '
+             'Loup: source/lib/brotli/. '
+             'If ask A8 is declined: the decoder with the built-in static dictionary (data tables, generated from '
+             'the vendored dictionary), and the encoder at default quality and window producing the vendored '
+             "library's bytes. "
+             'Depends on: E29.1. '
+             'Done when: the Brotli part of E29.8 passes on it.'),
+            ('E29.16', 'Codec adapter onto Loup\'s codec package', T, 'p1',
+             'Loup: source/lib/codec/. Point the E29.1 interface at the codec package Loup builds (ask A8, '
+             'accepted in E36.19, E36.24 and E36.31; reached through E36.2 until a Loup Lite release ships it), or '
+             'at E29.11-E29.15 for any codec Loup declines. Remove the interim code: the test harness inflate '
+             '(E00.24) and uncompressed temporary files (E13.12). Then run the codec unit tests and the file, '
+             'storage and Parquet sweeps. Depends on: E36.31, E29.1, E36.2. Done when: E29.3 and E29.8 pass, '
+             'interpreted and native.'),
         ]},
     ],
 }

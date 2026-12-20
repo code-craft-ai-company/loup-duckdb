@@ -12,11 +12,12 @@ specs/compatibility-target.md; runtime asks A1-A4 are in specs/loup-runtime.md.
 
 Conventions (the org offers only the tags bug/feature/task/ask/epic; this roadmap uses feature and task):
   "Ask Loup: ..."              a tracking item for a request to the Loup project (status/loup-asks/)
-  "Depends on ask A<n>"        in a description: the item uses the Loup runtime piece of ask A<n>. Under M-16-23
-                               (D11) loup-duckdb builds A1-A4 itself in E36: A1 tables E36.s2, A2 JSON E36.s4,
-                               A3 codecs E36.s5-s7, A4 crypto gaps E36.11-12; A5 libm E36.10 if Loup answers so
-  "If ask A<n> is declined: ..."  the fallback, at p3: the piece is written here under source/lib/ (only A5's,
-                               E18.65, remains; the A1-A4 ones are retired, see RETIRED)
+  "Depends on ask A<n>"        in a description: the item uses the Loup runtime piece of ask A<n>. Loup built
+                               nothing on A1-A4 alone (M-16-23 left it to us); loup-duckdb does not contribute
+                               (D11), so follow-up asks ask Loup to build them: A1 tables -> A6, A2 JSON -> A7,
+                               A3 codecs -> A8, A4 crypto gaps -> A9 (A5 libm; A10 packages before a release).
+                               E36 tracks them, supplies test data and accepts the results
+  "If ask A<n> is declined: ..."  the fallback, at p3: the piece is written here under source/lib/ (A5, A6-A9)
 Descriptions carry an `Upstream:` field (what the item ports) and a `Tests:` field (what measures it): lists of
 paths relative to third_party/duckdb-1.5.6, ended by ". "; tools/roadmap/coverage.py checks that together they
 cover the whole upstream tree in scope. "Done when" names the measure. For SQL behaviour that is upstream sqllogictest files passing
@@ -54,26 +55,35 @@ EPICS = [importlib.import_module("epics.e{:02d}".format(n)).EPIC for n in range(
 
 # Items taken off the roadmap after they were on the board: key -> why, naming what replaces it. Their numbers stay
 # used (keys are permanent); build_roadmap.py --retire resolves them on the board as wont_fix with this note.
-_M1623 = "Retired 2026-12-20: Loup answered the ask with M-16-23 (yes, loup-duckdb builds it in the loup repository, D11). "
+# (The 'If ask A1-A4 is declined' fallbacks were retired on 2026-12-20 and restored the same day, renamed to the
+# follow-up asks A6-A9, when the user chose asking Loup over contributing; --restore reopens them on the board.)
+_ASKS = ("Reworked 2026-12-20: loup-duckdb asks Loup to build this instead of contributing it (D11). "
+         "E36 now tracks the ask, supplies test data and accepts the result; ")
 RETIRED = {
-    "E02.30": _M1623 + "DEFLATE and gzip are E36.18 and E36.19 in the codec package.",
-    "E03.5": _M1623 + "The table package is E36.s2; E03's adapter (E03.1, E03.4) covers the time until it ships.",
-    "E04.29": _M1623 + "Kernels run over the table package's columns (E04.2, E04.28).",
-    "E13.47": _M1623 + "AES-GCM comes from loup.crypto (E36.11, E36.12) through E33.6.",
-    "E14.17": _M1623 + "zstd is E36.21 to E36.30 in the codec package.",
-    "E18.17": _M1623 + "VARIANT/JSON casts use the system.json document API (E36.s4) through E22.2.",
-    "E21.34": _M1623 + "CSV compression uses the codec package (E36.s5 to E36.s7) through E29.16.",
-    "E22.23": _M1623 + "The reader is E36.14 in system.json.",
-    "E22.24": _M1623 + "Mutable documents and the writer are E36.15 in system.json.",
-    "E22.25": _M1623 + "Streaming NDJSON and split arrays are E36.16 in system.json.",
-    "E23.47": _M1623 + "Snappy, LZ4 and Brotli are E36.31 to E36.37 in the codec package.",
-    "E23.48": _M1623 + "GeoParquet metadata uses the system.json document API (E36.s4).",
-    "E23.49": _M1623 + "Parquet encryption uses loup.crypto (E36.11, E36.12) through E33.6.",
-    "E27.5": _M1623 + "Runtime tables are the shared table package (E36.s2); no copy-based fallback.",
-    "E29.11": _M1623 + "Moved to E36.18 and E36.19 (DEFLATE in the codec package).",
-    "E29.12": _M1623 + "Moved to E36.21 to E36.23 (zstd decoding in the codec package).",
-    "E29.13": _M1623 + "Moved to E36.24 to E36.30 (zstd compression in the codec package).",
-    "E29.14": _M1623 + "Moved to E36.31 and E36.32 (LZ4 and Snappy in the codec package).",
-    "E29.15": _M1623 + "Moved to E36.33 to E36.37 (Brotli in the codec package).",
-    "E33.7": _M1623 + "Constant-time and streaming AES-GCM are E36.11 and E36.12 in loup.crypto.",
+    "E36.6": _ASKS + "nested columns are part of ask A6 (accepted in E36.9; fallback E03.5).",
+    "E36.7": _ASKS + "dictionary, run-end, decimal and temporal columns are part of ask A6 (E36.9; fallback E03.5).",
+    "E36.8": _ASKS + "tables, schemas and builders are part of ask A6 (E36.9; fallback E03.5, E27.5).",
+    "E36.12": _ASKS + "streaming AEAD is part of ask A9 (accepted in E36.11; fallback E33.7).",
+    "E36.16": _ASKS + "streaming and JSON Pointer are part of ask A7 (E36.15; fallback E22.25).",
+    "E36.20": _ASKS + "XXH64 is part of ask A8 (E36.19; fallback E29.2).",
+    "E36.21": _ASKS + "zstd frame decoding is part of ask A8 (E36.19; fallback E29.12).",
+    "E36.22": _ASKS + "zstd block decoding is part of ask A8 (E36.19; fallback E29.12).",
+    "E36.23": _ASKS + "zstd Huffman decoding is part of ask A8 (E36.19; fallback E29.12).",
+    "E36.25": _ASKS + "zstd block compression is part of ask A8 (E36.24; fallback E29.13).",
+    "E36.26": _ASKS + "zstd Huffman compression is part of ask A8 (E36.24; fallback E29.13).",
+    "E36.27": _ASKS + "zstd FSE and sequence coding is part of ask A8 (E36.24; fallback E29.13).",
+    "E36.28": _ASKS + "zstd fast and double-fast are part of ask A8 (E36.24; fallback E29.13).",
+    "E36.29": _ASKS + "zstd lazy strategies are part of ask A8 (E36.24; fallback E29.13).",
+    "E36.30": _ASKS + "zstd optimal parsing is part of ask A8 (E36.24; fallback E29.13).",
+    "E36.32": _ASKS + "Snappy is part of ask A8 (E36.31; fallback E29.14).",
+    "E36.33": _ASKS + "Brotli's data tables are part of ask A8 (E36.31; fallback E29.15).",
+    "E36.34": _ASKS + "the Brotli decoder is part of ask A8 (E36.31; fallback E29.15).",
+    "E36.35": _ASKS + "the Brotli encoder is part of ask A8 (E36.31; fallback E29.15).",
+    "E36.36": _ASKS + "the Brotli encoder is part of ask A8 (E36.31; fallback E29.15).",
+    "E36.37": _ASKS + "the Brotli encoder is part of ask A8 (E36.31; fallback E29.15).",
+    "E36.38": _ASKS + "codec conformance is E36.19, E36.24 and E36.31 (fallback E29.11-E29.15).",
 }
+
+# The retired-then-restored fallbacks: build_roadmap.py --restore reopens them on the board.
+RESTORED = ["E02.30", "E03.5", "E04.29", "E13.47", "E14.17", "E18.17", "E21.34", "E22.23", "E22.24", "E22.25",
+            "E23.47", "E23.48", "E23.49", "E27.5", "E29.11", "E29.12", "E29.13", "E29.14", "E29.15", "E33.7"]

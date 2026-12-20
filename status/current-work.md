@@ -59,10 +59,18 @@
 - E36 on the roadmap still describes contribution work (proposal rm_GVGV40PDHA86, not yet accepted); it needs
   reworking into ask tracking and our support work, pending the user's direction.
 
+## 2026-12-20: E36 reworked into ask tracking; fallbacks restored (lead)
+
+- E36 (7 segments, 16 items): track A5-A10 and use merged packages before a release (A10); review Loup's specs;
+  supply test data from the reference build (Arrow vectors, libm results, crypto vectors, JSON and codec corpora);
+  test prereleases and accept each package. 22 E36 items that planned writing the packages are retired.
+- The 20 fallbacks are restored and reopened on the board, renamed 'If ask A6-A9 is declined' (p3); E29.s4 holds
+  the codec fallbacks and the switch-over (E29.16). Roadmap: 1,094 items; proposal rm_GVGV40PDHA86 re-proposed.
+
 ## Next
 
-1. Follow asks A5-A10 (`linkai_bot.py asks`). With the user: rework E36 from contribution work into ask
-   tracking and support (and decide what happens if Loup declines to build), then propose, accept, `--link`.
+1. The user accepts proposal rm_GVGV40PDHA86; then `build_roadmap.py --link` puts E36 and E29.16 into their
+   segments. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. Board built 2026-12-19: goal, 36 epics, 199 segments, 1,073 items (1,077 after the decisions) (ids in tools/roadmap/roadmap_ids.json);
    roadmap proposal rm_6780D36CXTAV accepted by the user; every item linked into its segment (`--link`, done).
 3. E00: the Loup sqllogictest runner and a reference DuckDB v1.5.6 build; the first scoreboard (everything failing).

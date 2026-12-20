@@ -10,6 +10,7 @@ roadmap_data.py, and render it to specs/roadmap.md.
     python3 tools/roadmap/build_roadmap.py --sync E00.14 E18.24   # push changed items: title, tag, priority, text
     python3 tools/roadmap/build_roadmap.py --segments     # rename/redate segments that changed (into the draft)
     python3 tools/roadmap/build_roadmap.py --retire       # resolve RETIRED items on the board (wont_fix + note)
+    python3 tools/roadmap/build_roadmap.py --restore      # reopen RESTORED items that an earlier --retire resolved
     python3 tools/roadmap/build_roadmap.py --propose "why"  # propose the draft roadmap (a person accepts it)
 
 Resumable: every created object's Link-AI id is recorded under its key in roadmap_ids.json, and a
@@ -121,11 +122,11 @@ def api(method, path, body=None):
 
 
 def board_segments():
-    """{segment id: (title, start, end)} of the draft roadmap when there is one, else of the accepted one."""
+    """{segment id: (title, start, end)}: the open roadmap (draft or proposed) over the accepted one."""
     project = "loup-duckdb"
     found = {}
     shape = api("GET", "/projects/{}/roadmap".format(project))
-    for which in ("current", "draft", "proposal"):
+    for which in ("current", "open"):
         for epic in (shape.get(which) or {}).get("epics") or []:
             for seg in epic.get("segments") or []:
                 found[seg["id"]] = (seg.get("title"), seg.get("planned_start"), seg.get("planned_end"))
@@ -167,6 +168,20 @@ def retire_items():
         print("retired", key, ids[key])
 
 
+def restore_items():
+    """Reopen each RESTORED item that --retire resolved, and drop its retired mark."""
+    ids = load_ids()
+    for key in getattr(data, "RESTORED", []):
+        mark = "retired:" + key
+        if mark not in ids:
+            continue
+        if api("GET", "/work-items/" + ids[key]).get("status") == "resolved":
+            api("POST", "/work-items/{}/reopen".format(ids[key]), {})
+        del ids[mark]
+        save_ids(ids)
+        print("restored", key, ids[key])
+
+
 def link_segments():
     """After a person accepts the roadmap: put every item into its segment (Link-AI only links to a current roadmap)."""
     ids = load_ids()
@@ -192,6 +207,10 @@ def sync_items(keys):
     ids = load_ids()
     found = set()
     for epic in data.EPICS:
+        if epic["key"] in keys:
+            found.add(epic["key"])
+            api("PATCH", "/work-items/" + ids[epic["key"]], {"title": epic["title"]})
+            print("synced", epic["key"], ids[epic["key"]])
         for seg in epic["segments"]:
             for key, title, tag, prio, desc in seg["items"]:
                 if key not in keys:
@@ -252,9 +271,10 @@ def main():
     ap.add_argument("--sync", nargs="+", metavar="KEY", help="push the title, tag, priority and description of these items")
     ap.add_argument("--segments", action="store_true", help="rename and redate changed segments in the draft roadmap")
     ap.add_argument("--retire", action="store_true", help="resolve the RETIRED items on the board as wont_fix")
+    ap.add_argument("--restore", action="store_true", help="reopen the RESTORED items that --retire resolved")
     a = ap.parse_args()
-    if not (a.board or a.markdown or a.link or a.sync or a.segments or a.retire or a.propose):
-        ap.error("give --board, --segments, --propose, --link, --sync, --retire and/or --markdown")
+    if not (a.board or a.markdown or a.link or a.sync or a.segments or a.retire or a.restore or a.propose):
+        ap.error("give --board, --segments, --propose, --link, --sync, --retire, --restore and/or --markdown")
     if a.board:
         build_board()
     if a.segments:
@@ -265,6 +285,8 @@ def main():
         link_segments()
     if a.sync:
         sync_items(set(a.sync))
+    if a.restore:
+        restore_items()
     if a.retire:
         retire_items()
     if a.markdown:

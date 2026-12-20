@@ -70,8 +70,8 @@ EPIC = {
         {"key": 'E33.s2', "title": 'Ciphers, randomness and signatures', "items": [
             ('E33.6', 'AES-GCM adapter over the runtime and secure randomness', F, 'p1',
              'Loup: source/lib/crypto/aes_gcm.loup. '
-             'AESStateMBEDTLS for GCM on loup.crypto\'s AES-GCM (ask A4; constant-time and streaming from E36.11 and '
-             'E36.12, reached through E36.2): InitializeEncryption/Decryption with nonce, '
+             'AESStateMBEDTLS for GCM on loup.crypto\'s AES-GCM (constant-time and streaming asked of Loup as A9, '
+             'accepted in E36.11, reached through E36.2; E33.7 if declined): InitializeEncryption/Decryption with nonce, '
              'key and AAD, streaming Process, Finalize writing the 16-byte tag and constant-time tag check on '
              'decryption, the reference errors for wrong keys; GenerateRandomData from the runtime CSPRNG, and the '
              'insecure RandomEngine fallback allowed only under force_mbedtls_unsafe (InternalException '
@@ -81,11 +81,20 @@ EPIC = {
              'tags must equal the reference byte for byte for the same key, nonce and AAD. Depends on ask A4. '
              'Depends on: E33.1, E33.5. '
              'Done when: NIST GCM vectors pass and E33.12 interchange holds for GCM.'),
+            ('E33.7', 'If ask A9 is declined: AES-GCM in source/lib/crypto', F, 'p3',
+             'Upstream: ' + MB + 'aes.cpp, ' + MB + 'gcm.cpp, ' + MB + 'cipher.cpp, ' + MB + 'cipher_wrap.cpp, '
+             + MB + 'constant_time.cpp, ' + MB + 'platform_util.cpp. '
+             'Loup: source/lib/crypto/aes.loup, source/lib/crypto/gcm.loup. '
+             'If ask A9 is declined: AES-128/192/256 key schedules and block encryption without secret-dependent '
+             'table lookups, GHASH, GCM with streaming and AAD, a CSPRNG over platform entropy (E01), behind the '
+             'E33.6 interface. '
+             'Depends on: E33.6. '
+             'Done when: NIST GCM vectors pass and E33.12 interchange holds on this implementation.'),
             ('E33.8', 'AES-CTR for CTR-encrypted databases', F, 'p1',
              'Loup: source/lib/crypto/aes_ctr.loup. '
              'ENCRYPTION_CIPHER \'CTR\' (accepted by src/storage/storage_manager.cpp, handled in '
              'src/storage/wal_replay.cpp): CTR with a 16-byte IV and mbedtls\'s 128-bit big-endian counter '
-             'increment, no tag. On loup.crypto\'s cipher/aesctr, streaming over bytes from E36.12; check that '
+             'increment, no tag. On loup.crypto\'s cipher/aesctr, streaming over bytes (ask A9), or E33.7\'s AES if A9 is declined; check that '
              'its counter increment equals mbedtls\'s. '
              'Depends on ask A4. '
              'Depends on: E33.6. '
