@@ -20,11 +20,12 @@ Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions D
 - Behaviour users can see (results, error messages, EXPLAIN, settings, system views, CLI output) matches
   upstream byte for byte. On-disk bytes match too (D4): `.duckdb` files, WAL, and CSV/JSON/Parquet output.
 - **Parser:** the PEG grammar (D3), from upstream `extension/autocomplete/grammar`.
-- **Runtime first** (D5, D6, D11): tables, JSON, the common codecs and crypto come from the Loup runtime. Loup's
-  decision M-16-23 means we write them ourselves in the loup repository (epic E36): spec PR first, then code PRs
-  that loup:lead reviews and merges, following ../loup/CLAUDE.md. Engine code always goes through a small adapter
-  in `source/lib/`, so the switch to the shipped package is local. New needs of that kind become new asks
-  (`status/loup-asks/`), filed through Link-AI to project `loup` by the lead.
+- **Runtime first** (D5, D6, D11): tables, JSON, the common codecs and crypto come from the Loup runtime.
+  loup-duckdb does **not** contribute code to the loup repository: we ask Loup to build them (asks A5-A10) and
+  support with spec reviews, test corpora from the reference build and prerelease testing. Engine code always
+  goes through a small adapter in `source/lib/`, so the switch to the shipped package is local. New needs of that
+  kind become new asks (`status/loup-asks/`), filed through Link-AI to project `loup` by the lead (a liaison
+  of `loup`).
 - Toolchain: Loup Lite 1.36.1 in `~/.loup`; run `. tools/env.sh` first in every shell (sets `LOUPPATH=source`, so
   modules import by path: `from main.version import (...)`). Build: `tools/build.sh` → `build/duckdb`
   (`loup build --runtime libos`: static, no clang, no libc). Unit tests: `tests/unit/<area>/*_test.lpscr`,

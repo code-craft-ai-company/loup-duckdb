@@ -49,11 +49,20 @@
 - build_roadmap.py gained `--segments` (rename and redate in the draft), `--retire`, a standalone `--propose`
   and per-segment dates; `tools/roadmap/linkai_api.py` makes API calls the bot CLI lacks.
 
+## 2026-12-20: asks instead of contributions (lead)
+
+- The user decided loup-duckdb does not contribute code to the loup repository, and made this bot a liaison of
+  `loup`. Filed: A6 tables `ak_0VWM8SNRVYKJ`, A7 JSON document API `ak_C3FSHTN1TS4C`, A8 codec package
+  `ak_W6AV2BKYAAJR`, A9 loup#3479 and ciphers in Lite `ak_MTBRD33RQND5`, A10 packages before a release
+  `ak_2SFVGVS5C03W`; A5 thread corrected (Loup to build the libm). Each carries spec-ready requirements,
+  acceptance tests and our dates.
+- E36 on the roadmap still describes contribution work (proposal rm_GVGV40PDHA86, not yet accepted); it needs
+  reworking into ask tracking and our support work, pending the user's direction.
+
 ## Next
 
-1. The user accepts the roadmap proposal that adds E36 and the segment renames; then `build_roadmap.py --link`.
-   Then E36.1 (contribution workflow) and E36.3 (joint table spec, with loup-sqlite:lead). Follow A5
-   (`ak_3FT9NFEWQJTR`) and the A4 Lite-shipping question.
+1. Follow asks A5-A10 (`linkai_bot.py asks`). With the user: rework E36 from contribution work into ask
+   tracking and support (and decide what happens if Loup declines to build), then propose, accept, `--link`.
 2. Board built 2026-12-19: goal, 36 epics, 199 segments, 1,073 items (1,077 after the decisions) (ids in tools/roadmap/roadmap_ids.json);
    roadmap proposal rm_6780D36CXTAV accepted by the user; every item linked into its segment (`--link`, done).
 3. E00: the Loup sqllogictest runner and a reference DuckDB v1.5.6 build; the first scoreboard (everything failing).
