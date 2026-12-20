@@ -54,11 +54,15 @@ past the first failure.
 
 **Reference build (E00.28)**, `tests/harness/backend/reference.loup`, used to validate the runner before the engine
 exists (and afterwards as the oracle). A Loup program cannot link the C++ library (D2: no FFI), and in Loup 1.36.1
-only plain `io.proc.run(argv)` is available natively: `io.proc.start` with pipes, `timeoutMs` and `env` work only
-under the interpreter ("Lanes: s0.run so far" in `io_proc.loup`). So the reference backend is batch:
+the only native way to run a process is the prelude's `exec(argv)`: run it, wait, capture its output and exit code.
+`io.proc` does not build natively at all, not even plain `io.proc.run`: its body references `start`, whose
+`host_process_*` builtins the libOS lane lacks (loup#1119), and the build refuses the whole program. Probed on
+2026-12-20 with a native libOS program: `exec` (also of `executablePath()`, the runner itself), `env(name)`, the
+`io.fs` calls and `/usr/bin/timeout` as a wrapper all work; `system.env.get` and `system.env.cwd` do not build. So
+the reference backend is batch:
 
 - the runner writes the command list to `<testDir>/commands.json`;
-- it runs `tools/reference-driver/driver <commands.json> <outcomes.jsonl>` once, with plain `io.proc.run`;
+- it runs `tools/reference-driver/driver <commands.json> <outcomes.jsonl>` once, with `exec`;
 - the driver, a small host-only C++ program linked against the reference build's static library, executes the
   commands in order, writing and flushing one JSON line per outcome; it applies the same VARCHAR and BIGINT casts
   as `result_helper.cpp`, through the engine;
@@ -75,13 +79,15 @@ shipped with loup-duckdb (D2). It is about 400 lines and only marshals commands 
 
 One process per test file, as upstream's `run_tests_one_by_one.py` does, so a crash or hang in one file does not
 end the run. `tests/harness/run.loup` (E00.27) runs N files at a time, each file in a thread that calls
-`io.proc.run([runner, --file, path, ...])` and waits. The child writes its verdict as one JSON line.
+`exec([runner, --file, path, ...])` and waits. The child writes its verdict as one JSON line.
 
-Timeouts and memory caps: `ProcOptions.timeoutMs` and `memoryLimit` are not available natively in 1.36.1, so:
+Timeouts and memory caps: `ProcOptions.timeoutMs` and `memoryLimit` are not available natively in 1.36.1 (nor is
+any of `io.proc`), so:
 
 - each child starts a watchdog thread that ends the process (`exit`) after the file's time limit, with a
   `timeout` verdict written first; this covers hangs in the Loup engine;
-- for the reference driver, the runner runs it under `timeout` and `prlimit` on the host;
+- for the reference driver, the runner runs it under `timeout` and `prlimit` on the host (probed: `exec` of
+  `/usr/bin/timeout 1 sleep 5` answers 124);
 - a native `io.proc.start` (pipes, timeouts, env) on the libOS lane is worth asking Loup for (a new ask), which
   would replace both workarounds and the batch protocol's file round-trip.
 
