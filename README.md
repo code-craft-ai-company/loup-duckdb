@@ -1,4 +1,5 @@
 # loup-duckdb
+*Work-In-Progress*
 
 A complete port of [DuckDB](https://github.com/duckdb/duckdb) **v1.5.6** to Loup (Code Craft AI's
 language, `code-craft-ai-company/loup`). The end target is **Helios**, the Loup operating system, which has
