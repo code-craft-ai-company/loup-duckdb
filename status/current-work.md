@@ -155,7 +155,8 @@
 - Check: `tests/harness/peg_corpus.loup` runs the SQL of all 4,120 `.test` files (77,601 texts, distinct within each of
   four shards) through our matcher and the reference's `check_peg_parser`: 77,601 agree, 0 differ. Message and
   position of the 145 rejected texts equal the reference's; files with text outside ASCII were compared again after the
-  switch to ASCII lowercasing. The 750 `.test_slow` files are not compared yet.
+  switch to ASCII lowercasing. The 750 `.test_slow` files too: 149,552 texts in four shards agree, 0 differ, with the
+  17 rejected ones equal in message and position.
 - E05.4: `source/parser/keyword_helper.loup`; categories equal `duckdb_keywords()`. columns, generated, map, struct
   and try_cast are in two PEG lists but only type/function names in kwlist.hpp, which quoting follows.
 - E05.22: `qualified_name.loup`, `query_error_context.loup`. 2,221 generated errors (long lines, CR, tabs, CJK, emoji)
@@ -169,10 +170,32 @@
   E30.1's other fields. Board not synced (the lead role is held elsewhere), and the native `if`-expression
   problem (`status/loup-asks/repro-if-expression-type.loup`) is not filed with Loup.
 
+## 2026-12-21: E05: the syntax tree (cloud session)
+
+- E05.1, E05.10-E05.15: `source/parser/` holds the classes for expressions, query nodes, CTEs, result modifiers,
+  table references and pivots, each with toString, copy and equals; beneath them logical types, constant values,
+  128-bit integers and the texts of doubles (`source/common/types/`, parts of E03) and the enums
+  (`tools/codegen/enum_util.loup`, part of E02.18). `source/common/unordered_order.loup` gives the order in which
+  upstream walks its unordered sets, which shows in SQL text and files (EXCLUDE, REPLACE, RENAME, named parameters).
+- Written by hand and not generated as E05.1 planned: the classes carry little that a generator could know. The
+  serialization (`source/storage/serialization/{,de}serialize_parser.loup`, over `source/common/serializer/`) is by
+  hand until E00.35's generator covers all of upstream's 18 specs.
+- JSON form (parts of E22): `source/extension/json/json_{,de}serializer.loup`, on the adapter `source/lib/json/`
+  until ask A7 delivers.
+- Check: `tests/harness/tree_corpus.loup` takes the SELECT statements of the `.test` files (36,058 and 36,060 texts) through the
+  reference's `json_serialize_sql` and `json_deserialize_sql`, for storage versions v0.10.2 and latest. All 72,118
+  agree: same SQL text, same JSON (sets compared as sets), equal copies, and the same error for the 12 the reference
+  cannot read back. A native build runs it in 7 seconds and holds its memory steady over repeated passes, apart from
+  about 80 bytes for each DOUBLE constant read (not explained).
+- Not there yet: Hash and `parsed_expression_iterator`/`expression_util` (E05.10), StatementNode (E05.13),
+  ColumnDataRef, DelimGetRef and BoundRefWrapper (E05.14), type names bound to built-in types and casts of constants
+  in pivot lists for old storage versions (E04), and the binary format (E02.20). The listed upstream tests need the
+  engine. Three leaks and their ways around: `status/loup-asks/repro-native-leaks.loup`, not filed. Board not synced.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
-3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next E05.1/E05.2,
-   the syntax tree and the transformer from the parse tree.
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next E05.2,
+   the transformer from the parse tree to the syntax tree, then the statement classes (E05.16-E05.21).

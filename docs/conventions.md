@@ -86,6 +86,16 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   or the build refuses method calls on it (`status/loup-asks/repro-if-expression-type.loup`).
 - `toLowerCase()` changes letters outside ASCII, upstream's `StringUtil::Lower` does not: use `lower` of
   `source/common/string_util.loup`.
+- Natively a string or list returned by a call through an `abstract func` leaks. Give the base class a method with a
+  body (`return "";`, `return [];`) that subclasses override; abstract methods that return objects, `int`, `bool` or
+  nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like `xs.slice(1, n).join(", ")` leak too:
+  bind the result first (`status/loup-asks/repro-native-leaks.loup`).
+- Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
+  repro): hold such records in a class whose fields are `let`.
+- `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold
+  each other share a module or a base class in a lower one.
+- `loup build` does not see changes in modules found through `LOUPPATH`, only in the package's own files: delete the
+  output and its `.loupbuild.fp` before measuring anything again.
 
 When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
 

@@ -43,7 +43,9 @@ Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions D
 - Loup 1.36.x pitfalls are recorded in `../loup-postgresql/CLAUDE.md` (native leaks, `x!` binding rules,
   reserved words, list fields are values, checked int arithmetic). Read them before writing per-row code; copy a
   rule here when this project hits it. Ours so far: write the type of a `let` bound to an `if` expression
-  (the native build refuses it otherwise); use `lower` of `source/common/string_util.loup`, not `toLowerCase()`.
+  (the native build refuses it otherwise); use `lower` of `source/common/string_util.loup`, not `toLowerCase()`;
+  natively no `abstract func` returns a string or list, and bind a call's result before casting it or chaining on a
+  list it returns (these leak).
 - Roadmap: `tools/roadmap/roadmap_data.py` (and `epics/eNN.py`) is the source of truth;
   `tools/roadmap/build_roadmap.py --markdown|--board|--link|--sync KEY...`. Item keys are permanent once on the board:
   never renumber, give a new item the next free number in its epic, and `--sync` items whose text changed.

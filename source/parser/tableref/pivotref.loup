@@ -1,0 +1,339 @@
+@mode(host.dual)
+
+# PIVOT and UNPIVOT in a FROM clause.
+# Upstream: src/parser/tableref/pivotref.cpp, src/include/duckdb/parser/tableref/pivotref.hpp.
+# Not ported here yet: the bound pivot values, group names and aggregate names, which the binder sets (E07); folding
+# a cast of a constant to a value for old storage versions (E04, needs casts and the type rules).
+
+from common.enum_util import (TABLE_REFERENCE_TYPE_PIVOT, EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_FUNCTION,
+    EXPRESSION_TYPE_VALUE_CONSTANT, EXPRESSION_TYPE_OPERATOR_CAST);
+from common.exception import (NotImplementedException, SerializationException);
+from common.types.value import (Value, varcharValue);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.keyword_helper import (writeOptionallyQuoted);
+from parser.parsed_expression import (ParsedExpression, copyExpressions, copyOptional, expressionListEquals,
+    joinExpressions);
+from parser.query_node import (QueryNode, joinNames);
+from parser.tableref import (TableRef);
+
+## One entry of the IN list: values, or an expression the binder still has to evaluate, such as *.
+pub class PivotColumnEntry {
+    pub var values: list[Value];
+    pub var expr: ParsedExpression?;
+    pub var alias: string;
+
+    pub func constructor(values: list[Value], expr: ParsedExpression?, alias: string) {
+        this.values = values;
+        this.expr = expr;
+        this.alias = alias;
+    }
+
+    pub func copy(): PivotColumnEntry {
+        let e = copyOptional(this.expr);
+        return PivotColumnEntry(this.values, e, this.alias);
+    }
+
+    ## As upstream, the expressions do not count.
+    pub func equals(other: PivotColumnEntry): bool {
+        let theirs = other.values;
+        if (this.alias != other.alias or this.values.length() != theirs.length()) {
+            return false;
+        }
+        for ((i, v) in this.values.enumerate()) {
+            let t = theirs[i];
+            if (not v.isNull and not t.isNull and not v.valueType.equals(t.valueType)) {
+                return false;
+            }
+            if (not v.notDistinctFrom(t)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub func toString(): string {
+        var out = "";
+        match (this.expr) {
+            Some(e) => { out = e.toString(); }
+            None => {
+                var parts: list[string] = [];
+                for (v in this.values) {
+                    let text = v.toSQLString();
+                    parts.push(text);
+                }
+                let joined = parts.join(", ");
+                out = if (parts.length() == 1) { joined } else { "(" + joined + ")" };
+            }
+        }
+        if (this.alias != "") {
+            out = out + " AS " + writeOptionallyQuoted(this.alias);
+        }
+        return out;
+    }
+}
+
+pub class PivotColumn {
+    # PIVOT: the expressions whose values become columns.
+    pub var pivotExpressions: list[ParsedExpression];
+    # UNPIVOT: the names of the columns the old column names go to.
+    pub var unpivotNames: list[string];
+    pub var entries: list[PivotColumnEntry];
+    # The name of the enum type that lists the entries.
+    pub var pivotEnum: string;
+    # The query that lists the entries, set while the parser rewrites a PIVOT statement; a copy drops it.
+    pub var subquery: QueryNode?;
+
+    pub func constructor(pivotExpressions: list[ParsedExpression], unpivotNames: list[string],
+        entries: list[PivotColumnEntry], pivotEnum: string) {
+        this.pivotExpressions = pivotExpressions;
+        this.unpivotNames = unpivotNames;
+        this.entries = entries;
+        this.pivotEnum = pivotEnum;
+        this.subquery = None;
+    }
+
+    pub func toString(): string {
+        var out = "";
+        if (this.unpivotNames.length() > 0) {
+            out = joinNames(this.unpivotNames);
+            if (this.unpivotNames.length() > 1) {
+                out = "(" + out + ")";
+            }
+        } else if (this.pivotExpressions.length() > 0) {
+            out = "(" + joinExpressions(this.pivotExpressions) + ")";
+        }
+        out = out + " IN ";
+        if (this.pivotEnum != "") {
+            return out + writeOptionallyQuoted(this.pivotEnum);
+        }
+        var parts: list[string] = [];
+        for (e in this.entries) {
+            let text = e.toString();
+            parts.push(text);
+        }
+        return out + "(" + parts.join(", ") + ")";
+    }
+
+    pub func copy(): PivotColumn {
+        let expressions = copyExpressions(this.pivotExpressions);
+        var entries: list[PivotColumnEntry] = [];
+        for (e in this.entries) {
+            let c = e.copy();
+            entries.push(c);
+        }
+        return PivotColumn(expressions, this.unpivotNames, entries, this.pivotEnum);
+    }
+
+    pub func equals(other: PivotColumn): bool {
+        let theirs = other.entries;
+        if (not expressionListEquals(this.pivotExpressions, other.pivotExpressions)
+            or this.unpivotNames != other.unpivotNames or this.pivotEnum != other.pivotEnum
+            or this.entries.length() != theirs.length()) {
+            return false;
+        }
+        for ((i, e) in this.entries.enumerate()) {
+            if (not e.equals(theirs[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## GetEntriesForSerialization: storage versions below 7 know expressions only in UNPIVOT, so the entries that are
+    ## plain values after all are written as values.
+    pub func entriesForSerialization(isLatest: bool, versionName: string): list[PivotColumnEntry] {
+        if (isLatest) {
+            return this.entries;
+        }
+        var out: list[PivotColumnEntry] = [];
+        for (entry in this.entries) {
+            match (entry.expr) {
+                Some(e) => {
+                    let folded = foldToValues(e);
+                    match (folded) {
+                        Some(values) => {
+                            out.push(PivotColumnEntry(values, None, entry.alias));
+                        }
+                        None => {
+                            if (this.unpivotNames.length() == 0) {
+                                let text = e.toString();
+                                throw SerializationException("Cannot serialize non-constant expression '" + text
+                                    + "' in pivot list when targeting database storage version '" + versionName + "'");
+                            }
+                            out.push(entry);
+                        }
+                    }
+                }
+                None => { out.push(entry); }
+            }
+        }
+        return out;
+    }
+}
+
+## Whether TryFoldConstantForBackwardsCompatability finds a constant, before any cast of it.
+func isFoldable(expression: ParsedExpression): bool {
+    if (expression.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+        return true;
+    }
+    if (expression.exprType != EXPRESSION_TYPE_OPERATOR_CAST) {
+        if (expression.exprType != EXPRESSION_TYPE_FUNCTION) {
+            return false;
+        }
+        let call: FunctionExpression = expression as FunctionExpression;
+        let name = call.functionName;
+        if (name != "struct_pack" and name != "list_value" and name != "map") {
+            return false;
+        }
+    }
+    for (c in expression.childList()) {
+        if (not isFoldable(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## TryFoldForBackwardsCompatibility
+func foldToValues(expression: ParsedExpression): list[Value]? {
+    var out: list[Value] = [];
+    if (expression.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+        let constant: ConstantExpression = expression as ConstantExpression;
+        out.push(constant.value);
+        return Some(out);
+    }
+    if (expression.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+        let column: ColumnRefExpression = expression as ColumnRefExpression;
+        if (column.isQualified()) {
+            return None;
+        }
+        out.push(varcharValue(column.columnName()));
+        return Some(out);
+    }
+    if (expression.exprType == EXPRESSION_TYPE_OPERATOR_CAST) {
+        if (not isFoldable(expression)) {
+            return None;
+        }
+        throw NotImplementedException("Folding a cast in a pivot list for an old storage version is not ported yet");
+    }
+    if (expression.exprType != EXPRESSION_TYPE_FUNCTION) {
+        return None;
+    }
+    let call: FunctionExpression = expression as FunctionExpression;
+    if (call.functionName != "row") {
+        return None;
+    }
+    for (c in call.children) {
+        let inner = foldToValues(c);
+        match (inner) {
+            Some(values) => {
+                for (v in values) {
+                    out.push(v);
+                }
+            }
+            None => { return None; }
+        }
+    }
+    return Some(out);
+}
+
+pub class PivotRef : TableRef {
+    pub var source: TableRef;
+    # PIVOT has aggregates; without any it is an UNPIVOT.
+    pub var aggregates: list[ParsedExpression];
+    # UNPIVOT: the names of the columns the values go to.
+    pub var unpivotNames: list[string];
+    pub var pivots: list[PivotColumn];
+    pub var groups: list[string];
+    pub var includeNulls: bool;
+
+    pub func constructor(source: TableRef) {
+        super(TABLE_REFERENCE_TYPE_PIVOT);
+        this.source = source;
+        this.aggregates = [];
+        this.unpivotNames = [];
+        this.pivots = [];
+        this.groups = [];
+        this.includeNulls = false;
+    }
+
+    func headText(): string {
+        if (this.aggregates.length() == 0) {
+            var names = joinNames(this.unpivotNames);
+            if (this.unpivotNames.length() != 1) {
+                names = "(" + names + ")";
+            }
+            let nulls = if (this.includeNulls) { "INCLUDE NULLS " } else { "" };
+            return " UNPIVOT " + nulls + "(" + names;
+        }
+        var parts: list[string] = [];
+        for (a in this.aggregates) {
+            var text = a.toString();
+            if (a.alias != "") {
+                text = text + " AS " + writeOptionallyQuoted(a.alias);
+            }
+            parts.push(text);
+        }
+        return " PIVOT (" + parts.join(", ");
+    }
+
+    pub override func toString(): string {
+        let table = this.source.toString();
+        var out = table + this.headText() + " FOR";
+        for (p in this.pivots) {
+            let text = p.toString();
+            out = out + " " + text;
+        }
+        if (this.groups.length() > 0) {
+            out = out + " GROUP BY " + joinNames(this.groups);
+        }
+        out = out + ")";
+        if (this.alias != "") {
+            out = out + " AS " + writeOptionallyQuoted(this.alias);
+            if (this.columnNameAlias.length() > 0) {
+                out = out + "(" + joinNames(this.columnNameAlias) + ")";
+            }
+        }
+        return out;
+    }
+
+    ## As upstream, the copy has no sample and no location.
+    pub override func copy(): TableRef {
+        let source = this.source.copy();
+        let aggregates = copyExpressions(this.aggregates);
+        var pivots: list[PivotColumn] = [];
+        for (p in this.pivots) {
+            let c = p.copy();
+            pivots.push(c);
+        }
+        var out = PivotRef(source);
+        safe {
+            out.aggregates = aggregates;
+            out.unpivotNames = this.unpivotNames;
+            out.pivots = pivots;
+            out.groups = this.groups;
+            out.columnNameAlias = this.columnNameAlias;
+            out.includeNulls = this.includeNulls;
+            out.alias = this.alias;
+        }
+        return out;
+    }
+
+    pub override func equalTo(other: TableRef): bool {
+        let o: PivotRef = other as PivotRef;
+        let theirs = o.pivots;
+        if (not this.source.equals(o.source) or not expressionListEquals(this.aggregates, o.aggregates)
+            or this.pivots.length() != theirs.length() or this.unpivotNames != o.unpivotNames
+            or this.groups != o.groups or this.includeNulls != o.includeNulls) {
+            return false;
+        }
+        for ((i, p) in this.pivots.enumerate()) {
+            if (not p.equals(theirs[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
