@@ -82,6 +82,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Floats: never call `core.math` directly; go through the libm adapter (`source/lib/libm`, ask A5, E18.24).
 - Native leaks: bind a call's result before using it, do not pass a struct field straight to a method, no closures
   that capture lists or objects, no two top-level functions with the same name in different modules.
+- Natively a `let` bound to an `if` expression needs its type written (`let s: string = if (b) { .. } else { .. };`),
+  or the build refuses method calls on it (`status/loup-asks/repro-if-expression-type.loup`).
+- `toLowerCase()` changes letters outside ASCII, upstream's `StringUtil::Lower` does not: use `lower` of
+  `source/common/string_util.loup`.
 
 When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
 

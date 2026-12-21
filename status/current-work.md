@@ -147,9 +147,32 @@
   E36.1 and E00.27 updated. Sync: `--sync E36.1 E36.39 E00.27` (and the E36 epic title).
 - The recordings were stopped by memory pressure (both resume); the baseline restarted under a 16 GB cap.
 
+## 2026-12-21: E05: the PEG parser's front, quoting, error excerpts (cloud session)
+
+- E05.3, E05.5-E05.9: the grammar files (verbatim), `tools/codegen/inline_grammar.loup` (its text equals upstream's
+  `inlined_grammar.gram`), the tokenizer, the grammar parser, the matcher and its parse tree in `source/parser/peg/`;
+  `stripUnicodeSpaces` in `source/parser/parser.loup`.
+- Check: `tests/harness/peg_corpus.loup` runs the SQL of all 4,120 `.test` files (77,601 texts, distinct within each of
+  four shards) through our matcher and the reference's `check_peg_parser`: 77,601 agree, 0 differ. Message and
+  position of the 145 rejected texts equal the reference's; files with text outside ASCII were compared again after the
+  switch to ASCII lowercasing. The 750 `.test_slow` files are not compared yet.
+- E05.4: `source/parser/keyword_helper.loup`; categories equal `duckdb_keywords()`. columns, generated, map, struct
+  and try_cast are in two PEG lists but only type/function names in kwlist.hpp, which quoting follows.
+- E05.22: `qualified_name.loup`, `query_error_context.loup`. 2,221 generated errors (long lines, CR, tabs, CJK, emoji)
+  give the reference's excerpt byte for byte.
+- Part of E30.1, E30.3, E30.6: `tools/codegen/unicode_display.loup` converts utf8proc's widths and grapheme classes into
+  runs of code points (`source/lib/unicode/`), not into the full property records E30.1 plans: 23 KB, enough
+  for clusters and widths. 12,616 sequences of all classes count as in the reference (for E18: `length_grapheme`
+  answers the byte length for an all-ASCII string, so CR LF counts 2 there).
+- Still open: E05.4 `duckdb_keywords()` itself and the listed upstream tests (they need the engine); E05.8/E05.9
+  suggestions for autocomplete, keyword overrides, the recursion-depth limit; E05.22 `qualified_name_set.hpp`;
+  E30.1's other fields. Board not synced (the lead role is held elsewhere), and the native `if`-expression
+  problem (`status/loup-asks/repro-if-expression-type.loup`) is not filed with Loup.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
-3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 PEG parser in parallel.
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next E05.1/E05.2,
+   the syntax tree and the transformer from the parse tree.
