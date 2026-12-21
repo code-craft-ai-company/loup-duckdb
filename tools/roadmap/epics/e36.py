@@ -2,7 +2,7 @@
 tools/roadmap/roadmap_data.py for the conventions).
 
 loup-duckdb does not contribute code to the loup repository (decision D11, 2026-12-20). It asks Loup to build the
-runtime pieces it needs (asks A5 to A10, status/loup-asks/FILED.md) and supports that work: it reviews Loup's
+runtime pieces it needs (asks A5 to A11, status/loup-asks/FILED.md) and supports that work: it reviews Loup's
 specs, supplies test data generated from the reference DuckDB v1.5.6 build, and tests prereleases against its own
 needs. If Loup declines a piece, the 'If ask A<n> is declined' item of the consuming epic writes it under
 source/lib/ (E02.30, E03.5, E14.17, E22.23-25, E23.47, E29.11-15, E33.7, E18.65 and the others).
@@ -14,24 +14,33 @@ packages ourselves; they are retired (roadmap_data.RETIRED).
 from epics._common import F, T
 
 EPIC = {
-    "key": 'E36', "title": 'E36 Loup runtime packages: asks A5-A10, spec reviews, test data and acceptance',
+    "key": 'E36', "title": 'E36 Loup runtime packages: asks A5-A11, spec reviews, test data and acceptance',
     "start": '2026-12-21', "end": '2028-01-14',
     "segments": [
         {"key": 'E36.s1', "title": 'Asks, spec reviews and packages before a release',
          "start": '2026-12-21', "end": '2027-01-29', "items": [
-            ('E36.1', 'Track asks A5-A10 and adapt the plan to Loup\'s answers', T, 'p1',
+            ('E36.1', "Track asks A5-A11 and adapt the plan to Loup's answers", T, 'p1',
              'Loup: status/loup-asks/FILED.md, specs/loup-runtime.md. Follow A5 libm (ak_3FT9NFEWQJTR), A6 tables '
-             '(ak_0VWM8SNRVYKJ), A7 JSON document API (ak_C3FSHTN1TS4C), A8 codecs (ak_W6AV2BKYAAJR), A9 loup#3479 and '
-             'ciphers in Lite (ak_MTBRD33RQND5) and A10 packages before a release (ak_2SFVGVS5C03W) through Link-AI '
-             'as the liaison of loup. Record each answer and its version, move the consuming epics\' dates, and '
-             'when an ask is declined promote its fallback items (p3 to p1 or p2). loup-duckdb does not contribute '
-             'code to loup (D11). Depends on: E00.1. Done when: every ask is decided and the roadmap reflects it.'),
+             '(ak_0VWM8SNRVYKJ), A7 JSON document API (ak_C3FSHTN1TS4C), A8 codecs (ak_W6AV2BKYAAJR), A9 loup#3479'
+             ' and ciphers in Lite (ak_MTBRD33RQND5) and A10 packages before a release (ak_2SFVGVS5C03W), and A11 '
+             'native io.proc and processes on Helios (to file) through Link-AI as the liaison of loup. Record each'
+             " answer and its version, move the consuming epics' dates, and when an ask is declined promote its "
+             'fallback items (p3 to p1 or p2). loup-duckdb does not contribute code to loup (D11). Depends on: '
+             'E00.1. Done when: every ask is decided and the roadmap reflects it.'),
             ('E36.2', 'Use merged packages before they ship in Loup Lite (ask A10)', T, 'p1',
              "Loup: tools/env.sh, the package manifest. Follow Loup's answer to A10: a prerelease channel or point"
              ' release to pin, or packages from a pinned loup commit on LOUPPATH after source/. Pin, check the pin'
              ' in tools/env.sh, refresh deliberately; the same for Helios builds (E34). Depends on: E36.1. Done '
              'when: a unit test imports a merged package (loup.crypto.aead first) from the pinned source, '
              'interpreted and native.'),
+            ('E36.39', 'Native processes: io.proc on the libOS and on Helios (ask A11)', T, 'p1',
+             'Loup: status/loup-asks/A11-native-processes.md, tests/harness/run.loup. In a script io.proc works on'
+             ' 1.36.1 (cwd, env, timeoutMs, memoryLimit, start, kill); a native libOS program can only exec(argv) '
+             "(loup#2443), and main's L7.1a defines the primitives on Linux. Follow A11; when a Lite release "
+             'carries it, run the A11 probe natively, move the native children of E00.27 from exec plus a watchdog'
+             " to io.proc, and drop the watchdog. For Helios, take Loup's answer into E34.13. Depends on: E36.1. "
+             "Done when: the probe prints the same natively on Linux as under loup run, and E34 has Loup's Helios "
+             'answer.'),
             ('E36.3', 'Review the shared table package spec (ask A6) with loup-sqlite and loup-postgresql', T, 'p1',
              'Loup: specs/loup-runtime.md (A1, A6). When Loup writes the spec, review it against DuckDB\'s needs: '
              'the Arrow layouts of A6 (view types, list views, Decimal128, MonthDayNano, Dictionary and Run-End), '

@@ -136,6 +136,17 @@
   unsupported until E00.20. Note: a failed result's ToString is GetError() plus a newline, and <REGEX>: full-matches
   that, so EngineError.text keeps the newline.
 
+## 2026-12-20: running processes: io.proc now, ask A11 for native and Helios (lead)
+
+- The user decided that scripts and native programs both need a proper way to run a process. Probed on 1.36.1:
+  `io.proc` works fully under `loup run` (cwd, env, timeoutMs, memoryLimit, start/poll/kill); a native libOS
+  program can only `exec` (loup#2443; the spec had cited loup#1119, the general refusal). Loup's `main` has
+  L7.1a (the `_ps_*` primitives on Linux), unreleased; nothing for Helios yet.
+- Ask A11 drafted (`status/loup-asks/A11-native-processes.md`): native `io.proc` in a Lite release, and the
+  same contract on Helios. Not filed: the `loup-duckdb:lead` role is held by another session. E36.39 follows it;
+  E36.1 and E00.27 updated. Sync: `--sync E36.1 E36.39 E00.27` (and the E36 epic title).
+- The recordings were stopped by memory pressure (both resume); the baseline restarted under a 16 GB cap.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).

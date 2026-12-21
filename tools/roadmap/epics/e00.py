@@ -252,11 +252,12 @@ EPIC = {
         {"key": 'E00.s4', "title": 'Runner at scale: parallel runs, validation and the scoreboard', "items": [
             ('E00.27', 'Parallel file runner', F, 'p1',
              'Upstream: scripts/run_tests_one_by_one.py. Loup: tests/harness/run.loup (the one command, no shell '
-             'wrapper, D12). Run test files in parallel, one process each, with a per-file timeout, memory cap, '
-             'crash detection (signal, abort, Loup panic), retries off, sharding and resume from a previous run; '
-             'deterministic ordering of the report. Depends on: E01. Done when: the full suite runs on the '
-             'reference backend in one command and a crashing or hanging file is reported without stopping the '
-             'run.'),
+             'wrapper, D12). Run test files in parallel, one process each, with a per-file timeout, memory cap '
+             '(io.proc start, timeoutMs, memoryLimit; the runner is a script until ask A11 brings io.proc to '
+             'native programs, E36.39), crash detection (signal, abort, Loup panic), retries off, sharding and '
+             'resume from a previous run; deterministic ordering of the report. Depends on: E01. Done when: the '
+             'full suite runs on the reference backend in one command and a crashing or hanging file is reported '
+             'without stopping the run.'),
             ('E00.28', 'Runner validation against the reference build', T, 'p1',
              'Loup: tests/harness/backend/reference.loup. No C++ (D12). The reference backend replays outcomes '
              "recorded from upstream's own runner (E00.49: copies of the test files in mode output_result, run by "

@@ -56,9 +56,9 @@ past the first failure.
 exists. No C++ is written for it (D12: everything loup-duckdb needs is Loup code; the reference build is
 upstream's own, unchanged, and only ever runs on a development host). A Loup program cannot link the C++ library
 (D2: no FFI), and in Loup 1.36.1 the only native way to run a process is the prelude's `exec(argv)`: run it, wait,
-capture its output and exit code. `io.proc` does not build natively at all, not even plain `io.proc.run`: its body
-references `start`, whose `host_process_*` builtins the libOS lane lacks (loup#1119), and the build refuses the
-whole program. Probed on 2026-12-20 with a native libOS program: `exec` (also of `executablePath()`, the runner
+capture its output and exit code. A native program that calls any of `io.proc`'s processes, even plain
+`io.proc.run`, is refused by name: they are not in the libOS profile (loup#2443, Loup decision D4; Loup's `main`
+defines them on Linux since L7.1a, not yet released; ask A11). Under `loup run` all of `io.proc` works. Probed on 2026-12-20 with a native libOS program: `exec` (also of `executablePath()`, the runner
 itself), `env(name)`, the `io.fs` calls and `/usr/bin/timeout` as a wrapper all work; `system.env.get` and
 `system.env.cwd` do not build. So the reference backend drives upstream's own binaries:
 
@@ -91,15 +91,14 @@ One process per test file, as upstream's `run_tests_one_by_one.py` does, so a cr
 end the run. `tests/harness/run.loup` (E00.27) runs N files at a time, each file in a thread that calls
 `exec([runner, --file, path, ...])` and waits. The child writes its verdict as one JSON line.
 
-Timeouts and memory caps: `ProcOptions.timeoutMs` and `memoryLimit` are not available natively in 1.36.1 (nor is
-any of `io.proc`), so:
+Timeouts and memory caps come from `io.proc`: `start` with `ProcOptions.cwd`, `env`, `timeoutMs` (the child is
+killed and `TimeoutError` raised) and `memoryLimit`. Probed on 1.36.1 under `loup run`: all of them work, and
+`kill` answers 137. A script runs N children at once by starting N and polling them (`spawnBlocking` runs inline
+under `loup run`). Natively, 1.36.1 has only `exec`, so until ask A11 is shipped (E36.39):
 
-- each child starts a watchdog thread that ends the process (`exit`) after the file's time limit, with a
-  `timeout` verdict written first; this covers hangs in the Loup engine;
-- the recorder (E00.8, E00.49) runs the reference unittest under `/usr/bin/timeout` on the host (probed: `exec`
-  of `/usr/bin/timeout 1 sleep 5` answers 124);
-- a native `io.proc.start` (pipes, timeouts, env) on the libOS lane is worth asking Loup for (a new ask), which
-  would replace both workarounds.
+- `run.loup` and the recorder (E00.8, E00.49) are scripts and use `io.proc`;
+- each native child also starts a watchdog thread that ends the process (`exit`) after the file's time limit,
+  with a `timeout` verdict written first, so a hang in the Loup engine is reported by the child itself.
 
 Concurrent loops (E00.20) run inside the child, on threads with fresh connections, as upstream does.
 
@@ -123,4 +122,5 @@ Concurrent loops (E00.20) run inside the child, on threads with fresh connection
 1. Settled 2026-12-20: no C++ reference driver (D12). Verdicts come from upstream's own `unittest`, outcomes from
    its runner's `output_result` mode, replayed from a recording (section 3); the `duckdb` CLI was studied and set
    aside.
-2. Asking Loup for native `io.proc.start` (section 4), or living with `exec` and watchdogs.
+2. Settled 2026-12-20: processes through `io.proc` (section 4). Scripts use it now; native programs and Helios
+   wait for ask A11 (`status/loup-asks/A11-native-processes.md`, E36.39).

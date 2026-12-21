@@ -16,6 +16,7 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A9-crypto-gaps-and-lite.md | ak_MTBRD33RQND5 | accepted 2026-12-20 (wi_SHXYRY4GP9P6): Loup to close loup#3479 and ship ciphers in Lite (follows A4) |
 | A10-packages-before-release.md | ak_2SFVGVS5C03W | accepted 2026-12-20 (wi_YV9MJGT2JRG3): merged packages usable before a Lite release |
 | A5-followup-loup-builds.md | (A5 thread) | posted 2026-12-20: Loup to build the libm, not us |
+| A11-native-processes.md | (not filed) | drafted 2026-12-20: native `io.proc` in Lite, processes on Helios; the lead files it |
 
 The user decided on 2026-12-20 that loup-duckdb does not contribute code to the loup repository: A6-A10 ask Loup
 to build what M-16-23 had left to us.

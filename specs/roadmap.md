@@ -56,7 +56,7 @@ Due 2028-12-31. Done when:
 | E33 Cryptography: digests, AES for encrypted files, signatures | 2027-05-03 | 2027-08-27 | 3 | 13 |
 | E34 Helios port: platform backend, CLI and the suite on Helios | 2028-03-06 | 2028-11-30 | 3 | 17 |
 | E35 Conformance and performance | 2027-01-04 | 2028-12-31 | 6 | 26 |
-| E36 Loup runtime packages: asks A5-A10, spec reviews, test data and acceptance | 2026-12-21 | 2028-01-14 | 7 | 16 |
+| E36 Loup runtime packages: asks A5-A11, spec reviews, test data and acceptance | 2026-12-21 | 2028-01-14 | 7 | 17 |
 
 ## E00 Foundation: toolchain, upstream reference, sqllogictest runner, runtime asks
 
@@ -176,7 +176,7 @@ Due 2028-12-31. Done when:
 | E00.32 | Runner performance | task | p3 | wi_D8S2Z3GZM56B |
 | E00.33 | Runner leak check | task | p3 | wi_JPPBBRRDKEP8 |
 
-- **E00.27** Upstream: scripts/run_tests_one_by_one.py. Loup: tests/harness/run.loup (the one command, no shell wrapper, D12). Run test files in parallel, one process each, with a per-file timeout, memory cap, crash detection (signal, abort, Loup panic), retries off, sharding and resume from a previous run; deterministic ordering of the report. Depends on: E01. Done when: the full suite runs on the reference backend in one command and a crashing or hanging file is reported without stopping the run.
+- **E00.27** Upstream: scripts/run_tests_one_by_one.py. Loup: tests/harness/run.loup (the one command, no shell wrapper, D12). Run test files in parallel, one process each, with a per-file timeout, memory cap (io.proc start, timeoutMs, memoryLimit; the runner is a script until ask A11 brings io.proc to native programs, E36.39), crash detection (signal, abort, Loup panic), retries off, sharding and resume from a previous run; deterministic ordering of the report. Depends on: E01. Done when: the full suite runs on the reference backend in one command and a crashing or hanging file is reported without stopping the run.
 
 - **E00.28** Loup: tests/harness/backend/reference.loup. No C++ (D12). The reference backend replays outcomes recorded from upstream's own runner (E00.49: copies of the test files in mode output_result, run by the reference build from its own copy of the tree), so it serves every file, named connections, restarts and concurrent loops included, and runs anywhere Loup runs. Compare the runner's verdict per file with the baseline from unittest (E00.8); every difference is a runner bug. The duckdb CLI was studied for this and set aside (no column types, errors not tied to commands; specs/sqllogictest-runner.md section 3). Depends on: E00.8, E00.49. Done when: identical pass/skip/fail lists on every recorded file in the default config.
 
@@ -4443,7 +4443,7 @@ Due 2028-12-31. Done when:
 
 - **E35.26** Loup: docs/release. Final sweep of every goal criterion on the host and on Helios (E34): suites and configurations, file compatibility, performance targets, leak checks. Depends on: E35.s2, E35.s3, E35.s4, E35.s5, E34. Done when: each criterion has a recorded, reproducible result.
 
-## E36 Loup runtime packages: asks A5-A10, spec reviews, test data and acceptance
+## E36 Loup runtime packages: asks A5-A11, spec reviews, test data and acceptance
 
 2026-12-21 to 2028-01-14 · `wi_V5M8JXVB8WEX`
 
@@ -4451,13 +4451,16 @@ Due 2028-12-31. Done when:
 
 | Key | Item | Tag | Priority | Board id |
 | --- | --- | --- | --- | --- |
-| E36.1 | Track asks A5-A10 and adapt the plan to Loup's answers | task | p1 | wi_53H9CXPCY62A |
+| E36.1 | Track asks A5-A11 and adapt the plan to Loup's answers | task | p1 | wi_53H9CXPCY62A |
 | E36.2 | Use merged packages before they ship in Loup Lite (ask A10) | task | p1 | wi_1060DS19X901 |
+| E36.39 | Native processes: io.proc on the libOS and on Helios (ask A11) | task | p1 |  |
 | E36.3 | Review the shared table package spec (ask A6) with loup-sqlite and loup-postgresql | task | p1 | wi_YES9JZ2C6419 |
 
-- **E36.1** Loup: status/loup-asks/FILED.md, specs/loup-runtime.md. Follow A5 libm (ak_3FT9NFEWQJTR), A6 tables (ak_0VWM8SNRVYKJ), A7 JSON document API (ak_C3FSHTN1TS4C), A8 codecs (ak_W6AV2BKYAAJR), A9 loup#3479 and ciphers in Lite (ak_MTBRD33RQND5) and A10 packages before a release (ak_2SFVGVS5C03W) through Link-AI as the liaison of loup. Record each answer and its version, move the consuming epics' dates, and when an ask is declined promote its fallback items (p3 to p1 or p2). loup-duckdb does not contribute code to loup (D11). Depends on: E00.1. Done when: every ask is decided and the roadmap reflects it.
+- **E36.1** Loup: status/loup-asks/FILED.md, specs/loup-runtime.md. Follow A5 libm (ak_3FT9NFEWQJTR), A6 tables (ak_0VWM8SNRVYKJ), A7 JSON document API (ak_C3FSHTN1TS4C), A8 codecs (ak_W6AV2BKYAAJR), A9 loup#3479 and ciphers in Lite (ak_MTBRD33RQND5) and A10 packages before a release (ak_2SFVGVS5C03W), and A11 native io.proc and processes on Helios (to file) through Link-AI as the liaison of loup. Record each answer and its version, move the consuming epics' dates, and when an ask is declined promote its fallback items (p3 to p1 or p2). loup-duckdb does not contribute code to loup (D11). Depends on: E00.1. Done when: every ask is decided and the roadmap reflects it.
 
 - **E36.2** Loup: tools/env.sh, the package manifest. Follow Loup's answer to A10: a prerelease channel or point release to pin, or packages from a pinned loup commit on LOUPPATH after source/. Pin, check the pin in tools/env.sh, refresh deliberately; the same for Helios builds (E34). Depends on: E36.1. Done when: a unit test imports a merged package (loup.crypto.aead first) from the pinned source, interpreted and native.
+
+- **E36.39** Loup: status/loup-asks/A11-native-processes.md, tests/harness/run.loup. In a script io.proc works on 1.36.1 (cwd, env, timeoutMs, memoryLimit, start, kill); a native libOS program can only exec(argv) (loup#2443), and main's L7.1a defines the primitives on Linux. Follow A11; when a Lite release carries it, run the A11 probe natively, move the native children of E00.27 from exec plus a watchdog to io.proc, and drop the watchdog. For Helios, take Loup's answer into E34.13. Depends on: E36.1. Done when: the probe prints the same natively on Linux as under loup run, and E34 has Loup's Helios answer.
 
 - **E36.3** Loup: specs/loup-runtime.md (A1, A6). When Loup writes the spec, review it against DuckDB's needs: the Arrow layouts of A6 (view types, list views, Decimal128, MonthDayNano, Dictionary and Run-End), raw-buffer access, and a written mapping of every DuckDB type (UHUGEINT, BIT, BIGNUM, TIME_TZ, ENUM, UUID, VARIANT, GEOMETRY), coordinated with loup-sqlite:lead and loup-postgres:lead so one spec serves all three engines. Depends on: E36.1, E03.1. Done when: our review is posted in the A6 thread and the spec Loup merges covers E03's needs, or the gaps are listed as follow-up asks.
 
