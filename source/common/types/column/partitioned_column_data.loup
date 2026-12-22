@@ -1,0 +1,230 @@
+@mode(host.dual)
+
+# Columns in several collections, one for each partition.
+# Upstream: src/common/types/column/partitioned_column_data.cpp,
+# src/include/duckdb/common/types/column/partitioned_column_data.hpp. The one by the bits of a hash is in
+# common/radix_partitioning.loup. Not ported here yet: HivePartitionedColumnData, by values (E21).
+#
+# How many rows of a chunk go to which partition is in one array with a place for each partition; upstream has a map for
+# more than 256 of them.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.exception import (InternalException);
+from common.types.column.column_data_allocator import (ColumnDataAllocator, managedColumnDataAllocator);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (fillMemory, load64, store32, store64);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BufferManager);
+
+pub class PartitionedColumnDataAppendState {
+    ## partition_indices: 64 bits for each row, the number of its partition; if `isConstant`, one for all rows.
+    pub let indices: AllocatedData;
+    pub var isConstant: bool = false;
+    ## The rows, those of the first partition first.
+    pub let partitionSel: SelectionVector;
+    ## partition_entries: 64 bits for where the rows of a partition end in `partitionSel`, and 64 for how many there
+    ## are.
+    pub var entries: AllocatedData;
+    pub let sliceChunk: DataChunk;
+    pub var buffers: list[DataChunk] = [];
+    pub var appendStates: list[ColumnDataAppendState] = [];
+
+    pub func constructor() {
+        this.indices = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 8);
+        this.partitionSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.entries = defaultAllocator().newData(16);
+        this.sliceChunk = DataChunk();
+    }
+
+    pub safe func setConstant(isConstant: bool) { let me = this; me.isConstant = isConstant; }
+
+    pub safe func usePartitions(buffers: list[DataChunk], appendStates: list[ColumnDataAppendState]) {
+        let me = this;
+        me.buffers = buffers;
+        me.appendStates = appendStates;
+        me.entries = defaultAllocator().newData((buffers.length() + 1) * 16);
+    }
+}
+
+pub abstract class PartitionedColumnData {
+    pub let bufferManager: BufferManager;
+    pub let types: list[LogicalType];
+    ## BufferSize: room for so many rows of each partition, which wait there until it is half full.
+    pub let bufferSize: int;
+    ## For `combine`, which several threads call.
+    let lock: Lock;
+    ## PartitionColumnDataAllocators: one for each partition, for the collections of all threads.
+    pub let allocators: list[ColumnDataAllocator];
+    ## GetPartitions
+    pub var partitions: list[ColumnDataCollection] = [];
+
+    pub func constructor(bufferManager: BufferManager, types: list[LogicalType],
+        allocators: list[ColumnDataAllocator], bufferSize: int) {
+        this.bufferSize = bufferSize;
+        this.bufferManager = bufferManager;
+        this.types = types;
+        this.allocators = allocators;
+        this.lock = Lock();
+    }
+
+    ## ComputePartitionIndices, into `state.indices`.
+    abstract func indicesOfChunk(state: PartitionedColumnDataAppendState, input: DataChunk);
+
+    pub safe func setPartitions(partitions: list[ColumnDataCollection]) {
+        let me = this;
+        me.partitions = partitions;
+    }
+
+    ## The collections of one thread, in the memory of the shared allocators.
+    pub func createPartitions() {
+        var partitions: list[ColumnDataCollection] = [];
+        for (allocator in this.allocators) {
+            let partition = ColumnDataCollection(allocator, this.types);
+            partitions.push(partition);
+        }
+        this.setPartitions(partitions);
+    }
+
+    ## InitializeAppendState
+    pub func initializeAppend(state: PartitionedColumnDataAppendState) {
+        state.sliceChunk.initialize(this.types);
+        var buffers: list[DataChunk] = [];
+        var appendStates: list[ColumnDataAppendState] = [];
+        for (partition in this.partitions) {
+            let appendState = ColumnDataAppendState();
+            partition.initializeAppend(appendState);
+            appendStates.push(appendState);
+            let buffer = DataChunk();
+            buffer.initialize(this.types, this.bufferSize);
+            buffers.push(buffer);
+        }
+        state.usePartitions(buffers, appendStates);
+    }
+
+    ## Append
+    pub func append(state: PartitionedColumnDataAppendState, input: DataChunk) {
+        if (input.count == 0) {
+            return;
+        }
+        this.indicesOfChunk(state, input);
+        let only = this.sortByPartition(state, input.count);
+        if (only >= 0) {
+            this.partitions[only].appendTo(state.appendStates[only], input);
+            return;
+        }
+        let entries = state.entries.address;
+        for (i in 0..this.partitions.length()) {
+            let length = load64(entries + i * 16 + 8);
+            if (length > 0) {
+                let first = load64(entries + i * 16) - length;
+                let rows = SelectionVector();
+                safe {
+                    rows.useRows(state.partitionSel.rows + first * 4);
+                }
+                this.appendPart(state, input, i, rows, length);
+            }
+        }
+    }
+
+    ## AppendInternal, for one of the partitions.
+    func appendPart(state: PartitionedColumnDataAppendState, input: DataChunk, index: int, rows: SelectionVector,
+        length: int) {
+        let partition = this.partitions[index];
+        let appendState = state.appendStates[index];
+        if (length >= this.bufferSize / 2) {
+            state.sliceChunk.reset();
+            state.sliceChunk.sliceOf(input, rows, length);
+            partition.appendTo(appendState, state.sliceChunk);
+            return;
+        }
+        let buffer = state.buffers[index];
+        buffer.appendSelected(input, false, rows, length);
+        if (buffer.count >= this.bufferSize / 2) {
+            partition.appendTo(appendState, buffer);
+            buffer.reset();
+            buffer.setCapacity(this.bufferSize);
+        }
+    }
+
+    ## BuildPartitionSel, and GetPartitionIndexIfSinglePartition: the number of the partition that all rows are of, or
+    ## -1.
+    func sortByPartition(state: PartitionedColumnDataAppendState, count: int): int {
+        let indices = state.indices.address;
+        let entries = state.entries.address;
+        let partitionCount = this.partitions.length();
+        let only = load64(indices);
+        if (state.isConstant) {
+            return only;
+        }
+        fillMemory(entries, 0, partitionCount * 16);
+        for (i in 0..count) {
+            let length = entries + load64(indices + i * 8) * 16 + 8;
+            store64(length, load64(length) + 1);
+        }
+        if (load64(entries + only * 16 + 8) == count) {
+            return only;
+        }
+        var offset = 0;
+        for (i in 0..partitionCount) {
+            store64(entries + i * 16, offset);
+            offset = offset + load64(entries + i * 16 + 8);
+        }
+        let order = state.partitionSel.rows;
+        for (i in 0..count) {
+            let entry = entries + load64(indices + i * 8) * 16;
+            let at = load64(entry);
+            store32(order + at * 4, i);
+            store64(entry, at + 1);
+        }
+        return -1;
+    }
+
+    ## FlushAppendState: the rows that still wait.
+    pub func flushAppendState(state: PartitionedColumnDataAppendState) {
+        for ((i, buffer) in state.buffers.enumerate()) {
+            if (buffer.count > 0) {
+                this.partitions[i].append(buffer);
+                buffer.reset();
+            }
+        }
+    }
+
+    ## Combine: the rows of the other one, which one thread made, become part of this one.
+    pub safe func combine(other: PartitionedColumnData) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.partitions.length() == 0) {
+                let theirs: list[ColumnDataCollection] = other.partitions;
+                me.partitions = theirs;
+                other.setPartitions([]);
+            } else {
+                if (me.partitions.length() != other.partitions.length()) {
+                    throw InternalException("PartitionedColumnData::Combine with another number of partitions");
+                }
+                for (i in 0..me.partitions.length()) {
+                    me.partitions[i].combine(other.partitions[i]);
+                }
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+}
+
+## CreateAllocator, for so many partitions.
+pub func partitionAllocators(manager: BufferManager, count: int): list[ColumnDataAllocator] {
+    var out: list[ColumnDataAllocator] = [];
+    for (i in 0..count) {
+        let allocator = managedColumnDataAllocator(manager);
+        allocator.makeShared();
+        allocator.setPartitionIndex(i);
+        out.push(allocator);
+    }
+    return out;
+}

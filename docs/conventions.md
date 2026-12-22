@@ -95,6 +95,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   `return [];`), and no name returns a string in one class and something else in another. Abstract methods that return
   objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like
   `xs.slice(1, n).join(", ")` leak too: bind the result first (`status/loup-asks/repro-native-leaks.loup`).
+- `import io.fs` in a native program makes others leak in the same way: each buffer manager that wrote temporary files
+  leaves three objects (measured; without the import none). The engine uses `source/platform/` and never imports it;
+  a test that spills reads its files with `textOfFile` of `tests/harness/row_samples.loup`.
 - `LOUP_ARC_LIVE=1` before a native program prints how many objects (`total`) and struct values (`vobj`) are still alive
   at its end: run the code 10 and 20 times and compare. It does not see lists and strings; for those compare the
   peak memory of 10,000 and 20,000 runs. The transformer (E05.2) leaked natively in these ways:

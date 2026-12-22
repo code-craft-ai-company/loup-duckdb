@@ -1,0 +1,329 @@
+@mode(host.dual)
+
+# The vectors of a columnar collection: where the values, the validity, the texts and the children of each are, and
+# how a chunk is read.
+# Upstream: src/common/types/column/column_data_collection_segment.cpp,
+# src/include/duckdb/common/types/column/column_data_collection_segment.hpp. How chunks get in is in
+# column_data_copy.loup.
+#
+# VectorDataIndex and VectorChildIndex are plain numbers here, -1 for none.
+
+from common.exception import (InternalException);
+from common.types.column.column_data_allocator import (ColumnDataAllocator, SwizzleMetaData);
+from common.types.column.column_data_scan_states import (ChunkManagementState, COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, nestedChildType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST,
+    PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.string_type import (StringHeap);
+from common.types.validity_mask import (countValidRows, ValidityMask);
+from common.types.vector import (addStringT, arrayChild, listBuffer, structBuffer, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory);
+
+## ValidityMask::STANDARD_MASK_SIZE
+const MASK_SIZE: int = 256;
+
+## VectorMetaData: the values of at most a vector, or a piece of memory for the texts of strings.
+pub class VectorMetaData {
+    pub let blockId: int;
+    pub let offset: int;
+    ## How many values there are.
+    pub var count: int = 0;
+    pub var swizzleData: list[SwizzleMetaData] = [];
+    ## The place in the segment's `childIndices` with the index of the child, or of the first one of a STRUCT, whose
+    ## others follow. The child of strings is the first piece of memory with their texts.
+    pub var childIndex: int = -1;
+    ## What goes on where this one is full: there can be more than a vector of the elements of lists.
+    pub var nextData: int = -1;
+
+    pub func constructor(blockId: int, offset: int) {
+        this.blockId = blockId;
+        this.offset = offset;
+    }
+
+    pub safe func addCount(count: int) { let me = this; me.count = me.count + count; }
+    pub safe func addSwizzle(swizzle: SwizzleMetaData) { let me = this; me.swizzleData.push(swizzle); }
+    pub safe func setChildIndex(index: int) { let me = this; me.childIndex = index; }
+    pub safe func setNextData(index: int) { let me = this; me.nextData = index; }
+}
+
+pub class ChunkMetaData {
+    ## The vector of each column.
+    pub var vectorData: list[int] = [];
+    ## The blocks that it is in, each once.
+    pub var blockIds: list[int] = [];
+    pub var count: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func addVector(index: int) { let me = this; me.vectorData.push(index); }
+    pub safe func addCount(count: int) { let me = this; me.count = me.count + count; }
+
+    pub safe func addBlock(id: int) {
+        let me = this;
+        let known = me.blockIds.length();
+        if (id < 0 or (known > 0 and me.blockIds[known - 1] == id) or me.blockIds.contains(id)) {
+            return;
+        }
+        me.blockIds.push(id);
+    }
+
+    ## ChunkReference::GetMinimumBlockID; -1 for a chunk that is in memory of an allocator.
+    pub func minimumBlockId(): int {
+        if (this.blockIds.length() == 0) {
+            return -1;
+        }
+        var out = this.blockIds[0];
+        for (id in this.blockIds) {
+            if (id < out) {
+                out = id;
+            }
+        }
+        return out;
+    }
+}
+
+## The bytes of a value in a vector of the collection: none for a STRUCT or an ARRAY.
+pub func columnValueSize(t: LogicalType): int {
+    let physical = t.internalType();
+    return if (physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_ARRAY) { 0 }
+        else { physicalTypeSize(physical) };
+}
+
+## GetDataSize, and GetValidityPointerForWriting less the address: the validity is after the values.
+pub func columnDataSize(valueSize: int): int { return valueSize * STANDARD_VECTOR_SIZE; }
+
+pub class ColumnDataCollectionSegment {
+    pub let allocator: ColumnDataAllocator;
+    pub let types: list[LogicalType];
+    pub var count: int = 0;
+    pub var chunks: list[ChunkMetaData] = [];
+    pub var vectors: list[VectorMetaData] = [];
+    pub var childIndices: list[int] = [];
+    ## The texts of strings, unless they are in blocks of the buffer manager.
+    pub let heap: StringHeap;
+
+    pub func constructor(allocator: ColumnDataAllocator, types: list[LogicalType]) {
+        this.allocator = allocator;
+        this.types = types;
+        let memory = allocator.getAllocator();
+        this.heap = StringHeap(memory);
+    }
+
+    pub func chunkCount(): int { return this.chunks.length(); }
+    pub func lastChunk(): ChunkMetaData { return this.chunks[this.chunks.length() - 1]; }
+    pub safe func addCount(count: int) { let me = this; me.count = me.count + count; }
+
+    ## What is used, and what is allocated, if the allocator is not shared.
+    pub func sizeInBytes(): int { return this.allocator.sizeInBytes() + this.heap.sizeInBytes(); }
+    pub func allocationSize(): int { return this.allocator.allocatedSize + this.heap.allocationSize(); }
+
+    # ---- new vectors
+
+    safe func allocate(size: int, chunk: ChunkMetaData, state: ChunkManagementState?): int {
+        let me = this;
+        let place = me.allocator.allocateData(size, state);
+        chunk.addBlock(place.blockId);
+        me.vectors.push(VectorMetaData(place.blockId, place.offset));
+        return me.vectors.length() - 1;
+    }
+
+    ## AllocateVector: returns its index. `previous` is the vector that it continues, or -1.
+    pub safe func allocateVector(t: LogicalType, chunk: ChunkMetaData, state: ChunkManagementState?,
+        previous: int): int {
+        let me = this;
+        let index = me.allocate(columnDataSize(columnValueSize(t)) + MASK_SIZE, chunk, state);
+        if (previous >= 0) {
+            me.vectors[previous].setNextData(index);
+        }
+        if (t.internalType() == PHYSICAL_TYPE_STRUCT) {
+            let info = structInfo(t);
+            let children = info.childTypes.length();
+            let base = me.childIndices.length();
+            for (i in 0..children) {
+                me.childIndices.push(-1);
+            }
+            for (i in 0..children) {
+                var previousChild = -1;
+                if (previous >= 0) {
+                    previousChild = me.childIndices[me.vectors[previous].childIndex + i];
+                }
+                me.childIndices[base + i] = me.allocateVector(info.childTypes[i], chunk, state, previousChild);
+            }
+            me.vectors[index].setChildIndex(base);
+        }
+        return index;
+    }
+
+    ## AllocateStringHeap: memory for texts of `size` bytes, after `previous` if there is one.
+    pub safe func allocateStringHeap(size: int, chunk: ChunkMetaData, state: ChunkManagementState,
+        previous: int): int {
+        let me = this;
+        let index = me.allocate((size + 7) & -8, chunk, Some(state));
+        if (previous >= 0) {
+            me.vectors[previous].setNextData(index);
+        }
+        return index;
+    }
+
+    pub safe func allocateNewChunk() {
+        let me = this;
+        let chunk = ChunkMetaData();
+        for (t in me.types) {
+            chunk.addVector(me.allocateVector(t, chunk, None, -1));
+        }
+        me.chunks.push(chunk);
+    }
+
+    ## GetChildIndex: the index of the child `child` of a vector.
+    pub func childOf(vector: VectorMetaData, child: int = 0): int {
+        return this.childIndices[vector.childIndex + child];
+    }
+
+    ## AddChildIndex, for a vector with one child.
+    pub safe func setChild(vector: VectorMetaData, index: int) {
+        let me = this;
+        me.childIndices.push(index);
+        vector.setChildIndex(me.childIndices.length() - 1);
+    }
+
+    ## Where the memory of a vector is.
+    pub func addressOf(state: ChunkManagementState, vector: VectorMetaData): int {
+        return this.allocator.dataPointer(state, vector.blockId, vector.offset);
+    }
+
+    # ---- reading
+
+    ## InitializeChunkState: pins the blocks of a chunk.
+    pub func initializeChunkState(index: int, state: ChunkManagementState) {
+        let ids: list[int] = this.chunks[index].blockIds;
+        this.allocator.pinBlocks(state, ids);
+    }
+
+    ## ReadVectorInternal: values and validity; returns how many values there are.
+    func readValues(state: ChunkManagementState, index: int, result: Vector): int {
+        let size = columnValueSize(result.valueType);
+        let first = this.vectors[index];
+        let mask = result.validity;
+        if (first.nextData < 0 and state.properties != COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY) {
+            let address = this.addressOf(state, first);
+            result.setData(address);
+            let words = validityOf(address, size, first.count);
+            safe {
+                mask.useWords(words, STANDARD_VECTOR_SIZE);
+            }
+            return first.count;
+        }
+        var count = 0;
+        var next = index;
+        while (next >= 0) {
+            count = count + this.vectors[next].count;
+            next = this.vectors[next].nextData;
+        }
+        result.resize(0, count);
+        var offset = 0;
+        next = index;
+        while (next >= 0) {
+            let current = this.vectors[next];
+            let address = this.addressOf(state, current);
+            if (size > 0) {
+                copyMemory(result.data + offset * size, address, current.count * size);
+            }
+            let given = ValidityMask();
+            let words = validityOf(address, size, current.count);
+            safe {
+                given.useWords(words, STANDARD_VECTOR_SIZE);
+                mask.sliceInPlace(given, offset, 0, current.count);
+            }
+            offset = offset + current.count;
+            next = current.nextData;
+        }
+        return count;
+    }
+
+    ## ReadVector
+    pub func readVector(state: ChunkManagementState, index: int, result: Vector): int {
+        let first = this.vectors[index];
+        if (first.count == 0) {
+            return 0;
+        }
+        let physical = result.valueType.internalType();
+        let count = this.readValues(state, index, result);
+        if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(result);
+            let elements = this.readVector(state, this.childOf(first), holder.child);
+            holder.setSize(elements);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let elements = arrayChild(result);
+            this.readVector(state, this.childOf(first), elements);
+        } else if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(result);
+            for ((i, child) in holder.children.enumerate()) {
+                if (this.readVector(state, this.childOf(first, i), child) != count) {
+                    throw InternalException("Column Data Collection: mismatch in struct child sizes");
+                }
+            }
+        } else if (physical == PHYSICAL_TYPE_VARCHAR) {
+            let isCopy = state.properties == COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY;
+            if (this.allocator.movesStrings()) {
+                this.unswizzle(state, index, result, isCopy or first.nextData >= 0);
+            }
+            if (isCopy) {
+                for (row in 0..count) {
+                    if (result.validity.rowIsValid(row)) {
+                        addStringT(result, result.data + row * 16, result.data + row * 16);
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    func unswizzle(state: ChunkManagementState, index: int, result: Vector, copied: bool) {
+        var offset = 0;
+        var next = index;
+        while (next >= 0) {
+            let current = this.vectors[next];
+            for (swizzle in current.swizzleData) {
+                let heap = this.addressOf(state, this.vectors[swizzle.childIndex]);
+                this.allocator.unswizzlePointers(result, swizzle, heap, offset, copied);
+            }
+            offset = offset + current.count;
+            next = current.nextData;
+        }
+    }
+
+    ## ReadChunk: these columns of a chunk.
+    pub func readChunk(index: int, state: ChunkManagementState, result: DataChunk, columnIds: list[int]) {
+        result.reset();
+        this.initializeChunkState(index, state);
+        let chunk = this.chunks[index];
+        for ((i, column) in columnIds.enumerate()) {
+            this.readVector(state, chunk.vectorData[column], result.data[i]);
+        }
+        result.setCardinality(chunk.count);
+    }
+
+    ## FetchChunk: a copy of these columns of a chunk.
+    pub func fetchChunk(index: int, result: DataChunk, columnIds: list[int]) {
+        let state = ChunkManagementState(COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY);
+        this.readChunk(index, state, result, columnIds);
+    }
+
+    ## Verify: the chunks have as many rows as the segment says.
+    pub func verify() {
+        var rows = 0;
+        for (chunk in this.chunks) {
+            rows = rows + chunk.count;
+        }
+        if (rows != this.count) {
+            throw InternalException("ColumnDataCollectionSegment::Verify: the rows of the chunks do not add up");
+        }
+    }
+}
+
+## GetValidityPointer: the words of the validity, or 0 if the first `count` values are valid.
+func validityOf(address: int, valueSize: int, count: int): int {
+    let words = address + columnDataSize(valueSize);
+    return if (countValidRows(words, count) == count) { 0 } else { words };
+}

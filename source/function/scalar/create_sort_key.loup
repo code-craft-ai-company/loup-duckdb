@@ -1,0 +1,782 @@
+@mode(host.dual)
+
+# Sort keys: the bytes of a key compare like the values that it is made of, in any order that ORDER BY can ask for.
+# Upstream: src/function/scalar/create_sort_key.cpp, src/include/duckdb/function/create_sort_key.hpp, and
+# src/include/duckdb/common/radix.hpp.
+# Not ported here yet: the functions create_sort_key and decode_sort_key themselves, with their binding (E18), which
+# call `createSortKeys` and `decodeSortKeys`.
+#
+# Every value begins with a byte that says whether it is NULL. A number follows with its highest byte first and its sign
+# bit changed, a string with a zero byte at its end, the elements of a list each like a value and then a zero byte. For
+# DESC all bytes are inverted, but for those that say whether a value is NULL.
+
+from common.allocator import (defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_VARCHAR,
+    ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.exception import (BinderException, InternalException, InvalidInputException, NotImplementedException);
+from common.numeric import (addWrap, byteSwap16, byteSwap32, byteSwap64);
+from common.string_util import (lower);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE,
+    PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64,
+    PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_INTERVAL, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_UINT128,
+    PHYSICAL_TYPE_UINT16, PHYSICAL_TYPE_UINT32, PHYSICAL_TYPE_UINT64, PHYSICAL_TYPE_UINT8, PHYSICAL_TYPE_VARCHAR,
+    physicalTypeSize);
+from common.types.selection_vector import (selectedRow);
+from common.types.string_type import (finalizeString, shortenString, stringData, stringSize);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (arrayBuffer, emptyString, flatSetNull, listBuffer, structBuffer, UnifiedVectorFormat,
+    Vector);
+from os.memory import (fillMemory, load16, load32, load64, load8, store16, store32, store64, store8);
+
+const NULL_FIRST_BYTE: int = 1;
+const NULL_LAST_BYTE: int = 2;
+const BLOB_ESCAPE_CHARACTER: int = 1;
+
+pub class OrderModifiers {
+    ## ORDER_TYPE_ASCENDING or ORDER_TYPE_DESCENDING
+    pub let orderType: int;
+    ## ORDER_BY_NULL_TYPE_NULLS_FIRST or ORDER_BY_NULL_TYPE_NULLS_LAST
+    pub let nullType: int;
+
+    pub func constructor(orderType: int, nullType: int) {
+        this.orderType = orderType;
+        this.nullType = nullType;
+    }
+
+    pub func equals(other: OrderModifiers): bool {
+        return this.orderType == other.orderType and this.nullType == other.nullType;
+    }
+
+    pub func isDescending(): bool { return this.orderType == ORDER_TYPE_DESCENDING; }
+
+    ## What holds for the elements of nested types: there the order alone decides where a NULL goes, as in PostgreSQL.
+    func ofChildren(): OrderModifiers {
+        let nullType = if (this.isDescending()) { ORDER_BY_NULL_TYPE_NULLS_FIRST } else {
+            ORDER_BY_NULL_TYPE_NULLS_LAST };
+        return OrderModifiers(this.orderType, nullType);
+    }
+
+    ## The byte before a NULL. The one before another value is the other one of the two.
+    func nullByte(): int {
+        return if (this.nullType == ORDER_BY_NULL_TYPE_NULLS_LAST) { NULL_LAST_BYTE } else { NULL_FIRST_BYTE };
+    }
+}
+
+## OrderModifiers::Parse, of a text such as "DESC NULLS LAST".
+pub func parseOrderModifiers(text: string): OrderModifiers {
+    let words = lower(text).replace("_", " ");
+    let isAscending = words.starts_with("asc");
+    if (not isAscending and not words.starts_with("desc")) {
+        throw BinderException("create_sort_key modifier must start with either ASC or DESC");
+    }
+    let isFirst = words.ends_with("nulls first");
+    if (not isFirst and not words.ends_with("nulls last")) {
+        throw BinderException("create_sort_key modifier must end with either NULLS FIRST or NULLS LAST");
+    }
+    let orderType = if (isAscending) { ORDER_TYPE_ASCENDING } else { ORDER_TYPE_DESCENDING };
+    let nullType = if (isFirst) { ORDER_BY_NULL_TYPE_NULLS_FIRST } else { ORDER_BY_NULL_TYPE_NULLS_LAST };
+    return OrderModifiers(orderType, nullType);
+}
+
+## The part of CreateSortKeyBind that finds the type of the keys: BIGINT if every key has the same bytes, not more than
+## eight, else BLOB.
+pub func sortKeyIsNumber(types: list[LogicalType]): bool {
+    var size = 0;
+    for (t in types) {
+        let physical = t.internalType();
+        if (not isFixedSize(physical)) {
+            return false;
+        }
+        size = size + physicalTypeSize(physical) + 1;
+    }
+    return size <= 8;
+}
+
+func isFixedSize(physical: int): bool {
+    return physical != PHYSICAL_TYPE_VARCHAR and physical != PHYSICAL_TYPE_STRUCT and physical != PHYSICAL_TYPE_LIST
+        and physical != PHYSICAL_TYPE_ARRAY;
+}
+
+# ---- numbers
+
+# How the bytes of a type of fixed size are changed.
+
+const OF_UNSIGNED: int = 0;
+const OF_SIGNED: int = 1;
+const OF_FLOAT: int = 2;
+const OF_DOUBLE: int = 3;
+const OF_INT128: int = 4;
+const OF_UINT128: int = 5;
+const OF_INTERVAL: int = 6;
+
+func fixedKindOf(physical: int): int {
+    if (physical == PHYSICAL_TYPE_INT8 or physical == PHYSICAL_TYPE_INT16 or physical == PHYSICAL_TYPE_INT32
+        or physical == PHYSICAL_TYPE_INT64) {
+        return OF_SIGNED;
+    }
+    if (physical == PHYSICAL_TYPE_BOOL or physical == PHYSICAL_TYPE_UINT8 or physical == PHYSICAL_TYPE_UINT16
+        or physical == PHYSICAL_TYPE_UINT32 or physical == PHYSICAL_TYPE_UINT64) {
+        return OF_UNSIGNED;
+    }
+    if (physical == PHYSICAL_TYPE_FLOAT) { return OF_FLOAT; }
+    if (physical == PHYSICAL_TYPE_DOUBLE) { return OF_DOUBLE; }
+    if (physical == PHYSICAL_TYPE_INT128) { return OF_INT128; }
+    if (physical == PHYSICAL_TYPE_UINT128) { return OF_UINT128; }
+    if (physical == PHYSICAL_TYPE_INTERVAL) { return OF_INTERVAL; }
+    throw NotImplementedException("Unsupported physical type " + physical.to_string() + " in GetSortKeyLength");
+}
+
+const SIGN_32: int = 2147483648;
+const ALL_32: int = 4294967295;
+const INFINITY_32: int = 2139095040;
+const INFINITY_64: int = 9218868437227405312;
+const NAN_32: int = 2143289344;
+const NAN_64: int = 9221120237041090560;
+
+## Radix::EncodeFloat, of the bits: greater numbers have greater words. Then come infinity and NaN.
+func encodeFloat(bits: int): int {
+    let magnitude = bits & 2147483647;
+    if (magnitude == 0) { return SIGN_32; }
+    if (magnitude > INFINITY_32) { return ALL_32; }
+    if (bits == INFINITY_32) { return ALL_32 - 1; }
+    if (magnitude == INFINITY_32) { return 0; }
+    return if (bits < SIGN_32) { bits | SIGN_32 } else { bits ^ ALL_32 };
+}
+
+func decodeFloat(word: int): int {
+    if (word == ALL_32) { return NAN_32; }
+    if (word == ALL_32 - 1) { return INFINITY_32; }
+    if (word == 0) { return INFINITY_32 | SIGN_32; }
+    return if ((word & SIGN_32) != 0) { word ^ SIGN_32 } else { word ^ ALL_32 };
+}
+
+const SIGN_64: int = 1 << 63;
+const LOW_63: int = 9223372036854775807;
+
+## Radix::EncodeDouble
+func encodeDouble(bits: int): int {
+    let magnitude = bits & LOW_63;
+    if (magnitude == 0) { return SIGN_64; }
+    if (magnitude > INFINITY_64) { return -1; }
+    if (bits == INFINITY_64) { return -2; }
+    if (magnitude == INFINITY_64) { return 0; }
+    return if (bits >= 0) { bits | SIGN_64 } else { bits ^ -1 };
+}
+
+func decodeDouble(word: int): int {
+    if (word == -1) { return NAN_64; }
+    if (word == -2) { return INFINITY_64; }
+    if (word == 0) { return INFINITY_64 | SIGN_64; }
+    return if (word < 0) { word ^ SIGN_64 } else { word ^ -1 };
+}
+
+## Radix::EncodeData: the bytes of a value to `to`, all of them inverted if `flip` is -1 and not 0.
+func encodeFixed(kind: int, size: int, source: int, to: int, flip: int) {
+    if (kind <= OF_SIGNED) {
+        if (size == 8) {
+            store64(to, byteSwap64(load64(source) ^ (if (kind == OF_SIGNED) { SIGN_64 } else { 0 })) ^ flip);
+        } else if (size == 4) {
+            store32(to, byteSwap32(load32(source) ^ (if (kind == OF_SIGNED) { SIGN_32 } else { 0 }))
+                ^ (flip & ALL_32));
+        } else if (size == 2) {
+            store16(to, byteSwap16(load16(source) ^ (if (kind == OF_SIGNED) { 32768 } else { 0 })) ^ (flip & 65535));
+        } else {
+            store8(to, load8(source) ^ (if (kind == OF_SIGNED) { 128 } else { 0 }) ^ (flip & 255));
+        }
+    } else if (kind == OF_FLOAT) {
+        store32(to, byteSwap32(encodeFloat(load32(source))) ^ (flip & ALL_32));
+    } else if (kind == OF_DOUBLE) {
+        store64(to, byteSwap64(encodeDouble(load64(source))) ^ flip);
+    } else if (kind == OF_INTERVAL) {
+        encodeFixed(OF_SIGNED, 4, source, to, flip);
+        encodeFixed(OF_SIGNED, 4, source + 4, to + 4, flip);
+        encodeFixed(OF_SIGNED, 8, source + 8, to + 8, flip);
+    } else {
+        # the upper half first
+        encodeFixed(if (kind == OF_INT128) { OF_SIGNED } else { OF_UNSIGNED }, 8, source + 8, to, flip);
+        encodeFixed(OF_UNSIGNED, 8, source, to + 8, flip);
+    }
+}
+
+## Radix::DecodeData
+func decodeFixed(kind: int, size: int, source: int, to: int, flip: int) {
+    if (kind <= OF_SIGNED) {
+        if (size == 8) {
+            store64(to, byteSwap64(load64(source) ^ flip) ^ (if (kind == OF_SIGNED) { SIGN_64 } else { 0 }));
+        } else if (size == 4) {
+            store32(to, byteSwap32(load32(source) ^ (flip & ALL_32))
+                ^ (if (kind == OF_SIGNED) { SIGN_32 } else { 0 }));
+        } else if (size == 2) {
+            store16(to, byteSwap16(load16(source) ^ (flip & 65535)) ^ (if (kind == OF_SIGNED) { 32768 } else { 0 }));
+        } else {
+            store8(to, load8(source) ^ (flip & 255) ^ (if (kind == OF_SIGNED) { 128 } else { 0 }));
+        }
+    } else if (kind == OF_FLOAT) {
+        store32(to, decodeFloat(byteSwap32(load32(source) ^ (flip & ALL_32))));
+    } else if (kind == OF_DOUBLE) {
+        store64(to, decodeDouble(byteSwap64(load64(source) ^ flip)));
+    } else if (kind == OF_INTERVAL) {
+        decodeFixed(OF_SIGNED, 4, source, to, flip);
+        decodeFixed(OF_SIGNED, 4, source + 4, to + 4, flip);
+        decodeFixed(OF_SIGNED, 8, source + 8, to + 8, flip);
+    } else {
+        decodeFixed(if (kind == OF_INT128) { OF_SIGNED } else { OF_UNSIGNED }, 8, source, to + 8, flip);
+        decodeFixed(OF_UNSIGNED, 8, source + 8, to, flip);
+    }
+}
+
+# ---- strings
+
+const ONES: int = 72340172838076673;
+const LOW_BITS: int = 9187201950435737471;
+
+## SortKeyVarcharOperator::Encode: every byte is one more, so that none is zero. Returns where the key goes on.
+func encodeText(string_: int, to: int, flip: int): int {
+    let size = stringSize(string_);
+    var source = stringData(string_);
+    var out = to;
+    let end = source + size;
+    while (source + 8 <= end) {
+        # eight bytes at once: the addition does not carry from one to the next
+        let word = load64(source);
+        store64(out, addWrap(word & LOW_BITS, ONES) ^ (word & (LOW_BITS ^ -1)) ^ flip);
+        source = source + 8;
+        out = out + 8;
+    }
+    while (source < end) {
+        store8(out, ((load8(source) + 1) & 255) ^ (flip & 255));
+        source = source + 1;
+        out = out + 1;
+    }
+    store8(out, flip & 255);
+    return out + 1;
+}
+
+## SortKeyBlobOperator::GetEncodeLength, without the delimiter.
+func escapedSize(string_: int): int {
+    let size = stringSize(string_);
+    var source = stringData(string_);
+    let end = source + size;
+    var out = size;
+    while (source < end) {
+        if (load8(source) <= 1) {
+            out = out + 1;
+        }
+        source = source + 1;
+    }
+    return out;
+}
+
+## SortKeyBlobOperator::Encode: a byte 1 goes before the bytes 0 and 1.
+func encodeBlob(string_: int, to: int, flip: int): int {
+    let size = stringSize(string_);
+    var source = stringData(string_);
+    let end = source + size;
+    var out = to;
+    while (source < end) {
+        let c = load8(source);
+        if (c <= 1) {
+            store8(out, BLOB_ESCAPE_CHARACTER ^ (flip & 255));
+            out = out + 1;
+        }
+        store8(out, c ^ (flip & 255));
+        out = out + 1;
+        source = source + 1;
+    }
+    store8(out, flip & 255);
+    return out + 1;
+}
+
+# ---- the keys of a chunk
+
+## SortKeyVectorData
+class SortKeyColumn {
+    pub let view: UnifiedVectorFormat;
+    pub let size: int;
+    pub let physical: int;
+    pub let isText: bool;
+    ## For an ARRAY.
+    pub let arraySize: int;
+    pub let children: list[SortKeyColumn];
+    pub let nullByte: int;
+    pub let validByte: int;
+    ## -1 for DESC, else 0.
+    pub let flip: int;
+
+    pub func constructor(v: Vector, size: int, modifiers: OrderModifiers) {
+        this.view = v.toUnifiedFormat(size);
+        this.size = size;
+        let physical = v.valueType.internalType();
+        this.physical = physical;
+        this.isText = v.valueType.id == LOGICAL_TYPE_ID_VARCHAR;
+        this.nullByte = modifiers.nullByte();
+        this.validByte = NULL_FIRST_BYTE + NULL_LAST_BYTE - modifiers.nullByte();
+        this.flip = if (modifiers.isDescending()) { -1 } else { 0 };
+        let below = modifiers.ofChildren();
+        var arraySize = 0;
+        var children: list[SortKeyColumn] = [];
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(v);
+            for (child in holder.children) {
+                let column = SortKeyColumn(child, size, below);
+                children.push(column);
+            }
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(v);
+            arraySize = holder.arraySize;
+            let column = SortKeyColumn(holder.child, size * arraySize, below);
+            children.push(column);
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(v);
+            let column = SortKeyColumn(holder.child, if (size == 0) { 0 } else { holder.size }, below);
+            children.push(column);
+        }
+        this.arraySize = arraySize;
+        this.children = children;
+    }
+
+    func isValid(at: int): bool { return rowIsValid(this.view.validity.words, at); }
+
+    ## GetListEntry: where the elements of the row `at` begin.
+    func firstElement(at: int): int {
+        return if (this.physical == PHYSICAL_TYPE_ARRAY) { at * this.arraySize } else {
+            load64(this.view.data + at * 16) };
+    }
+
+    func elementCount(at: int): int {
+        return if (this.physical == PHYSICAL_TYPE_ARRAY) { this.arraySize } else {
+            load64(this.view.data + at * 16 + 8) };
+    }
+
+    ## GetSortKeyLengthRecursive: adds to the 64 bits of each row at `lengths` how many bytes the rows from `start` to
+    ## `end` need, or to those of the row `only` if that is not -1.
+    pub func addLengths(start: int, end: int, only: int, lengths: int) {
+        let physical = this.physical;
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            for (r in start..end) {
+                addTo(lengths, r, only, 1);
+            }
+            for (child in this.children) {
+                child.addLengths(start, end, only, lengths);
+            }
+            return;
+        }
+        let isNested = physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY;
+        let isString = physical == PHYSICAL_TYPE_VARCHAR;
+        let size = if (isNested or isString) { 0 } else { physicalTypeSize(physical) };
+        for (r in start..end) {
+            let at = selectedRow(this.view.rows, r);
+            let isValid = this.isValid(at);
+            if (isNested) {
+                # the elements of an ARRAY are there even if it is NULL
+                if (not isValid and physical == PHYSICAL_TYPE_LIST) {
+                    addTo(lengths, r, only, 1);
+                    continue;
+                }
+                addTo(lengths, r, only, 2);
+                let first = this.firstElement(at);
+                let count = this.elementCount(at);
+                if (count > 0) {
+                    this.children[0].addLengths(first, first + count, if (only < 0) { r } else { only }, lengths);
+                }
+            } else if (not isValid) {
+                addTo(lengths, r, only, 1);
+            } else if (not isString) {
+                addTo(lengths, r, only, size + 1);
+            } else if (this.isText) {
+                addTo(lengths, r, only, stringSize(this.view.data + at * 16) + 2);
+            } else {
+                addTo(lengths, r, only, escapedSize(this.view.data + at * 16) + 2);
+            }
+        }
+    }
+
+    ## ConstructSortKeyRecursive: writes the rows from `start` to `end` to where the 64 bits of each row at `places`
+    ## say, or of the row `only` if that is not -1, and moves these on.
+    pub func write(start: int, end: int, only: int, places: int) {
+        let physical = this.physical;
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            this.writeStructs(start, end, only, places);
+        } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+            this.writeLists(start, end, only, places);
+        } else if (physical == PHYSICAL_TYPE_VARCHAR) {
+            this.writeStrings(start, end, only, places);
+        } else {
+            this.writeNumbers(start, end, only, places);
+        }
+    }
+
+    func writeNumbers(start: int, end: int, only: int, places: int) {
+        let kind = fixedKindOf(this.physical);
+        let size = physicalTypeSize(this.physical);
+        let rows = this.view.rows;
+        let words = this.view.validity.words;
+        for (r in start..end) {
+            let at = selectedRow(rows, r);
+            let place = places + (if (only < 0) { r } else { only }) * 8;
+            let to = load64(place);
+            if (rowIsValid(words, at)) {
+                store8(to, this.validByte);
+                encodeFixed(kind, size, this.view.data + at * size, to + 1, this.flip);
+                store64(place, to + 1 + size);
+            } else {
+                store8(to, this.nullByte);
+                store64(place, to + 1);
+            }
+        }
+    }
+
+    func writeStrings(start: int, end: int, only: int, places: int) {
+        for (r in start..end) {
+            let at = selectedRow(this.view.rows, r);
+            let place = places + (if (only < 0) { r } else { only }) * 8;
+            let to = load64(place);
+            if (not this.isValid(at)) {
+                store8(to, this.nullByte);
+                store64(place, to + 1);
+                continue;
+            }
+            store8(to, this.validByte);
+            let entry = this.view.data + at * 16;
+            store64(place, if (this.isText) { encodeText(entry, to + 1, this.flip) } else {
+                encodeBlob(entry, to + 1, this.flip) });
+        }
+    }
+
+    func writeValidity(r: int, place: int) {
+        let to = load64(place);
+        store8(to, if (this.isValid(selectedRow(this.view.rows, r))) { this.validByte } else { this.nullByte });
+        store64(place, to + 1);
+    }
+
+    ## ConstructSortKeyStruct
+    func writeStructs(start: int, end: int, only: int, places: int) {
+        if (only < 0) {
+            for (r in start..end) {
+                this.writeValidity(r, places + r * 8);
+            }
+            for (child in this.children) {
+                child.write(start, end, -1, places);
+            }
+            return;
+        }
+        # several structs for one key, one after the other
+        for (r in start..end) {
+            this.writeValidity(r, places + only * 8);
+            for (child in this.children) {
+                child.write(r, r + 1, only, places);
+            }
+        }
+    }
+
+    ## ConstructSortKeyList
+    func writeLists(start: int, end: int, only: int, places: int) {
+        for (r in start..end) {
+            let at = selectedRow(this.view.rows, r);
+            let row = if (only < 0) { r } else { only };
+            this.writeValidity(r, places + row * 8);
+            if (this.physical == PHYSICAL_TYPE_LIST and not this.isValid(at)) {
+                continue;
+            }
+            let count = this.elementCount(at);
+            if (count > 0) {
+                let first = this.firstElement(at);
+                this.children[0].write(first, first + count, row, places);
+            }
+            let to = load64(places + row * 8);
+            store8(to, this.flip & 255);
+            store64(places + row * 8, to + 1);
+        }
+    }
+}
+
+func addTo(lengths: int, row: int, only: int, bytes: int) {
+    let place = lengths + (if (only < 0) { row } else { only }) * 8;
+    store64(place, load64(place) + bytes);
+}
+
+## CreateSortKeyInternal: the keys of `count` rows, into a flat vector of the type BLOB, or BIGINT if
+## `sortKeyIsNumber`.
+pub func createSortKeys(columns: list[Vector], modifiers: list[OrderModifiers], result: Vector, count: int) {
+    var keys: list[SortKeyColumn] = [];
+    var fixedSize = 0;
+    for ((i, v) in columns.enumerate()) {
+        let key = SortKeyColumn(v, count, modifiers[i]);
+        keys.push(key);
+        if (isFixedSize(key.physical)) {
+            fixedSize = fixedSize + physicalTypeSize(key.physical) + 1;
+        }
+    }
+    let allocator = defaultAllocator();
+    let room = allocator.newData(count * 16 + 8);
+    let lengths = room.address;
+    let places = lengths + count * 8;
+    fillMemory(lengths, 0, count * 8);
+    for (key in keys) {
+        # those of fixed size may be shorter because of a NULL, but there is room for the value
+        if (not isFixedSize(key.physical)) {
+            key.addLengths(0, count, -1, lengths);
+        }
+    }
+    let data = result.data;
+    if (result.valueType.id == LOGICAL_TYPE_ID_BIGINT) {
+        for (r in 0..count) {
+            store64(data + r * 8, 0);
+            store64(places + r * 8, data + r * 8);
+        }
+        for (key in keys) {
+            key.write(0, count, -1, places);
+        }
+        for (r in 0..count) {
+            store64(data + r * 8, byteSwap64(load64(data + r * 8)));
+        }
+        return;
+    }
+    if (result.valueType.id != LOGICAL_TYPE_ID_BLOB) {
+        throw InternalException("Unsupported key type for CreateSortKey");
+    }
+    for (r in 0..count) {
+        store64(places + r * 8, emptyString(result, data + r * 16, load64(lengths + r * 8) + fixedSize));
+    }
+    for (key in keys) {
+        key.write(0, count, -1, places);
+    }
+    for (r in 0..count) {
+        let entry = data + r * 16;
+        let allocated = load64(lengths + r * 8) + fixedSize;
+        shortenString(entry, load64(places + r * 8) - stringData(entry), allocated);
+    }
+}
+
+## CreateSortKeyHelpers::CreateSortKey, of all columns of a chunk.
+pub func createSortKeysOf(input: DataChunk, modifiers: list[OrderModifiers], result: Vector) {
+    createSortKeys(input.data, modifiers, result, input.count);
+}
+
+## CreateSortKeyHelpers::CreateSortKey, of one vector.
+pub func createSortKey(input: Vector, count: int, modifiers: OrderModifiers, result: Vector) {
+    let columns = [input];
+    let orders = [modifiers];
+    createSortKeys(columns, orders, result, count);
+}
+
+## CreateSortKeyHelpers::CreateSortKeyWithValidity: the key of a NULL is NULL.
+pub func createSortKeyWithValidity(input: Vector, result: Vector, modifiers: OrderModifiers, count: int) {
+    createSortKey(input, count, modifiers, result);
+    let view = input.toUnifiedFormat(count);
+    for (i in 0..count) {
+        if (not view.isValid(i)) {
+            flatSetNull(result, i);
+        }
+    }
+}
+
+# ---- back to values
+
+## DecodeSortKeyVectorData, for the values of a vector.
+class SortKeyDecoder {
+    let result: Vector;
+    let physical: int;
+    let isText: bool;
+    let nullByte: int;
+    let flip: int;
+    let children: list[SortKeyDecoder];
+
+    pub func constructor(result: Vector, modifiers: OrderModifiers) {
+        this.result = result;
+        let physical = result.valueType.internalType();
+        this.physical = physical;
+        this.isText = result.valueType.id == LOGICAL_TYPE_ID_VARCHAR;
+        this.nullByte = modifiers.nullByte();
+        this.flip = if (modifiers.isDescending()) { -1 } else { 0 };
+        let below = modifiers.ofChildren();
+        var children: list[SortKeyDecoder] = [];
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(result);
+            for (child in holder.children) {
+                let decoder = SortKeyDecoder(child, below);
+                children.push(decoder);
+            }
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(result);
+            let decoder = SortKeyDecoder(holder.child, below);
+            children.push(decoder);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(result);
+            let decoder = SortKeyDecoder(holder.child, below);
+            children.push(decoder);
+        }
+        this.children = children;
+    }
+
+    ## DecodeSortKeyRecursive: the rows from `first` on, from the keys at the addresses `places`, which move on.
+    pub func read(places: int, first: int, count: int) {
+        let physical = this.physical;
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            for (i in 0..count) {
+                this.readValidity(places + i * 8, first + i);
+            }
+            for (child in this.children) {
+                child.read(places, first, count);
+            }
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            for (i in 0..count) {
+                this.readList(places + i * 8, first + i);
+            }
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            for (i in 0..count) {
+                this.readArray(places + i * 8, first + i);
+            }
+        } else if (physical == PHYSICAL_TYPE_VARCHAR) {
+            for (i in 0..count) {
+                if (this.readValidity(places + i * 8, first + i)) {
+                    this.readString(places + i * 8, first + i);
+                }
+            }
+        } else {
+            let kind = fixedKindOf(physical);
+            let size = physicalTypeSize(physical);
+            for (i in 0..count) {
+                let place = places + i * 8;
+                if (this.readValidity(place, first + i)) {
+                    let source = load64(place);
+                    decodeFixed(kind, size, source, this.result.data + (first + i) * size, this.flip);
+                    store64(place, source + size);
+                }
+            }
+        }
+    }
+
+    ## The first byte of a value. False if it is NULL, which the row of the result is then.
+    func readValidity(place: int, row: int): bool {
+        let at = load64(place);
+        store64(place, at + 1);
+        if (load8(at) != this.nullByte) {
+            return true;
+        }
+        let validity = this.result.validity;
+        safe {
+            validity.setInvalid(row);
+        }
+        return false;
+    }
+
+    ## Decode of SortKeyVarcharOperator and SortKeyBlobOperator
+    func readString(place: int, row: int) {
+        let start = load64(place);
+        let flip = this.flip & 255;
+        let entry = this.result.data + row * 16;
+        # the delimiter is the byte 0
+        var end = start;
+        var size = 0;
+        while (load8(end) != flip) {
+            if (not this.isText and load8(end) == (BLOB_ESCAPE_CHARACTER ^ flip)) {
+                end = end + 1;
+            }
+            end = end + 1;
+            size = size + 1;
+        }
+        var to = emptyString(this.result, entry, size);
+        var at = start;
+        while (at < end) {
+            var c = load8(at) ^ flip;
+            if (this.isText) {
+                c = (c - 1) & 255;
+            } else if (c == BLOB_ESCAPE_CHARACTER) {
+                at = at + 1;
+                c = load8(at) ^ flip;
+            }
+            store8(to, c);
+            to = to + 1;
+            at = at + 1;
+        }
+        finalizeString(entry);
+        store64(place, end + 1);
+    }
+
+    ## DecodeSortKeyList
+    func readList(place: int, row: int) {
+        if (not this.readValidity(place, row)) {
+            return;
+        }
+        let holder = listBuffer(this.result);
+        let first = holder.size;
+        var size = first;
+        while (load8(load64(place)) != (this.flip & 255)) {
+            size = size + 1;
+            holder.reserve(size);
+            # the elements may be lists too, which are added to the end of theirs
+            this.children[0].read(place, size - 1, 1);
+        }
+        store64(place, load64(place) + 1);
+        store64(this.result.data + row * 16, first);
+        store64(this.result.data + row * 16 + 8, size - first);
+        holder.setSize(size);
+    }
+
+    ## DecodeSortKeyArray
+    func readArray(place: int, row: int) {
+        # a NULL has elements too
+        this.readValidity(place, row);
+        let arraySize = arrayBuffer(this.result).arraySize;
+        var found = 0;
+        while (load8(load64(place)) != (this.flip & 255)) {
+            found = found + 1;
+            if (found > arraySize) {
+                break;
+            }
+            this.children[0].read(place, row * arraySize + found - 1, 1);
+        }
+        store64(place, load64(place) + 1);
+        if (found != arraySize) {
+            throw InvalidInputException("Failed to decode array - found " + found.to_string()
+                + " elements but expected " + arraySize.to_string());
+        }
+    }
+}
+
+## DecodeSortKeyFunction: the columns of `count` keys, a vector of BLOB or BIGINT.
+pub func decodeSortKeys(keys: Vector, count: int, results: list[Vector], modifiers: list[OrderModifiers]) {
+    let view = keys.toUnifiedFormat(count);
+    let allocator = defaultAllocator();
+    let room = allocator.newData(count * 16 + 8);
+    let places = room.address;
+    let isNumber = keys.valueType.id == LOGICAL_TYPE_ID_BIGINT;
+    for (i in 0..count) {
+        let at = selectedRow(view.rows, i);
+        if (isNumber) {
+            let bytes = places + (count + i) * 8;
+            store64(bytes, byteSwap64(load64(view.data + at * 8)));
+            store64(places + i * 8, bytes);
+        } else {
+            store64(places + i * 8, stringData(view.data + at * 16));
+        }
+    }
+    for ((i, result) in results.enumerate()) {
+        let decoder = SortKeyDecoder(result, modifiers[i]);
+        decoder.read(places, 0, count);
+    }
+}
+
+## CreateSortKeyHelpers::DecodeSortKey: the row `row` of a vector from the key at the address `key`, a string_t. Returns
+## how many of its bytes that took.
+pub func decodeSortKey(key: int, result: Vector, row: int, modifiers: OrderModifiers): int {
+    let allocator = defaultAllocator();
+    let place = allocator.newData(8);
+    store64(place.address, stringData(key));
+    let decoder = SortKeyDecoder(result, modifiers);
+    decoder.read(place.address, row, 1);
+    return load64(place.address) - stringData(key);
+}
+
+## CreateSortKeyHelpers::DecodeSortKey, to a row of a chunk.
+pub func decodeSortKeyToChunk(key: int, result: DataChunk, row: int, modifiers: list[OrderModifiers]) {
+    let allocator = defaultAllocator();
+    let place = allocator.newData(8);
+    store64(place.address, stringData(key));
+    for ((i, v) in result.data.enumerate()) {
+        let decoder = SortKeyDecoder(v, modifiers[i]);
+        decoder.read(place.address, row, 1);
+    }
+}

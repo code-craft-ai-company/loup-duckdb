@@ -1,0 +1,366 @@
+@mode(host.dual)
+
+# Chunks of columns that are kept: results of queries, the input of sorts and joins, tables of constants.
+# Upstream: src/common/types/column/column_data_collection.cpp,
+# src/include/duckdb/common/types/column/column_data_collection.hpp. How values get in is in column_data_copy.loup,
+# reading by chunks and rows and the comparison of two collections in column_data_collection_iterators.loup,
+# Serialize and Deserialize in storage/serialization/serialize_column_data.loup.
+# Not ported here yet: the constructor for a ClientContext, and the results that must not be read after their database
+# is closed (ColumnDataCollectionLifetime, E09).
+
+from common.allocator import (Allocator, defaultAllocator);
+from common.exception import (InternalException);
+from common.types.column.column_data_allocator import (ColumnDataAllocator, columnDataAllocatorOf,
+    managedColumnDataAllocator);
+from common.types.column.column_data_collection_segment import (ColumnDataCollectionSegment);
+from common.types.column.column_data_copy import (ColumnDataTarget, copyInto);
+from common.types.column.column_data_scan_states import (COLUMN_DATA_ALLOCATOR_BUFFER_MANAGER,
+    COLUMN_DATA_SCAN_ALLOW_ZERO_COPY, ColumnDataAppendState, ColumnDataLocalScanState, ColumnDataParallelScanState,
+    ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT);
+from common.types.string_type import (StringHeap);
+from common.types.vector import (UnifiedVectorFormat);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from storage.buffer.block_handle import (BufferManager);
+
+func isComplexType(t: LogicalType): bool {
+    let physical = t.internalType();
+    return physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY;
+}
+
+pub class ColumnDataCollection {
+    pub var allocator: ColumnDataAllocator;
+    pub let types: list[LogicalType];
+    pub var count: int = 0;
+    pub var segments: list[ColumnDataCollectionSegment] = [];
+    pub var partitionIndex: int = -1;
+
+    ## Several collections may have the same allocator. They then use the blocks of one another to the end.
+    pub func constructor(allocator: ColumnDataAllocator, types: list[LogicalType]) {
+        this.allocator = allocator;
+        this.types = types;
+    }
+
+    ## ColumnDataCollection(parent): an empty one that goes on in the blocks of this one, to which nothing may be
+    ## appended after this.
+    pub func createSibling(): ColumnDataCollection { return ColumnDataCollection(this.allocator, this.types); }
+
+    pub func columnCount(): int { return this.types.length(); }
+    pub func allocatorKind(): int { return this.allocator.kind; }
+    pub func bufferManager(): BufferManager { return this.allocator.bufferManager(); }
+
+    pub func sizeInBytes(): int {
+        var out = 0;
+        for (segment in this.segments) {
+            out = out + segment.sizeInBytes();
+        }
+        return out;
+    }
+
+    ## AllocationSize: what is allocated, of which `sizeInBytes` is in use.
+    pub func allocationSize(): int {
+        var out = 0;
+        for (segment in this.segments) {
+            out = out + segment.allocationSize();
+        }
+        return out;
+    }
+
+    pub func chunkCount(): int {
+        var out = 0;
+        for (segment in this.segments) {
+            out = out + segment.chunkCount();
+        }
+        return out;
+    }
+
+    ## SetPartitionIndex, before anything is appended.
+    pub safe func setPartitionIndex(index: int) {
+        let me = this;
+        me.partitionIndex = index;
+        me.allocator.setPartitionIndex(index);
+    }
+
+    ## GetHeapReferences: the heaps with the texts of strings, one for each segment.
+    pub func heapReferences(): list[StringHeap] {
+        var out: list[StringHeap] = [];
+        for (segment in this.segments) {
+            out.push(segment.heap);
+        }
+        return out;
+    }
+
+    func allColumns(): list[int] {
+        var out: list[int] = [];
+        for (i in 0..this.types.length()) {
+            out.push(i);
+        }
+        return out;
+    }
+
+    # ---- append
+
+    pub safe func initializeAppend(state: ColumnDataAppendState) {
+        let me = this;
+        state.chunkState.handles.clear();
+        if (me.segments.length() == 0) {
+            me.segments.push(ColumnDataCollectionSegment(me.allocator, me.types));
+        }
+        let segment = me.segments[me.segments.length() - 1];
+        if (segment.chunkCount() == 0) {
+            segment.allocateNewChunk();
+        }
+        segment.initializeChunkState(segment.chunkCount() - 1, state.chunkState);
+    }
+
+    ## Append
+    pub safe func appendTo(state: ColumnDataAppendState, input: DataChunk) {
+        let me = this;
+        let segment = me.segments[me.segments.length() - 1];
+        var views: list[UnifiedVectorFormat] = [];
+        for (v in input.data) {
+            if (isComplexType(v.valueType)) {
+                v.flatten(input.count);
+            }
+            let view = v.toUnifiedFormat(input.count);
+            views.push(view);
+        }
+        var offset = 0;
+        while (offset < input.count) {
+            let chunk = segment.lastChunk();
+            let room = STANDARD_VECTOR_SIZE - chunk.count;
+            let step = if (room < input.count - offset) { room } else { input.count - offset };
+            if (step > 0) {
+                let target = ColumnDataTarget(segment, state.chunkState, chunk);
+                for ((i, view) in views.enumerate()) {
+                    copyInto(target, chunk.vectorData[i], view, input.data[i], offset, step);
+                }
+                chunk.addCount(step);
+            }
+            offset = offset + step;
+            if (offset < input.count) {
+                segment.allocateNewChunk();
+                segment.initializeChunkState(segment.chunkCount() - 1, state.chunkState);
+            }
+        }
+        segment.addCount(input.count);
+        me.count = me.count + input.count;
+    }
+
+    ## Append with a state of its own.
+    pub func append(input: DataChunk) {
+        let state = ColumnDataAppendState();
+        this.initializeAppend(state);
+        this.appendTo(state, input);
+    }
+
+    ## Combine: the segments of the other one become part of this one, without a copy; the other one is empty then.
+    pub safe func combine(other: ColumnDataCollection) {
+        let me = this;
+        if (other.count == 0) {
+            return;
+        }
+        var isSame = me.types.length() == other.types.length();
+        for (i in 0..me.types.length()) {
+            isSame = isSame and me.types[i].equals(other.types[i]);
+        }
+        if (not isSame) {
+            throw InternalException("Attempting to combine ColumnDataCollections with mismatching types");
+        }
+        me.count = me.count + other.count;
+        for (segment in other.segments) {
+            me.segments.push(segment);
+        }
+        other.reset();
+    }
+
+    pub safe func reset() {
+        let me = this;
+        me.count = 0;
+        me.segments = [];
+        # nothing holds on to the memory any more
+        let fresh = me.allocator.createEmpty();
+        me.allocator = fresh;
+    }
+
+    pub func verify() {
+        var rows = 0;
+        for (segment in this.segments) {
+            segment.verify();
+            rows = rows + segment.count;
+        }
+        if (rows != this.count) {
+            throw InternalException("ColumnDataCollection::Verify: the rows of the segments do not add up");
+        }
+    }
+
+    # ---- scan
+
+    ## InitializeScanChunk, for all columns.
+    pub func initializeChunk(chunk: DataChunk) { chunk.initialize(this.types); }
+
+    ## InitializeScanChunk, for the columns of a scan.
+    pub func initializeScanChunk(state: ColumnDataScanState, chunk: DataChunk) {
+        var types: list[LogicalType] = [];
+        for (column in state.columnIds) {
+            types.push(this.types[column]);
+        }
+        chunk.initialize(types);
+    }
+
+    ## InitializeScan, of all columns.
+    pub func initializeScan(state: ColumnDataScanState, properties: int = COLUMN_DATA_SCAN_ALLOW_ZERO_COPY) {
+        let columns = this.allColumns();
+        state.initialize(columns, properties);
+    }
+
+    ## InitializeScan, of these columns. A parallel scan begins with its `scanState`.
+    pub func initializeScanOf(state: ColumnDataScanState, columnIds: list[int],
+        properties: int = COLUMN_DATA_SCAN_ALLOW_ZERO_COPY) {
+        state.initialize(columnIds, properties);
+    }
+
+    ## NextScanIndex: goes to the next chunk, which is chunk `state.chunkIndex - 1` of its segment then.
+    pub func nextScanIndex(state: ColumnDataScanState): bool {
+        state.setRows(state.nextRowIndex, state.nextRowIndex);
+        if (state.segmentIndex >= this.segments.length()) {
+            return false;
+        }
+        while (state.chunkIndex >= this.segments[state.segmentIndex].chunkCount()) {
+            state.moveTo(state.segmentIndex + 1, 0);
+            state.chunkState.handles.clear();
+            if (state.segmentIndex >= this.segments.length()) {
+                return false;
+            }
+        }
+        let chunk = this.segments[state.segmentIndex].chunks[state.chunkIndex];
+        state.setRows(state.currentRowIndex, state.currentRowIndex + chunk.count);
+        state.moveTo(state.segmentIndex, state.chunkIndex + 1);
+        return true;
+    }
+
+    ## PrevScanIndex: goes to the chunk before the last one, which is chunk `state.chunkIndex - 1` then too.
+    pub func previousScanIndex(state: ColumnDataScanState): bool {
+        while (state.chunkIndex <= 1) {
+            if (state.segmentIndex == 0) {
+                return false;
+            }
+            let before = state.segmentIndex - 1;
+            state.moveTo(before, this.segments[before].chunkCount() + 1);
+            state.chunkState.handles.clear();
+        }
+        state.moveTo(state.segmentIndex, state.chunkIndex - 1);
+        let chunk = this.segments[state.segmentIndex].chunks[state.chunkIndex - 1];
+        state.setRows(state.currentRowIndex - chunk.count, state.currentRowIndex);
+        return true;
+    }
+
+    func readCurrent(state: ColumnDataScanState, result: DataChunk) {
+        let columns: list[int] = state.columnIds;
+        this.segments[state.segmentIndex].readChunk(state.chunkIndex - 1, state.chunkState, result, columns);
+    }
+
+    ## Scan: the next chunk, or false when there is none.
+    pub func scan(state: ColumnDataScanState, result: DataChunk): bool {
+        result.reset();
+        if (not this.nextScanIndex(state)) {
+            return false;
+        }
+        this.readCurrent(state, result);
+        return true;
+    }
+
+    ## Scan, by one of several threads.
+    pub func scanParallel(all: ColumnDataParallelScanState, local: ColumnDataLocalScanState, result: DataChunk): bool {
+        result.reset();
+        all.lock.acquire();
+        let state = all.scanState;
+        let found = this.nextScanIndex(state);
+        let segment = state.segmentIndex;
+        let chunk = state.chunkIndex - 1;
+        let row = state.currentRowIndex;
+        all.lock.release();
+        if (not found) {
+            return false;
+        }
+        this.scanAtIndex(all, local, result, chunk, segment, row);
+        return true;
+    }
+
+    ## ScanAtIndex: a chunk that `nextScanIndex` found, which begins with the row `row`.
+    pub func scanAtIndex(all: ColumnDataParallelScanState, local: ColumnDataLocalScanState, result: DataChunk,
+        chunk: int, segment: int, row: int) {
+        local.moveTo(segment, row);
+        local.chunkState.setProperties(all.scanState.chunkState.properties);
+        let columns: list[int] = all.scanState.columnIds;
+        this.segments[segment].readChunk(chunk, local.chunkState, result, columns);
+    }
+
+    ## Seek: reads the chunk with the row `row`, unless the scan is at it already. False if there is none; the scan
+    ## says which rows the chunk has.
+    pub func seek(row: int, state: ColumnDataScanState, result: DataChunk): bool {
+        if (state.currentRowIndex <= row and row < state.nextRowIndex) {
+            return true;
+        }
+        result.reset();
+        while (row < state.currentRowIndex) {
+            if (not this.previousScanIndex(state)) {
+                return false;
+            }
+        }
+        while (state.nextRowIndex <= row) {
+            if (not this.nextScanIndex(state)) {
+                return false;
+            }
+        }
+        this.readCurrent(state, result);
+        return true;
+    }
+
+    ## FetchChunk: a copy of a chunk.
+    pub func fetchChunk(index: int, result: DataChunk) {
+        var left = index;
+        for (segment in this.segments) {
+            if (left < segment.chunkCount()) {
+                let columns = this.allColumns();
+                segment.fetchChunk(left, result, columns);
+                return;
+            }
+            left = left - segment.chunkCount();
+        }
+        throw InternalException("Failed to find chunk in ColumnDataCollection");
+    }
+
+    pub func toString(): string {
+        let chunk = DataChunk();
+        this.initializeChunk(chunk);
+        let state = ColumnDataScanState();
+        this.initializeScan(state);
+        var out: list[string] = ["ColumnDataCollection - [" + this.chunkCount().to_string() + " Chunks, "
+            + this.count.to_string() + " Rows]\n"];
+        var index = 0;
+        while (this.scan(state, chunk)) {
+            out.push("Chunk " + index.to_string() + " - [Rows " + state.currentRowIndex.to_string() + " - "
+                + state.nextRowIndex.to_string() + "]\n");
+            let text = chunk.toString();
+            out.push(text);
+            index = index + 1;
+        }
+        return out.join("");
+    }
+}
+
+## ColumnDataCollection(Allocator &, types)
+pub func inMemoryCollection(types: list[LogicalType], allocator: Allocator = defaultAllocator()):
+    ColumnDataCollection {
+    let own = columnDataAllocatorOf(allocator);
+    return ColumnDataCollection(own, types);
+}
+
+## ColumnDataCollection(BufferManager &, types), or with another kind of allocator.
+pub func managedCollection(manager: BufferManager, types: list[LogicalType],
+    kind: int = COLUMN_DATA_ALLOCATOR_BUFFER_MANAGER): ColumnDataCollection {
+    let own = managedColumnDataAllocator(manager, kind);
+    return ColumnDataCollection(own, types);
+}

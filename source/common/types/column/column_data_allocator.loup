@@ -1,0 +1,349 @@
+@mode(host.dual)
+
+# The memory that the vectors of a columnar collection are in: blocks of the buffer manager, which can go to disk, or
+# memory of an allocator.
+# Upstream: src/common/types/column/column_data_allocator.cpp,
+# src/include/duckdb/common/types/column/column_data_allocator.hpp.
+# Not ported here yet: the results that must not be read after their database is closed (ManagedResultSet, E09).
+#
+# Upstream takes the number of a block and an offset apart from an address for memory of an allocator. Here the offset
+# is the address then, and the number is -1.
+
+from common.allocator import (AllocatedData, Allocator);
+from common.exception import (InternalException);
+from common.enums.memory_tag import (MEMORY_TAG_COLUMN_DATA);
+from common.numeric import (leadingZeros, nextPowerOfTwo);
+from common.types.column.column_data_scan_states import (ChunkManagementState, COLUMN_DATA_ALLOCATOR_BUFFER_MANAGER,
+    COLUMN_DATA_ALLOCATOR_IN_MEMORY);
+from common.types.string_type import (INLINE_LENGTH);
+from common.types.vector import (Vector);
+from os.memory import (load32, load64, store64);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BlockHandle, BufferHandle, BufferManager, DESTROY_BUFFER_UPON_UNPIN);
+from storage.storage_info import (DEFAULT_BLOCK_SIZE);
+
+## BlockMetaData
+class ColumnDataBlock {
+    pub let handle: BlockHandle?;
+    pub let capacity: int;
+    ## Bytes in use.
+    pub var size: int = 0;
+
+    pub func constructor(handle: BlockHandle?, capacity: int) {
+        this.handle = handle;
+        this.capacity = capacity;
+    }
+
+    pub func remaining(): int { return this.capacity - this.size; }
+    pub safe func add(bytes: int) { let me = this; me.size = me.size + bytes; }
+
+    pub func blockHandle(): BlockHandle {
+        match (this.handle) {
+            Some(handle) => { return handle; }
+            None => {}
+        }
+        throw InternalException("A block of a ColumnDataAllocator without a buffer manager has no handle");
+    }
+
+    pub func destroyUponUnpin() {
+        match (this.handle) {
+            Some(handle) => {
+                let memory = handle.memory;
+                safe {
+                    memory.setDestroyBufferUpon(DESTROY_BUFFER_UPON_UNPIN);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+## Where a piece of memory is: `offset` in the block `blockId`, or at the address `offset` if that is -1.
+pub class ColumnDataPlace {
+    pub let blockId: int;
+    pub let offset: int;
+
+    pub func constructor(blockId: int, offset: int) {
+        this.blockId = blockId;
+        this.offset = offset;
+    }
+}
+
+## SwizzleMetaData: strings of a vector whose texts are in one piece of memory.
+pub class SwizzleMetaData {
+    ## The vector data that are this memory.
+    pub let childIndex: int;
+    ## Where the memory was when the addresses in the strings were written.
+    pub var address: int;
+    ## The strings: the first one, and how many.
+    pub let offset: int;
+    pub let count: int;
+
+    pub func constructor(childIndex: int, address: int, offset: int, count: int) {
+        this.childIndex = childIndex;
+        this.address = address;
+        this.offset = offset;
+        this.count = count;
+    }
+
+    pub safe func setAddress(address: int) { let me = this; me.address = address; }
+}
+
+pub class ColumnDataAllocator implements Finalizable {
+    ## COLUMN_DATA_ALLOCATOR_…
+    pub let kind: int;
+    let allocator: Allocator?;
+    let manager: BufferManager?;
+    var blocks: list[ColumnDataBlock] = [];
+    var allocatedData: list[AllocatedData] = [];
+    ## Whether several collections, each with a thread of its own, get memory of this.
+    pub var isShared: bool = false;
+    let lock: Lock;
+    ## AllocationSize: the bytes of all blocks.
+    pub var allocatedSize: int = 0;
+    var partitionIndex: int = -1;
+
+    pub func constructor(kind: int, allocator: Allocator?, manager: BufferManager?) {
+        this.kind = kind;
+        this.allocator = allocator;
+        this.manager = manager;
+        this.lock = Lock();
+    }
+
+    pub modifier func finalize() {
+        # so that the blocks do not get to the eviction queue
+        for (block in this.blocks) {
+            block.destroyUponUnpin();
+        }
+    }
+
+    ## An empty one of the same kind.
+    pub func createEmpty(): ColumnDataAllocator {
+        return ColumnDataAllocator(this.kind, this.allocator, this.manager);
+    }
+
+    ## GetAllocator: what a StringHeap gets its memory from.
+    pub func getAllocator(): Allocator {
+        match (this.allocator) {
+            Some(allocator) => { return allocator; }
+            None => {}
+        }
+        let manager = this.bufferManager();
+        return manager.bufferAllocator();
+    }
+
+    pub func bufferManager(): BufferManager {
+        match (this.manager) {
+            Some(manager) => { return manager; }
+            None => {}
+        }
+        throw InternalException("cannot obtain the buffer manager for in memory allocations");
+    }
+
+    ## A number that no other allocator has as long as this one is there.
+    pub func id(): int { return this.lock.address; }
+
+    pub func hasBlocksOfManager(): bool { return this.kind != COLUMN_DATA_ALLOCATOR_IN_MEMORY; }
+    ## Whether the addresses in strings have to follow the blocks that the texts are in.
+    pub func movesStrings(): bool { return this.kind == COLUMN_DATA_ALLOCATOR_BUFFER_MANAGER; }
+
+    pub safe func makeShared() { let me = this; me.isShared = true; }
+    ## SetPartitionIndex, before anything is allocated.
+    pub safe func setPartitionIndex(index: int) { let me = this; me.partitionIndex = index; }
+    pub func blockCount(): int { return this.blocks.length(); }
+
+    ## SizeInBytes: what is used of the blocks.
+    pub func sizeInBytes(): int {
+        var out = 0;
+        for (block in this.blocks) {
+            out = out + block.size;
+        }
+        return out;
+    }
+
+    # ---- new memory
+
+    ## AllocateData. Its block is pinned for `state` if there is one.
+    pub func allocateData(size: int, state: ChunkManagementState?): ColumnDataPlace {
+        if (this.kind == COLUMN_DATA_ALLOCATOR_IN_MEMORY) {
+            return this.allocateMemory(size);
+        }
+        if (not this.isShared) {
+            return this.allocateBuffer(size, state);
+        }
+        this.lock.acquire();
+        try {
+            return this.allocateBuffer(size, state);
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    safe func allocateBuffer(size: int, state: ChunkManagementState?): ColumnDataPlace {
+        let me = this;
+        if (me.blocks.length() == 0 or me.blocks[me.blocks.length() - 1].remaining() < size) {
+            let pin = me.allocateBlock(size);
+            match (state) {
+                Some(state) => { state.handles.add(me.blocks.length() - 1, pin); }
+                None => {}
+            }
+        }
+        let id = me.blocks.length() - 1;
+        let block = me.blocks[id];
+        match (state) {
+            Some(state) => {
+                # another thread may have made the block
+                if (state.handles.find(id) < 0) {
+                    let pin = me.pinHandle(block.blockHandle());
+                    state.handles.add(id, pin);
+                }
+            }
+            None => {}
+        }
+        let offset = block.size;
+        block.add(size);
+        return ColumnDataPlace(id, offset);
+    }
+
+    safe func allocateBlock(size: int): BufferHandle {
+        let me = this;
+        let manager = me.bufferManager();
+        let usual = manager.usualBlockSize();
+        let capacity = if (size > usual) { size } else { usual };
+        let pin = manager.allocate(MEMORY_TAG_COLUMN_DATA, capacity, false);
+        let handle = pin.blockHandle();
+        if (me.partitionIndex >= 0) {
+            # RadixPartitioning::RadixBits, so that the blocks of partitions that are read late are evicted first
+            let memory = handle.memory;
+            safe {
+                memory.setEvictionQueueIndex(64 - leadingZeros(me.partitionIndex));
+            }
+        }
+        me.blocks.push(ColumnDataBlock(Some(handle), capacity));
+        me.allocatedSize = me.allocatedSize + capacity;
+        return pin;
+    }
+
+    ## AllocateMemory and AllocateEmptyBlock
+    safe func allocateMemory(size: int): ColumnDataPlace {
+        let me = this;
+        let known = me.blocks.length();
+        if (known == 0 or me.blocks[known - 1].remaining() < size) {
+            var capacity = nextPowerOfTwo(size);
+            if (capacity < 4096) {
+                capacity = 4096;
+            }
+            if (known > 0) {
+                let last = me.blocks[known - 1].capacity;
+                let next = if (last < DEFAULT_BLOCK_SIZE) { last * 2 } else { last + DEFAULT_BLOCK_SIZE };
+                if (next > capacity) {
+                    capacity = next;
+                }
+            }
+            let allocator = me.getAllocator();
+            let data = allocator.newData(capacity);
+            me.allocatedData.push(data);
+            me.blocks.push(ColumnDataBlock(None, capacity));
+            me.allocatedSize = me.allocatedSize + capacity;
+        }
+        let block = me.blocks[me.blocks.length() - 1];
+        let address = me.allocatedData[me.blocks.length() - 1].address + block.size;
+        block.add(size);
+        return ColumnDataPlace(-1, address);
+    }
+
+    # ---- reading
+
+    ## GetDataPointer, of memory whose block is pinned.
+    pub func dataPointer(state: ChunkManagementState, blockId: int, offset: int): int {
+        if (blockId < 0) {
+            return offset;
+        }
+        let at = state.handles.find(blockId);
+        if (at < 0) {
+            throw InternalException("ColumnDataAllocator::GetDataPointer of a block that is not pinned");
+        }
+        return state.handles.pins[at].ptr() + offset;
+    }
+
+    func pinHandle(handle: BlockHandle): BufferHandle {
+        let manager = this.bufferManager();
+        match (manager.pin(handle)) {
+            Some(pin) => { return pin; }
+            None => {}
+        }
+        throw InternalException("A block of a ColumnDataAllocator was destroyed before it was read");
+    }
+
+    func handleOf(blockId: int): BlockHandle {
+        if (not this.isShared) {
+            return this.blocks[blockId].blockHandle();
+        }
+        # another thread may be adding a block to the list
+        this.lock.acquire();
+        let block = this.blocks[blockId];
+        this.lock.release();
+        return block.blockHandle();
+    }
+
+    ## InitializeChunkState: pins these blocks and lets go of all others.
+    pub func pinBlocks(state: ChunkManagementState, blockIds: list[int]) {
+        if (this.kind == COLUMN_DATA_ALLOCATOR_IN_MEMORY) {
+            return;
+        }
+        let handles = state.handles;
+        var i = 0;
+        while (i < handles.size()) {
+            if (blockIds.contains(handles.ids[i])) {
+                i = i + 1;
+            } else {
+                handles.removeAt(i);
+            }
+        }
+        for (id in blockIds) {
+            if (handles.find(id) < 0) {
+                let pin = this.pinHandle(this.handleOf(id));
+                handles.add(id, pin);
+            }
+        }
+    }
+
+    ## UnswizzlePointers: the strings of `swizzle` in a vector, whose own rows begin at the row `first`, get the
+    ## addresses of their texts, which are at `heap` now. `copied` says that the strings are not in the collection's
+    ## blocks but a copy.
+    pub func unswizzlePointers(result: Vector, swizzle: SwizzleMetaData, heap: int, first: int, copied: bool) {
+        # several threads may be reading the chunk
+        this.lock.acquire();
+        let by = heap - swizzle.address;
+        if (by != 0) {
+            let start = first + swizzle.offset;
+            for (row in start..start + swizzle.count) {
+                let a = result.data + row * 16;
+                if (result.validity.rowIsValid(row) and load32(a) > INLINE_LENGTH) {
+                    store64(a + 8, load64(a + 8) + by);
+                }
+            }
+            if (not copied) {
+                swizzle.setAddress(heap);
+            }
+        }
+        this.lock.release();
+    }
+
+    ## SetDestroyBufferUponUnpin: the block is not needed any more after this.
+    pub func setDestroyBufferUponUnpin(blockId: int) { this.blocks[blockId].destroyUponUnpin(); }
+}
+
+## ColumnDataAllocator(Allocator &)
+pub func columnDataAllocatorOf(allocator: Allocator): ColumnDataAllocator {
+    return ColumnDataAllocator(COLUMN_DATA_ALLOCATOR_IN_MEMORY, Some(allocator), None);
+}
+
+## ColumnDataAllocator(BufferManager &), or one of COLUMN_DATA_ALLOCATOR_HYBRID.
+pub func managedColumnDataAllocator(manager: BufferManager, kind: int = COLUMN_DATA_ALLOCATOR_BUFFER_MANAGER):
+    ColumnDataAllocator {
+    if (kind == COLUMN_DATA_ALLOCATOR_IN_MEMORY) {
+        return columnDataAllocatorOf(manager.bufferAllocator());
+    }
+    return ColumnDataAllocator(kind, None, Some(manager));
+}

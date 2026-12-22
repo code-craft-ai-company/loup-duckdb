@@ -1,0 +1,426 @@
+@mode(host.dual)
+
+# How the rows of a chunk get into the vectors of a columnar collection: values go to a vector until it is full, the
+# elements of lists to a chain of them, and long texts to pieces of memory next to them.
+# Upstream: src/common/types/column/column_data_collection.cpp from ColumnDataCopyValidity to IsComplexType.
+#
+# The copy function of a type is chosen by `copyInto` for each vector instead of once for the collection. Values under
+# a NULL, which upstream leaves as they were in the memory, are copied too.
+
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_DICTIONARY_VECTOR);
+from common.types.column.column_data_allocator import (SwizzleMetaData);
+from common.types.column.column_data_collection_segment import (ChunkMetaData, ColumnDataCollectionSegment,
+    columnDataSize, columnValueSize);
+from common.types.column.column_data_scan_states import (ChunkManagementState);
+from common.types.logical_type import (nestedChildType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT,
+    PHYSICAL_TYPE_VARCHAR);
+from common.types.nested_vector import (consecutiveChildListInfo, consecutiveChildSelection);
+from common.types.selection_vector import (selectedRow, selectionWithRoom);
+from common.types.string_type import (copyString, INLINE_LENGTH);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.vector import (arrayBuffer, copyFixed, dictionaryBuffer, dictionaryChild, listChild, structBuffer,
+    UnifiedVectorFormat, Vector, vectorReferring);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory, fillMemory, load32, load64, store64);
+
+## ColumnDataMetaData: where the rows of one append go.
+pub class ColumnDataTarget {
+    pub let segment: ColumnDataCollectionSegment;
+    pub let state: ChunkManagementState;
+    pub let chunk: ChunkMetaData;
+
+    pub func constructor(segment: ColumnDataCollectionSegment, state: ChunkManagementState, chunk: ChunkMetaData) {
+        this.segment = segment;
+        this.state = state;
+        this.chunk = chunk;
+    }
+
+    ## The vector after a full one, which is made if there is none.
+    pub func vectorAfter(source: Vector, index: int): int {
+        let next = this.segment.vectors[index].nextData;
+        if (next >= 0) {
+            return next;
+        }
+        return this.segment.allocateVector(source.valueType, this.chunk, Some(this.state), index);
+    }
+}
+
+## The function of the type of `source`: `count` of its rows from `offset` on go to the end of the vector `index`.
+pub func copyInto(target: ColumnDataTarget, index: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int) {
+    let physical = source.valueType.internalType();
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        if (target.segment.allocator.movesStrings()) {
+            copyStringsToBlocks(target, index, view, source, offset, count);
+        } else {
+            copyValues(target, index, view, source, offset, count, OF_HEAP_STRINGS);
+        }
+    } else if (physical == PHYSICAL_TYPE_STRUCT) {
+        copyStruct(target, index, view, source, offset, count);
+    } else if (physical == PHYSICAL_TYPE_LIST) {
+        copyList(target, index, view, source, offset, count);
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        copyArray(target, index, view, source, offset, count);
+    } else {
+        copyValues(target, index, view, source, offset, count, OF_FIXED_SIZE);
+    }
+}
+
+# Which of the value copies upstream's TemplatedColumnDataCopy does.
+
+const OF_FIXED_SIZE: int = 0;
+const OF_HEAP_STRINGS: int = 1;
+## Only the validity, of a STRUCT or an ARRAY.
+const OF_NO_VALUES: int = 2;
+
+## TemplatedColumnDataCopy, but for the entries of lists.
+func copyValues(target: ColumnDataTarget, first: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int, kind: int) {
+    let segment = target.segment;
+    let size = columnValueSize(source.valueType);
+    var index = first;
+    var start = offset;
+    var remaining = count;
+    while (remaining > 0) {
+        let vector = segment.vectors[index];
+        let room = STANDARD_VECTOR_SIZE - vector.count;
+        let step = if (room < remaining) { room } else { remaining };
+        let base = segment.addressOf(target.state, vector);
+        copyValidity(view, base + columnDataSize(size), start, vector.count, step);
+        let to = base + vector.count * size;
+        if (kind == OF_FIXED_SIZE) {
+            if (view.rows == 0) {
+                copyMemory(to, view.data + start * size, step * size);
+            } else {
+                copyFixed(view.data, view.rows + start * 4, to, size, step);
+            }
+        } else if (kind == OF_HEAP_STRINGS) {
+            let words = view.validity.words;
+            for (i in 0..step) {
+                let row = selectedRow(view.rows, start + i);
+                if (rowIsValid(words, row)) {
+                    segment.heap.addStringT(to + i * 16, view.data + row * 16);
+                }
+            }
+        }
+        vector.addCount(step);
+        start = start + step;
+        remaining = remaining - step;
+        if (remaining > 0) {
+            index = target.vectorAfter(source, index);
+        }
+    }
+}
+
+## ColumnDataCopyValidity: into the words at `words`, which are not set yet if `to` is 0.
+func copyValidity(view: UnifiedVectorFormat, words: int, start: int, to: int, count: int) {
+    if (to == 0) {
+        fillMemory(words, 255, STANDARD_VECTOR_SIZE >> 3);
+    }
+    let given = view.validity.words;
+    if (given == 0) {
+        return;
+    }
+    let mask = ValidityMask();
+    safe {
+        mask.useWords(words, STANDARD_VECTOR_SIZE);
+        if (view.rows == 0) {
+            mask.sliceInPlace(view.validity, to, start, count);
+            return;
+        }
+        for (i in 0..count) {
+            if (not rowIsValid(given, load32(view.rows + (start + i) * 4))) {
+                mask.setInvalid(to + i);
+            }
+        }
+    }
+}
+
+# ---- strings whose texts can go to disk
+
+## ColumnDataCopy<string_t>: the texts of an append are in one piece of memory, unless they need more than a block.
+func copyStringsToBlocks(target: ColumnDataTarget, first: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int) {
+    let segment = target.segment;
+    let owner = segment.vectors[first];
+    var heapIndex = -1;
+    if (owner.childIndex >= 0) {
+        heapIndex = segment.childOf(owner);
+        while (segment.vectors[heapIndex].nextData >= 0) {
+            heapIndex = segment.vectors[heapIndex].nextData;
+        }
+    }
+    let manager = segment.allocator.bufferManager();
+    let blockSize = manager.usualBlockSize();
+    let words = view.validity.words;
+    var index = first;
+    var start = offset;
+    var remaining = count;
+    while (remaining > 0) {
+        let vector = segment.vectors[index];
+        let room = STANDARD_VECTOR_SIZE - vector.count;
+        let vectorRemaining = if (room < remaining) { room } else { remaining };
+        var appended = vectorRemaining;
+        var heapSize = compressedHeapSize(source, vectorRemaining);
+        let isCompressed = heapSize > 0;
+        if (not isCompressed) {
+            # as many strings as there is room for in a block
+            appended = 0;
+            while (appended < vectorRemaining) {
+                let row = selectedRow(view.rows, start + appended);
+                if (rowIsValid(words, row)) {
+                    let size = load32(view.data + row * 16);
+                    if (size > INLINE_LENGTH) {
+                        if (heapSize + size > blockSize) {
+                            break;
+                        }
+                        heapSize = heapSize + size;
+                    }
+                }
+                appended = appended + 1;
+            }
+            if (vectorRemaining != 0 and appended == 0) {
+                # a text that is longer than a block has one of its own
+                heapSize = load32(view.data + selectedRow(view.rows, start) * 16);
+                appended = 1;
+            }
+        }
+        var heap = 0;
+        if (heapSize > 0) {
+            heapIndex = segment.allocateStringHeap(heapSize, target.chunk, target.state, heapIndex);
+            if (owner.childIndex < 0) {
+                segment.setChild(owner, heapIndex);
+            }
+            heap = segment.addressOf(target.state, segment.vectors[heapIndex]);
+        }
+        let base = segment.addressOf(target.state, vector);
+        copyValidity(view, base + STANDARD_VECTOR_SIZE * 16, start, vector.count, appended);
+        let to = base + vector.count * 16;
+        if (not isCompressed) {
+            writeStrings(view, start, appended, to, heap);
+        } else if (source.vectorType == VECTOR_TYPE_CONSTANT_VECTOR) {
+            copyMemory(heap, load64(source.data + 8), heapSize);
+            for (i in 0..appended) {
+                store64(to + i * 16, load64(source.data));
+                store64(to + i * 16 + 8, heap);
+            }
+        } else {
+            writeDictionaryStrings(source, view, start, appended, to, heap);
+        }
+        if (heapSize > 0) {
+            vector.addSwizzle(SwizzleMetaData(heapIndex, heap, vector.count, appended));
+        }
+        vector.addCount(appended);
+        start = start + appended;
+        remaining = remaining - appended;
+        if (remaining > 0 and vectorRemaining == appended) {
+            index = target.vectorAfter(source, index);
+        }
+    }
+}
+
+func writeStrings(view: UnifiedVectorFormat, start: int, count: int, to: int, heap: int) {
+    let words = view.validity.words;
+    var text = heap;
+    for (i in 0..count) {
+        let row = selectedRow(view.rows, start + i);
+        if (rowIsValid(words, row)) {
+            let entry = view.data + row * 16;
+            let a = to + i * 16;
+            copyString(a, entry);
+            let size = load32(entry);
+            if (size > INLINE_LENGTH) {
+                copyMemory(text, load64(entry + 8), size);
+                store64(a + 8, text);
+                text = text + size;
+            }
+        }
+    }
+}
+
+## The first part of ColumnDataCopyCompressedStrings: the bytes of the texts of a constant, or of a dictionary that is
+## small for `count` rows; 0 if the strings are copied one by one.
+func compressedHeapSize(source: Vector, count: int): int {
+    if (source.vectorType == VECTOR_TYPE_CONSTANT_VECTOR) {
+        let size = load32(source.data);
+        return if (source.validity.rowIsValid(0) and size > INLINE_LENGTH) { size } else { 0 };
+    }
+    if (source.vectorType != VECTOR_TYPE_DICTIONARY_VECTOR) {
+        return 0;
+    }
+    let size = dictionaryBuffer(source).dictionarySize;
+    if (size < 0 or size >= count / 2) {
+        return 0;
+    }
+    let values = dictionaryChild(source);
+    var out = 0;
+    for (i in 0..size) {
+        let length = load32(values.data + i * 16);
+        if (values.validity.rowIsValid(i) and length > INLINE_LENGTH) {
+            out = out + length;
+        }
+    }
+    return out;
+}
+
+## The last part of it: the texts of the dictionary once, and strings that share them.
+func writeDictionaryStrings(source: Vector, view: UnifiedVectorFormat, start: int, count: int, to: int, heap: int) {
+    let values = dictionaryChild(source);
+    let size = dictionaryBuffer(source).dictionarySize;
+    # where the text of each entry is now
+    let places = selectionWithRoom(size);
+    var used = 0;
+    for (i in 0..size) {
+        let entry = values.data + i * 16;
+        let length = load32(entry);
+        if (values.validity.rowIsValid(i) and length > INLINE_LENGTH) {
+            places.set(i, used);
+            copyMemory(heap + used, load64(entry + 8), length);
+            used = used + length;
+        }
+    }
+    let words = view.validity.words;
+    for (i in 0..count) {
+        let row = selectedRow(view.rows, start + i);
+        if (rowIsValid(words, row)) {
+            let entry = view.data + row * 16;
+            copyString(to + i * 16, entry);
+            if (load32(entry) > INLINE_LENGTH) {
+                store64(to + i * 16 + 8, heap + places.get(row));
+            }
+        }
+    }
+}
+
+# ---- nested types
+
+## ColumnDataCopy<list_entry_t>
+func copyList(target: ColumnDataTarget, index: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int) {
+    let segment = target.segment;
+    let vector = segment.vectors[index];
+    let elements = listChild(source);
+    if (vector.childIndex < 0) {
+        let made = segment.allocateVector(elements.valueType, target.chunk, Some(target.state), -1);
+        segment.setChild(vector, made);
+    }
+    let childIndex = segment.childOf(vector);
+    var known = 0;
+    var next = childIndex;
+    while (next >= 0) {
+        known = known + segment.vectors[next].count;
+        next = segment.vectors[next].nextData;
+    }
+    let info = consecutiveChildListInfo(source, offset, count);
+    if (info.needsSlicing) {
+        let rows = selectionWithRoom(info.length);
+        consecutiveChildSelection(source, rows, offset, count);
+        let sliced = vectorReferring(elements);
+        sliced.slice(rows, info.length);
+        sliced.flatten(info.length);
+        let childView = sliced.toUnifiedFormat(info.length);
+        copyInto(target, childIndex, childView, sliced, 0, info.length);
+    } else {
+        let childView = elements.toUnifiedFormat(info.offset + info.length);
+        copyInto(target, childIndex, childView, elements, info.offset, info.length);
+    }
+    copyEntries(target, index, view, source, offset, count, known, info.isConstant);
+}
+
+## The offsets and lengths: the first list that is not NULL begins at the element `known`, and the others there too if
+## `isConstant`, else after it.
+func copyEntries(target: ColumnDataTarget, first: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int, known: int, isConstant: bool) {
+    let segment = target.segment;
+    let words = view.validity.words;
+    var place = known;
+    var index = first;
+    var start = offset;
+    var remaining = count;
+    while (remaining > 0) {
+        let vector = segment.vectors[index];
+        let room = STANDARD_VECTOR_SIZE - vector.count;
+        let step = if (room < remaining) { room } else { remaining };
+        let base = segment.addressOf(target.state, vector);
+        copyValidity(view, base + STANDARD_VECTOR_SIZE * 16, start, vector.count, step);
+        let to = base + vector.count * 16;
+        for (i in 0..step) {
+            let row = selectedRow(view.rows, start + i);
+            if (rowIsValid(words, row)) {
+                let length = load64(view.data + row * 16 + 8);
+                store64(to + i * 16, place);
+                store64(to + i * 16 + 8, length);
+                if (not isConstant) {
+                    place = place + length;
+                }
+            }
+        }
+        vector.addCount(step);
+        start = start + step;
+        remaining = remaining - step;
+        if (remaining > 0) {
+            index = target.vectorAfter(source, index);
+        }
+    }
+}
+
+## ColumnDataCopyStruct
+func copyStruct(target: ColumnDataTarget, index: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int) {
+    copyValues(target, index, view, source, offset, count, OF_NO_VALUES);
+    let segment = target.segment;
+    let vector = segment.vectors[index];
+    let holder = structBuffer(source);
+    for ((i, child) in holder.children.enumerate()) {
+        let childView = child.toUnifiedFormat(offset + count);
+        copyInto(target, segment.childOf(vector, i), childView, child, offset, count);
+    }
+}
+
+## ColumnDataCopyArray: the elements of a NULL are NULL in the collection.
+func copyArray(target: ColumnDataTarget, index: int, view: UnifiedVectorFormat, source: Vector, offset: int,
+    count: int) {
+    copyValues(target, index, view, source, offset, count, OF_NO_VALUES);
+    let segment = target.segment;
+    let vector = segment.vectors[index];
+    let holder = arrayBuffer(source);
+    let elements = holder.child;
+    let n = holder.arraySize;
+    if (vector.childIndex < 0) {
+        let made = segment.allocateVector(nestedChildType(source.valueType, 0), target.chunk, Some(target.state), -1);
+        segment.setChild(vector, made);
+    }
+    let childIndex = segment.childOf(vector);
+    let isConstant = source.isConstant();
+    let given = elements.toUnifiedFormat(if (isConstant) { n } else { (offset + count) * n });
+    var childView = given;
+    if (view.validity.words != 0) {
+        childView = withNullArrays(view, given, offset, count, n);
+    }
+    if (isConstant) {
+        for (i in 0..count) {
+            copyInto(target, childIndex, childView, elements, 0, n);
+        }
+    } else {
+        copyInto(target, childIndex, childView, elements, offset * n, count * n);
+    }
+}
+
+## The elements with a validity of their own, in which those of the NULLs of the arrays are NULL.
+func withNullArrays(view: UnifiedVectorFormat, elements: UnifiedVectorFormat, offset: int, count: int, n: int):
+    UnifiedVectorFormat {
+    let capacity = elements.validity.capacity;
+    let mask = ValidityMask(capacity);
+    safe {
+        mask.copyFrom(elements.validity, capacity);
+        for (i in 0..count) {
+            let row = selectedRow(view.rows, offset + i);
+            if (not rowIsValid(view.validity.words, row)) {
+                for (k in 0..n) {
+                    mask.setInvalid(row * n + k);
+                }
+            }
+        }
+    }
+    return elements.withValidity(mask);
+}
