@@ -1,0 +1,636 @@
+@mode(host.dual)
+
+# Blocks of memory that can go to disk while nobody looks at them (E13.1): the memory, the handle that keeps a block,
+# the pin that keeps its memory where it is, and what a block needs of its two managers.
+# Upstream: src/storage/buffer/block_handle.cpp, src/storage/buffer/buffer_handle.cpp,
+# src/storage/buffer/block_manager.cpp, src/storage/buffer/buffer_pool_reservation.cpp, src/storage/buffer_manager.cpp,
+# src/storage/block.cpp, and their headers in src/include/duckdb/storage. One module, for they all name each other.
+# Not ported here yet: the pointers to blocks of block.hpp, the metadata manager of a BlockManager (E13.13), what only
+# a BlockManager with a file does (free lists, headers, checkpoints: E13.5), the external BufferManager of the C API.
+#
+# Who owns what:
+#
+# - A BlockHandle is upstream's shared_ptr<BlockHandle>: the block lives as long as there is one. A block of a file is
+#   registered under its id, and asking for it again gives another BlockHandle of the same BlockMemory, which counts
+#   them.
+# - A BufferHandle is a pin. While there is one, the address `ptr()` is good; the memory is not when it is gone. It
+#   goes at the last reference to it, or with `destroy()`.
+# - Upstream's eviction queue has weak pointers to the BlockMemory. There are none here: the queue holds the object, and
+#   the last BlockHandle marks it as destroyed and takes its memory and its manager away, which also cuts the cycle from
+#   the pool through the queue back to the manager. The shell of a destroyed block stays until its entry in the queue
+#   is purged, as upstream's does for its weak pointers.
+# - A reservation is a number of bytes that the pool has counted. BlockMemory keeps the one of its buffer; on the way
+#   there it is a local, and whoever holds it gives it back when something fails.
+#
+# A block's lock protects its fields. As upstream does, the state, the number of readers and the sequence number are
+# also looked at without it, where an old value does no harm. Nobody takes a second lock of a block while holding one,
+# nor drops a pin.
+
+from common.allocator import (Allocator);
+from common.enums.memory_tag import (MEMORY_TAG_BASE_TABLE);
+from common.exception import (InternalException);
+from common.file_buffer import (FILE_BUFFER_TYPE_BLOCK, FILE_BUFFER_TYPE_TINY_BUFFER, FileBuffer, SECTOR_SIZE);
+from os.memory import (copyMemory);
+from platform.thread import (Lock);
+from storage.storage_info import (MAXIMUM_BLOCK);
+
+## DestroyBufferUpon: a block goes to a temporary file when it is evicted, or is given up then, or as soon as nobody has
+## it pinned.
+pub const DESTROY_BUFFER_UPON_BLOCK: int = 0;
+pub const DESTROY_BUFFER_UPON_EVICTION: int = 1;
+pub const DESTROY_BUFFER_UPON_UNPIN: int = 2;
+
+## A FileBuffer that knows which block of a file it is.
+pub class Block : FileBuffer {
+    pub var id: int;
+
+    pub func constructor(allocator: Allocator, id: int, blockSize: int, blockHeaderSize: int) {
+        super(allocator, FILE_BUFFER_TYPE_BLOCK, blockSize, blockHeaderSize);
+        this.id = id;
+    }
+
+    pub modifier func setId(id: int) { this.id = id; }
+}
+
+## GetAllocSize: a multiple of a sector.
+pub func managedAllocSize(size: int): int { return (size + SECTOR_SIZE - 1) & -SECTOR_SIZE; }
+
+pub class BlockMemory {
+    ## None once the block is destroyed.
+    var bufferManager: BufferManager?;
+    pub let blockId: int;
+    pub let lock: Lock;
+    pub let tag: int;
+    pub let bufferType: int;
+    pub var isLoaded: bool = false;
+    pub var readers: int = 0;
+    pub var buffer: FileBuffer? = None;
+    ## Counts the entries in the eviction queue: only the newest is good.
+    pub var evictionSequence: int = 0;
+    pub var hasQueueEntry: bool = false;
+    pub var lruTimestamp: int = 0;
+    pub var destroyUpon: int;
+    ## What the block takes when it is loaded.
+    pub var memoryUsage: int;
+    ## What the pool has counted for it.
+    pub var charge: int = 0;
+    ## Whether addresses in the block were changed to offsets, and which kind of change that is ("" when they were not).
+    pub var unswizzled: string = "";
+    ## For MANAGED_BUFFER: a higher one is evicted earlier; -1 for the first queue of all.
+    pub var evictionQueueIndex: int = -1;
+    pub var isDestroyed: bool = false;
+    var handleCount: int = 1;
+
+    pub func constructor(bufferManager: BufferManager, blockId: int, tag: int, bufferType: int, memoryUsage: int,
+        destroyUpon: int = DESTROY_BUFFER_UPON_BLOCK) {
+        this.bufferManager = Some(bufferManager);
+        this.blockId = blockId;
+        this.lock = Lock();
+        this.tag = tag;
+        this.bufferType = bufferType;
+        this.memoryUsage = memoryUsage;
+        this.destroyUpon = destroyUpon;
+    }
+
+    pub func manager(): BufferManager {
+        match (this.bufferManager) {
+            Some(manager) => { return manager; }
+            None => {}
+        }
+        throw InternalException("The block " + this.blockId.to_string() + " is used after it was destroyed");
+    }
+
+    ## With a buffer whose memory the pool has counted already.
+    pub modifier func setLoaded(buffer: FileBuffer, readers: int) {
+        this.buffer = Some(buffer);
+        this.isLoaded = true;
+        this.readers = readers;
+    }
+
+    pub modifier func addReader() { this.readers = this.readers + 1; }
+
+    ## DecrementReaders
+    pub modifier func removeReader(): int {
+        this.readers = this.readers - 1;
+        return this.readers;
+    }
+
+    ## BufferPoolReservation::Resize
+    pub modifier func resizeCharge(size: int) {
+        let delta = size - this.charge;
+        this.charge = size;
+        if (delta != 0) {
+            let manager = this.manager();
+            manager.updateUsedMemory(this.tag, delta);
+        }
+    }
+
+    ## Takes a reservation of so many bytes over.
+    pub modifier func setCharge(size: int) { this.charge = size; }
+
+    pub modifier func nextEvictionSequence(): int {
+        this.evictionSequence = this.evictionSequence + 1;
+        this.hasQueueEntry = true;
+        return this.evictionSequence;
+    }
+
+    pub modifier func dropQueueEntry() { this.hasQueueEntry = false; }
+
+    pub modifier func setLruTimestamp(millis: int) { this.lruTimestamp = millis; }
+
+    pub modifier func setSwizzling(unswizzler: string) { this.unswizzled = unswizzler; }
+
+    pub modifier func setDestroyBufferUpon(destroyUpon: int) { this.destroyUpon = destroyUpon; }
+
+    pub modifier func setEvictionQueueIndex(index: int) { this.evictionQueueIndex = index; }
+
+    pub func mustAddToEvictionQueue(): bool { return this.destroyUpon != DESTROY_BUFFER_UPON_UNPIN; }
+
+    pub func mustWriteToTemporaryFile(): bool { return this.destroyUpon == DESTROY_BUFFER_UPON_BLOCK; }
+
+    ## The buffer is smaller than was thought.
+    pub modifier func changeMemoryUsage(delta: int) {
+        this.memoryUsage = this.memoryUsage + delta;
+        this.resizeCharge(this.memoryUsage);
+    }
+
+    ## ResizeBuffer: the caller has counted `memoryDelta` and adds it to the charge.
+    pub modifier func resizeBuffer(blockSize: int, blockHeaderSize: int, memoryDelta: int) {
+        match (this.buffer) {
+            Some(buffer) => { buffer.resize(blockSize, blockHeaderSize); }
+            None => {}
+        }
+        this.memoryUsage = this.memoryUsage + memoryDelta;
+    }
+
+    pub func canUnload(): bool {
+        if (not this.isLoaded or this.readers > 0) {
+            return false;
+        }
+        if (this.blockId >= MAXIMUM_BLOCK and this.mustWriteToTemporaryFile()) {
+            # without a temporary directory it has to stay
+            let manager = this.manager();
+            return manager.hasTemporaryDirectory();
+        }
+        return true;
+    }
+
+    ## UnloadAndTakeBlock. With the lock, and only when canUnload().
+    pub modifier func unload(): FileBuffer? {
+        if (not this.isLoaded) {
+            return None;
+        }
+        let taken = this.buffer;
+        if (this.blockId >= MAXIMUM_BLOCK and this.mustWriteToTemporaryFile()) {
+            match (taken) {
+                Some(buffer) => {
+                    let manager = this.manager();
+                    manager.writeTemporaryBuffer(this.tag, this.blockId, buffer);
+                }
+                None => {}
+            }
+        }
+        this.resizeCharge(0);
+        this.isLoaded = false;
+        this.buffer = None;
+        return taken;
+    }
+
+    ## ConvertToPersistent: this block's memory becomes that of `other`, a block of a file, whose buffer is `buffer`.
+    ## With the lock of this block; nobody else knows the other yet.
+    pub modifier func convertToPersistent(other: BlockMemory, buffer: FileBuffer) {
+        let charge = this.charge;
+        let usage = this.memoryUsage;
+        let isOtherTag = this.tag != other.tag;
+        if (isOtherTag) {
+            this.resizeCharge(0);
+        }
+        let target = other;
+        safe {
+            target.takeOver(buffer, usage, charge, isOtherTag);
+        }
+        this.charge = 0;
+        this.buffer = None;
+        this.isLoaded = false;
+        this.memoryUsage = 0;
+    }
+
+    modifier func takeOver(buffer: FileBuffer, usage: int, charge: int, isNew: bool) {
+        this.isLoaded = true;
+        this.buffer = Some(buffer);
+        this.memoryUsage = usage;
+        if (isNew) {
+            this.resizeCharge(charge);
+        } else {
+            this.charge = charge;
+        }
+    }
+
+    ## Another BlockHandle for the block; false when it is too late.
+    modifier func addHandle(): bool {
+        this.lock.acquire();
+        let isAlive = not this.isDestroyed;
+        if (isAlive) {
+            this.handleCount = this.handleCount + 1;
+        }
+        this.lock.release();
+        return isAlive;
+    }
+
+    ## A BlockHandle has gone. With the last one this is ~BlockMemory. Whether it was the last.
+    modifier func dropHandle(): bool {
+        let me = this;
+        this.lock.acquire();
+        this.handleCount = this.handleCount - 1;
+        if (this.handleCount > 0) {
+            this.lock.release();
+            return false;
+        }
+        this.isDestroyed = true;
+        let manager = this.manager();
+        if (this.hasQueueEntry and this.bufferType != FILE_BUFFER_TYPE_TINY_BUFFER) {
+            manager.incrementDeadNodes(me);
+        }
+        let wasUnloaded = not this.isLoaded;
+        this.buffer = None;
+        this.resizeCharge(0);
+        this.isLoaded = false;
+        this.bufferManager = None;
+        this.lock.release();
+        if (this.blockId >= MAXIMUM_BLOCK and wasUnloaded) {
+            try {
+                manager.deleteTemporaryFile(this.blockId, this.tag, this.memoryUsage);
+            } catch (Exception as e) {
+                # nobody is there to hear of it
+            }
+        }
+        return true;
+    }
+}
+
+pub class BlockHandle implements Finalizable {
+    pub let memory: BlockMemory;
+    ## The manager of the file the block is in. None for one that only lives in memory: there GetBlockManager would give
+    ## the manager's block manager for temporary data, which holds the manager.
+    let blockManager: BlockManager?;
+    pub let blockAllocSize: int;
+    pub let blockHeaderSize: int;
+
+    pub func constructor(memory: BlockMemory, blockManager: BlockManager?, blockAllocSize: int, blockHeaderSize: int) {
+        this.memory = memory;
+        this.blockManager = blockManager;
+        this.blockAllocSize = blockAllocSize;
+        this.blockHeaderSize = blockHeaderSize;
+    }
+
+    pub func blockId(): int { return this.memory.blockId; }
+
+    ## What of a block of a file can be used.
+    pub func blockSize(): int { return this.blockAllocSize - this.blockHeaderSize; }
+
+    pub func getBlockManager(): BlockManager {
+        match (this.blockManager) {
+            Some(manager) => { return manager; }
+            None => {}
+        }
+        let manager = this.memory.manager();
+        return manager.temporaryBlockManager();
+    }
+
+    ## Load: a pin, with the block read if it is not there. With the lock of the block. None when the block
+    ## was given up.
+    pub func load(reusable: FileBuffer?): BufferHandle? {
+        let memory = this.memory;
+        if (memory.isLoaded) {
+            safe {
+                memory.addReader();
+            }
+            return this.pinned();
+        }
+        if (memory.blockId < MAXIMUM_BLOCK) {
+            let manager = this.getBlockManager();
+            let block = allocateBlock(manager, reusable, memory.blockId);
+            manager.readBlock(block);
+            safe {
+                memory.setLoaded(block, 1);
+            }
+            return this.pinned();
+        }
+        if (not memory.mustWriteToTemporaryFile()) {
+            return None;
+        }
+        let manager = memory.manager();
+        let buffer = manager.readTemporaryBuffer(this, reusable);
+        safe {
+            memory.setLoaded(buffer, 1);
+        }
+        return this.pinned();
+    }
+
+    ## LoadFromBuffer: with the bytes at `data`, header and all. With the lock of the block, which is not loaded.
+    pub func loadFromBuffer(data: int, reusable: FileBuffer?, reservation: int): BufferHandle? {
+        let memory = this.memory;
+        let manager = this.getBlockManager();
+        let block = allocateBlock(manager, reusable, memory.blockId);
+        copyMemory(block.internalBuffer, data, block.allocSize);
+        safe {
+            memory.setLoaded(block, 1);
+            memory.setCharge(reservation);
+        }
+        return this.pinned();
+    }
+
+    func pinned(): BufferHandle? {
+        match (this.memory.buffer) {
+            Some(buffer) => {
+                let pin = BufferHandle(this, buffer);
+                return Some(pin);
+            }
+            None => {}
+        }
+        throw InternalException("A loaded block has no buffer");
+    }
+
+    pub modifier func finalize() {
+        let memory = this.memory;
+        var isLast = false;
+        safe {
+            isLast = memory.dropHandle();
+        }
+        if (isLast) {
+            match (this.blockManager) {
+                Some(manager) => {
+                    safe {
+                        manager.unregisterBlock(memory);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+## AllocateBlock: in the memory of `reusable` if that will do.
+func allocateBlock(manager: BlockManager, reusable: FileBuffer?, blockId: int): Block {
+    match (reusable) {
+        Some(buffer) => {
+            if (buffer.getHeaderSize() == manager.getBlockHeaderSize()) {
+                if (buffer.bufferType == FILE_BUFFER_TYPE_BLOCK) {
+                    let block: Block = buffer as Block;
+                    safe {
+                        block.setId(blockId);
+                    }
+                    return block;
+                }
+                return manager.createBlock(blockId, Some(buffer));
+            }
+        }
+        None => {}
+    }
+    return manager.createBlock(blockId, None);
+}
+
+pub class BufferHandle implements Finalizable {
+    var handle: BlockHandle?;
+    var node: FileBuffer?;
+
+    pub func constructor(handle: BlockHandle, node: FileBuffer) {
+        this.handle = Some(handle);
+        this.node = Some(node);
+    }
+
+    pub func isValid(): bool {
+        return match (this.node) { Some(node) => true, None => false };
+    }
+
+    pub func fileBuffer(): FileBuffer {
+        match (this.node) {
+            Some(node) => { return node; }
+            None => {}
+        }
+        throw InternalException("GetFileBuffer called on a BufferHandle that holds nothing");
+    }
+
+    ## Ptr: where the block's data are.
+    pub func ptr(): int {
+        return match (this.node) { Some(node) => node.buffer, None => 0 };
+    }
+
+    pub func blockHandle(): BlockHandle {
+        match (this.handle) {
+            Some(handle) => { return handle; }
+            None => {}
+        }
+        throw InternalException("GetBlockHandle called on a BufferHandle that holds nothing");
+    }
+
+    ## Unpins the block now.
+    pub modifier func destroy() {
+        let held = this.handle;
+        this.handle = None;
+        this.node = None;
+        match (held) {
+            Some(handle) => {
+                let manager = handle.memory.manager();
+                manager.unpin(handle);
+            }
+            None => {}
+        }
+    }
+
+    pub modifier func finalize() { this.destroy(); }
+}
+
+# ---- what a block needs of the manager of memory
+
+## The BufferManager. StandardBufferManager is the only one here; the defaults are upstream's for others.
+pub abstract class BufferManager {
+    pub func constructor() {}
+
+    ## Allocate: a pinned block of `size` bytes and a header. One that can be destroyed is not written to disk when it
+    ## is evicted, and pinning it gives None afterwards.
+    pub abstract func allocate(tag: int, size: int, canDestroy: bool): BufferHandle;
+    ## Allocate with the sizes of a block manager.
+    pub abstract func allocateBlock(tag: int, blockManager: BlockManager, canDestroy: bool): BufferHandle;
+    ## AllocateTemporaryMemory and AllocateMemory: the same, not pinned.
+    pub abstract func registerMemory(tag: int, blockSize: int, blockHeaderSize: int, canDestroy: bool): BlockHandle;
+    ## RegisterSmallMemory: less than a block; it stays in memory.
+    pub abstract func registerSmallMemory(tag: int, size: int): BlockHandle;
+    ## RegisterTransientMemory: for a table in memory.
+    pub abstract func registerTransientMemory(size: int, blockManager: BlockManager): BlockHandle;
+    ## Pin: None when the block was destroyed.
+    pub abstract func pin(handle: BlockHandle): BufferHandle?;
+    pub abstract func unpin(handle: BlockHandle);
+    ## Prefetch: reads those that are not there, neighbours in a file at once.
+    pub abstract func prefetch(handles: list[BlockHandle]);
+    pub abstract func usedMemory(): int;
+    pub abstract func maxMemory(): int;
+    pub abstract func updateUsedMemory(tag: int, delta: int);
+    pub abstract func incrementDeadNodes(memory: BlockMemory);
+    pub abstract func addToEvictionQueue(handle: BlockHandle);
+    pub abstract func hasTemporaryDirectory(): bool;
+    pub abstract func writeTemporaryBuffer(tag: int, blockId: int, buffer: FileBuffer);
+    pub abstract func readTemporaryBuffer(handle: BlockHandle, reusable: FileBuffer?): FileBuffer;
+    pub abstract func deleteTemporaryFile(blockId: int, tag: int, memoryUsage: int);
+    ## GetTemporaryBlockManager
+    pub abstract func temporaryBlockManager(): BlockManager;
+}
+
+# ---- and of the manager of a file
+
+## `blockAllocSize` and `blockHeaderSize` are -1 as long as they are not known: a file says it in its header.
+pub abstract class BlockManager {
+    pub let bufferManager: BufferManager;
+    pub var blockAllocSize: int;
+    pub var blockHeaderSize: int;
+    let blocksLock: Lock;
+    ## The blocks that somebody has a handle of, by id.
+    var blocks: dict[int, BlockMemory] = {};
+
+    pub func constructor(bufferManager: BufferManager, blockAllocSize: int, blockHeaderSize: int) {
+        this.bufferManager = bufferManager;
+        this.blockAllocSize = blockAllocSize;
+        this.blockHeaderSize = blockHeaderSize;
+        this.blocksLock = Lock();
+    }
+
+    ## A block in the memory of another buffer, or in new memory.
+    pub abstract func createBlock(blockId: int, source: FileBuffer?): Block;
+    ## ConvertBlock: the same, with what is in the buffer.
+    pub abstract func convertBlock(blockId: int, source: FileBuffer): Block;
+    pub abstract func readBlock(block: Block);
+    ## `count` blocks that follow each other, with their headers.
+    pub abstract func readBlocks(buffer: FileBuffer, startBlock: int, count: int);
+    pub abstract func writeBlock(buffer: FileBuffer, blockId: int);
+    pub abstract func inMemory(): bool;
+
+    pub func getBlockHeaderSize(): int {
+        return if (this.blockHeaderSize < 0) { 8 } else { this.blockHeaderSize };
+    }
+
+    ## GetBlockSize
+    pub func blockSize(): int { return this.blockAllocSize - this.blockHeaderSize; }
+
+    pub modifier func setBlockAllocSize(size: int) {
+        if (this.blockAllocSize >= 0) {
+            throw InternalException("the block allocation size must be set once");
+        }
+        this.blockAllocSize = size;
+    }
+
+    pub modifier func setBlockHeaderSize(size: int) {
+        if (this.blockHeaderSize >= 0) {
+            throw InternalException("block header size already set, must be set once");
+        }
+        this.blockHeaderSize = size;
+    }
+
+    pub func blockIsRegistered(blockId: int): bool {
+        this.blocksLock.acquire();
+        let isThere = this.blocks.contains_key(blockId);
+        this.blocksLock.release();
+        return isThere;
+    }
+
+    ## RegisterBlock: a handle of the block of the file with this id.
+    pub modifier func registerBlock(blockId: int): BlockHandle {
+        this.blocksLock.acquire();
+        try {
+            if (this.blocks.contains_key(blockId)) {
+                let known: BlockMemory = this.blocks[blockId];
+                var isAlive = false;
+                safe {
+                    isAlive = known.addHandle();
+                }
+                if (isAlive) {
+                    return this.handleOf(known);
+                }
+            }
+            let memory = BlockMemory(this.bufferManager, blockId, MEMORY_TAG_BASE_TABLE, FILE_BUFFER_TYPE_BLOCK,
+                this.blockAllocSize);
+            this.blocks[blockId] = memory;
+            return this.handleOf(memory);
+        } finally {
+            this.blocksLock.release();
+        }
+    }
+
+    func handleOf(memory: BlockMemory): BlockHandle {
+        return BlockHandle(memory, Some(this), this.blockAllocSize, this.getBlockHeaderSize());
+    }
+
+    ## UnregisterPersistentBlock: after the last handle has gone. Somebody may have registered the id again by then.
+    pub modifier func unregisterBlock(memory: BlockMemory) {
+        this.blocksLock.acquire();
+        let blockId = memory.blockId;
+        if (this.blocks.contains_key(blockId)) {
+            let known: BlockMemory = this.blocks[blockId];
+            if (known.isDestroyed) {
+                this.blocks.remove(blockId);
+            }
+        }
+        this.blocksLock.release();
+    }
+
+    ## ConvertToPersistent: writes a block that is in memory to the file, as block `blockId`. The old one is gone then,
+    ## unless `keepsOld` (ConvertToPersistentMode::THREAD_SAFE).
+    pub modifier func convertToPersistent(blockId: int, old: BlockHandle, keepsOld: bool = false): BlockHandle {
+        let manager = this.bufferManager;
+        let result = this.registerBlock(blockId);
+        var source = old;
+        var pin = pinOf(manager, old);
+        if (keepsOld) {
+            let copied = manager.registerMemory(old.memory.tag, this.blockSize(), this.getBlockHeaderSize(), false);
+            let copiedPin = pinOf(manager, copied);
+            copyMemory(copiedPin.ptr(), pin.ptr(), this.blockSize());
+            source = copied;
+            pin = copiedPin;
+        }
+        let memory = source.memory;
+        memory.lock.acquire();
+        try {
+            if (memory.readers > 1) {
+                throw InternalException("BlockManager::ConvertToPersistent in destructive mode - cannot be called for "
+                    + "block " + blockId.to_string() + " as old_block has multiple readers active");
+            }
+            let block = this.convertBlock(blockId, pin.fileBuffer());
+            this.writeBlock(block, blockId);
+            safe {
+                memory.convertToPersistent(result.memory, block);
+            }
+        } finally {
+            memory.lock.release();
+        }
+        safe {
+            pin.destroy();
+        }
+        manager.addToEvictionQueue(result);
+        return result;
+    }
+}
+
+func pinOf(manager: BufferManager, handle: BlockHandle): BufferHandle {
+    match (manager.pin(handle)) {
+        Some(pin) => { return pin; }
+        None => {}
+    }
+    throw InternalException("ConvertToPersistent of a block that was destroyed");
+}
+
+func noDisk(what: string): InternalException {
+    return InternalException("Cannot perform IO in in-memory database - " + what + "!");
+}
+
+## For blocks that have no file.
+pub class InMemoryBlockManager : BlockManager {
+    pub func constructor(bufferManager: BufferManager, blockAllocSize: int, blockHeaderSize: int) {
+        super(bufferManager, blockAllocSize, blockHeaderSize);
+    }
+
+    pub override func createBlock(blockId: int, source: FileBuffer?): Block { throw noDisk("CreateBlock"); }
+    pub override func convertBlock(blockId: int, source: FileBuffer): Block { throw noDisk("ConvertBlock"); }
+    pub override func readBlock(block: Block) { throw noDisk("Read"); }
+    pub override func readBlocks(buffer: FileBuffer, startBlock: int, count: int) { throw noDisk("ReadBlocks"); }
+    pub override func writeBlock(buffer: FileBuffer, blockId: int) { throw noDisk("Write"); }
+    pub override func inMemory(): bool { return true; }
+}

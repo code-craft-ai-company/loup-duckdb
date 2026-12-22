@@ -501,7 +501,10 @@
   BIGINT and DOUBLE are in `os.loops`, natively with `Volatile` accesses and one check at the end; a vector with an
   overflow goes row by row for the message. `integer_access.loup` has the loads by size that several kernels share.
 - E04.16, and the layout of E04.17: `common/types/row/tuple_data_layout.loup`, whose header says how rows are kept
-  (bytes in pinned blocks, plain addresses, moved when a heap block comes back elsewhere), `common/sorting/sort_key.loup`
-  (the shapes), `execution/operator/aggregate/aggregate_object.loup` (sizes only).
-- Next: the blocks that rows live in: E13.1, E13.6 to E13.8 (block handles, buffer pool, buffer manager), then the
-  states, segments and iterator of E04.17, and E04.18 on.
+  (bytes in pinned blocks, plain addresses, moved when a heap block comes back elsewhere),
+  `common/sorting/sort_key.loup` (the shapes), `execution/operator/aggregate/aggregate_object.loup` (sizes only).
+- E13.1, E13.6 to E13.8: blocks of memory (docs/design/memory.md, "Blocks"): `storage/buffer/block_handle.loup`
+  (handles, pins, the interfaces of the two managers), `buffer_pool.loup` (counts and eviction queues) and
+  `standard_buffer_manager.loup`. Upstream's own C++ tests of them are ported. They wait for a database: the settings,
+  the object cache, and the readers of files (E13.3 on).
+- Next: temporary files (E13.10, E13.12), then the states, segments and iterator of E04.17, and E04.18 on.

@@ -1,0 +1,382 @@
+@mode(host.dual)
+
+# The buffer manager of a database: gives out blocks of memory, keeps those that are pinned, and lets the pool evict the
+# others when the memory limit is reached.
+# Upstream: src/storage/standard_buffer_manager.cpp, src/include/duckdb/storage/standard_buffer_manager.hpp.
+# Not ported here yet: temporary files (E13.10), so there is no temporary directory and a block that may not be
+# destroyed stays in memory; the block allocator, whose place the default allocator takes (E13.9).
+
+from common.allocator import (Allocator, defaultAllocator);
+from common.enums.memory_tag import (MEMORY_TAG_ALLOCATOR, MEMORY_TAG_BASE_TABLE, MEMORY_TAG_COUNT,
+    MEMORY_TAG_EXTENSION, MEMORY_TAG_EXTERNAL_FILE_CACHE, MEMORY_TAG_IN_MEMORY_TABLE);
+from common.exception import (InternalException, NotImplementedException, OutOfMemoryException);
+from common.file_buffer import (DEBUG_INITIALIZE_NO_INITIALIZE, FILE_BUFFER_TYPE_EXTERNAL_FILE,
+    FILE_BUFFER_TYPE_MANAGED_BUFFER, FILE_BUFFER_TYPE_TINY_BUFFER, FileBuffer);
+from common.string_util import (bytesToHumanReadable);
+from platform.thread import (AtomicWord);
+from storage.buffer.block_handle import (BlockHandle, BlockManager, BlockMemory, BufferHandle, BufferManager,
+    DESTROY_BUFFER_UPON_BLOCK, DESTROY_BUFFER_UPON_EVICTION, InMemoryBlockManager, managedAllocSize);
+from storage.buffer.buffer_pool import (BufferPool, EvictionResult);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE, MAXIMUM_BLOCK);
+
+const IN_MEMORY_WARNING: string = "\nDatabase is launched in in-memory mode and no temporary directory is specified."
+    + "\nUnused blocks cannot be offloaded to disk.\n\nLaunch the database with a persistent storage back-end"
+    + "\nOr set SET temp_directory='/path/to/tmp.tmp'";
+
+## MemoryInformation
+pub class MemoryInformation {
+    pub let tag: int;
+    pub let size: int;
+    pub let evictedData: int;
+
+    pub func constructor(tag: int, size: int, evictedData: int) {
+        this.tag = tag;
+        this.size = size;
+        this.evictedData = evictedData;
+    }
+}
+
+pub class StandardBufferManager : BufferManager {
+    pub let bufferPool: BufferPool;
+    let allocator: Allocator;
+    ## The setting debug_initialize.
+    let debugInitialize: int;
+    let temporaryId: AtomicWord;
+
+    pub func constructor(bufferPool: BufferPool, debugInitialize: int = DEBUG_INITIALIZE_NO_INITIALIZE) {
+        super();
+        this.bufferPool = bufferPool;
+        this.allocator = defaultAllocator();
+        this.debugInitialize = debugInitialize;
+        this.temporaryId = AtomicWord(MAXIMUM_BLOCK);
+    }
+
+    pub override func usedMemory(): int { return this.bufferPool.usedMemory(); }
+    pub override func maxMemory(): int { return this.bufferPool.maxMemory(); }
+
+    pub override func updateUsedMemory(tag: int, delta: int) { this.bufferPool.updateUsedMemory(tag, delta); }
+
+    pub override func incrementDeadNodes(memory: BlockMemory) { this.bufferPool.incrementDeadNodes(memory); }
+
+    func inMemoryWarning(): string {
+        return if (this.hasTemporaryDirectory()) { "" } else { IN_MEMORY_WARNING };
+    }
+
+    ## EvictBlocksOrThrow: counts `size` bytes, or throws that it could not do `what`.
+    func reserve(tag: int, size: int, what: string, wantsBuffer: bool = false): EvictionResult {
+        let pool = this.bufferPool;
+        let result = pool.evictBlocks(tag, size, pool.maxMemory(), wantsBuffer);
+        if (not result.succeeded) {
+            throw this.outOfMemory(size, what);
+        }
+        return result;
+    }
+
+    func outOfMemory(size: int, what: string): OutOfMemoryException {
+        let sizeText = bytesToHumanReadable(size);
+        let usedText = bytesToHumanReadable(this.usedMemory());
+        let maxText = bytesToHumanReadable(this.maxMemory());
+        let warning = this.inMemoryWarning();
+        return OutOfMemoryException(what + " of size " + sizeText + " (" + usedText + "/" + maxText + " used)"
+            + warning);
+    }
+
+    ## ConstructManagedBuffer
+    func managedBuffer(size: int, blockHeaderSize: int, source: FileBuffer?, bufferType: int): FileBuffer {
+        match (source) {
+            Some(old) => {
+                let taken = FileBuffer(this.allocator, bufferType, 0, blockHeaderSize);
+                safe {
+                    taken.takeFrom(old, blockHeaderSize);
+                }
+                taken.initialize(this.debugInitialize);
+                return taken;
+            }
+            None => {}
+        }
+        let made = FileBuffer(this.allocator, bufferType, size, blockHeaderSize);
+        made.initialize(this.debugInitialize);
+        return made;
+    }
+
+    ## A block with an id of its own, for memory that is counted.
+    func temporaryHandle(tag: int, buffer: FileBuffer, destroyUpon: int, size: int): BlockHandle {
+        let blockId = this.temporaryId.add(1) + 1;
+        let memory = BlockMemory(this, blockId, tag, buffer.bufferType, size, destroyUpon);
+        safe {
+            memory.setLoaded(buffer, 0);
+            memory.setCharge(size);
+        }
+        return BlockHandle(memory, None, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+    }
+
+    pub override func registerSmallMemory(tag: int, size: int): BlockHandle {
+        let reserved = this.reserve(tag, size, "could not allocate block");
+        let buffer = this.managedBuffer(size, DEFAULT_BLOCK_HEADER_SIZE, None, FILE_BUFFER_TYPE_TINY_BUFFER);
+        return this.temporaryHandle(tag, buffer, DESTROY_BUFFER_UPON_BLOCK, size);
+    }
+
+    pub override func registerTransientMemory(size: int, blockManager: BlockManager): BlockHandle {
+        # less than a block of the file, not less than one of ours: it has to become a block of the file later
+        if (size < blockManager.blockSize()) {
+            return this.registerSmallMemory(MEMORY_TAG_IN_MEMORY_TABLE, size);
+        }
+        let pin = this.allocateBlock(MEMORY_TAG_IN_MEMORY_TABLE, blockManager, false);
+        return pin.blockHandle();
+    }
+
+    pub override func registerMemory(tag: int, blockSize: int, blockHeaderSize: int, canDestroy: bool): BlockHandle {
+        let size = managedAllocSize(blockSize + blockHeaderSize);
+        let reserved = this.reserve(tag, size, "could not allocate block", true);
+        let bufferType = if (tag == MEMORY_TAG_EXTERNAL_FILE_CACHE) { FILE_BUFFER_TYPE_EXTERNAL_FILE } else {
+            FILE_BUFFER_TYPE_MANAGED_BUFFER };
+        let buffer = this.managedBuffer(blockSize, blockHeaderSize, reserved.buffer, bufferType);
+        let destroyUpon = if (canDestroy) { DESTROY_BUFFER_UPON_EVICTION } else { DESTROY_BUFFER_UPON_BLOCK };
+        return this.temporaryHandle(tag, buffer, destroyUpon, size);
+    }
+
+    pub override func allocate(tag: int, size: int, canDestroy: bool): BufferHandle {
+        let handle = this.registerMemory(tag, size, DEFAULT_BLOCK_HEADER_SIZE, canDestroy);
+        return this.pinNew(handle);
+    }
+
+    pub override func allocateBlock(tag: int, blockManager: BlockManager, canDestroy: bool): BufferHandle {
+        let handle = this.registerMemory(tag, blockManager.blockSize(), blockManager.getBlockHeaderSize(), canDestroy);
+        return this.pinNew(handle);
+    }
+
+    ## A block that nobody else knows is loaded.
+    func pinNew(handle: BlockHandle): BufferHandle {
+        match (this.pin(handle)) {
+            Some(pin) => { return pin; }
+            None => {}
+        }
+        throw InternalException("A new block could not be pinned");
+    }
+
+    ## The pin is made with the block's lock but never dropped with it: dropping it takes the lock.
+    pub override func pin(handle: BlockHandle): BufferHandle? {
+        let memory = handle.memory;
+        memory.lock.acquire();
+        if (memory.isLoaded) {
+            let pin = handle.load(None);
+            memory.lock.release();
+            return pin;
+        }
+        let needed = memory.memoryUsage;
+        memory.lock.release();
+        let reserved = this.reserve(memory.tag, needed, "failed to pin block", true);
+        memory.lock.acquire();
+        try {
+            if (memory.isLoaded) {
+                # somebody else has loaded it
+                this.updateUsedMemory(memory.tag, 0 - needed);
+                return handle.load(None);
+            }
+            let pin = loadOrGiveBack(this, handle, reserved.buffer, needed);
+            if (memory.isLoaded) {
+                safe {
+                    memory.setCharge(needed);
+                }
+                match (memory.buffer) {
+                    Some(buffer) => {
+                        # a block of variable size may have less than a whole one
+                        if (buffer.allocSize != memory.memoryUsage) {
+                            safe {
+                                memory.changeMemoryUsage(buffer.allocSize - memory.memoryUsage);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                this.updateUsedMemory(memory.tag, 0 - needed);
+            }
+            return pin;
+        } finally {
+            memory.lock.release();
+        }
+    }
+
+    pub override func unpin(handle: BlockHandle) {
+        let memory = handle.memory;
+        if (memory.bufferType == FILE_BUFFER_TYPE_TINY_BUFFER) {
+            return;
+        }
+        var isTime = false;
+        memory.lock.acquire();
+        try {
+            if (memory.isLoaded) {
+                var left = 0;
+                safe {
+                    left = memory.removeReader();
+                }
+                if (left == 0) {
+                    if (memory.mustAddToEvictionQueue()) {
+                        isTime = this.bufferPool.addToEvictionQueue(memory);
+                    } else {
+                        safe {
+                            let taken = memory.unload();
+                        }
+                    }
+                }
+            }
+        } finally {
+            memory.lock.release();
+        }
+        if (isTime) {
+            this.bufferPool.purgeQueue(memory);
+        }
+    }
+
+    pub override func addToEvictionQueue(handle: BlockHandle) {
+        let memory = handle.memory;
+        memory.lock.acquire();
+        let isTime = this.bufferPool.addToEvictionQueue(memory);
+        memory.lock.release();
+        if (isTime) {
+            this.bufferPool.purgeQueue(memory);
+        }
+    }
+
+    pub override func prefetch(handles: list[BlockHandle]) {
+        # the blocks to load, by id, and where each is in `handles`
+        var ids: list[int] = [];
+        var places: dict[int, int] = {};
+        for (i in 0..handles.length()) {
+            let memory = handles[i].memory;
+            if (not memory.isLoaded and not places.contains_key(memory.blockId)) {
+                ids.push(memory.blockId);
+                places[memory.blockId] = i;
+            }
+        }
+        ids.sort(compareIds);
+        var first = 0;
+        for (i in 0..ids.length()) {
+            if (i + 1 < ids.length() and ids[i + 1] == ids[i] + 1) {
+                continue;
+            }
+            # one block alone gains nothing
+            if (i > first) {
+                var run: list[BlockHandle] = [];
+                for (k in first..i + 1) {
+                    run.push(handles[places[ids[k]]]);
+                }
+                this.batchRead(run);
+            }
+            first = i + 1;
+        }
+    }
+
+    ## BatchRead: blocks that follow each other in the file. They are not pinned: the reader does that, soon.
+    func batchRead(run: list[BlockHandle]) {
+        let blockAllocSize = run[0].blockAllocSize;
+        let all = this.registerMemory(MEMORY_TAG_BASE_TABLE, run.length() * blockAllocSize, 0, true);
+        let allPin = this.pinNew(all);
+        let manager = run[0].getBlockManager();
+        let bytes = allPin.fileBuffer();
+        manager.readBlocks(bytes, run[0].blockId(), run.length());
+        for (i in 0..run.length()) {
+            let handle = run[i];
+            let memory = handle.memory;
+            let needed = memory.memoryUsage;
+            let reserved = this.reserve(memory.tag, needed, "failed to pin block", true);
+            memory.lock.acquire();
+            if (memory.isLoaded) {
+                this.updateUsedMemory(memory.tag, 0 - needed);
+                memory.lock.release();
+                continue;
+            }
+            let pin = handle.loadFromBuffer(bytes.internalBuffer + i * blockAllocSize, reserved.buffer, needed);
+            memory.lock.release();
+        }
+    }
+
+    pub func setMemoryLimit(limit: int) {
+        let warning = this.inMemoryWarning();
+        this.bufferPool.setLimit(limit, warning);
+    }
+
+    ## ReserveMemory and FreeReservedMemory
+    pub func reserveMemory(size: int) {
+        if (size > 0) {
+            let reserved = this.reserve(MEMORY_TAG_EXTENSION, size, "failed to reserve memory data");
+        }
+    }
+
+    pub func freeReservedMemory(size: int) { this.updateUsedMemory(MEMORY_TAG_EXTENSION, 0 - size); }
+
+    ## GetBufferAllocator: an allocator whose memory counts.
+    pub func bufferAllocator(): Allocator { return BufferAllocator(this); }
+
+    pub func reserveForAllocator(size: int) {
+        let reserved = this.reserve(MEMORY_TAG_ALLOCATOR, size, "failed to allocate data");
+    }
+
+    pub func memoryUsageInfo(): list[MemoryInformation] {
+        var out: list[MemoryInformation] = [];
+        for (tag in 0..MEMORY_TAG_COUNT) {
+            let info = MemoryInformation(tag, this.bufferPool.usedMemoryOf(tag), 0);
+            out.push(info);
+        }
+        return out;
+    }
+
+    ## A new one each time: a field with it would be a cycle, and it has no state.
+    pub override func temporaryBlockManager(): BlockManager {
+        return InMemoryBlockManager(this, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+    }
+
+    pub override func hasTemporaryDirectory(): bool { return false; }
+
+    pub override func writeTemporaryBuffer(tag: int, blockId: int, buffer: FileBuffer) {
+        throw NotImplementedException("This type of BufferManager does not support 'WriteTemporaryBuffer");
+    }
+
+    pub override func readTemporaryBuffer(handle: BlockHandle, reusable: FileBuffer?): FileBuffer {
+        throw NotImplementedException("This type of BufferManager does not support 'ReadTemporaryBuffer");
+    }
+
+    pub override func deleteTemporaryFile(blockId: int, tag: int, memoryUsage: int) {}
+}
+
+func compareIds(a: int, b: int): int { return a - b; }
+
+## Loads a block whose memory is counted; when that fails, the bytes go back.
+func loadOrGiveBack(manager: StandardBufferManager, handle: BlockHandle, reusable: FileBuffer?, size: int):
+    BufferHandle? {
+    try {
+        return handle.load(reusable);
+    } catch (Exception as e) {
+        manager.updateUsedMemory(handle.memory.tag, 0 - size);
+        throw e;
+    }
+}
+
+class BufferAllocator : Allocator {
+    let manager: StandardBufferManager;
+
+    pub func constructor(manager: StandardBufferManager) {
+        super();
+        this.manager = manager;
+    }
+
+    override func allocate(size: int): int {
+        this.manager.reserveForAllocator(size);
+        return super.allocate(size);
+    }
+
+    override func free(a: int, size: int): void {
+        this.manager.updateUsedMemory(MEMORY_TAG_ALLOCATOR, 0 - size);
+        super.free(a, size);
+    }
+
+    ## As in upstream, growing is counted but never refused.
+    override func reallocate(a: int, oldSize: int, size: int): int {
+        if (oldSize == size) {
+            return a;
+        }
+        this.manager.updateUsedMemory(MEMORY_TAG_ALLOCATOR, size - oldSize);
+        return super.reallocate(a, oldSize, size);
+    }
+}

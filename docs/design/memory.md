@@ -20,8 +20,29 @@ takes 0.5 ns, an element of a `list[int]` 2.3 ns. So:
   buffer pool (plans, expressions, catalog entries) are not counted, like upstream's `new`.
 - **Zeroes.** New memory is not cleared, except where upstream clears it. Bytes that upstream writes to a file
   without having set them are written as zeroes (D4).
-- **The interpreter** has no raw memory. The scripted lane emulates it: a block is a list of 64-bit words, an address
-  its number and an offset. An access outside a block or to a freed one fails there, which makes the unit tests a
-  check of what the native code cannot check.
+- **The interpreter** has no raw memory. The scripted lane emulates it: a block is made of lists of 64-bit words
+  (pages of 4 KiB, made when they are written to), an address its number and an offset. An access outside a block or to
+  a freed one fails there, which makes the unit tests a check of what the native code cannot check.
 
 The vector design (E03.1) builds on this; the tables asked of the runtime (A6) can lend their column buffers by address.
+
+## Blocks (E13.1)
+
+Memory that may leave for disk lives in blocks of the buffer manager (`source/storage/standard_buffer_manager.loup`).
+Rows, hash tables, columns and pages of a file all use them. `source/storage/buffer/block_handle.loup` has the classes:
+
+| Object | Stands for | Goes |
+|---|---|---|
+| `BlockHandle` | the block exists | with the last reference: memory, temporary file and registration go too |
+| `BufferHandle` | a pin: `ptr()` is good and stays where it is | with the last reference, or at `destroy()` |
+| `BlockMemory` | the block's state, shared by its handles and the eviction queue | when both are done with it |
+
+- Keep a `BufferHandle` for exactly as long as addresses into the block are used. After another pin the block may be
+  elsewhere: who stores addresses in blocks has to repair them (the rows of E04.16 do) or store offsets.
+- A block says what becomes of it under pressure: it is written to a temporary file (`..._UPON_BLOCK`), given up, so
+  that `pin` returns `None` (`..._UPON_EVICTION`), or given up as soon as nobody has it pinned (`..._UPON_UNPIN`).
+- Loup has no weak pointers. Where upstream has them, in the eviction queue and in the block manager's map, there is a
+  strong reference to `BlockMemory` and a flag that the last `BlockHandle` sets. That handle also takes the reference to
+  the buffer manager away, which cuts the only cycle (manager, pool, queue, memory, manager).
+- Order of the locks: a block manager's map, then a block, then an eviction queue. No pin and no handle is dropped by
+  someone who holds the lock of its block.

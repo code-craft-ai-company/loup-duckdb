@@ -1,0 +1,423 @@
+@mode(host.dual)
+
+# How much memory the blocks of a database take, and which of them goes when there is not enough.
+# Upstream: src/storage/buffer/buffer_pool.cpp, src/include/duckdb/storage/buffer/buffer_pool.hpp.
+# Not ported here yet: the object cache, which goes after the blocks (E13.48 brings its entries), the manager of
+# temporary memory (E13.11), debug_eviction_queue_sleep_micro_seconds.
+#
+# An unpinned block gets an entry in a queue with the block's sequence number. Whoever needs memory takes the oldest
+# entries and unloads their blocks; an entry whose number is not the block's any more is dead. Upstream's queues are
+# free of locks; here each has a ring under a lock, held for a few instructions. Upstream also collects small changes
+# of the counters for each processor, so its duckdb_memory() may be off by up to 2 MiB; here they are exact.
+
+from common.enums.memory_tag import (MEMORY_TAG_COUNT, MEMORY_TAG_EXTENSION);
+from common.exception import (InternalException, OutOfMemoryException);
+from common.file_buffer import (FILE_BUFFER_TYPE_BLOCK, FILE_BUFFER_TYPE_EXTERNAL_FILE, FILE_BUFFER_TYPE_MANAGED_BUFFER,
+    FILE_BUFFER_TYPE_TINY_BUFFER, FileBuffer);
+from platform.thread import (AtomicWord, Lock);
+from platform.time import (monotonicNanos);
+from storage.buffer.block_handle import (BlockMemory);
+
+## An insertion of this many entries triggers a purge, which looks at twice as many.
+const INSERT_INTERVAL: int = 4096;
+const PURGE_SIZE: int = 8192;
+## Below this many entries nothing is purged: 4 * PURGE_SIZE.
+const PURGE_MINIMUM: int = 32768;
+const ALIVE_NODE_MULTIPLIER: int = 4;
+
+## MANAGED_BUFFER_QUEUE_SIZE. There is one queue before these, for blocks of files, which are cheap to give up, and one
+## after them, for tiny buffers.
+const MANAGED_QUEUES: int = 6;
+const QUEUE_COUNT: int = 8;
+
+## An entry that was taken from a queue. BufferEvictionNode, reused for one after the other.
+class EvictionNode {
+    pub var memory: BlockMemory? = None;
+    pub var sequence: int = 0;
+
+    pub func constructor() {}
+
+    pub modifier func set(memory: BlockMemory?, sequence: int) {
+        this.memory = memory;
+        this.sequence = sequence;
+    }
+}
+
+pub class EvictionQueue {
+    let lock: Lock;
+    ## A ring: `count` entries from `start` on. The length is a power of 2.
+    var memories: list[BlockMemory?] = [];
+    var sequences: list[int] = [];
+    var start: int = 0;
+    var count: int = 0;
+    let insertions: AtomicWord;
+    let deadNodes: AtomicWord;
+    let purgeLock: Lock;
+
+    pub func constructor() {
+        this.lock = Lock();
+        this.purgeLock = Lock();
+        this.insertions = AtomicWord();
+        this.deadNodes = AtomicWord();
+    }
+
+    pub func approximateSize(): int { return this.count; }
+
+    pub func deadNodeCount(): int { return this.deadNodes.load(); }
+
+    pub func changeDeadNodes(delta: int) { this.deadNodes.add(delta); }
+
+    modifier func grow() {
+        let old = this.sequences.length();
+        var memories: list[BlockMemory?] = [];
+        var sequences: list[int] = [];
+        for (i in 0..old) {
+            let at = (this.start + i) & (old - 1);
+            memories.push(this.memories[at]);
+            sequences.push(this.sequences[at]);
+        }
+        let size = if (old == 0) { 64 } else { old * 2 };
+        for (i in old..size) {
+            memories.push(None);
+            sequences.push(0);
+        }
+        this.memories = memories;
+        this.sequences = sequences;
+        this.start = 0;
+    }
+
+    modifier func enqueue(memory: BlockMemory, sequence: int) {
+        this.lock.acquire();
+        if (this.count == this.sequences.length()) {
+            this.grow();
+        }
+        let at = (this.start + this.count) & (this.sequences.length() - 1);
+        this.memories[at] = Some(memory);
+        this.sequences[at] = sequence;
+        this.count = this.count + 1;
+        this.lock.release();
+    }
+
+    modifier func tryDequeue(node: EvictionNode): bool {
+        let out = node;
+        this.lock.acquire();
+        let isThere = this.count > 0;
+        if (isThere) {
+            let at = this.start;
+            safe {
+                out.set(this.memories[at], this.sequences[at]);
+            }
+            this.memories[at] = None;
+            this.start = (at + 1) & (this.sequences.length() - 1);
+            this.count = this.count - 1;
+        }
+        this.lock.release();
+        return isThere;
+    }
+
+    ## AddToEvictionQueue: whether it is time for a purge.
+    pub modifier func add(memory: BlockMemory, sequence: int): bool {
+        this.enqueue(memory, sequence);
+        return (this.insertions.add(1) + 1) % INSERT_INTERVAL == 0;
+    }
+
+    ## The next entry whose block can be unloaded, with the lock of the block held. None when there is none. A purge
+    ## that is under way has entries out of the queue, so an empty queue is looked at again after it.
+    pub modifier func nextUnloadable(): BlockMemory? {
+        let node = EvictionNode();
+        while (true) {
+            if (not this.tryDequeue(node)) {
+                this.purgeLock.acquire();
+                let isThere = this.tryDequeue(node);
+                this.purgeLock.release();
+                if (not isThere) {
+                    return None;
+                }
+            }
+            match (node.memory) {
+                Some(memory) => {
+                    memory.lock.acquire();
+                    if (memory.isDestroyed or memory.evictionSequence != node.sequence) {
+                        memory.lock.release();
+                        this.changeDeadNodes(-1);
+                        continue;
+                    }
+                    safe {
+                        memory.dropQueueEntry();
+                    }
+                    if (memory.canUnload()) {
+                        return Some(memory);
+                    }
+                    # it is pinned, and gets a new entry when it is not any more
+                    memory.lock.release();
+                }
+                None => {}
+            }
+        }
+        return None;
+    }
+
+    ## Purge: takes dead entries out. Only one thread does it, and only for a long queue, so that the order in which
+    ## blocks were used last is kept.
+    pub modifier func purge() {
+        if (not this.purgeLock.tryAcquire()) {
+            return;
+        }
+        var size = this.approximateSize();
+        # as long as there are more than three dead ones for each that is alive, at most once through the queue
+        var rounds = if (size < PURGE_MINIMUM) { 0 } else { size / PURGE_SIZE };
+        while (rounds > 0) {
+            this.purgeIteration();
+            size = this.approximateSize();
+            if (size < PURGE_MINIMUM) {
+                break;
+            }
+            let dead = this.deadNodes.load();
+            let alive = if (dead > size) { 0 } else { size - dead };
+            if (alive * (ALIVE_NODE_MULTIPLIER - 1) > size - alive) {
+                break;
+            }
+            rounds = rounds - 1;
+        }
+        this.purgeLock.release();
+    }
+
+    ## Takes entries from the front, and puts those that are alive back at the end.
+    modifier func purgeIteration() {
+        let node = EvictionNode();
+        var alive: list[BlockMemory] = [];
+        var sequences: list[int] = [];
+        var taken = 0;
+        while (taken < PURGE_SIZE and this.tryDequeue(node)) {
+            taken = taken + 1;
+            match (node.memory) {
+                Some(memory) => {
+                    if (not memory.isDestroyed and memory.evictionSequence == node.sequence) {
+                        alive.push(memory);
+                        sequences.push(node.sequence);
+                    }
+                }
+                None => {}
+            }
+        }
+        for (i in 0..sequences.length()) {
+            this.enqueue(alive[i], sequences[i]);
+        }
+        this.changeDeadNodes(sequences.length() - taken);
+    }
+}
+
+func monotonicMillis(): int { return monotonicNanos() / 1000000; }
+
+pub class BufferPool {
+    let limitLock: Lock;
+    let maximumMemory: AtomicWord;
+    let trackEvictionTimestamps: bool;
+    pub let queues: list[EvictionQueue];
+    ## The bytes for each tag, and of all.
+    let used: list[AtomicWord];
+    let totalUsed: AtomicWord;
+
+    pub func constructor(maximumMemory: int, trackEvictionTimestamps: bool = false) {
+        this.limitLock = Lock();
+        this.maximumMemory = AtomicWord(maximumMemory);
+        this.trackEvictionTimestamps = trackEvictionTimestamps;
+        var queues: list[EvictionQueue] = [];
+        for (i in 0..QUEUE_COUNT) {
+            let queue = EvictionQueue();
+            queues.push(queue);
+        }
+        this.queues = queues;
+        var used: list[AtomicWord] = [];
+        for (i in 0..MEMORY_TAG_COUNT) {
+            let word = AtomicWord();
+            used.push(word);
+        }
+        this.used = used;
+        this.totalUsed = AtomicWord();
+    }
+
+    pub func updateUsedMemory(tag: int, delta: int) {
+        this.used[tag].add(delta);
+        this.totalUsed.add(delta);
+    }
+
+    pub func usedMemory(): int { return this.totalUsed.load(); }
+    pub func usedMemoryOf(tag: int): int { return this.used[tag].load(); }
+    pub func maxMemory(): int { return this.maximumMemory.load(); }
+
+    ## GetEvictionQueueForBlockMemory
+    func queueOf(memory: BlockMemory): EvictionQueue {
+        let bufferType = memory.bufferType;
+        if (bufferType == FILE_BUFFER_TYPE_BLOCK or bufferType == FILE_BUFFER_TYPE_EXTERNAL_FILE) {
+            return this.queues[0];
+        }
+        if (bufferType == FILE_BUFFER_TYPE_TINY_BUFFER) {
+            return this.queues[QUEUE_COUNT - 1];
+        }
+        if (bufferType != FILE_BUFFER_TYPE_MANAGED_BUFFER) {
+            throw InternalException("Unknown FileBufferType in FileBufferTypeToEvictionQueueTypeIdx");
+        }
+        let index = memory.evictionQueueIndex;
+        return this.queues[if (index >= 0 and index < MANAGED_QUEUES) { MANAGED_QUEUES - index } else { 1 }];
+    }
+
+    pub func incrementDeadNodes(memory: BlockMemory) {
+        let queue = this.queueOf(memory);
+        queue.changeDeadNodes(1);
+    }
+
+    ## AddToEvictionQueue: with the lock of the block. Whether the queue should be purged.
+    pub func addToEvictionQueue(block: BlockMemory): bool {
+        let memory = block;
+        let queue = this.queueOf(memory);
+        if (memory.hasQueueEntry) {
+            queue.changeDeadNodes(1);
+        }
+        var sequence = 0;
+        safe {
+            sequence = memory.nextEvictionSequence();
+        }
+        if (this.trackEvictionTimestamps) {
+            safe {
+                memory.setLruTimestamp(monotonicMillis());
+            }
+        }
+        var isTime = false;
+        safe {
+            isTime = queue.add(memory, sequence);
+        }
+        return isTime;
+    }
+
+    pub func purgeQueue(memory: BlockMemory) {
+        let queue = this.queueOf(memory);
+        safe {
+            queue.purge();
+        }
+    }
+
+    ## EvictBlocks: counts `extra` bytes for `tag`, and unloads blocks until everything fits `limit`. When that cannot
+    ## be done nothing is counted and `succeeded` is false. With `wantsBuffer`, a block of exactly that size gives its
+    ## memory instead.
+    pub func evictBlocks(tag: int, extra: int, limit: int, wantsBuffer: bool = false): EvictionResult {
+        this.updateUsedMemory(tag, extra);
+        if (this.usedMemory() <= limit) {
+            return EvictionResult(true, None);
+        }
+        # upstream takes the bytes back between two queues and at the end
+        for (i in 0..QUEUE_COUNT) {
+            let queue = this.queues[i];
+            while (true) {
+                var found: BlockMemory? = None;
+                safe {
+                    found = queue.nextUnloadable();
+                }
+                match (found) {
+                    Some(memory) => {
+                        let taken = this.unloadLocked(memory, tag, extra);
+                        match (taken) {
+                            Some(buffer) => {
+                                if (wantsBuffer and buffer.allocSize == extra) {
+                                    return EvictionResult(true, Some(buffer));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => { break; }
+                }
+                if (this.usedMemory() <= limit) {
+                    return EvictionResult(true, None);
+                }
+            }
+        }
+        this.updateUsedMemory(tag, 0 - extra);
+        return EvictionResult(false, None);
+    }
+
+    ## Unloads a block whose lock is held, and releases it. When that fails, as a temporary file may, the bytes that
+    ## were counted go back as well.
+    func unloadLocked(block: BlockMemory, tag: int, extra: int): FileBuffer? {
+        let memory = block;
+        try {
+            var taken: FileBuffer? = None;
+            safe {
+                taken = memory.unload();
+            }
+            memory.lock.release();
+            return taken;
+        } catch (Exception as e) {
+            memory.lock.release();
+            this.updateUsedMemory(tag, 0 - extra);
+            throw e;
+        }
+    }
+
+    ## PurgeAgedBlocks: unloads what has not been pinned for so many seconds. The bytes that were freed.
+    pub func purgeAgedBlocks(maxAgeSeconds: int): int {
+        let now = monotonicMillis();
+        let limit = now - maxAgeSeconds * 1000;
+        var purged = 0;
+        for (i in 0..QUEUE_COUNT) {
+            let queue = this.queues[i];
+            while (true) {
+                var found: BlockMemory? = None;
+                safe {
+                    found = queue.nextUnloadable();
+                }
+                var isFresh = true;
+                match (found) {
+                    Some(memory) => {
+                        # as upstream does, the first that is young enough goes as well
+                        isFresh = memory.lruTimestamp >= limit and memory.lruTimestamp <= now;
+                        purged = purged + memory.memoryUsage;
+                        let taken = this.unloadLocked(memory, MEMORY_TAG_EXTENSION, 0);
+                    }
+                    None => {}
+                }
+                if (isFresh) {
+                    break;
+                }
+            }
+        }
+        return purged;
+    }
+
+    ## SetLimit
+    pub func setLimit(limit: int, postscript: string) {
+        this.limitLock.acquire();
+        try {
+            this.evictTo(limit, postscript);
+            let old = this.maximumMemory.swap(limit);
+            try {
+                # what was allocated in the meantime
+                this.evictTo(limit, postscript);
+            } catch (Exception as e) {
+                this.maximumMemory.store(old);
+                throw e;
+            }
+        } finally {
+            this.limitLock.release();
+        }
+    }
+
+    func evictTo(limit: int, postscript: string) {
+        let result = this.evictBlocks(MEMORY_TAG_EXTENSION, 0, limit);
+        if (not result.succeeded) {
+            throw OutOfMemoryException("Failed to change memory limit to " + limit.to_string()
+                + ": could not free up enough memory for the new limit" + postscript);
+        }
+    }
+}
+
+pub class EvictionResult {
+    pub let succeeded: bool;
+    ## Memory of the size that was asked for, from a block that was unloaded.
+    pub let buffer: FileBuffer?;
+
+    pub func constructor(succeeded: bool, buffer: FileBuffer?) {
+        this.succeeded = succeeded;
+        this.buffer = buffer;
+    }
+}

@@ -160,6 +160,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   with `IndexError: list index -5010079 out of range`, which no `catch` sees. The interpreter's append rewrite causes
   it, so `tools/env.sh` sets `LOUP_INTERP_NO_APPEND_REWRITE=1`. Native programs are not affected.
 
+- Interpreted, `list.push` copies the whole list in some calls (the append rewrite is off), so building a list of tens
+  of thousands of elements takes seconds. Keep the lists of code that unit tests run short, or gate the size on
+  `hasThreads()`.
+
 When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
 
 ## Tests and the reference
