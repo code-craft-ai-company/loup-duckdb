@@ -90,6 +90,22 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   body (`return "";`, `return [];`) that subclasses override; abstract methods that return objects, `int`, `bool` or
   nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like `xs.slice(1, n).join(", ")` leak too:
   bind the result first (`status/loup-asks/repro-native-leaks.loup`).
+- `LOUP_ARC_LIVE=1` before a native program prints how many objects (`total`) and struct values (`vobj`) are still alive
+  at its end: run the code 10 and 20 times and compare. It does not see lists and strings; for those compare the
+  peak memory of 10,000 and 20,000 runs. The transformer (E05.2) leaked natively in these ways:
+  - `out = this.f(…)` for a `var` that holds an object keeps the old object: `let next: T = this.f(…); out = next;`,
+    and the same for the first value of such a `var`;
+  - a list literal of variables, or an `if` expression, written directly as an argument: bind it to a `let` first;
+  - a call's list or string written directly as an argument, or a `for` directly over it: bind it first;
+  - a method inherited from another file that returns a list: use a function (`listItems`, `expressionsOf`), also as
+    a wrapper around the method;
+  - `safe { o.list.push(X(…)); }` on another object's list: give that object a `modifier` method that pushes;
+  - a struct returned by a method (`QualifiedName` is a class for that reason).
+  Small tests of single patterns often do not leak, so measure the real code.
+- `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
+- Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
+- Natively a list literal of objects of different subclasses, and a `let` of the base type bound to an `if` of two
+  subclasses, lose their type (`E_OWN_UNKNOWN_TYPE`): give each part the base type first.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold

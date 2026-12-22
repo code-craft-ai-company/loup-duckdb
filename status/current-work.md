@@ -192,10 +192,38 @@
   in pivot lists for old storage versions (E04), and the binary format (E02.20). The listed upstream tests need the
   engine. Three leaks and their ways around: `status/loup-asks/repro-native-leaks.loup`, not filed. Board not synced.
 
+## 2026-12-22: E05: SELECT statements from the parse tree to the syntax tree (cloud session)
+
+- E05.2, E05.24-E05.34: `source/parser/peg/transformer/`. It builds the trees of upstream's **default** (libpg_query)
+  parser, with its query locations, its counting of expression depth and its error messages; the PEG grammar only
+  decides what is accepted. Where upstream's own PEG transformer differs, the module headers say so.
+- `tools/codegen/check_transformer.loup` lists the grammar rules no function handles: 397 covered, 331 belong to
+  statements not ported yet. It lives beside the other generators, not in `tools/peg` as E05.2 planned.
+- Checks: `tests/harness/transform_corpus.loup` over the suite's 36,060 SELECT texts: 36,058 give the reference's tree,
+  locations included; the 2 others are the `->>` and `==` gaps below. Depth limits: 181 of 197 queries need the same
+  max_expression_depth, the other 16 use syntax that only one of the two parsers accepts. Unit test:
+  `tests/unit/parser/transformer_test.lpscr` (54 trees, 28 error messages with positions, 26 depths), with data
+  written by the reference CLI from the `.sql` files beside it.
+- Memory, natively: 3,000 queries of the corpus leave one object behind. `SELECT * EXCLUDE (..) REPLACE (..)` still
+  leaves about 0.5 KB per statement (not explained). New leak patterns: `docs/conventions.md` and
+  `status/loup-asks/repro-native-leaks-objects.loup`, not filed.
+- Not there yet: every other statement (E05.35-E05.45); PIVOT without a value list is refused as not ported,
+  as it needs CREATE TYPE statements in front of it (E05.19); the engine does not call the transformer yet.
+- Differences between the grammars, for E05.50:
+  - precedence: `->>`, and `==` binds tighter than `=`;
+  - accepted here only: `a = b = c`, `a <= b < c`, chained IS DISTINCT FROM, `FROM (((a)))`, `x::SETOF s.t[]`,
+    `(SELECT 1 LIMIT 1) LIMIT ..`, `SELECT lambda 1: 2`, `a.b.c.d.f(1)`;
+  - refused here only: `position(a IN b + 1)`, `a!!!`, `~~~~a`, `@a`, `f(VARIADIC ..)`, `substring(a FROM 1)`,
+    `OVERLAY(..)`, `x::interval(3)`, `NATIONAL CHARACTER 'b'`, `nchar(3) 'c'`, `time(3) '10:00'`, `e'\''`;
+  - other error texts: `FROM a.b.c.d`, `a.b.c.f(1)`, a CTE before SHOW or DESCRIBE, WITHIN GROUP with an unknown
+    aggregate, `e'\u0000'`; chained LIKE and GLOB give other trees;
+  - `((a JOIN b))` in FROM takes time that grows with the square of its depth.
+- Board not synced.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
-3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next E05.2,
-   the transformer from the parse tree to the syntax tree, then the statement classes (E05.16-E05.21).
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next the
+   statement classes (E05.16-E05.21), then their transformers (E05.35-E05.45) and the grammar gaps (E05.50).
