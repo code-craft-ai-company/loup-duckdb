@@ -28,5 +28,5 @@ So:
 - **Generics**: a generic function that calls a method of its type parameter does not build natively in 1.36.1
   (`E_OWN_UNKNOWN_TYPE`), so there are none.
 
-`fast_mem.hpp` is `copyMemory`, `fillMemory` and `compareMemory` of `os.memory`; a copy of a known size of 8 or 16 bytes
-is one or two loads and stores in the loop.
+`fast_mem.hpp` is `copyMemory` and `fillMemory` of `os.memory` and `compareMemory` of `common.fast_mem`; a copy of a
+known size of 8 or 16 bytes is one or two loads and stores in the loop.
