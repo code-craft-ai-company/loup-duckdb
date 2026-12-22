@@ -1,0 +1,1121 @@
+@mode(host.dual)
+
+# The entries of one kind in a schema, each with its versions.
+# Upstream: src/catalog/catalog_set.cpp, src/include/duckdb/catalog/catalog_set.hpp, SimilarCatalogEntry of
+# src/include/duckdb/catalog/similar_catalog_entry.hpp.
+#
+# The design (E06.1):
+# - Versions. For every name there is a chain: the newest version points to the one before it (`child`), each of these
+#   back to the newer one (`parent`). The first one of a chain is a deleted dummy with the time 0. A transaction sees
+#   the newest version that it made itself or that was committed before it started.
+# - Who holds what. Loup counts references and never finds cycles, and `child` and `parent` are one, like the way from
+#   an entry through its set, and through its schema, back to the entry. They are cut where upstream destroys the
+#   version: `CatalogEntryMap.dropEntry` takes a version out of its chain with both links, so it goes when the last
+#   plan that has it goes; `CatalogSet.clear` cuts all chains when the database closes, and has to be called.
+#   Plans, binders and undo buffers hold entries by reference; a version that a plan still has stays usable after the
+#   clean-up, unlike upstream's, where the transaction of the plan prevents the clean-up.
+# - Locks. As upstream: whoever changes something holds the catalog's write lock and then the lock of the set; who reads
+#   holds the lock of the set. The lock of the set is let go while a default entry is made, because that can look
+#   things up in this set (`HeldLock`).
+# - Undo. A transaction that changes something is handed the version before the change (`Transaction.pushCatalogEntry`)
+#   and later calls `undo`, or `updateTimestamp` and `cleanupEntry`, of its set.
+
+from catalog.catalog_entry import (Catalog, CatalogEntry, CatalogSetBase, CatalogTransaction, EntryLookup,
+    InCatalogEntry, LOOKUP_DELETED, LOOKUP_INVISIBLE, LOOKUP_NOT_PRESENT, LOOKUP_SUCCESS, SchemaCatalogEntry);
+from catalog.default.default_generator import (DefaultGenerator);
+from catalog.dependency_list import (LogicalDependencyList);
+from common.constants import (MAX_TRANSACTION_ID, TRANSACTION_ID_START);
+from common.enum_util import (ALTER_TYPE_SET_COMMENT, CATALOG_TYPE_DELETED_ENTRY, CATALOG_TYPE_DEPENDENCY_ENTRY,
+    CATALOG_TYPE_INVALID, CATALOG_TYPE_RENAMED_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY, CATALOG_TYPE_TABLE_ENTRY);
+from common.exception import (CatalogException, InternalException, InvalidInputException, TransactionException);
+from common.string_util import (ciEquals, similarityRating, upper);
+from parser.parsed_data.alter_info import (AlterInfo);
+from parser.parsed_data.alter_table_info import (ChangeOwnershipInfo, SetCommentInfo);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from platform.thread import (Lock);
+
+## A lock that is held, and can be let go for a while; `close` belongs into a `finally`.
+class HeldLock {
+    let lock: Lock;
+    var held: bool = false;
+
+    pub func constructor(lock: Lock) { this.lock = lock; }
+
+    pub safe func acquire() {
+        let me = this;
+        me.lock.acquire();
+        me.held = true;
+    }
+
+    pub safe func release() {
+        let me = this;
+        me.held = false;
+        me.lock.release();
+    }
+
+    pub func close() {
+        if (this.held) {
+            this.release();
+        }
+    }
+}
+
+# ---- the names in their order
+
+const LARGEST_RUN: int = 128;
+
+## Names one after the other, with the newest version of each.
+class NameRun {
+    ## In capitals, as CaseInsensitiveStringCompare compares them.
+    pub var folded: list[string] = [];
+    ## As they were first written.
+    pub var names: list[string] = [];
+    pub var entries: list[CatalogEntry] = [];
+
+    pub func constructor() {}
+
+    pub func size(): int { return this.folded.length(); }
+
+    ## The place of the first name that is not less than this one.
+    pub func placeOf(folded: string): int {
+        var low = 0;
+        var high = this.folded.length();
+        while (low < high) {
+            let mid = (low + high) / 2;
+            if (this.folded[mid] < folded) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+
+    pub func hasAt(place: int, folded: string): bool {
+        return place < this.folded.length() and this.folded[place] == folded;
+    }
+
+    pub safe func insert(place: int, folded: string, name: string, entry: CatalogEntry) {
+        let me = this;
+        me.folded.push(folded);
+        me.names.push(name);
+        me.entries.push(entry);
+        var i = me.folded.length() - 1;
+        while (i > place) {
+            me.folded[i] = me.folded[i - 1];
+            me.names[i] = me.names[i - 1];
+            me.entries[i] = me.entries[i - 1];
+            i = i - 1;
+        }
+        me.folded[place] = folded;
+        me.names[place] = name;
+        me.entries[place] = entry;
+    }
+
+    pub safe func replace(place: int, entry: CatalogEntry) {
+        let me = this;
+        me.entries[place] = entry;
+    }
+
+    pub safe func remove(place: int) {
+        let me = this;
+        let last = me.folded.length() - 1;
+        for (i in place..last) {
+            me.folded[i] = me.folded[i + 1];
+            me.names[i] = me.names[i + 1];
+            me.entries[i] = me.entries[i + 1];
+        }
+        me.folded.pop();
+        me.names.pop();
+        me.entries.pop();
+    }
+
+    ## Moves the second half to a new run.
+    pub safe func split(): NameRun {
+        let me = this;
+        let half = me.folded.length() / 2;
+        let other = NameRun();
+        for (i in half..me.folded.length()) {
+            other.add(me.folded[i], me.names[i], me.entries[i]);
+        }
+        while (me.folded.length() > half) {
+            me.folded.pop();
+            me.names.pop();
+            me.entries.pop();
+        }
+        return other;
+    }
+
+    pub safe func add(folded: string, name: string, entry: CatalogEntry) {
+        let me = this;
+        me.folded.push(folded);
+        me.names.push(name);
+        me.entries.push(entry);
+    }
+}
+
+## CatalogEntryMap: a case_insensitive_tree_t.
+pub class CatalogEntryMap {
+    ## None is empty, but the only one can be.
+    var runs: list[NameRun];
+
+    pub func constructor() { this.runs = [NameRun()]; }
+
+    ## The run where a name is or belongs: the last one that begins with it or before it.
+    func runOf(folded: string): int {
+        var low = 0;
+        var high = this.runs.length() - 1;
+        while (low < high) {
+            let mid = (low + high + 1) / 2;
+            if (this.runs[mid].folded[0] <= folded) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        return low;
+    }
+
+    pub func getEntry(name: string): CatalogEntry? {
+        let folded = upper(name);
+        let run = this.runs[this.runOf(folded)];
+        let place = run.placeOf(folded);
+        return if (run.hasAt(place, folded)) { Some(run.entries[place]) } else { None };
+    }
+
+    pub safe func addEntry(entry: CatalogEntry) {
+        let me = this;
+        let folded = upper(entry.name);
+        let at = me.runOf(folded);
+        let run = me.runs[at];
+        let place = run.placeOf(folded);
+        if (run.hasAt(place, folded)) {
+            throw InternalException("Entry with name \"" + entry.name + "\" already exists");
+        }
+        run.insert(place, folded, entry.name, entry);
+        if (run.size() > LARGEST_RUN) {
+            let second = run.split();
+            me.runs.push(second);
+            var i = me.runs.length() - 1;
+            while (i > at + 1) {
+                me.runs[i] = me.runs[i - 1];
+                i = i - 1;
+            }
+            me.runs[at + 1] = second;
+        }
+    }
+
+    ## The run and the place in it of a name that has to be there.
+    func find(name: string, what: string): (int, int) {
+        let folded = upper(name);
+        let at = this.runOf(folded);
+        let run = this.runs[at];
+        let place = run.placeOf(folded);
+        if (not run.hasAt(place, folded)) {
+            throw InternalException(what.replace("%", name));
+        }
+        return (at, place);
+    }
+
+    ## `entry` becomes the newest version of its name.
+    pub func updateEntry(entry: CatalogEntry) {
+        let (at, place) = this.find(entry.name, "Entry with name \"%\" does not exist");
+        let run = this.runs[at];
+        let existing = run.entries[place];
+        run.replace(place, entry);
+        entry.setChild(Some(existing));
+    }
+
+    ## Takes one version out of its chain.
+    pub safe func dropEntry(entry: CatalogEntry) {
+        let me = this;
+        let (at, place) = me.find(entry.name,
+            "Attempting to drop entry with name \"%\" but no chain with that name exists");
+        let child = entry.takeChild();
+        match (entry.getParent()) {
+            Some(parent) => {
+                entry.setParent(None);
+                parent.setChild(child);
+            }
+            None => {
+                let run = me.runs[at];
+                match (child) {
+                    Some(older) => {
+                        run.replace(place, older);
+                    }
+                    None => {
+                        run.remove(place);
+                        if (run.size() == 0 and me.runs.length() > 1) {
+                            for (i in at..me.runs.length() - 1) {
+                                me.runs[i] = me.runs[i + 1];
+                            }
+                            me.runs.pop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub func names(): list[string] {
+        var out: list[string] = [];
+        for (run in this.runs) {
+            for (name in run.names) {
+                out.push(name);
+            }
+        }
+        return out;
+    }
+
+    ## Entries: the newest versions, in the order of the names. With a prefix those whose names begin with it.
+    pub func entries(prefix: string = ""): list[CatalogEntry] {
+        var out: list[CatalogEntry] = [];
+        let folded = upper(prefix);
+        for (at in this.runOf(folded)..this.runs.length()) {
+            let run = this.runs[at];
+            for (place in run.placeOf(folded)..run.size()) {
+                if (not run.folded[place].startsWith(folded)) {
+                    return out;
+                }
+                out.push(run.entries[place]);
+            }
+        }
+        return out;
+    }
+
+    pub safe func clear() {
+        let me = this;
+        for (entry in me.entries()) {
+            cutChain(entry);
+        }
+        me.runs = [NameRun()];
+    }
+}
+
+func cutChain(newest: CatalogEntry) {
+    var entry = newest;
+    entry.setSet(None);
+    while (entry.hasChild()) {
+        let older = entry.olderVersion();
+        entry.takeChild();
+        older.setSet(None);
+        entry = older;
+    }
+}
+
+# ---- what a transaction sees
+
+## CreatedByOtherActiveTransaction
+pub func createdByOtherActiveTransaction(transaction: CatalogTransaction, timestamp: int): bool {
+    return timestamp >= TRANSACTION_ID_START and timestamp != transaction.transactionId;
+}
+
+## CommittedAfterStarting
+pub func committedAfterStarting(transaction: CatalogTransaction, timestamp: int): bool {
+    return timestamp < TRANSACTION_ID_START and timestamp > transaction.startTime;
+}
+
+## HasConflict
+pub func hasConflict(transaction: CatalogTransaction, timestamp: int): bool {
+    return createdByOtherActiveTransaction(transaction, timestamp) or committedAfterStarting(transaction, timestamp);
+}
+
+## IsCommitted
+pub func isCommitted(timestamp: int): bool { return timestamp < TRANSACTION_ID_START; }
+
+## UseTimestamp: this transaction made the version, or it was committed before the transaction started.
+pub func useTimestamp(transaction: CatalogTransaction, timestamp: int): bool {
+    return timestamp == transaction.transactionId or timestamp < transaction.startTime;
+}
+
+## GetEntryForTransaction. The oldest version is the answer when none is visible.
+func entryForTransaction(transaction: CatalogTransaction, newest: CatalogEntry): CatalogEntry {
+    var entry = newest;
+    while (entry.hasChild()) {
+        if (useTimestamp(transaction, entry.timestamp)) {
+            break;
+        }
+        let older = entry.olderVersion();
+        entry = older;
+    }
+    return entry;
+}
+
+## GetCommittedEntry
+func committedEntry(newest: CatalogEntry): CatalogEntry {
+    var entry = newest;
+    while (entry.hasChild()) {
+        if (isCommitted(entry.timestamp)) {
+            break;
+        }
+        let older = entry.olderVersion();
+        entry = older;
+    }
+    return entry;
+}
+
+pub class SimilarCatalogEntry {
+    ## Empty when there is none.
+    pub let name: string;
+    ## From 0 to 1.
+    pub let score: float;
+    pub var schema: SchemaCatalogEntry? = None;
+
+    pub func constructor(name: string = "", score: float = 0.0) {
+        this.name = name;
+        this.score = score;
+    }
+
+    pub func found(): bool { return this.name != ""; }
+
+    ## GetQualifiedName
+    pub func qualifiedName(qualifyCatalog: bool, qualifySchema: bool): string {
+        var parts: list[string] = [];
+        match (this.schema) {
+            Some(schema) => {
+                if (qualifyCatalog) {
+                    let catalog = schema.parentCatalog();
+                    parts.push(catalog.getName());
+                }
+                if (qualifySchema) {
+                    parts.push(schema.name);
+                }
+            }
+            None => {}
+        }
+        parts.push(this.name);
+        return parts.join(".");
+    }
+}
+
+## What a set needs of the catalog's dependency manager.
+pub abstract class DependencyManagerBase {
+    pub func constructor() {}
+
+    pub abstract func addObject(transaction: CatalogTransaction, object: CatalogEntry,
+        dependencies: LogicalDependencyList): void;
+
+    pub abstract func dropObject(transaction: CatalogTransaction, object: CatalogEntry, cascade: bool): void;
+
+    pub abstract func alterObject(transaction: CatalogTransaction, old: CatalogEntry, new_: CatalogEntry,
+        info: AlterInfo): void;
+
+    pub abstract func addOwnership(transaction: CatalogTransaction, owner: CatalogEntry, entry: CatalogEntry): void;
+
+    pub abstract func verifyExistence(transaction: CatalogTransaction, dependency: CatalogEntry): void;
+
+    pub abstract func verifyCommitDrop(transaction: CatalogTransaction, startTime: int, object: CatalogEntry): void;
+}
+
+## What a set needs of its DuckCatalog.
+pub abstract class DuckCatalogBase : Catalog {
+    ## GetWriteLock
+    pub let writeLock: Lock;
+
+    pub func constructor() {
+        super();
+        this.writeLock = Lock();
+    }
+
+    pub override func isDuckCatalog(): bool { return true; }
+
+    pub abstract func getDependencyManager(): DependencyManagerBase;
+
+    ## GetSchemaCatalogSet
+    pub abstract func getSchemaSet(): CatalogSet;
+
+    ## GetSchema, with OnEntryNotFound::RETURN_NULL.
+    pub func findSchema(transaction: CatalogTransaction, name: string): SchemaCatalogEntry? {
+        let schemas = this.getSchemaSet();
+        match (schemas.getEntry(transaction, name)) {
+            Some(entry) => {
+                let schema = entry as SchemaCatalogEntry;
+                return Some(schema);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+}
+
+pub class CatalogSet : CatalogSetBase {
+    pub let catalog: DuckCatalogBase;
+    ## catalog_lock
+    pub let lock: Lock;
+    let map: CatalogEntryMap;
+    var defaults: DefaultGenerator?;
+
+    pub func constructor(catalog: DuckCatalogBase, defaults: DefaultGenerator? = None) {
+        super();
+        this.catalog = catalog;
+        this.lock = Lock();
+        this.map = CatalogEntryMap();
+        this.defaults = defaults;
+    }
+
+    ## Cuts all entries loose. To be called when the catalog goes: see above.
+    pub safe func clear() {
+        let me = this;
+        me.map.clear();
+        me.defaults = None;
+    }
+
+    pub safe func setDefaultGenerator(defaults: DefaultGenerator) {
+        let me = this;
+        me.lock.acquire();
+        me.defaults = Some(defaults);
+        me.lock.release();
+    }
+
+    # ---- making entries
+
+    ## An entry that stands for `name` in a chain without being one: deleted, renamed, or not there yet.
+    safe func marker(entryType: int, name: string, timestamp: int, deleted: bool): CatalogEntry {
+        let me = this;
+        let entry = InCatalogEntry(entryType, me.catalog, name);
+        entry.setTimestamp(timestamp);
+        if (deleted) {
+            entry.setDeleted();
+        }
+        entry.setSet(Some(me));
+        return entry;
+    }
+
+    ## StartChain: false when there is a default entry of this name.
+    func startChain(transaction: CatalogTransaction, name: string, held: HeldLock): bool {
+        match (this.createDefaultEntry(transaction, name, held)) {
+            Some(_) => {
+                return false;
+            }
+            None => {}
+        }
+        # others see this one instead of the entry that is to be added
+        let dummy = this.marker(CATALOG_TYPE_INVALID, name, 0, true);
+        this.map.addEntry(dummy);
+        return true;
+    }
+
+    func throwConflict(what: string, name: string) {
+        throw TransactionException("Catalog write-write conflict on " + what + " with \"" + name + "\"");
+    }
+
+    ## VerifyVacancy: whether the newest version is a deleted one.
+    func verifyVacancy(transaction: CatalogTransaction, entry: CatalogEntry): bool {
+        if (hasConflict(transaction, entry.timestamp)) {
+            # somebody we do not see changed it, and may yet take that back: there is no place for our version
+            this.throwConflict("create", entry.name);
+        }
+        return entry.deleted;
+    }
+
+    ## CheckCatalogEntryInvariants
+    func checkInvariants(entry: CatalogEntry, name: string) {
+        let system = this.catalog.isSystemCatalog();
+        let isTemporary = this.catalog.isTemporaryCatalog();
+        if (entry.internal) {
+            if (not system and name != DEFAULT_SCHEMA) {
+                throw InternalException("Attempting to create internal entry \"" + name +
+                    "\" in non-system catalog - internal entries can only be created in the system catalog");
+            }
+            return;
+        }
+        if (not entry.temporary and system and entry.entryType != CATALOG_TYPE_DEPENDENCY_ENTRY) {
+            throw InternalException("Attempting to create non-internal entry \"" + name +
+                "\" in system catalog - the system catalog can only contain internal entries");
+        }
+        if (entry.temporary and not isTemporary) {
+            throw InternalException("Attempting to create temporary entry \"" + name + "\" in non-temporary catalog");
+        }
+        if (not entry.temporary and isTemporary and name != DEFAULT_SCHEMA) {
+            throw InvalidInputException("Cannot create non-temporary entry \"" + name + "\" in temporary catalog");
+        }
+    }
+
+    ## CreateCommittedEntry: visible to everybody; None when the name is taken.
+    pub safe func createCommittedEntry(entry: CatalogEntry): CatalogEntry? {
+        let me = this;
+        match (me.map.getEntry(entry.name)) {
+            Some(_) => {
+                return None;
+            }
+            None => {}
+        }
+        entry.setSet(Some(me));
+        entry.setTimestamp(0);
+        me.map.addEntry(entry);
+        return Some(entry);
+    }
+
+    ## Hands the version before `entry` to the transaction, if there is one.
+    func pushChild(transaction: CatalogTransaction, entry: CatalogEntry, info: AlterInfo?) {
+        match (transaction.transaction) {
+            Some(open) => {
+                match (entry.getChild()) {
+                    Some(older) => {
+                        open.pushCatalogEntry(older, info);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## CreateEntryInternal
+    func createEntryInternal(transaction: CatalogTransaction, name: string, entry: CatalogEntry, held: HeldLock,
+        shouldBeEmpty: bool): bool {
+        match (this.map.getEntry(name)) {
+            Some(newest) => {
+                if (shouldBeEmpty and not this.verifyVacancy(transaction, newest)) {
+                    return false;
+                }
+            }
+            None => {
+                if (not this.startChain(transaction, name, held)) {
+                    return false;
+                }
+            }
+        }
+        this.map.updateEntry(entry);
+        this.pushChild(transaction, entry, None);
+        return true;
+    }
+
+    ## Returns false when there is an entry of this name.
+    pub safe func createEntry(transaction: CatalogTransaction, name: string, entry: CatalogEntry,
+        dependencies: LogicalDependencyList): bool {
+        let me = this;
+        me.checkInvariants(entry, name);
+        entry.setTimestamp(transaction.transactionId);
+        entry.setSet(Some(me));
+        let manager = me.catalog.getDependencyManager();
+        manager.addObject(transaction, entry, dependencies);
+        me.catalog.writeLock.acquire();
+        let held = HeldLock(me.lock);
+        var created = false;
+        try {
+            held.acquire();
+            created = me.createEntryInternal(transaction, name, entry, held, true);
+        } finally {
+            held.close();
+            me.catalog.writeLock.release();
+        }
+        return created;
+    }
+
+    # ---- changing entries
+
+    ## GetEntryInternal: the newest version, to be followed by another one; None when it is a deleted one.
+    func entryToChange(transaction: CatalogTransaction, name: string): CatalogEntry? {
+        match (this.map.getEntry(name)) {
+            Some(entry) => {
+                if (hasConflict(transaction, entry.timestamp)) {
+                    this.throwConflict("alter", entry.name);
+                }
+                return if (entry.deleted) { None } else { Some(entry) };
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+
+    func ownerOf(transaction: CatalogTransaction, info: ChangeOwnershipInfo): CatalogEntry {
+        match (this.catalog.findSchema(transaction, info.ownerSchema)) {
+            Some(schema) => {
+                for (kind in [CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY]) {
+                    match (schema.getEntry(transaction, kind, info.ownerName)) {
+                        Some(owner) => {
+                            return owner;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        throw CatalogException("CatalogElement \"" + info.ownerSchema + "." + info.ownerName + "\" does not exist!");
+    }
+
+    pub func alterOwnership(transaction: CatalogTransaction, info: ChangeOwnershipInfo): bool {
+        this.catalog.writeLock.acquire();
+        var found: CatalogEntry? = None;
+        var owner: CatalogEntry? = None;
+        try {
+            found = this.entryToChange(transaction, info.name);
+            match (found) {
+                Some(_) => {
+                    let named = this.ownerOf(transaction, info);
+                    owner = Some(named);
+                }
+                None => {}
+            }
+        } finally {
+            this.catalog.writeLock.release();
+        }
+        match (found) {
+            Some(entry) => {
+                match (owner) {
+                    Some(named) => {
+                        let manager = this.catalog.getDependencyManager();
+                        manager.addOwnership(transaction, named, entry);
+                    }
+                    None => {}
+                }
+                return true;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    ## RenameEntryInternal
+    func renameEntryInternal(transaction: CatalogTransaction, old: CatalogEntry, newName: string, info: AlterInfo,
+        held: HeldLock): bool {
+        let originalName = old.name;
+        match (this.map.getEntry(newName)) {
+            Some(newest) => {
+                let existing = entryForTransaction(transaction, newest);
+                if (not existing.deleted) {
+                    old.undoAlter(transaction.getContext(), info);
+                    throw CatalogException("Could not rename \"" + originalName + "\" to \"" + newName
+                        + "\": another entry with this name already exists!");
+                }
+            }
+            None => {}
+        }
+        # first a renamed entry and then a deleted one, so that the commit knows that this was no DROP
+        let renamed = this.marker(CATALOG_TYPE_RENAMED_ENTRY, originalName, transaction.transactionId, false);
+        if (not this.createEntryInternal(transaction, originalName, renamed, held, false)) {
+            return false;
+        }
+        if (not this.dropEntryInternal(transaction, originalName, false)) {
+            return false;
+        }
+        let start = this.marker(CATALOG_TYPE_RENAMED_ENTRY, newName, transaction.transactionId, false);
+        return this.createEntryInternal(transaction, newName, start, held, true);
+    }
+
+    ## The new version, or None when the change turned out to be none.
+    func alteredEntry(transaction: CatalogTransaction, entry: CatalogEntry, info: AlterInfo): CatalogEntry? {
+        if (info.alterType == ALTER_TYPE_SET_COMMENT) {
+            if (not transaction.hasContext()) {
+                throw InternalException("Cannot AlterEntry::SET_COMMENT without client context");
+            }
+            let comment = info as SetCommentInfo;
+            let copy = entry.copy(transaction.getContext());
+            copy.setComment(comment.commentValue);
+            return Some(copy);
+        }
+        return entry.alterEntry(transaction, info);
+    }
+
+    ## The part of AlterEntry under the locks. Returns the version that was replaced.
+    func replaceEntry(transaction: CatalogTransaction, name: string, value: CatalogEntry, info: AlterInfo,
+        held: HeldLock): CatalogEntry? {
+        # look again: somebody else may have changed it
+        match (this.entryToChange(transaction, name)) {
+            Some(entry) => {
+                value.setTimestamp(transaction.transactionId);
+                value.setSet(entry.set);
+                # the same thing as before, so the same number
+                value.setOid(entry.oid);
+                if (not ciEquals(value.name, entry.name)
+                    and not this.renameEntryInternal(transaction, entry, value.name, info, held)) {
+                    return None;
+                }
+                this.map.updateEntry(value);
+                match (transaction.transaction) {
+                    Some(_) => {
+                        this.pushChild(transaction, value, Some(info.copy()));
+                    }
+                    None => {
+                        # nobody can take it back
+                        value.takeChild();
+                    }
+                }
+                return Some(entry);
+            }
+            None => {
+                throw InternalException("CatalogSet::AlterEntry - the entry is gone");
+            }
+        }
+    }
+
+    ## Returns false when there is no such entry.
+    pub func alterEntry(transaction: CatalogTransaction, name: string, info: AlterInfo): bool {
+        match (this.getEntry(transaction, name)) {
+            Some(entry) => {
+                if (not info.allowInternal and entry.internal) {
+                    throw CatalogException("Cannot alter entry \"" + entry.name +
+                        "\" because it is an internal system entry");
+                }
+                match (this.alteredEntry(transaction, entry, info)) {
+                    Some(value) => {
+                        return this.alterTo(transaction, name, value, info);
+                    }
+                    None => {
+                        # nothing to change, and no error
+                        return true;
+                    }
+                }
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    func alterTo(transaction: CatalogTransaction, name: string, value: CatalogEntry, info: AlterInfo): bool {
+        this.catalog.writeLock.acquire();
+        let held = HeldLock(this.lock);
+        var replaced: CatalogEntry? = None;
+        try {
+            held.acquire();
+            replaced = this.replaceEntry(transaction, name, value, info, held);
+        } finally {
+            held.close();
+            this.catalog.writeLock.release();
+        }
+        match (replaced) {
+            Some(old) => {
+                # does anything depend on it that does not go with the change?
+                let manager = this.catalog.getDependencyManager();
+                manager.alterObject(transaction, old, value, info);
+                return true;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    func throwInternalDrop(entry: CatalogEntry) {
+        throw CatalogException("Cannot drop entry \"" + entry.name + "\" because it is an internal system entry");
+    }
+
+    ## DropDependencies
+    func dropDependencies(transaction: CatalogTransaction, name: string, cascade: bool,
+        allowDropInternal: bool): bool {
+        match (this.getEntry(transaction, name)) {
+            Some(entry) => {
+                if (entry.internal and not allowDropInternal) {
+                    this.throwInternalDrop(entry);
+                }
+                let manager = this.catalog.getDependencyManager();
+                manager.dropObject(transaction, entry, cascade);
+                return true;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    ## DropEntryInternal
+    func dropEntryInternal(transaction: CatalogTransaction, name: string, allowDropInternal: bool): bool {
+        match (this.entryToChange(transaction, name)) {
+            Some(entry) => {
+                if (entry.internal and not allowDropInternal) {
+                    this.throwInternalDrop(entry);
+                }
+                let tombstone = this.marker(CATALOG_TYPE_DELETED_ENTRY, entry.name, transaction.transactionId, true);
+                this.map.updateEntry(tombstone);
+                this.pushChild(transaction, tombstone, None);
+                return true;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+
+    ## Returns false when there is no such entry.
+    pub override func dropEntry(transaction: CatalogTransaction, name: string, cascade: bool,
+        allowDropInternal: bool = false): bool {
+        if (not this.dropDependencies(transaction, name, cascade, allowDropInternal)) {
+            return false;
+        }
+        this.catalog.writeLock.acquire();
+        this.lock.acquire();
+        var dropped = false;
+        try {
+            dropped = this.dropEntryInternal(transaction, name, allowDropInternal);
+        } finally {
+            this.lock.release();
+            this.catalog.writeLock.release();
+        }
+        return dropped;
+    }
+
+    # ---- the end of a transaction
+
+    ## VerifyExistenceOfDependency: what the dependency is about is still there when it is committed.
+    pub override func verifyExistenceOfDependency(commitId: int, entry: CatalogEntry): void {
+        # sees what was committed before this commit, and nothing that was not
+        let view = CatalogTransaction(MAX_TRANSACTION_ID, commitId + 1);
+        let manager = this.catalog.getDependencyManager();
+        manager.verifyExistence(view, entry);
+    }
+
+    ## CommitDrop: since the transaction started nobody committed something that depends on what it dropped.
+    pub override func commitDrop(commitId: int, startTime: int, entry: CatalogEntry): void {
+        entry.onDrop();
+        let view = CatalogTransaction(MAX_TRANSACTION_ID, commitId);
+        let manager = this.catalog.getDependencyManager();
+        manager.verifyCommitDrop(view, startTime, entry);
+    }
+
+    pub override func updateTimestamp(entry: CatalogEntry, timestamp: int): void {
+        this.catalog.writeLock.acquire();
+        this.lock.acquire();
+        entry.setTimestamp(timestamp);
+        this.lock.release();
+        this.catalog.writeLock.release();
+    }
+
+    pub override func cleanupEntry(entry: CatalogEntry): void {
+        this.catalog.writeLock.acquire();
+        this.lock.acquire();
+        try {
+            let newer = entry.getParent();
+            this.map.dropEntry(entry);
+            match (newer) {
+                Some(parent) => {
+                    if (parent.deleted and not parent.hasChild() and not parent.hasParent()) {
+                        # nothing is left but that it was deleted
+                        this.map.dropEntry(parent);
+                    }
+                }
+                None => {}
+            }
+        } finally {
+            this.lock.release();
+            this.catalog.writeLock.release();
+        }
+    }
+
+    pub override func undo(entry: CatalogEntry): void {
+        this.catalog.writeLock.acquire();
+        this.lock.acquire();
+        try {
+            match (entry.getParent()) {
+                Some(newer) => {
+                    newer.rollback(entry);
+                    if (not newer.hasParent()) {
+                        entry.setAsRoot();
+                    }
+                    this.map.dropEntry(newer);
+                }
+                None => {}
+            }
+            if (entry.entryType == CATALOG_TYPE_INVALID) {
+                # the dummy that began the chain
+                this.map.dropEntry(entry);
+            }
+        } finally {
+            this.lock.release();
+            this.catalog.writeLock.release();
+        }
+    }
+
+    # ---- looking things up
+
+    ## CreateDefaultEntry
+    func createDefaultEntry(transaction: CatalogTransaction, name: string, held: HeldLock): CatalogEntry? {
+        match (this.defaults) {
+            Some(defaults) => {
+                if (defaults.createdAllEntries()) {
+                    return None;
+                }
+                let unlock = not defaults.lockDuringCreate();
+                if (unlock) {
+                    held.release();
+                }
+                let made = defaults.createDefaultEntry(transaction, name);
+                if (unlock) {
+                    held.acquire();
+                }
+                match (made) {
+                    Some(entry) => {
+                        match (this.createCommittedEntry(entry)) {
+                            Some(added) => {
+                                return Some(added);
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {
+                        return None;
+                    }
+                }
+                # somebody else was faster: look again
+                if (unlock) {
+                    held.release();
+                }
+                return this.getEntry(transaction, name);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+
+    ## CreateDefaultEntries
+    func createDefaultEntries(transaction: CatalogTransaction, held: HeldLock) {
+        match (this.defaults) {
+            Some(defaults) => {
+                if (defaults.createdAllEntries()) {
+                    return;
+                }
+                let unlock = not defaults.lockDuringCreate();
+                let names = defaults.getDefaultEntries();
+                for (name in names) {
+                    if (this.isKnown(name)) {
+                        continue;
+                    }
+                    # making a view can look things up in other sets
+                    if (unlock) {
+                        held.release();
+                    }
+                    let made = defaults.createDefaultEntry(transaction, name);
+                    if (unlock) {
+                        held.acquire();
+                    }
+                    match (made) {
+                        Some(entry) => {
+                            this.createCommittedEntry(entry);
+                        }
+                        None => {
+                            throwNoDefault(name);
+                        }
+                    }
+                }
+                defaults.setCreatedAllEntries();
+            }
+            None => {}
+        }
+    }
+
+    func isKnown(name: string): bool {
+        return match (this.map.getEntry(name)) {
+            Some(_) => { true }
+            None => { false }
+        };
+    }
+
+    func lookup(transaction: CatalogTransaction, name: string, held: HeldLock): EntryLookup {
+        match (this.map.getEntry(name)) {
+            Some(newest) => {
+                let entry = entryForTransaction(transaction, newest);
+                if (not entry.deleted) {
+                    return EntryLookup(Some(entry), LOOKUP_SUCCESS);
+                }
+                let visible = entry.hasChild() and useTimestamp(transaction, entry.timestamp);
+                return EntryLookup(None, if (visible) { LOOKUP_DELETED } else { LOOKUP_INVISIBLE });
+            }
+            None => {}
+        }
+        match (this.createDefaultEntry(transaction, name, held)) {
+            Some(entry) => {
+                return EntryLookup(Some(entry), LOOKUP_SUCCESS);
+            }
+            None => {
+                return EntryLookup(None, LOOKUP_NOT_PRESENT);
+            }
+        }
+    }
+
+    ## GetEntryDetailed
+    pub func getEntryDetailed(transaction: CatalogTransaction, name: string): EntryLookup {
+        let held = HeldLock(this.lock);
+        var found: EntryLookup? = None;
+        try {
+            held.acquire();
+            let answer = this.lookup(transaction, name, held);
+            found = Some(answer);
+        } finally {
+            held.close();
+        }
+        match (found) {
+            Some(answer) => {
+                return answer;
+            }
+            None => {
+                return EntryLookup(None, LOOKUP_NOT_PRESENT);
+            }
+        }
+    }
+
+    pub func getEntry(transaction: CatalogTransaction, name: string): CatalogEntry? {
+        let answer = this.getEntryDetailed(transaction, name);
+        return answer.result;
+    }
+
+    ## SimilarEntry: the name that is most like this one.
+    pub func similarEntry(transaction: CatalogTransaction, name: string): SimilarCatalogEntry {
+        let held = HeldLock(this.lock);
+        var names: list[string] = [];
+        try {
+            held.acquire();
+            this.createDefaultEntries(transaction, held);
+            names = this.map.names();
+        } finally {
+            held.close();
+        }
+        var best = "";
+        var score = 0.0;
+        for (candidate in names) {
+            let rating = similarityRating(candidate, name);
+            if (rating > score) {
+                score = rating;
+                best = candidate;
+            }
+        }
+        return SimilarCatalogEntry(best, score);
+    }
+
+    ## Scan, ScanWithReturn and ScanWithPrefix: what the transaction sees, by name. Upstream calls back under the lock.
+    pub func scan(transaction: CatalogTransaction, prefix: string = ""): list[CatalogEntry] {
+        let held = HeldLock(this.lock);
+        var out: list[CatalogEntry] = [];
+        try {
+            held.acquire();
+            this.createDefaultEntries(transaction, held);
+            for (newest in this.map.entries(prefix)) {
+                let entry = entryForTransaction(transaction, newest);
+                if (not entry.deleted) {
+                    out.push(entry);
+                }
+            }
+        } finally {
+            held.close();
+        }
+        return out;
+    }
+
+    ## Scan without a transaction: what is committed.
+    pub func scanCommitted(): list[CatalogEntry] {
+        var out: list[CatalogEntry] = [];
+        this.lock.acquire();
+        for (newest in this.map.entries()) {
+            let entry = committedEntry(newest);
+            if (not entry.deleted) {
+                out.push(entry);
+            }
+        }
+        this.lock.release();
+        return out;
+    }
+
+    ## Verify
+    pub func verify() {
+        for (entry in this.scanCommitted()) {
+            entry.verify(this.catalog);
+        }
+    }
+}
+
+func throwNoDefault(name: string) { throw InternalException("Failed to create default entry for " + name); }

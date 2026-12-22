@@ -562,3 +562,15 @@
   reached from the cloud session). Unlike E30.4's text says, `upper('ß')` is `ẞ`, as in the reference.
 - Three unit tests had failed since E02.31: two met loup#2607 (ask A13, a draft for the lead), one a list constant that
   the interpreter fills too early (`docs/conventions.md`). All three pass again.
+
+## 2026-12-22: The catalog (E06)
+
+- E06.1 to E06.3, E06.14, E06.15: `source/catalog/catalog_entry.loup` (entries, `CatalogTransaction` and the base
+  classes that the layers below the catalog need), `catalog_set.loup` (versions; its header has the design: who holds
+  whom, locks, undo), `dependency_list.loup`, `dependency.loup`, `dependency_manager.loup`,
+  `catalog_entry/dependency/dependency_entry.loup`, `default/default_generator.loup`, `source/common/constants.loup`.
+- `tests/unit/catalog/catalog_replays.tsv`: made-up transactions of up to three connections that create, drop, rename,
+  comment on and own entries that depend on each other, with what the reference did (results, errors, what each one
+  sees). 19,656 longer ones gave the same results natively, and every version was freed. The transaction manager is
+  the test's own until E15; upstream recurses without end on some cycles of dependencies that SQL cannot make, those
+  are left out. The sweeps of test/sql/catalog wait for the engine.

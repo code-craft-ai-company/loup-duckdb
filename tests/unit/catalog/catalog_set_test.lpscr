@@ -1,0 +1,478 @@
+@mode(host.scripted)
+
+# The versions of catalog entries and what depends on them (E06.1-E06.3, E06.14, E06.15): made-up transactions of up
+# to three connections, against what the reference build did.
+#
+# catalog_replays.tsv has a line for each run: commands and results in turn. The commands, each with the number of a
+# connection first (sets: 0 the tables and views, 1 the sequences):
+#   B, C, R                begin, commit, roll back
+#   N set name needs       create an entry that depends on others (set:name,…)
+#   D set name cascade     drop it
+#   M set name new         rename it
+#   K set name text        comment on it
+#   O set name owner       a table or view becomes its owner
+#   S set, G set name      all names with their comments; why there is none (EntryLookup::FailureReason)
+#   X, E                   the dependencies (sorted); all entries as EXPORT orders them
+#   Z set                  (no connection) what is committed in the end
+# A result that begins with ! is an error. The lines in the middle of a message about dependents are sorted, because
+# upstream's order is that of addresses in memory.
+
+from catalog.catalog_entry import (Catalog, CatalogEntry, CatalogTransaction, ClientContextBase, dependencyOf,
+    EntryLookup, SchemaCatalogEntry, StandardEntry, systemCatalogTransaction, Transaction);
+from catalog.catalog_entry.dependency.dependency_entry import (DependencyEntry);
+from catalog.catalog_set import (CatalogSet, DependencyManagerBase, DuckCatalogBase);
+from catalog.dependency import (dependentFlagsToString);
+from catalog.dependency_list import (LogicalDependencyList);
+from catalog.dependency_manager import (DependencyManager);
+from common.constants import (TRANSACTION_ID_START);
+from common.enum_util import (CATALOG_TYPE_DELETED_ENTRY, CATALOG_TYPE_DEPENDENCY_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY,
+    CATALOG_TYPE_VIEW_ENTRY);
+from common.exception import (DuckDBException, exceptionTypeToString);
+from common.types.value import (varcharValue, Value);
+from debug.assert import (expectEq);
+from os.threads import (hasThreads);
+from parser.parsed_data.alter_info import (AlterEntryData, AlterInfo);
+from parser.parsed_data.alter_table_info import (ChangeOwnershipInfo, RenameViewInfo, SetCommentInfo);
+from row_samples import (textOfFile);
+
+const FILE: string = "tests/unit/catalog/catalog_replays.tsv";
+
+class TestContext : ClientContextBase {
+    pub func constructor() { super(); }
+}
+
+class TestEntry : StandardEntry {
+    pub func constructor(kind: int, schema: SchemaCatalogEntry, catalog: Catalog, name: string, comment: Value) {
+        super(kind, schema, catalog, name);
+        this.comment = comment;
+    }
+
+    pub override func copy(context: ClientContextBase): CatalogEntry {
+        return TestEntry(this.entryType, this.schema, this.catalog, this.name, this.comment);
+    }
+
+    pub override func alterEntry(transaction: CatalogTransaction, info: AlterInfo): CatalogEntry? {
+        let rename = info as RenameViewInfo;
+        return Some(TestEntry(this.entryType, this.schema, this.catalog, rename.newViewName, this.comment));
+    }
+}
+
+class TestSchema : SchemaCatalogEntry {
+    pub let views: CatalogSet;
+    pub let sequences: CatalogSet;
+
+    pub func constructor(catalog: DuckCatalogBase) {
+        super(catalog, "main");
+        this.internal = true;
+        this.views = CatalogSet(catalog);
+        this.sequences = CatalogSet(catalog);
+    }
+
+    pub func setOf(kind: int): CatalogSet {
+        return if (kind == CATALOG_TYPE_SEQUENCE_ENTRY) { this.sequences } else { this.views };
+    }
+
+    pub override func getEntry(transaction: CatalogTransaction, entryType: int, name: string): CatalogEntry? {
+        let set = this.setOf(entryType);
+        return set.getEntry(transaction, name);
+    }
+
+    pub override func lookupEntryDetailed(transaction: CatalogTransaction, entryType: int, name: string):
+        EntryLookup {
+        let set = this.setOf(entryType);
+        return set.getEntryDetailed(transaction, name);
+    }
+}
+
+class TestCatalog : DuckCatalogBase {
+    var oid: int = 0;
+    var schemas: CatalogSet? = None;
+    var manager: DependencyManager? = None;
+
+    pub func constructor() { super(); }
+
+    pub safe func open() {
+        let me = this;
+        me.schemas = Some(CatalogSet(me));
+        me.manager = Some(DependencyManager(me));
+    }
+
+    pub override func getName(): string { return "memory"; }
+
+    pub override safe func nextOid(): int {
+        let me = this;
+        me.oid = me.oid + 1;
+        return me.oid;
+    }
+
+    pub func dependencies(): DependencyManager { return this.manager!; }
+
+    pub override func getDependencyManager(): DependencyManagerBase { return this.manager!; }
+
+    pub override func getSchemaSet(): CatalogSet { return this.schemas!; }
+
+    pub safe func close() {
+        let me = this;
+        let dependencies = me.dependencies();
+        dependencies.clear();
+        let schemas = me.getSchemaSet();
+        schemas.clear();
+        me.schemas = None;
+        me.manager = None;
+    }
+}
+
+# ---- transactions: what DuckTransactionManager, CommitState, RollbackState and CleanupState do with entries
+
+class TestTransaction : Transaction {
+    pub let id: int;
+    pub let startTime: int;
+    pub var commitId: int = 0;
+    var undo: list[CatalogEntry] = [];
+
+    pub func constructor(id: int, startTime: int) {
+        super();
+        this.id = id;
+        this.startTime = startTime;
+    }
+
+    pub override safe func pushCatalogEntry(entry: CatalogEntry, alterInfo: AlterInfo?): void {
+        let me = this;
+        me.undo.push(entry);
+    }
+
+    func commitEntry(old: CatalogEntry, id: int) {
+        let set = old.set!;
+        let changed = old.getParent()!;
+        if (changed.entryType == CATALOG_TYPE_DEPENDENCY_ENTRY) {
+            let dependency = changed as DependencyEntry;
+            if (dependency.isSubject) {
+                set.verifyExistenceOfDependency(id, changed);
+            }
+        } else if (changed.entryType == CATALOG_TYPE_DELETED_ENTRY) {
+            set.commitDrop(id, this.startTime, old);
+        }
+        set.updateTimestamp(changed, id);
+    }
+
+    func commitAt(i: int, id: int) {
+        let old = this.undo[i];
+        this.commitEntry(old, id);
+    }
+
+    ## Takes back the commit of the first `count` changes.
+    func revertCommit(count: int) {
+        for (i in 0..count) {
+            let old = this.undo[i];
+            let set = old.set!;
+            let changed = old.getParent()!;
+            set.updateTimestamp(changed, this.id);
+            if (old.name != changed.name) {
+                set.updateTimestamp(old, this.id);
+            }
+        }
+    }
+
+    ## Returns the error, or "".
+    pub safe func commit(id: int): string {
+        let me = this;
+        var done = 0;
+        try {
+            # not over the entries: natively one would leak when this throws
+            for (i in 0..me.undo.length()) {
+                done = i + 1;
+                me.commitAt(i, id);
+            }
+        } catch (DuckDBException as e) {
+            me.revertCommit(done);
+            me.rollback();
+            return "!TransactionContext: Failed to commit: " + e.message;
+        }
+        me.commitId = id;
+        return "";
+    }
+
+    pub safe func rollback() {
+        let me = this;
+        var i = me.undo.length();
+        while (i > 0) {
+            i = i - 1;
+            let old = me.undo[i];
+            let set = old.set!;
+            set.undo(old);
+        }
+        me.undo = [];
+    }
+
+    pub safe func cleanup() {
+        let me = this;
+        for (old in me.undo) {
+            let set = old.set!;
+            set.cleanupEntry(old);
+        }
+        me.undo = [];
+    }
+
+    pub func changed(): bool { return this.undo.length() > 0; }
+}
+
+class Replay {
+    let catalog: TestCatalog;
+    let schema: TestSchema;
+    var clock: int = 2;
+    var nextId: int = TRANSACTION_ID_START;
+    var active: dict[int, TestTransaction] = {};
+    var committed: list[TestTransaction] = [];
+    var steps: int = 0;
+
+    pub func constructor() {
+        this.catalog = TestCatalog();
+        this.catalog.open();
+        this.schema = TestSchema(this.catalog);
+        let schemas = this.catalog.getSchemaSet();
+        schemas.createEntry(systemCatalogTransaction(), "main", this.schema, LogicalDependencyList());
+        this.schema.setTimestamp(0);
+    }
+
+    pub func close() {
+        this.schema.views.clear();
+        this.schema.sequences.clear();
+        this.catalog.close();
+    }
+
+    safe func tick(): int {
+        let me = this;
+        me.clock = me.clock + 1;
+        return me.clock - 1;
+    }
+
+    safe func begin(c: int) {
+        let me = this;
+        me.active[c] = TestTransaction(me.nextId, me.tick());
+        me.nextId = me.nextId + 1;
+    }
+
+    ## Cleans up after transactions that nobody can look behind any more.
+    safe func finish(c: int) {
+        let me = this;
+        me.active.remove(c);
+        var lowest = TRANSACTION_ID_START;
+        for (other in 0..3) {
+            if (me.active.contains(other)) {
+                let start = me.active[other].startTime;
+                lowest = if (start < lowest) { start } else { lowest };
+            }
+        }
+        var left: list[TestTransaction] = [];
+        for (transaction in me.committed) {
+            if (transaction.commitId < lowest) {
+                transaction.cleanup();
+            } else {
+                left.push(transaction);
+            }
+        }
+        me.committed = left;
+    }
+
+    safe func commit(c: int): string {
+        let me = this;
+        let transaction = me.active[c];
+        let out = transaction.commit(me.tick());
+        if (transaction.changed()) {
+            me.committed.push(transaction);
+        }
+        me.finish(c);
+        return out;
+    }
+
+    func view(c: int): CatalogTransaction {
+        let transaction = this.active[c];
+        return CatalogTransaction(transaction.id, transaction.startTime, Some(transaction), Some(TestContext()));
+    }
+
+    func setOf(text: string): CatalogSet {
+        return if (text == "1") { this.schema.sequences } else { this.schema.views };
+    }
+
+    func create(view: CatalogTransaction, words: list[string], step: int): bool {
+        let set = this.setOf(words[2]);
+        let kind = if (words[2] == "1") { CATALOG_TYPE_SEQUENCE_ENTRY } else { CATALOG_TYPE_VIEW_ENTRY };
+        let needs = LogicalDependencyList();
+        if (words[4] != "-") {
+            for (need in words[4].split(",")) {
+                let other = this.setOf(need.substring(0, 1));
+                match (other.getEntry(view, need.substring(2, need.length()))) {
+                    Some(found) => {
+                        let dependency = dependencyOf(found);
+                        needs.add(dependency);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let entry = TestEntry(kind, this.schema, this.catalog, words[3], varcharValue("n" + step.to_string()));
+        return set.createEntry(view, words[3], entry, needs);
+    }
+
+    func alter(view: CatalogTransaction, words: list[string]): bool {
+        let set = this.setOf(words[2]);
+        let kind = if (words[2] == "1") { CATALOG_TYPE_SEQUENCE_ENTRY } else { CATALOG_TYPE_VIEW_ENTRY };
+        let data = AlterEntryData("memory", "main", words[3]);
+        if (words[0] == "M") {
+            return set.alterEntry(view, words[3], RenameViewInfo(data, words[4]));
+        }
+        if (words[0] == "K") {
+            return set.alterEntry(view, words[3], SetCommentInfo(kind, data, varcharValue(words[4])));
+        }
+        return set.alterOwnership(view, ChangeOwnershipInfo(kind, data, "main", words[4]));
+    }
+
+    func dependencies(view: CatalogTransaction): string {
+        var lines: list[string] = [];
+        let manager = this.catalog.dependencies();
+        for (found in manager.scan(view)) {
+            lines.push(found.subject.name + ">" + found.dependent.name + ":" + dependentFlagsToString(found.flags));
+        }
+        return sorted(lines).join(",");
+    }
+
+    func exportOrder(view: CatalogTransaction): string {
+        var all = this.schema.views.scan(view);
+        for (entry in this.schema.sequences.scan(view)) {
+            all.push(entry);
+        }
+        let manager = this.catalog.dependencies();
+        var out: list[string] = [];
+        for (entry in manager.reorderEntries(all, view)) {
+            out.push(entry.name);
+        }
+        return out.join(",");
+    }
+
+    func change(words: list[string], c: int, step: int): string {
+        let view = this.view(c);
+        let kind = words[0];
+        if (kind == "N") {
+            return flag(this.create(view, words, step));
+        }
+        if (kind == "D") {
+            let set = this.setOf(words[2]);
+            return flag(set.dropEntry(view, words[3], words[4] == "1"));
+        }
+        if (kind == "S") {
+            let set = this.setOf(words[2]);
+            let found = set.scan(view);
+            return listed(found);
+        }
+        if (kind == "G") {
+            let set = this.setOf(words[2]);
+            let found = set.getEntryDetailed(view, words[3]);
+            return found.reason.to_string();
+        }
+        if (kind == "X") {
+            return this.dependencies(view);
+        }
+        if (kind == "E") {
+            return this.exportOrder(view);
+        }
+        return flag(this.alter(view, words));
+    }
+
+    pub func run(command: string, step: int): string {
+        let words = command.split(" ");
+        let kind = words[0];
+        let c = words[1].toInt();
+        if (kind == "Z") {
+            let set = this.setOf(words[1]);
+            let found = set.scanCommitted();
+            return listed(found);
+        }
+        if (kind == "B") {
+            this.begin(c);
+            return "";
+        }
+        if (kind == "C") {
+            return this.commit(c);
+        }
+        if (kind == "R") {
+            let transaction = this.active[c];
+            transaction.rollback();
+            this.finish(c);
+            return "";
+        }
+        var out = "";
+        try {
+            out = this.change(words, c, step);
+        } catch (DuckDBException as e) {
+            out = "!" + exceptionTypeToString(e.kind) + ": " + sortedLines(e.message);
+        }
+        return out;
+    }
+}
+
+func flag(yes: bool): string { return if (yes) { "1" } else { "0" }; }
+
+func listed(entries: list[CatalogEntry]): string {
+    var out: list[string] = [];
+    for (entry in entries) {
+        out.push(entry.name + "=" + entry.comment.toString());
+    }
+    return out.join(",");
+}
+
+func sorted(texts: list[string]): list[string] {
+    var out = texts;
+    for (i in 1..out.length()) {
+        var j = i;
+        while (j > 0 and out[j] < out[j - 1]) {
+            let text = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = text;
+            j = j - 1;
+        }
+    }
+    return out;
+}
+
+func sortedLines(message: string): string {
+    let lines = message.split("\n");
+    let n = lines.length();
+    if (n <= 3) {
+        return message;
+    }
+    var middle: list[string] = [];
+    for (i in 1..n - 1) {
+        middle.push(lines[i]);
+    }
+    return lines[0] + "\n" + sorted(middle).join("\n") + "\n" + lines[n - 1];
+}
+
+func test_replays() {
+    let text = textOfFile(FILE, if (hasThreads()) { 1000000000 } else { 6000 });
+    var runs = 0;
+    var wrong = 0;
+    for ((number, line) in text.split("\n").enumerate()) {
+        let cells = line.split("\t");
+        if (cells.length() < 4 or not cells[cells.length() - 2].startsWith("Z 1")) {
+            # the last line, cut off
+            continue;
+        }
+        runs = runs + 1;
+        let replay = Replay();
+        for (i in 0..cells.length() / 2) {
+            let result = replay.run(cells[2 * i], i).replace("\n", "\\n").replace("\0", "\\0");
+            let expected = cells[2 * i + 1];
+            if (result != expected) {
+                wrong = wrong + 1;
+                if (wrong <= 5) {
+                    println("line " + (number + 1).to_string() + ", step " + i.to_string() + ": " + cells[2 * i]
+                        + "\n  here:      " + result + "\n  reference: " + expected);
+                }
+                break;
+            }
+        }
+        replay.close();
+    }
+    println(runs.to_string() + " runs");
+    expectEq(wrong, 0, "the same as the reference");
+}

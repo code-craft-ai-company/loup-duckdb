@@ -151,6 +151,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   what the callers hold: bind the inner result first.
 - A list field read off the result of a call leaks natively as soon as it is bound or looped over:
   `for (t in structInfo(x).childTypes)`. Bind the object first (`let info = structInfo(x);`).
+- A loop over a list of objects, `for (entry in this.undo) { change(entry); }`, leaks the object natively when its body
+  throws and the function catches that. Loop over the places and take the object in a function of its own.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold
