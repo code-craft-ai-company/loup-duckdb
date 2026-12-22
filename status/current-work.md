@@ -295,6 +295,15 @@
 - Memory: the leaks of minus signs, ATTACH options and PIVOT columns are gone. Left for E05.59: one object per PIVOT
   column without values, and 2 to 18 objects for each statement that ends in an error.
 
+## 2026-12-22: E05.52, E05.53: extension hooks, libpg_query dropped (cloud session)
+
+- `ParserOptions.extensions` holds the parsers of extensions: `parseStatement` gets each statement that our parser
+  refuses, `parseInstead` the whole query when `allow_parser_override_extension` is fallback or strict.
+  `ExtensionStatement` keeps what the extension read. `parser_extension_test.lpscr` runs the parser half of upstream's
+  demo extension on the statements of its tests. Still to come: `plan_function` with the table functions (E09), the
+  setting and the registration (E20), so `loadable_parser_override.test` itself has to wait.
+- E05.53 is recorded under D3 in `specs/compatibility-target.md`.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
