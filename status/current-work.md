@@ -250,10 +250,23 @@
 - The interpreter's append rewrite breaks some programs: switched off in `tools/env.sh`, see `docs/conventions.md`. Not
   filed with Loup. Board not synced.
 
+## 2026-12-22: E05.46, E05.47: ParseQuery, the scanner and the list parsers (cloud session)
+
+- `source/parser/scanner.loup` is upstream's scan.l by hand: the tokens, their errors and positions (in characters, as
+  upstream counts them, though it reads them as bytes). The PEG matcher now gets these tokens; the PEG tokenizer stays
+  for autocomplete. `source/parser/parser.loup`: ParseQuery with the split-and-retry path, statement texts, and the
+  list parsers. Tokenize and TokenizeError are in scanner.loup, KeywordList in keyword_helper.loup.
+- Upstream quirk kept: after a syntax error each statement is trimmed and parsed again, and the trim drops trailing
+  bytes beyond ASCII, so in the CLI `é;` is no error and `SELECT é é é;` is "SELECT clause without selection list".
+- Checks: `duckdb.tokenize` of the v1.5.6 Python wheel agrees on 30,000 texts; the 38,746 statements of the `.test`
+  files give the error and position of `json_serialize_sql` but for 51 (`statement_corpus.loup errors FILE`, new).
+  Of statements changed at random 95.7% agree; the rest is E05.48-E05.50.
+- Trees as before: SELECT 36,058 of 36,060, CREATE and ALTER 6,331 of 6,333.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   ParseQuery and its helpers (E05.46, E05.47), syntax errors (E05.48, E05.49) and the grammar gaps (E05.50).
+   syntax errors (E05.48, E05.49) and the grammar gaps (E05.50).

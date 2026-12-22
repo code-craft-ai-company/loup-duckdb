@@ -1,9 +1,34 @@
 @mode(host.dual)
 
 # The parser's entry points.
-# Upstream: src/parser/parser.cpp (Parser::StripUnicodeSpaces, ReplaceUnicodeSpaces; the PEG parser's copy in
-# extension/autocomplete/autocomplete_extension.cpp is the same).
-# Not ported here yet: ParseQuery and the statement splitting around it, the expression and column list parsers.
+# Upstream: src/parser/parser.cpp, Transformer::TransformParseTree and TransformStatement of src/parser/transformer.cpp,
+# and the positions of a query's statements (stmtmulti and updateRawStmtEnd of the grammar).
+# Tokenize is in scanner.loup, KeywordList and IsKeyword in keyword_helper.loup.
+# Not ported here yet: statements parsed by an extension (E05.52). allow_parser_override_extension changes nothing:
+# there is one parser (D3).
+
+from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, QUERY_NODE_TYPE_SELECT_NODE,
+    RESULT_MODIFIER_TYPE_ORDER_MODIFIER, STATEMENT_TYPE_CREATE_STATEMENT, STATEMENT_TYPE_SELECT_STATEMENT,
+    STATEMENT_TYPE_UPDATE_STATEMENT, TABLE_REFERENCE_TYPE_EXPRESSION_LIST);
+from common.exception import (InternalException, ParserException);
+from common.string_util import (characterIsSpace);
+from parser.column_definition import (ColumnDefinition);
+from parser.column_list import (ColumnList);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parser_options import (ParserOptions);
+from parser.peg.matcher import (matchStatement, PegMatcher, PegSyntaxError);
+from parser.peg.parse_result import (ParseTree);
+from parser.peg.transformer.peg_transformer import (PREPARED_PARAM_INVALID);
+from parser.peg.transformer.peg_transformer_factory import (PegTransformerFactory);
+from parser.query_node import (SelectStatement);
+from parser.query_node.select_node import (SelectNode);
+from parser.result_modifier import (OrderByNode, OrderModifier);
+from parser.scanner import (ScanError, Scanner);
+from parser.sql_statement import (SQLStatement);
+from parser.statement.create_statement import (CreateStatement);
+from parser.statement.update_statement import (UpdateSetInfo, UpdateStatement);
+from parser.tableref.expressionlistref import (ExpressionListRef);
 
 # The states of StripUnicodeSpaces (upstream's labels).
 const REGULAR: int = 0;
@@ -149,4 +174,309 @@ pub func stripUnicodeSpaces(query: string): string {
     }
     parts.push(query.substring(previous, query.length()));
     return parts.join(" ");
+}
+
+## A statement's parse tree and the bytes of the query it covers.
+class MatchedStatement {
+    pub let tree: ParseTree;
+    pub let location: int;
+    pub let length: int;
+
+    func constructor(tree: ParseTree, location: int, length: int) {
+        this.tree = tree;
+        this.location = location;
+        this.length = length;
+    }
+}
+
+## The error for a query whose token `at` cannot follow those before it.
+func syntaxError(scanner: Scanner, query: string, at: int): ScanError {
+    if (at >= scanner.count()) {
+        return ScanError("syntax error at end of input", scanner.characterAt(query.byteLength()));
+    }
+    let text = scanner.text(at);
+    return ScanError("syntax error at or near \"" + text + "\"", scanner.characterAt(scanner.starts[at]));
+}
+
+## The bytes [start, end) of a segment without the white space around it (StringUtil::Trim, which takes the bytes of
+## characters beyond ASCII at the end for white space too), or an empty range.
+func trimmed(query: string, start: int, end: int): tuple[int, int] {
+    var a = start;
+    while (a < end and characterIsSpace(query.byteAt(a))) {
+        a = a + 1;
+    }
+    var b = end;
+    while (b > a and (characterIsSpace(query.byteAt(b - 1)) or query.byteAt(b - 1) > 127 or query.byteAt(b - 1) == 0)) {
+        b = b - 1;
+    }
+    return (a, b);
+}
+
+## SplitQueries: the statements of a query that did not parse as a whole, each with a `;` but the last.
+func splitQueries(scanner: Scanner, query: string): list[string] {
+    var out: list[string] = [];
+    var last = 0;
+    for (i in 0..scanner.count()) {
+        if (scanner.isSemicolon(i)) {
+            let place = scanner.starts[i];
+            let (a, b) = trimmed(query, last, place);
+            if (a < b) {
+                let text = scanner.slice(a, b);
+                out.push(text + ";");
+            }
+            last = place + 1;
+        }
+    }
+    let (a, b) = trimmed(query, last, query.byteLength());
+    if (a < b) {
+        out.push(scanner.slice(a, b));
+    }
+    return out;
+}
+
+## The parser: `statements` are those of the last query.
+pub class Parser {
+    let g: PegMatcher;
+    let options: ParserOptions;
+    pub var statements: list[SQLStatement];
+    # What the last parameter was; parseQuery keeps it from statement to statement.
+    var lastParameterType: int;
+
+    pub func constructor(g: PegMatcher, options: ParserOptions) {
+        this.g = g;
+        this.options = options;
+        this.statements = [];
+        this.lastParameterType = PREPARED_PARAM_INVALID;
+    }
+
+    ## Match every statement of a scanned query (raw_parser). The first error in the text wins, be it the scanner's
+    ## or the grammar's.
+    func matchAll(scanner: Scanner, query: string): tuple[list[MatchedStatement], ScanError?] {
+        var out: list[MatchedStatement] = [];
+        let count = scanner.count();
+        var first = 0;
+        var location = 0;
+        for (i in 0..(count + 1)) {
+            if (i < count and not scanner.isSemicolon(i)) {
+                continue;
+            }
+            if (i > first) {
+                let input = scanner.matcherTokens(first, i);
+                try {
+                    let tree = matchStatement(self.g, input.tokens, self.options.preserveIdentifierCase);
+                    let end: int = if (i < count) { scanner.starts[i] } else { location };
+                    out.push(MatchedStatement(tree, location, end - location));
+                } catch (PegSyntaxError as e) {
+                    let at: int = if (e.token < input.origins.length()) { input.origins[e.token] } else { i };
+                    let unread: bool = at == count or (at == count - 1 and scanner.looksAhead(at));
+                    if (scanner.error == None or not unread) {
+                        return (out, Some(syntaxError(scanner, query, at)));
+                    }
+                }
+            }
+            if (i < count) {
+                location = scanner.starts[i] + 1;
+            }
+            first = i + 1;
+        }
+        return (out, scanner.error);
+    }
+
+    ## TransformStatement: with the parameters it uses, and nothing left from the statement before it but the kind of
+    ## the last parameter.
+    modifier func transform(tree: ParseTree): SQLStatement {
+        let transformer = PegTransformerFactory(tree, self.options);
+        safe {
+            transformer.state.lastParameterType = self.lastParameterType;
+        }
+        let statement = transformer.transformStatement();
+        self.lastParameterType = transformer.state.lastParameterType;
+        return statement;
+    }
+
+    modifier func add(tree: ParseTree, location: int, length: int): void {
+        let statement = self.transform(tree);
+        safe {
+            statement.stmtLocation = location;
+            statement.stmtLength = length;
+        }
+        self.statements.push(statement);
+    }
+
+    ## Parse the statements of a query one by one, as upstream does after a syntax error so that an extension can take
+    ## those the parser refuses. No extension does here: the first of them raises `failure`, the error of the whole
+    ## query, but errors of the statements before it come first.
+    modifier func parseSplit(scanner: Scanner, query: string, failure: ScanError): void {
+        var location = 0;
+        for (part in splitQueries(scanner, query)) {
+            let partScanner = Scanner(part);
+            safe {
+                partScanner.scan();
+            }
+            let (matched, error) = self.matchAll(partScanner, part);
+            if (error != None) {
+                throw ParserException(failure.message, failure.position);
+            }
+            for (m in matched) {
+                self.add(m.tree, location, part.byteLength() - 1);
+                location = location + part.byteLength();
+            }
+        }
+    }
+
+    ## Parser::ParseQuery: the statements of a query, each with its text in `query`. Raises ParserException for syntax
+    ## errors, with the place in `position`.
+    pub modifier func parseQuery(text: string): void {
+        var query = text;
+        var stripped = stripUnicodeSpaces(query);
+        while (stripped != query) {
+            query = stripped;
+            stripped = stripUnicodeSpaces(query);
+        }
+        self.statements = [];
+        self.lastParameterType = PREPARED_PARAM_INVALID;
+        let scanner = Scanner(query);
+        safe {
+            scanner.scan();
+        }
+        let (matched, error) = self.matchAll(scanner, query);
+        match (error) {
+            Some(failure) => { self.parseSplit(scanner, query, failure); }
+            None => {
+                for (m in matched) {
+                    self.add(m.tree, m.location, m.length);
+                }
+            }
+        }
+        self.setTexts(scanner, query);
+    }
+
+    ## Give each statement its text; the last one goes on to the end of the query.
+    modifier func setTexts(scanner: Scanner, query: string): void {
+        let size = query.byteLength();
+        for ((i, statement) in self.statements.enumerate()) {
+            let start = statement.stmtLocation;
+            var end = start + statement.stmtLength;
+            if (i + 1 == self.statements.length() or end > size) {
+                end = size;
+            }
+            let text = scanner.slice(start, end);
+            safe {
+                statement.query = text;
+                statement.stmtLocation = 0;
+                statement.stmtLength = text.byteLength();
+            }
+            if (statement.statementType == STATEMENT_TYPE_CREATE_STATEMENT) {
+                let create: CreateStatement = statement as CreateStatement;
+                let info = create.info;
+                safe {
+                    info.sql = text;
+                }
+            }
+        }
+    }
+}
+
+## The one statement of a text that has to be of the type `statementType`.
+func singleStatement(g: PegMatcher, sql: string, options: ParserOptions, statementType: int,
+    name: string): SQLStatement {
+    let parser = Parser(g, options);
+    safe {
+        parser.parseQuery(sql);
+    }
+    if (parser.statements.length() != 1 or parser.statements[0].statementType != statementType) {
+        throw ParserException("Expected a single " + name + " statement");
+    }
+    return parser.statements[0];
+}
+
+func singleSelectNode(g: PegMatcher, sql: string, options: ParserOptions): SelectNode {
+    let statement = singleStatement(g, sql, options, STATEMENT_TYPE_SELECT_STATEMENT, "SELECT");
+    let select: SelectStatement = statement as SelectStatement;
+    let node = select.node;
+    if (node.nodeType != QUERY_NODE_TYPE_SELECT_NODE) {
+        throw ParserException("Expected a single SELECT node");
+    }
+    return node as SelectNode;
+}
+
+## Parser::ParseExpressionList: `a, b AS c`
+pub func parseExpressionList(g: PegMatcher, text: string, options: ParserOptions): list[ParsedExpression] {
+    let node = singleSelectNode(g, "SELECT " + text, options);
+    if (node.modifiers.length() > 0) {
+        throw ParserException("Cannot have any modifiers in the expression list");
+    }
+    if (node.whereClause != None) {
+        throw ParserException("Cannot have a WHERE clause in the expression list");
+    }
+    if (node.groupExpressions.length() > 0) {
+        throw ParserException("Cannot have a GROUP BY clause in the expression list");
+    }
+    if (node.having != None) {
+        throw ParserException("Cannot have a HAVING clause in the expression list");
+    }
+    if (node.qualify != None) {
+        throw ParserException("Cannot have a QUALIFY clause in the expression list");
+    }
+    if (node.sample != None) {
+        throw ParserException("Cannot have a SAMPLE clause in the expression list");
+    }
+    return node.selectList;
+}
+
+## Parser::ParseGroupByList: the node whose groupExpressions and groupingSets are those of the list.
+pub func parseGroupByList(g: PegMatcher, text: string, options: ParserOptions): SelectNode {
+    return singleSelectNode(g, "SELECT 42 GROUP BY " + text, options);
+}
+
+## Parser::ParseOrderList: `a DESC, b`
+pub func parseOrderList(g: PegMatcher, text: string, options: ParserOptions): list[OrderByNode] {
+    let node = singleSelectNode(g, "SELECT * FROM tbl ORDER BY " + text, options);
+    if (node.modifiers.length() != 1 or node.modifiers[0].modifierType != RESULT_MODIFIER_TYPE_ORDER_MODIFIER) {
+        throw ParserException("Expected a single ORDER clause");
+    }
+    let order: OrderModifier = node.modifiers[0] as OrderModifier;
+    return order.orders;
+}
+
+## Parser::ParseUpdateList: `a = 1, b = 2`
+pub func parseUpdateList(g: PegMatcher, text: string, options: ParserOptions): UpdateSetInfo {
+    let statement = singleStatement(g, "UPDATE tbl SET " + text, options, STATEMENT_TYPE_UPDATE_STATEMENT, "UPDATE");
+    let update: UpdateStatement = statement as UpdateStatement;
+    return update.setInfo;
+}
+
+## Parser::ParseValuesList: `(1, 2), (3, 4)`
+pub func parseValuesList(g: PegMatcher, text: string, options: ParserOptions): list[list[ParsedExpression]] {
+    let node = singleSelectNode(g, "VALUES " + text, options);
+    match (node.fromTable) {
+        Some(table) => {
+            if (table.tableRefType == TABLE_REFERENCE_TYPE_EXPRESSION_LIST) {
+                let values: ExpressionListRef = table as ExpressionListRef;
+                return values.values;
+            }
+        }
+        None => {}
+    }
+    throw ParserException("Expected a single VALUES statement");
+}
+
+## Parser::ParseColumnList: `a INTEGER, b VARCHAR`
+pub func parseColumnList(g: PegMatcher, text: string, options: ParserOptions): ColumnList {
+    let statement = singleStatement(g, "CREATE TABLE tbl (" + text + ")", options, STATEMENT_TYPE_CREATE_STATEMENT,
+        "CREATE");
+    let create: CreateStatement = statement as CreateStatement;
+    let info = create.info;
+    if (info.catalogType != CATALOG_TYPE_TABLE_ENTRY) {
+        throw InternalException("Expected a single CREATE TABLE statement");
+    }
+    let table: CreateTableInfo = info as CreateTableInfo;
+    return table.columns;
+}
+
+## Parser::ParseColumnDefinition: `a INTEGER`
+pub func parseColumnDefinition(g: PegMatcher, text: string, options: ParserOptions): ColumnDefinition {
+    let columns = parseColumnList(g, text, options);
+    let first = columns.columnAt(0);
+    return first.copy();
 }
