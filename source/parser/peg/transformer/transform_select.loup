@@ -1,0 +1,1592 @@
+@mode(host.dual)
+
+# SELECT and all its clauses.
+# Upstream: extension/autocomplete/transformer/transform_select.cpp; ToRecursiveCTE of transform_create_view.cpp;
+# UnpivotHeader and IncludeOrExcludeNulls of transform_pivot.cpp; create_table.gram's qualified table names.
+#
+# Differences from upstream's PEG transformer, which all follow its default parser (the result we are after, D3):
+#   - the windows a subquery in an expression defines stay known after it, and FROM and WITH hide the outer ones;
+#   - in WITH RECURSIVE only a UNION may not have ORDER BY or LIMIT;
+#   - the values of a PIVOT … IN list stay the expressions they were written as;
+#   - LIMIT 10 PERCENT holds a number, not its text;
+#   - a UNION b UNION c is one node, and USING SAMPLE at the end belongs to the query, not to its last table.
+
+from common.enum_util import (AGGREGATE_HANDLING_FORCE_AGGREGATES, CTE_MATERIALIZE_ALWAYS, CTE_MATERIALIZE_DEFAULT,
+    CTE_MATERIALIZE_NEVER, EXPRESSION_CLASS_CONSTANT, EXPRESSION_TYPE_FUNCTION, JOIN_REF_TYPE_ASOF, JOIN_REF_TYPE_CROSS,
+    JOIN_REF_TYPE_NATURAL, JOIN_REF_TYPE_POSITIONAL, JOIN_REF_TYPE_REGULAR, JOIN_TYPE_INNER, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_DOUBLE, ORDINALITY_TYPE_WITHOUT_ORDINALITY, ORDINALITY_TYPE_WITH_ORDINALITY,
+    QUERY_NODE_TYPE_SELECT_NODE, QUERY_NODE_TYPE_SET_OPERATION_NODE, RESULT_MODIFIER_TYPE_ORDER_MODIFIER,
+    SAMPLE_METHOD_BERNOULLI_SAMPLE, SAMPLE_METHOD_RESERVOIR_SAMPLE, SAMPLE_METHOD_SYSTEM_SAMPLE,
+    SET_OPERATION_TYPE_INTERSECT, SET_OPERATION_TYPE_UNION, SET_OPERATION_TYPE_UNION_BY_NAME, TABLE_REFERENCE_TYPE_JOIN,
+    TABLE_REFERENCE_TYPE_SHOW_REF, setOperationTypeToChars, showTypeToChars);
+from common.exception import (ParserException);
+from common.string_util import (ciEquals, lower);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue, realValue);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.star_expression import (StarExpression);
+from parser.parsed_data.sample_options import (SampleOptions);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parser_options import (ParserOptions);
+from parser.peg.parse_result import (ParseTree);
+from parser.peg.rules import (RULE_BASE_TABLE_REF, RULE_CROSS_JOIN_PREFIX, RULE_CUBE_OR_ROLLUP_CLAUSE,
+    RULE_DESCRIBE_STATEMENT, RULE_DISTINCT_ON, RULE_EMPTY_GROUPING_ITEM, RULE_EXPRESSION, RULE_EXPRESSION_AS_COLLABEL,
+    RULE_FROM_SELECT_CLAUSE, RULE_GROUPING_SETS_CLAUSE, RULE_GROUP_BY_ALL, RULE_INCLUDE_NULLS, RULE_JOIN_CLAUSE,
+    RULE_LIMIT_ALL, RULE_LIMIT_LITERAL_PERCENT, RULE_LIMIT_OFFSET_CLAUSE, RULE_NATURAL_JOIN_PREFIX, RULE_NUMBER_LITERAL,
+    RULE_ON_CLAUSE, RULE_OPTIONAL_PARENS_SIMPLE_SELECT, RULE_PARENS_TABLE_REF, RULE_PIVOT_STATEMENT,
+    RULE_REGULAR_JOIN_CLAUSE, RULE_SAMPLE_ENTRY_FUNCTION, RULE_SAMPLE_PERCENTAGE, RULE_SELECT_PARENS,
+    RULE_SELECT_STATEMENT_INTERNAL, RULE_SETOP_UNION, RULE_SIMPLE_SELECT_PARENS, RULE_TABLE_ALIAS_AS,
+    RULE_TABLE_FUNCTION, RULE_TABLE_FUNCTION_LATERAL_OPT, RULE_TABLE_PIVOT_CLAUSE, RULE_TABLE_STATEMENT,
+    RULE_TABLE_SUBQUERY, RULE_UNPIVOT_HEADER_SINGLE, RULE_UNPIVOT_STATEMENT, RULE_USING_SAMPLE, RULE_VALUES_CLAUSE,
+    RULE_VALUES_REF);
+from parser.peg.transformer.enums import (joinTypeOf, setOperationTypeOf);
+from parser.peg.transformer.peg_transformer import (listItems, repeatItems);
+from parser.peg.transformer.transform_common import (expressionIsEmptyStar, integerOf, realOf);
+from parser.peg.transformer.transform_expression import (ExpressionTransformer, expressionsOf, functionArgumentsOf,
+    ordersOf);
+from parser.qualified_name import (QualifiedName);
+from parser.query_node import (CommonTableExpression, CommonTableExpressionInfo, QueryNode, SelectStatement);
+from parser.query_node.recursive_cte_node import (RecursiveCTENode);
+from parser.query_node.select_node import (SelectNode);
+from parser.query_node.set_operation_node import (SetOperationNode);
+from parser.result_modifier import (DistinctModifier, LimitModifier, LimitPercentModifier, OrderModifier,
+    ResultModifier);
+from parser.tableref import (TableRef);
+from parser.tableref.at_clause import (AtClause);
+from parser.tableref.basetableref import (BaseTableRef);
+from parser.tableref.emptytableref import (EmptyTableRef);
+from parser.tableref.expressionlistref import (ExpressionListRef);
+from parser.tableref.joinref import (JoinRef);
+from parser.tableref.pivotref import (PivotColumn, PivotColumnEntry, PivotRef);
+from parser.tableref.subqueryref import (SubqueryRef);
+from parser.tableref.showref import (ShowRef);
+from parser.tableref.table_function_ref import (TableFunctionRef);
+
+const MAX_GROUPING_SETS: int = 65535;
+const MAX_SAMPLE_ROWS: int = 1000000000;
+
+## The name and column names an AS gives.
+pub class TableAlias {
+    pub let name: string;
+    pub let columns: list[string];
+
+    pub func constructor(name: string, columns: list[string]) {
+        this.name = name;
+        this.columns = columns;
+    }
+}
+
+## The value of LIMIT or OFFSET.
+class LimitPercentResult {
+    pub let expression: ParsedExpression?;
+    pub let isPercent: bool;
+
+    pub func constructor(expression: ParsedExpression?, isPercent: bool) {
+        this.expression = expression;
+        this.isPercent = isPercent;
+    }
+}
+
+## GROUP BY while it is collected (GroupByNode and GroupingExpressionMap).
+class GroupByNode {
+    pub var expressions: list[ParsedExpression];
+    pub var sets: list[list[int]];
+
+    pub func constructor() {
+        this.expressions = [];
+        this.sets = [];
+    }
+
+    ## AddGroupByExpression: the numbers of the expression, or of each value of a row.
+    pub modifier func add(expression: ParsedExpression): list[int] {
+        var out: list[int] = [];
+        if (expression.exprType == EXPRESSION_TYPE_FUNCTION) {
+            let call: FunctionExpression = expression as FunctionExpression;
+            if (call.functionName == "row") {
+                for (child in call.children) {
+                    for (index in self.add(child)) {
+                        out.push(index);
+                    }
+                }
+                return out;
+            }
+        }
+        for ((i, known) in self.expressions.enumerate()) {
+            if (known.equals(expression)) {
+                out.push(i);
+                return out;
+            }
+        }
+        out.push(self.expressions.length());
+        self.expressions.push(expression);
+        return out;
+    }
+}
+
+## The union of two sorted sets of numbers, sorted.
+func unionOf(a: list[int], b: list[int]): list[int] {
+    var out = a;
+    for (x in b) {
+        var at = 0;
+        var known = false;
+        for (y in out) {
+            if (y == x) {
+                known = true;
+            } else if (y < x) {
+                at = at + 1;
+            }
+        }
+        if (not known) {
+            var next = out.slice(0, at);
+            next.push(x);
+            for (y in out.slice(at, out.length())) {
+                next.push(y);
+            }
+            out = next;
+        }
+    }
+    return out;
+}
+
+## CheckGroupingSetMax
+func checkGroupingSetMax(count: int): void {
+    if (count > MAX_GROUPING_SETS) {
+        throw ParserException("Maximum grouping set count of " + MAX_GROUPING_SETS.to_string() + " exceeded");
+    }
+}
+
+## AddCubeSets: the current set with every selection of the sets from `start` on, in upstream's order.
+func cubeSets(current: list[int], sets: list[list[int]], start: int): list[list[int]] {
+    var out = [current];
+    for (k in start..sets.length()) {
+        let child = unionOf(current, sets[k]);
+        for (s in cubeSets(child, sets, k + 1)) {
+            out.push(s);
+        }
+    }
+    return out;
+}
+
+## A SELECT * of one table.
+pub func selectStarFrom(ref: TableRef): SelectNode {
+    let node = SelectNode();
+    let star = StarExpression();
+    safe {
+        node.selectList = [star];
+        node.fromTable = Some(ref);
+    }
+    return node;
+}
+
+## Whether a set operation inside another becomes part of it (SetOperationsMatch): a UNION b UNION c is one node.
+func setOperationsMatch(kind: int, all: bool, node: QueryNode): bool {
+    if (node.nodeType != QUERY_NODE_TYPE_SET_OPERATION_NODE or node.modifiers.length() > 0 or node.cteMap.length() > 0
+        or (kind != SET_OPERATION_TYPE_UNION and kind != SET_OPERATION_TYPE_UNION_BY_NAME)) {
+        return false;
+    }
+    let inner: SetOperationNode = node as SetOperationNode;
+    return inner.setopType == kind and inner.setopAll == all;
+}
+
+## TransformSetOperationChildren; with `keepRight` the right side stays one child.
+func setOperation(kind: int, all: bool, left: QueryNode, right: QueryNode, keepRight: bool): QueryNode {
+    var children: list[QueryNode] = [];
+    if (setOperationsMatch(kind, all, left)) {
+        let inner: SetOperationNode = left as SetOperationNode;
+        children = inner.children;
+    } else {
+        children.push(left);
+    }
+    if (not keepRight and setOperationsMatch(kind, all, right)) {
+        let inner: SetOperationNode = right as SetOperationNode;
+        for (child in inner.children) {
+            children.push(child);
+        }
+    } else {
+        children.push(right);
+    }
+    return SetOperationNode(kind, all, children);
+}
+
+func setAliases(ref: TableRef, alias: TableAlias): void {
+    let target = ref;
+    safe {
+        target.alias = alias.name;
+        target.columnNameAlias = alias.columns;
+    }
+}
+
+## ToRecursiveCTE: a UNION of a WITH RECURSIVE as its first part and the part that repeats.
+pub func toRecursiveCte(node: QueryNode, name: string, aliases: list[string], keyTargets: list[ParsedExpression])
+    : QueryNode {
+    if (node.nodeType != QUERY_NODE_TYPE_SET_OPERATION_NODE) {
+        return node;
+    }
+    let setNode: SetOperationNode = node as SetOperationNode;
+    if (setNode.setopType != SET_OPERATION_TYPE_UNION) {
+        return node;
+    }
+    let children = setNode.children;
+    let n = children.length();
+    if (n < 2) {
+        throw ParserException("Expected at least two children to set operation node in recursive CTE");
+    }
+    # of more than two parts only the last repeats
+    var left: QueryNode = children[0];
+    if (n > 2) {
+        let first = children.slice(0, n - 1);
+        left = SetOperationNode(setNode.setopType, setNode.setopAll, first);
+    }
+    let out = RecursiveCTENode(name, setNode.setopAll, left, children[n - 1], aliases, keyTargets);
+    safe {
+        out.cteMap = setNode.cteMap;
+    }
+    return out;
+}
+
+pub func sampleMethodOf(name: string): int {
+    let method = lower(name);
+    if (method == "system") {
+        return SAMPLE_METHOD_SYSTEM_SAMPLE;
+    }
+    if (method == "bernoulli") {
+        return SAMPLE_METHOD_BERNOULLI_SAMPLE;
+    }
+    if (method == "reservoir") {
+        return SAMPLE_METHOD_RESERVOIR_SAMPLE;
+    }
+    throw ParserException("Unrecognized sampling method " + name + ", expected system, bernoulli or reservoir");
+}
+
+pub abstract class SelectTransformer : ExpressionTransformer {
+    pub func constructor(tree: ParseTree, options: ParserOptions) {
+        super(tree, options);
+    }
+
+    # Queries.
+
+    ## The depth of expressions (max_expression_depth) counts a SELECT and a set operation as one level each. Parentheses
+    ## add none, and neither do PIVOT, UNPIVOT, DESCRIBE and the UNION of a recursive CTE.
+
+    ## SelectStatementInternal <- WithClause? SelectSetOpChain ResultModifiers?
+    pub override func transformSelectStatementInternal(whole: int): SelectStatement {
+        let node = this.insideSelectParens(whole);
+        let state = this.state;
+        let scopes = state.cteScopes.length();
+        let withNode = this.optionalAt(node, 0);
+        if (withNode >= 0) {
+            let isRecursiveBody = state.isRecursiveBody;
+            this.enterBody(false);
+            this.enter(1);
+            this.transformWithClause(withNode);
+            this.leave(1);
+            this.enterBody(isRecursiveBody);
+        }
+        let query = this.transformSelectSetOpChain(this.tree.child(node, 1));
+        var ctes: list[CommonTableExpression] = [];
+        if (withNode >= 0) {
+            ctes = state.cteScopes[scopes];
+            safe {
+                query.cteMap = ctes;
+                state.leaveScope();
+            }
+        }
+        this.enter(1);
+        let modifiers = this.transformResultModifiers(this.optionalAt(node, 2));
+        this.leave(1);
+        safe {
+            for (modifier in modifiers) {
+                query.modifiers.push(modifier);
+            }
+        }
+        this.checkShow(query);
+        return SelectStatement(query);
+    }
+
+    ## The SelectStatementInternal within the parentheses that are all there is of one. A loop, so that thousands of
+    ## parentheses do not exhaust the stack.
+    func insideSelectParens(node: int): int {
+        var n = node;
+        while (not this.hasAt(n, 0) and not this.hasModifiers(n)) {
+            let chain = this.tree.child(n, 1);
+            let atoms = this.tree.firstChild(chain);
+            if (this.hasAt(chain, 1) or this.hasAt(atoms, 1)) {
+                return n;
+            }
+            let choice = this.choiceAt(this.tree.firstChild(atoms), 0);
+            if (this.tree.rule(choice) != RULE_SELECT_PARENS) {
+                return n;
+            }
+            n = this.insideParens(this.tree.firstChild(choice));
+        }
+        return n;
+    }
+
+    ## DESCRIBE, SHOW and SUMMARIZE take no WITH and no ORDER BY.
+    func checkShow(query: QueryNode): void {
+        if (query.nodeType != QUERY_NODE_TYPE_SELECT_NODE) {
+            return;
+        }
+        let select: SelectNode = query as SelectNode;
+        match (select.fromTable) {
+            Some(ref) => {
+                if (ref.tableRefType == TABLE_REFERENCE_TYPE_SHOW_REF
+                    and (query.cteMap.length() > 0 or query.modifiers.length() > 0)) {
+                    let show: ShowRef = ref as ShowRef;
+                    let clause = if (query.cteMap.length() > 0) { "CTE" } else { "ORDER BY" };
+                    throw ParserException(showTypeToChars(show.showType) + " with " + clause
+                        + " not allowed - wrap the statement in a subquery instead");
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## SelectSetOpChain <- IntersectChain (SetopClause IntersectChain)*
+    func transformSelectSetOpChain(node: int): QueryNode {
+        let pairs = repeatItems(this.tree, this.optionalAt(node, 1));
+        # the right side of the UNION of a recursive CTE is the part that repeats
+        let keepRight = pairs.length() > 0 and this.state.isRecursiveBody;
+        if (pairs.length() > 0) {
+            this.enterBody(false);
+        }
+        # a chain nests to the left, but a UNION of UNIONs of the same kind is one operation
+        let last = pairs.length() - 1;
+        var levels: list[int] = [];
+        for ((i, pair) in pairs.enumerate()) {
+            let isOwn = if (i == last) { not (keepRight and this.isPlainUnion(pair)) }
+                else { (keepRight and i + 1 == last) or not this.isSameUnion(pair, pairs[i + 1]) };
+            levels.push(if (isOwn) { 1 } else { 0 });
+        }
+        for (level in levels) {
+            this.enter(level);
+        }
+        let firstNode = this.tree.firstChild(node);
+        let isInParens = last >= 0 and not (keepRight and last == 0) and this.isUnionInParens(firstNode, pairs[0]);
+        let firstLevel = if (isInParens) { 1 } else { 0 };
+        this.enter(-firstLevel);
+        let first: QueryNode = this.transformIntersectChain(firstNode);
+        var out: QueryNode = first;
+        this.leave(-firstLevel);
+        for ((i, pair) in pairs.enumerate()) {
+            # SetopClause <- SetopType DistinctOrAll? ByName?
+            let clause = this.tree.firstChild(pair);
+            var kind = setOperationTypeOf(this.tree.rule(this.choiceAt(this.tree.firstChild(clause), 0)));
+            let all = this.transformSetopAll(this.optionalAt(clause, 1));
+            if (this.hasAt(clause, 2)) {
+                if (kind != SET_OPERATION_TYPE_UNION) {
+                    throw ParserException("Invalid combination of " + setOperationTypeToChars(kind) + " and BY NAME");
+                }
+                kind = SET_OPERATION_TYPE_UNION_BY_NAME;
+            }
+            let isRepeated = keepRight and i == last;
+            let rightNode = this.tree.child(pair, 1);
+            let rightLevel = if (not isRepeated and this.isUnionInParens(rightNode, pair)) { 1 } else { 0 };
+            this.enter(-rightLevel);
+            let right = this.transformIntersectChain(rightNode);
+            this.leave(-rightLevel);
+            out = setOperation(kind, all, out, right, isRepeated);
+            this.leave(levels[i]);
+        }
+        return out;
+    }
+
+    ## UNION, not BY NAME: in WITH RECURSIVE that makes a recursive CTE.
+    func isPlainUnion(pair: int): bool {
+        let clause = this.tree.firstChild(pair);
+        return this.tree.rule(this.choiceAt(this.tree.firstChild(clause), 0)) == RULE_SETOP_UNION
+            and not this.hasAt(clause, 2);
+    }
+
+    ## Whether an operand of a UNION is itself a UNION of the same kind in parentheses, and so becomes part of it.
+    func isUnionInParens(node: int, pair: int): bool {
+        var n = node;
+        while (not this.hasAt(n, 1)) {
+            # SelectAtom <- SelectParens / SelectStatementType, SelectParens <- Parens(SelectStatementInternal)
+            let choice = this.choiceAt(this.tree.firstChild(n), 0);
+            if (this.tree.rule(choice) != RULE_SELECT_PARENS) {
+                return false;
+            }
+            let inner = this.insideParens(this.tree.firstChild(choice));
+            if (this.hasAt(inner, 0) or this.hasModifiers(inner)) {
+                return false;
+            }
+            let chain = this.tree.child(inner, 1);
+            let pairs = repeatItems(this.tree, this.optionalAt(chain, 1));
+            if (pairs.length() > 0) {
+                return this.isSameUnion(pairs[pairs.length() - 1], pair);
+            }
+            n = this.tree.firstChild(chain);
+        }
+        return false;
+    }
+
+    ## ResultModifiers <- OrderByClause? LimitOffset?
+    func hasModifiers(select: int): bool {
+        let modifiers = this.optionalAt(select, 2);
+        return modifiers >= 0 and (this.hasAt(modifiers, 0) or this.hasAt(modifiers, 1));
+    }
+
+    func isSameUnion(a: int, b: int): bool {
+        let left = this.tree.firstChild(a);
+        let right = this.tree.firstChild(b);
+        return this.tree.rule(this.choiceAt(this.tree.firstChild(left), 0)) == RULE_SETOP_UNION
+            and this.tree.rule(this.choiceAt(this.tree.firstChild(right), 0)) == RULE_SETOP_UNION
+            and this.transformSetopAll(this.optionalAt(left, 1)) == this.transformSetopAll(this.optionalAt(right, 1))
+            and this.hasAt(left, 2) == this.hasAt(right, 2);
+    }
+
+    func enterBody(isRecursive: bool): void {
+        let state = this.state;
+        safe {
+            state.isRecursiveBody = isRecursive;
+        }
+    }
+
+    ## UNION and the like without a word drop duplicates.
+    func transformSetopAll(node: int): bool {
+        return node >= 0 and not this.transformDistinctOrAll(node);
+    }
+
+    ## IntersectChain <- SelectAtom (SetIntersectClause SelectAtom)*
+    func transformIntersectChain(node: int): QueryNode {
+        let pairs = repeatItems(this.tree, this.optionalAt(node, 1));
+        if (pairs.length() > 0) {
+            this.enterBody(false);
+        }
+        this.enter(pairs.length());
+        let first: QueryNode = this.transformSelectAtom(this.tree.firstChild(node));
+        var out: QueryNode = first;
+        for (pair in pairs) {
+            # SetIntersectClause <- 'INTERSECT' DistinctOrAll?
+            let all = this.transformSetopAll(this.optionalAt(this.tree.firstChild(pair), 1));
+            let right = this.transformSelectAtom(this.tree.child(pair, 1));
+            out = setOperation(SET_OPERATION_TYPE_INTERSECT, all, out, right, false);
+            this.leave(1);
+        }
+        return out;
+    }
+
+    ## SelectAtom <- SelectParens / SelectStatementType
+    func transformSelectAtom(node: int): QueryNode {
+        let choice = this.choiceAt(node, 0);
+        if (this.tree.rule(choice) == RULE_SELECT_PARENS) {
+            # SelectParens <- Parens(SelectStatementInternal)
+            let select = this.transformSelectStatementInternal(this.insideParens(this.tree.firstChild(choice)));
+            return select.node;
+        }
+        this.enterBody(false);
+        let rule = this.tree.rule(this.choiceAt(choice, 0));
+        let levels = if (rule == RULE_PIVOT_STATEMENT or rule == RULE_UNPIVOT_STATEMENT
+            or rule == RULE_DESCRIBE_STATEMENT) { 0 } else { 1 };
+        this.enter(levels);
+        let out: QueryNode = this.transformSelectStatementType(choice);
+        this.leave(levels);
+        return out;
+    }
+
+    ## SelectStatementType <- OptionalParensSimpleSelect / ValuesClause / DescribeStatement / TableStatement /
+    ## PivotStatement / UnpivotStatement
+    func transformSelectStatementType(node: int): QueryNode {
+        let choice = this.choiceAt(node, 0);
+        let rule = this.tree.rule(choice);
+        if (rule == RULE_OPTIONAL_PARENS_SIMPLE_SELECT) {
+            # OptionalParensSimpleSelect <- SimpleSelectParens / SimpleSelect
+            let simple = this.choiceAt(choice, 0);
+            if (this.tree.rule(simple) == RULE_SIMPLE_SELECT_PARENS) {
+                return this.transformSimpleSelect(this.insideParens(this.tree.firstChild(simple)));
+            }
+            return this.transformSimpleSelect(simple);
+        }
+        if (rule == RULE_VALUES_CLAUSE) {
+            return this.transformValuesClause(choice);
+        }
+        if (rule == RULE_TABLE_STATEMENT) {
+            # TableStatement <- 'TABLE' BaseTableName
+            let name = this.tree.child(choice, 1);
+            this.checkDepth(2);
+            return this.starAtStart(selectStarFrom(this.locatedRef(this.transformBaseTableName(name), name)));
+        }
+        if (rule == RULE_PIVOT_STATEMENT) {
+            let select = this.transformPivotStatement(choice);
+            return select.node;
+        }
+        if (rule == RULE_UNPIVOT_STATEMENT) {
+            let select = this.transformUnpivotStatement(choice);
+            return select.node;
+        }
+        if (rule != RULE_DESCRIBE_STATEMENT) {
+            throw this.noFunction(rule);
+        }
+        let select = this.transformDescribeStatement(choice);
+        return select.node;
+    }
+
+    ## The star of FROM t and TABLE t stands at 0, wherever the query is.
+    pub func starAtStart(select: SelectNode): SelectNode {
+        let star = select.selectList[0];
+        safe {
+            star.queryLocation = 0;
+        }
+        return select;
+    }
+
+    ## SimpleSelect <- SelectFrom WhereClause? GroupByClause? HavingClause? WindowClause? QualifyClause? SampleClause?
+    func transformSimpleSelect(node: int): QueryNode {
+        let windows = this.optionalAt(node, 4);
+        if (windows >= 0) {
+            this.defineWindows(windows);
+        }
+        # SelectFrom <- SelectFromClause / FromSelectClause
+        let choice = this.choiceAt(this.tree.firstChild(node), 0);
+        let select = if (this.tree.rule(choice) == RULE_FROM_SELECT_CLAUSE) { this.transformFromSelectClause(choice) }
+            else { this.transformSelectFromClause(choice) };
+        let fromSample = this.takeUsingSample(node);
+        # WhereClause <- 'WHERE' Expression, HavingClause <- 'HAVING' Expression, QualifyClause <- 'QUALIFY' Expression
+        let condition = this.optionalExpression(this.optionalAt(node, 1), 1);
+        let groupBy = this.optionalAt(node, 2);
+        if (groupBy >= 0) {
+            this.transformGroupByClause(groupBy, select);
+        }
+        let having = this.optionalExpression(this.optionalAt(node, 3), 1);
+        let qualify = this.optionalExpression(this.optionalAt(node, 5), 1);
+        var sample = this.optionalSample(this.optionalAt(node, 6));
+        if (fromSample.is_some()) {
+            sample = fromSample;
+        }
+        safe {
+            select.whereClause = condition;
+            select.having = having;
+            select.qualify = qualify;
+            select.sample = sample;
+        }
+        return select;
+    }
+
+    ## The grammar gives a USING SAMPLE at the end of a query to the last table of FROM, but it is the sample of the
+    ## whole query. Take it from the table if nothing but it follows.
+    func takeUsingSample(node: int): SampleOptions? {
+        let last = this.state.lastUsingSample;
+        this.forgetUsingSample();
+        for (i in 1..7) {
+            if (this.hasAt(node, i)) {
+                return None;
+            }
+        }
+        match (last) {
+            Some(ref) => {
+                let sample = ref.sample;
+                safe {
+                    ref.sample = None;
+                }
+                return sample;
+            }
+            None => { return None; }
+        }
+    }
+
+    func forgetUsingSample(): void {
+        let state = this.state;
+        safe {
+            state.lastUsingSample = None;
+        }
+    }
+
+    ## The expression at child `index` of a node that may be missing.
+    func optionalExpression(node: int, index: int): ParsedExpression? {
+        if (node < 0) {
+            return None;
+        }
+        return Some(this.transformExpression(this.tree.child(node, index)));
+    }
+
+    ## WindowClause <- 'WINDOW' List(WindowDefinition)
+    func defineWindows(node: int): void {
+        let state = this.state;
+        for (item in listItems(this.tree, this.tree.child(node, 1))) {
+            # WindowDefinition <- Identifier 'AS' WindowFrameDefinition
+            let name = this.nameText(this.tree.firstChild(item));
+            for (known in state.windows) {
+                if (ciEquals(known.name, name)) {
+                    throw ParserException("window \"" + name + "\" is already defined");
+                }
+            }
+            safe {
+                state.addWindow(name, item);
+            }
+        }
+    }
+
+    ## SelectFromClause <- SelectClause FromClause?
+    func transformSelectFromClause(node: int): SelectNode {
+        let select = this.transformSelectClause(this.tree.firstChild(node));
+        let fromNode = this.optionalAt(node, 1);
+        var table: TableRef = EmptyTableRef();
+        if (fromNode >= 0) {
+            let nextTable: TableRef = this.transformFromClause(fromNode);
+            table = nextTable;
+        }
+        safe {
+            select.fromTable = Some(table);
+        }
+        return select;
+    }
+
+    ## FromSelectClause <- FromClause SelectClause?
+    func transformFromSelectClause(node: int): SelectNode {
+        let table = this.transformFromClause(this.tree.firstChild(node));
+        let clause = this.optionalAt(node, 1);
+        if (clause < 0) {
+            return this.starAtStart(selectStarFrom(table));
+        }
+        let select = this.transformSelectClause(clause);
+        safe {
+            select.fromTable = Some(table);
+        }
+        return select;
+    }
+
+    ## SelectClause <- 'SELECT' DistinctClause? TargetList?
+    func transformSelectClause(node: int): SelectNode {
+        let select = SelectNode();
+        let distinct = this.optionalAt(node, 1);
+        if (distinct >= 0) {
+            # DistinctClause <- DistinctOn / DistinctAll
+            let choice = this.choiceAt(distinct, 0);
+            if (this.tree.rule(choice) == RULE_DISTINCT_ON) {
+                # DistinctOn <- 'DISTINCT' DistinctOnTargets?, DistinctOnTargets <- 'ON' Parens(List(Expression))
+                var targets: list[ParsedExpression] = [];
+                let on = this.optionalAt(choice, 1);
+                if (on >= 0) {
+                    targets = expressionsOf(this, listItems(this.tree, this.insideParens(this.tree.child(on, 1))));
+                }
+                let modifier = DistinctModifier(targets);
+                safe {
+                    select.modifiers.push(modifier);
+                }
+            }
+        }
+        let targetList = this.optionalAt(node, 2);
+        if (targetList < 0) {
+            throw ParserException("SELECT clause without selection list");
+        }
+        let targets = this.transformTargetList(targetList);
+        safe {
+            select.selectList = targets;
+        }
+        return select;
+    }
+
+    ## TargetList <- List(AliasedExpression)
+    pub func transformTargetList(node: int): list[ParsedExpression] {
+        var out: list[ParsedExpression] = [];
+        for (item in listItems(this.tree, this.tree.firstChild(node))) {
+            out.push(this.transformAliasedExpression(item));
+        }
+        return out;
+    }
+
+    ## AliasedExpression <- ColIdExpression / ExpressionAsCollabel / ExpressionOptIdentifier
+    func transformAliasedExpression(node: int): ParsedExpression {
+        let choice = this.choiceAt(node, 0);
+        let rule = this.tree.rule(choice);
+        var expressionNode = this.tree.firstChild(choice);
+        var name = -1;
+        if (rule == RULE_EXPRESSION_AS_COLLABEL) {
+            # ExpressionAsCollabel <- Expression 'AS' ColLabelOrString
+            name = this.tree.child(choice, 2);
+        } else if (this.tree.rule(expressionNode) == RULE_EXPRESSION) {
+            # ExpressionOptIdentifier <- Expression Identifier?
+            name = this.optionalAt(choice, 1);
+        } else {
+            # ColIdExpression <- ColId ':' Expression
+            name = expressionNode;
+            expressionNode = this.tree.child(choice, 2);
+        }
+        # upstream's default parser counts a target as an expression of its own
+        let expression = this.operand(expressionNode, 1);
+        if (name >= 0) {
+            let alias = this.nameText(name);
+            safe {
+                expression.alias = alias;
+            }
+        }
+        return expression;
+    }
+
+    ## ValuesClause <- 'VALUES' List(ValuesExpressions)
+    func transformValuesClause(node: int): SelectNode {
+        var rows: list[list[ParsedExpression]] = [];
+        for (item in listItems(this.tree, this.tree.child(node, 1))) {
+            # ValuesExpressions <- Parens(List(Expression))
+            let row = expressionsOf(this, listItems(this.tree, this.insideParens(this.tree.firstChild(item))));
+            if (rows.length() > 0 and row.length() != rows[0].length()) {
+                throw ParserException("VALUES lists must all be the same length");
+            }
+            rows.push(row);
+        }
+        let noNames: list[string] = [];
+        let noTypes: list[LogicalType] = [];
+        let ref = ExpressionListRef(rows, noNames, noTypes);
+        safe {
+            ref.alias = "valueslist";
+        }
+        return selectStarFrom(ref);
+    }
+
+    # WITH.
+
+    ## Transform a query that has windows of its own.
+    func isolatedSelect(node: int): SelectStatement {
+        let state = this.state;
+        let windows = state.windows;
+        let inDefinition = state.inWindowDefinition;
+        safe {
+            state.windows = [];
+            state.inWindowDefinition = false;
+        }
+        let select = this.transformSelectStatementInternal(node);
+        safe {
+            state.windows = windows;
+            state.inWindowDefinition = inDefinition;
+        }
+        return select;
+    }
+
+    ## WithClause <- 'WITH' Recursive? List(WithStatement): adds a scope with the CTEs to the state.
+    pub func transformWithClause(node: int): void {
+        let state = this.state;
+        let isRecursive = this.hasAt(node, 1);
+        var ctes: list[CommonTableExpression] = [];
+        safe {
+            state.enterScope();
+        }
+        for (item in listItems(this.tree, this.tree.child(node, 2))) {
+            let cte = this.transformWithStatement(item, isRecursive);
+            for (known in ctes) {
+                if (ciEquals(known.name, cte.name)) {
+                    throw ParserException("Duplicate CTE name \"" + cte.name + "\"");
+                }
+            }
+            ctes.push(cte);
+            safe {
+                state.addToScope(cte);
+            }
+        }
+    }
+
+    ## WithStatement <- ColIdOrString InsertColumnList? UsingKey? 'AS' Materialized? CTEBody
+    func transformWithStatement(node: int, isRecursive: bool): CommonTableExpression {
+        let name = this.nameText(this.tree.firstChild(node));
+        let columnList = this.optionalAt(node, 1);
+        var aliases: list[string] = [];
+        if (columnList >= 0) {
+            let written = this.transformInsertColumnList(columnList);
+            aliases = written;
+        }
+        var keyTargets: list[ParsedExpression] = [];
+        let usingKey = this.optionalAt(node, 2);
+        if (usingKey >= 0) {
+            # UsingKey <- 'USING' 'KEY' ColumnIdList
+            let list = this.tree.child(usingKey, 2);
+            for (column in listItems(this.tree, this.insideParens(this.tree.firstChild(list)))) {
+                let names = [this.nameText(column)];
+                keyTargets.push(this.located(ColumnRefExpression(names), column));
+            }
+        }
+        var materialized = CTE_MATERIALIZE_DEFAULT;
+        let materializedNode = this.optionalAt(node, 4);
+        if (materializedNode >= 0) {
+            # Materialized <- 'NOT'? 'MATERIALIZED'
+            materialized = if (this.hasAt(materializedNode, 0)) { CTE_MATERIALIZE_NEVER }
+                else { CTE_MATERIALIZE_ALWAYS };
+        }
+        let query = this.transformCteBody(this.tree.child(node, 5), isRecursive);
+        if (isRecursive) {
+            let written: QueryNode = query.node;
+            let recursive = toRecursiveCte(written, name, aliases, keyTargets);
+            if (recursive.nodeType != written.nodeType) {
+                for (modifier in written.modifiers) {
+                    if (modifier.modifierType != RESULT_MODIFIER_TYPE_ORDER_MODIFIER) {
+                        throw ParserException("LIMIT or OFFSET in a recursive query is not allowed");
+                    }
+                }
+                if (written.modifiers.length() > 0) {
+                    throw ParserException("ORDER BY in a recursive query is not allowed");
+                }
+            }
+            safe {
+                query.node = recursive;
+            }
+        }
+        return CommonTableExpression(name, CommonTableExpressionInfo(query, aliases, keyTargets, materialized));
+    }
+
+    ## CTEBody <- Parens(CTEBodyContent), CTEBodyContent <- SelectStatementInternal / Statement
+    func transformCteBody(node: int, isRecursive: bool): SelectStatement {
+        let choice = this.choiceAt(this.insideParens(this.tree.firstChild(node)), 0);
+        if (this.tree.rule(choice) != RULE_SELECT_STATEMENT_INTERNAL) {
+            throw ParserException("A CTE needs a SELECT");
+        }
+        if (not isRecursive) {
+            return this.isolatedSelect(choice);
+        }
+        this.enterBody(true);
+        let select = this.transformSelectStatementInternal(choice);
+        this.enterBody(false);
+        return select;
+    }
+
+    # FROM.
+
+    ## FromClause <- 'FROM' List(TableRef)
+    func transformFromClause(node: int): TableRef {
+        let items = listItems(this.tree, this.tree.child(node, 1));
+        let first: TableRef = this.transformTableRef(items[0]);
+        var out: TableRef = first;
+        for (i in 1..items.length()) {
+            this.checkDepth(i + 1);
+            let right = this.transformTableRef(items[i]);
+            let join = JoinRef(JOIN_REF_TYPE_CROSS, out, right);
+            safe {
+                join.isImplicit = true;
+            }
+            out = join;
+        }
+        return out;
+    }
+
+    ## TableRef <- InnerTableRef JoinOrPivot*
+    pub func transformTableRef(node: int): TableRef {
+        let parts = repeatItems(this.tree, this.optionalAt(node, 1));
+        let count = this.countJoins(parts);
+        this.enter(count);
+        let first: TableRef = this.transformInnerTableRef(this.tree.firstChild(node));
+        this.leave(count);
+        return this.transformJoins(parts, first, 0);
+    }
+
+    ## How many joins and pivots follow a table, those that the grammar takes into the right side of others included.
+    func countJoins(parts: list[int]): int {
+        var out = 0;
+        for (part in parts) {
+            out = out + this.countJoin(part);
+        }
+        return out;
+    }
+
+    func countJoin(part: int): int {
+        let choice = this.choiceAt(part, 0);
+        if (this.tree.rule(choice) == RULE_JOIN_CLAUSE) {
+            let join = this.choiceAt(choice, 0);
+            if (this.tree.rule(join) != RULE_REGULAR_JOIN_CLAUSE) {
+                return 1 + this.countJoins(repeatItems(this.tree, this.optionalAt(this.tree.child(join, 2), 1)));
+            }
+        }
+        return 1;
+    }
+
+    ## What follows a table: joins and pivots, each of all that stands before it. `after` more follow these: a chain
+    ## nests to the left, so a join lies as many levels down as there are joins after it.
+    func transformJoins(parts: list[int], first: TableRef, after: int): TableRef {
+        var out: TableRef = first;
+        var left = this.countJoins(parts) + after;
+        for (part in parts) {
+            let own = this.countJoin(part);
+            this.enter(left);
+            let next: TableRef = this.locatedRef(this.transformJoinOrPivot(part, out, left - own), part);
+            out = next;
+            this.leave(left);
+            left = left - own;
+        }
+        return out;
+    }
+
+    ## JoinOrPivot <- JoinClause / TablePivotClause / TableUnpivotClause
+    func transformJoinOrPivot(node: int, left: TableRef, after: int): TableRef {
+        let choice = this.choiceAt(node, 0);
+        let rule = this.tree.rule(choice);
+        this.forgetUsingSample();
+        if (rule == RULE_TABLE_PIVOT_CLAUSE) {
+            return this.transformTablePivotClause(choice, left);
+        }
+        if (rule != RULE_JOIN_CLAUSE) {
+            return this.transformTableUnpivotClause(choice, left);
+        }
+        # JoinClause <- RegularJoinClause / JoinWithoutOnClause
+        let join = this.choiceAt(choice, 0);
+        if (this.tree.rule(join) == RULE_REGULAR_JOIN_CLAUSE) {
+            return this.transformRegularJoinClause(join, left);
+        }
+        # JoinWithoutOnClause <- JoinPrefix 'JOIN' TableRef
+        let prefix = this.choiceAt(this.tree.firstChild(join), 0);
+        let rightNode = this.tree.child(join, 2);
+        let right = this.transformInnerTableRef(this.tree.firstChild(rightNode));
+        var refType = JOIN_REF_TYPE_POSITIONAL;
+        var joinType = JOIN_TYPE_INNER;
+        let prefixRule = this.tree.rule(prefix);
+        if (prefixRule == RULE_CROSS_JOIN_PREFIX) {
+            refType = JOIN_REF_TYPE_CROSS;
+        } else if (prefixRule == RULE_NATURAL_JOIN_PREFIX) {
+            # NaturalJoinPrefix <- 'NATURAL' JoinType?
+            refType = JOIN_REF_TYPE_NATURAL;
+            joinType = this.transformJoinType(this.optionalAt(prefix, 1));
+        }
+        let out = this.locatedRef(JoinRef(refType, left, right, joinType), node);
+        # the grammar takes the joins that follow into the right side, but these joins go from left to right
+        let joins = repeatItems(this.tree, this.optionalAt(rightNode, 1));
+        let levels = this.countJoins(joins) + after + 1;
+        this.leave(levels);
+        let whole = this.transformJoins(joins, out, after);
+        this.enter(levels);
+        return whole;
+    }
+
+    ## JoinType <- FullJoin / LeftJoin / RightJoin / SemiJoin / AntiJoin / InnerJoin; INNER for a node of -1.
+    func transformJoinType(node: int): int {
+        return if (node < 0) { JOIN_TYPE_INNER } else { joinTypeOf(this.tree.rule(this.choiceAt(node, 0))) };
+    }
+
+    ## RegularJoinClause <- 'ASOF'? JoinType? 'JOIN' TableRef JoinQualifier
+    func transformRegularJoinClause(node: int, left: TableRef): TableRef {
+        let refType = if (this.hasAt(node, 0)) { JOIN_REF_TYPE_ASOF } else { JOIN_REF_TYPE_REGULAR };
+        let joinType = this.transformJoinType(this.optionalAt(node, 1));
+        let right = this.transformTableRef(this.tree.child(node, 3));
+        let out = JoinRef(refType, left, right, joinType);
+        # JoinQualifier <- OnClause / UsingClause
+        let qualifier = this.choiceAt(this.tree.child(node, 4), 0);
+        if (this.tree.rule(qualifier) == RULE_ON_CLAUSE) {
+            # OnClause <- 'ON' Expression
+            let condition = this.optionalExpression(qualifier, 1);
+            safe {
+                out.condition = condition;
+            }
+        } else {
+            # UsingClause <- 'USING' Parens(List(ColumnName))
+            let columns = this.nameTexts(listItems(this.tree, this.insideParens(this.tree.child(qualifier, 1))));
+            for (column in columns) {
+                if (column == "") {
+                    throw ParserException("Column identifier cannot be empty");
+                }
+            }
+            safe {
+                out.usingColumns = columns;
+            }
+        }
+        return out;
+    }
+
+    ## InnerTableRef <- ValuesRef / TableFunction / TableSubquery / BaseTableRef / ParensTableRef
+    func transformInnerTableRef(node: int): TableRef {
+        this.forgetUsingSample();
+        let choice = this.choiceAt(node, 0);
+        if (this.tree.rule(choice) == RULE_PARENS_TABLE_REF) {
+            return this.transformParensTableRef(choice);
+        }
+        this.enter(1);
+        let out: TableRef = this.transformTableChoice(choice);
+        this.leave(1);
+        return out;
+    }
+
+    func transformTableChoice(choice: int): TableRef {
+        let rule = this.tree.rule(choice);
+        if (rule == RULE_BASE_TABLE_REF) {
+            return this.locatedRef(this.transformBaseTableRef(choice), this.tree.child(choice, 1));
+        }
+        if (rule == RULE_TABLE_FUNCTION) {
+            let function = this.choiceAt(choice, 0);
+            return this.locatedRef(this.transformTableFunction(choice), this.tree.child(function, 1));
+        }
+        if (rule == RULE_TABLE_SUBQUERY) {
+            # TableSubquery <- Lateral? SubqueryReference TableAlias?
+            let inner = this.insideParens(this.tree.firstChild(this.tree.child(choice, 1)));
+            let subquery = SubqueryRef(this.isolatedSelect(inner));
+            this.applyAlias(subquery, this.optionalAt(choice, 2));
+            return subquery;
+        }
+        if (rule == RULE_VALUES_REF) {
+            # ValuesRef <- ValuesClause TableAlias?
+            let subquery = SubqueryRef(SelectStatement(this.transformValuesClause(this.tree.firstChild(choice))));
+            this.applyAlias(subquery, this.optionalAt(choice, 1));
+            return subquery;
+        }
+        throw this.noFunction(rule);
+    }
+
+    func applyAlias(ref: TableRef, node: int): void {
+        if (node >= 0) {
+            setAliases(ref, this.transformTableAlias(node));
+        }
+    }
+
+    ## TableAlias <- TableAliasAs / TableAliasWithoutAs
+    pub func transformTableAlias(node: int): TableAlias {
+        let choice = this.choiceAt(node, 0);
+        # TableAliasAs <- 'AS' IdentifierOrStringLiteral ColumnAliases?
+        # TableAliasWithoutAs <- Identifier ColumnAliases?
+        let at = if (this.tree.rule(choice) == RULE_TABLE_ALIAS_AS) { 1 } else { 0 };
+        let name = this.nameText(this.tree.child(choice, at));
+        let columnAliases = this.optionalAt(choice, at + 1);
+        var columns: list[string] = [];
+        if (columnAliases >= 0) {
+            # ColumnAliases <- Parens(List(ColIdOrString))
+            columns = this.nameTexts(listItems(this.tree, this.insideParens(this.tree.firstChild(columnAliases))));
+        }
+        return TableAlias(name, columns);
+    }
+
+    ## BaseTableName <- CatalogReservedSchemaTable / SchemaReservedTable / TableName
+    pub func transformBaseTableName(node: int): BaseTableRef {
+        let choice = this.choiceAt(node, 0);
+        if (this.isIdentifier(choice)) {
+            return BaseTableRef("", "", this.tree.text(choice));
+        }
+        var parts: list[string] = [];
+        var c = this.tree.firstChild(choice);
+        while (c >= 0) {
+            parts.push(this.nameText(c));
+            c = this.tree.nextSibling(c);
+        }
+        let name = this.toQualifiedName(parts);
+        return BaseTableRef(name.catalog, name.schema, name.name);
+    }
+
+    ## BaseTableRef <- TableAliasColon? BaseTableName TableAlias? AtClause? SampleClause?
+    func transformBaseTableRef(node: int): TableRef {
+        let out = this.transformBaseTableName(this.tree.child(node, 1));
+        let before = this.optionalAt(node, 0);
+        let after = this.optionalAt(node, 2);
+        this.applyEitherAlias(out, out, before, after);
+        let at = this.optionalAt(node, 3);
+        if (at >= 0) {
+            let clause = this.transformAtClause(at);
+            safe {
+                out.atClause = Some(clause);
+            }
+        }
+        this.applySample(out, this.optionalAt(node, 4));
+        return out;
+    }
+
+    ## An alias before the table (TableAliasColon <- ColIdOrString ':') or after it; `written` is for the error.
+    func applyEitherAlias(ref: TableRef, written: TableRef, before: int, after: int): void {
+        if (before >= 0 and after >= 0) {
+            throw ParserException("Table reference " + written.toString() + " cannot have two aliases");
+        }
+        if (before >= 0) {
+            let alias = this.nameText(this.tree.firstChild(before));
+            let target = ref;
+            safe {
+                target.alias = alias;
+            }
+        }
+        this.applyAlias(ref, after);
+    }
+
+    func applySample(ref: TableRef, node: int): void {
+        if (node >= 0) {
+            let sample = this.optionalSample(node);
+            let target = ref;
+            let state = this.state;
+            # SampleClause <- TableSample / UsingSample
+            let isUsing = this.tree.rule(this.choiceAt(this.tree.firstChild(node), 0)) == RULE_USING_SAMPLE;
+            safe {
+                if (isUsing) {
+                    state.lastUsingSample = Some(ref);
+                }
+                target.sample = sample;
+            }
+        }
+    }
+
+    ## AtClause <- 'AT' Parens(AtSpecifier), AtSpecifier <- AtUnit '=>' Expression
+    func transformAtClause(node: int): AtClause {
+        let specifier = this.insideParens(this.tree.child(node, 1));
+        # AtUnit <- 'VERSION' / 'TIMESTAMP'
+        let isVersion = lower(this.nameText(this.tree.firstChild(specifier))) == "version";
+        let unit = if (isVersion) { "VERSION" } else { "TIMESTAMP" };
+        return AtClause(unit, this.transformExpression(this.tree.child(specifier, 2)));
+    }
+
+    ## Whether a TableRef is VALUES alone: in parentheses that is a subquery, which takes the alias itself.
+    func isPlainValues(node: int): bool {
+        let choice = this.choiceAt(this.tree.firstChild(node), 0);
+        return not this.hasAt(node, 1) and this.tree.rule(choice) == RULE_VALUES_REF and not this.hasAt(choice, 1);
+    }
+
+    ## ParensTableRef <- TableAliasColon? Parens(TableRef) TableAlias? SampleClause?
+    func transformParensTableRef(node: int): TableRef {
+        let inner = this.insideParens(this.tree.child(node, 1));
+        let table = this.transformTableRef(inner);
+        this.forgetUsingSample();
+        let before = this.optionalAt(node, 0);
+        let after = this.optionalAt(node, 2);
+        if (before < 0 and after < 0) {
+            return table;
+        }
+        if (this.isPlainValues(inner)) {
+            this.applyEitherAlias(table, table, before, after);
+            return table;
+        }
+        let subquery = SubqueryRef(SelectStatement(selectStarFrom(table)));
+        if (table.tableRefType == TABLE_REFERENCE_TYPE_JOIN) {
+            let offset = table.queryLocation;
+            safe {
+                subquery.queryLocation = offset;
+            }
+        }
+        this.applyEitherAlias(subquery, table, before, after);
+        this.applySample(subquery, this.optionalAt(node, 3));
+        return subquery;
+    }
+
+    ## TableFunction <- TableFunctionLateralOpt / TableFunctionAliasColon
+    func transformTableFunction(node: int): TableRef {
+        # TableFunctionLateralOpt <- Lateral? QualifiedTableFunction TableFunctionArguments WithOrdinality? TableAlias?
+        # TableFunctionAliasColon <- TableAliasColon QualifiedTableFunction TableFunctionArguments WithOrdinality?
+        # SampleClause?
+        let choice = this.choiceAt(node, 0);
+        let name = this.transformQualifiedTableFunction(this.tree.child(choice, 1));
+        # TableFunctionArguments <- Parens(List(FunctionArgument)?)
+        let items = this.tree.firstChild(this.insideParens(this.tree.firstChild(this.tree.child(choice, 2))));
+        let arguments = functionArgumentsOf(this, items);
+        let function = this.located(FunctionExpression(name.catalog, name.schema, name.name, arguments),
+            this.tree.child(choice, 1));
+        let out = TableFunctionRef(function, if (this.hasAt(choice, 3)) { ORDINALITY_TYPE_WITH_ORDINALITY }
+            else { ORDINALITY_TYPE_WITHOUT_ORDINALITY });
+        let last = this.optionalAt(choice, 4);
+        if (this.tree.rule(choice) == RULE_TABLE_FUNCTION_LATERAL_OPT) {
+            this.applyAlias(out, last);
+        } else {
+            let alias = this.nameText(this.tree.firstChild(this.tree.firstChild(choice)));
+            safe {
+                out.alias = alias;
+            }
+            this.applySample(out, last);
+        }
+        return out;
+    }
+
+    ## QualifiedTableFunction <- CatalogQualification? SchemaQualification? TableFunctionName
+    func transformQualifiedTableFunction(node: int): QualifiedName {
+        var parts: list[string] = [];
+        for (i in 0..2) {
+            let qualification = this.optionalAt(node, i);
+            if (qualification >= 0) {
+                parts.push(this.nameText(qualification));
+            }
+        }
+        parts.push(this.nameText(this.tree.child(node, 2)));
+        return this.toQualifiedName(parts);
+    }
+
+    ## SubqueryReference <- Parens(SelectStatementInternal)
+    pub override func transformSubqueryReference(node: int): SelectStatement {
+        return this.transformSelectStatementInternal(this.insideParens(this.tree.firstChild(node)));
+    }
+
+    # PIVOT and UNPIVOT in FROM.
+
+    ## TablePivotClause <- 'PIVOT' Parens(TargetList 'FOR' PivotValueList+ PivotGroupByList?) TableAlias?
+    func transformTablePivotClause(node: int, source: TableRef): TableRef {
+        let inside = this.insideParens(this.tree.child(node, 1));
+        let out = PivotRef(source);
+        let aggregates = this.transformTargetList(this.tree.firstChild(inside));
+        var pivots: list[PivotColumn] = [];
+        for (item in repeatItems(this.tree, this.tree.child(inside, 2))) {
+            let pivot = this.transformPivotValueList(item);
+            let header = pivot.pivotExpressions[0];
+            if (header.exprType == EXPRESSION_TYPE_FUNCTION) {
+                # FOR (a, b) IN …
+                let call: FunctionExpression = header as FunctionExpression;
+                if (call.functionName == "row") {
+                    safe {
+                        pivot.pivotExpressions = call.children;
+                    }
+                }
+            }
+            pivots.push(pivot);
+        }
+        let groups = this.transformPivotGroupByList(this.optionalAt(inside, 3));
+        safe {
+            out.aggregates = aggregates;
+            out.pivots = pivots;
+            out.groups = groups;
+        }
+        this.applyAlias(out, this.optionalAt(node, 2));
+        return out;
+    }
+
+    ## PivotGroupByList <- 'GROUP' 'BY' List(ColIdOrString); none for a node of -1.
+    pub func transformPivotGroupByList(node: int): list[string] {
+        if (node < 0) {
+            let none: list[string] = [];
+            return none;
+        }
+        return this.nameTexts(listItems(this.tree, this.tree.child(node, 2)));
+    }
+
+    ## PivotValueList <- PivotHeader 'IN' (Identifier / PivotTargetList), PivotHeader <- BaseExpression
+    pub func transformPivotValueList(node: int): PivotColumn {
+        let expressions = [this.transformExpression(this.tree.firstChild(this.tree.firstChild(node)))];
+        this.checkPivotExpressions(expressions);
+        let choice = this.choiceAt(this.tree.child(node, 2), 0);
+        let noNames: list[string] = [];
+        if (this.isIdentifier(choice)) {
+            let noEntries: list[PivotColumnEntry] = [];
+            return PivotColumn(expressions, noNames, noEntries, this.tree.text(choice));
+        }
+        let entries = this.transformPivotTargetList(choice);
+        return PivotColumn(expressions, noNames, entries, "");
+    }
+
+    ## PIVOT needs columns that vary.
+    pub func checkPivotExpressions(expressions: list[ParsedExpression]): void {
+        for (e in expressions) {
+            if (e.isScalar()) {
+                throw ParserException("Cannot pivot on constant value \"" + e.toString() + "\"", e.queryLocation);
+            }
+            if (e.hasSubquery()) {
+                throw ParserException("Cannot pivot on subquery \"" + e.toString() + "\"", e.queryLocation);
+            }
+        }
+    }
+
+    ## PivotTargetList and UnpivotTargetList <- Parens(TargetList)
+    func transformPivotTargetList(node: int): list[PivotColumnEntry] {
+        return this.pivotEntries(this.insideParens(this.tree.firstChild(node)));
+    }
+
+    ## A TargetList as the entries of an IN list.
+    pub func pivotEntries(targetList: int): list[PivotColumnEntry] {
+        var out: list[PivotColumnEntry] = [];
+        for (target in this.transformTargetList(targetList)) {
+            out.push(PivotColumnEntry([], Some(target), target.alias));
+        }
+        return out;
+    }
+
+    ## TableUnpivotClause <- 'UNPIVOT' IncludeOrExcludeNulls? Parens(UnpivotHeader 'FOR' UnpivotValueList+) TableAlias?
+    func transformTableUnpivotClause(node: int, source: TableRef): TableRef {
+        let out = PivotRef(source);
+        # IncludeOrExcludeNulls <- IncludeNulls / ExcludeNulls
+        let nulls = this.optionalAt(node, 1);
+        let includeNulls = nulls >= 0 and this.tree.rule(this.choiceAt(nulls, 0)) == RULE_INCLUDE_NULLS;
+        let inside = this.insideParens(this.tree.child(node, 2));
+        let names = this.transformUnpivotHeader(this.tree.firstChild(inside));
+        var pivots: list[PivotColumn] = [];
+        for (item in repeatItems(this.tree, this.tree.child(inside, 2))) {
+            # UnpivotValueList <- UnpivotHeader 'IN' UnpivotTargetList
+            let columns = this.transformUnpivotHeader(this.tree.firstChild(item));
+            if (columns.length() != 1) {
+                throw ParserException("UNPIVOT requires a single column name for the PIVOT IN clause");
+            }
+            let none: list[ParsedExpression] = [];
+            let entries = this.transformPivotTargetList(this.tree.child(item, 2));
+            pivots.push(PivotColumn(none, columns, entries, ""));
+        }
+        if (pivots.length() > 1) {
+            throw ParserException("UNPIVOT requires a single pivot element");
+        }
+        safe {
+            out.includeNulls = includeNulls;
+            out.unpivotNames = names;
+            out.pivots = pivots;
+        }
+        this.applyAlias(out, this.optionalAt(node, 3));
+        return out;
+    }
+
+    ## UnpivotHeader <- UnpivotHeaderSingle / UnpivotHeaderList
+    pub func transformUnpivotHeader(node: int): list[string] {
+        let choice = this.choiceAt(node, 0);
+        let first = this.tree.firstChild(choice);
+        if (this.tree.rule(choice) == RULE_UNPIVOT_HEADER_SINGLE) {
+            # UnpivotHeaderSingle <- ColIdOrString
+            let name = this.nameText(first);
+            return [name];
+        }
+        # UnpivotHeaderList <- Parens(List(ColIdOrString))
+        return this.nameTexts(listItems(this.tree, this.insideParens(first)));
+    }
+
+    # ORDER BY and LIMIT.
+
+    ## ResultModifiers <- OrderByClause? LimitOffset?
+    func transformResultModifiers(node: int): list[ResultModifier] {
+        var out: list[ResultModifier] = [];
+        if (node < 0) {
+            return out;
+        }
+        let orders = ordersOf(this, this.optionalAt(node, 0));
+        if (orders.length() > 0) {
+            out.push(OrderModifier(orders));
+        }
+        let limit = this.optionalAt(node, 1);
+        if (limit >= 0) {
+            out.push(this.transformLimitOffset(limit));
+        }
+        return out;
+    }
+
+    ## LimitOffset <- LimitOffsetClause / OffsetLimitClause
+    func transformLimitOffset(node: int): ResultModifier {
+        let choice = this.choiceAt(node, 0);
+        let first = this.tree.firstChild(choice);
+        let second = this.optionalAt(choice, 1);
+        # the values are transformed in the order they are written in, which numbers the parameters
+        if (this.tree.rule(choice) == RULE_LIMIT_OFFSET_CLAUSE) {
+            # LimitOffsetClause <- LimitClause OffsetClause?
+            let limit = this.transformLimitClause(first);
+            return this.limitModifier(limit, this.transformOffsetClause(second));
+        }
+        # OffsetLimitClause <- OffsetClause LimitClause?
+        let offset = this.transformOffsetClause(first);
+        return this.limitModifier(this.transformLimitClause(second), offset);
+    }
+
+    ## VerifyLimitOffset
+    func limitModifier(limit: LimitPercentResult, offset: ParsedExpression?): ResultModifier {
+        if (limit.isPercent) {
+            return LimitPercentModifier(limit.expression, offset);
+        }
+        return LimitModifier(limit.expression, offset);
+    }
+
+    ## OffsetClause <- 'OFFSET' OffsetValue, OffsetValue <- Expression RowOrRows?
+    func transformOffsetClause(node: int): ParsedExpression? {
+        if (node < 0) {
+            return None;
+        }
+        return Some(this.transformExpression(this.tree.firstChild(this.tree.child(node, 1))));
+    }
+
+    ## LimitClause <- 'LIMIT' LimitValue, LimitValue <- LimitAll / LimitLiteralPercent / LimitExpression
+    func transformLimitClause(node: int): LimitPercentResult {
+        if (node < 0) {
+            return LimitPercentResult(None, false);
+        }
+        let choice = this.choiceAt(this.tree.child(node, 1), 0);
+        let rule = this.tree.rule(choice);
+        if (rule == RULE_LIMIT_ALL) {
+            return LimitPercentResult(Some(StarExpression()), false);
+        }
+        if (rule == RULE_LIMIT_LITERAL_PERCENT) {
+            # LimitLiteralPercent <- NumberLiteral 'PERCENT'
+            return LimitPercentResult(Some(this.transformNumberLiteral(this.tree.firstChild(choice))), true);
+        }
+        # LimitExpression <- Expression '%'?
+        let isPercent = this.hasAt(choice, 1);
+        return LimitPercentResult(Some(this.transformExpression(this.tree.firstChild(choice))), isPercent);
+    }
+
+    # GROUP BY.
+
+    ## GroupByClause <- 'GROUP' 'BY' GroupByExpressions, GroupByExpressions <- GroupByList / GroupByAll
+    func transformGroupByClause(node: int, select: SelectNode): void {
+        let choice = this.choiceAt(this.tree.child(node, 2), 0);
+        let group = GroupByNode();
+        let target = select;
+        if (this.tree.rule(choice) == RULE_GROUP_BY_ALL) {
+            safe {
+                target.aggregateHandling = AGGREGATE_HANDLING_FORCE_AGGREGATES;
+            }
+            return;
+        }
+        let sets = this.transformGroupByList(choice, group);
+        if (group.expressions.length() == 1 and expressionIsEmptyStar(group.expressions[0])) {
+            safe {
+                target.aggregateHandling = AGGREGATE_HANDLING_FORCE_AGGREGATES;
+            }
+            return;
+        }
+        safe {
+            target.groupExpressions = group.expressions;
+            target.groupingSets = sets;
+        }
+    }
+
+    ## GroupByList <- List(GroupByExpression): the sets of all items combined.
+    func transformGroupByList(node: int, group: GroupByNode): list[list[int]] {
+        var out: list[list[int]] = [];
+        for (item in listItems(this.tree, this.tree.firstChild(node))) {
+            let next = this.groupingSetsOf(this.choiceAt(item, 0), group);
+            if (out.length() == 0) {
+                out = next;
+            } else {
+                checkGroupingSetMax(out.length() * next.length());
+                var combined: list[list[int]] = [];
+                for (a in out) {
+                    for (b in next) {
+                        combined.push(unionOf(a, b));
+                    }
+                }
+                out = combined;
+            }
+        }
+        return out;
+    }
+
+    ## GroupByExpressionUnfolding. GroupByExpression <- EmptyGroupingItem / CubeOrRollupClause / GroupingSetsClause /
+    ## Expression
+    func groupingSetsOf(node: int, group: GroupByNode): list[list[int]] {
+        let rule = this.tree.rule(node);
+        let empty: list[int] = [];
+        var out: list[list[int]] = [];
+        if (rule == RULE_EMPTY_GROUPING_ITEM) {
+            out.push(empty);
+            return out;
+        }
+        if (rule == RULE_GROUPING_SETS_CLAUSE) {
+            # GroupingSetsClause <- 'GROUPING' 'SETS' Parens(GroupByList)
+            for (item in listItems(this.tree, this.tree.firstChild(this.insideParens(this.tree.child(node, 2))))) {
+                for (s in this.groupingSetsOf(this.choiceAt(item, 0), group)) {
+                    out.push(s);
+                }
+            }
+            return out;
+        }
+        if (rule != RULE_CUBE_OR_ROLLUP_CLAUSE) {
+            out.push(this.groupingSetOf(node, group));
+            return out;
+        }
+        # CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)
+        let items = this.tree.firstChild(this.insideParens(this.tree.child(node, 1)));
+        if (items < 0) {
+            throw ParserException("CUBE or ROLLUP column list cannot be empty");
+        }
+        var sets: list[list[int]] = [];
+        for (item in listItems(this.tree, items)) {
+            sets.push(this.groupingSetOf(item, group));
+        }
+        if (ciEquals(this.nameText(this.tree.firstChild(node)), "cube")) {
+            # CheckGroupingSetCubes
+            checkGroupingSetMax(if (sets.length() > 16) { MAX_GROUPING_SETS + 1 } else { 1 << sets.length() });
+            return cubeSets(empty, sets, 0);
+        }
+        var current = empty;
+        out.push(current);
+        for (s in sets) {
+            current = unionOf(current, s);
+            out.push(current);
+        }
+        return out;
+    }
+
+    ## The set of one expression of GROUP BY.
+    func groupingSetOf(node: int, group: GroupByNode): list[int] {
+        let expression = this.transformExpression(node);
+        let empty: list[int] = [];
+        var indexes = empty;
+        let target = group;
+        safe {
+            indexes = target.add(expression);
+        }
+        return unionOf(empty, indexes);
+    }
+
+    # SAMPLE.
+
+    ## SampleClause <- (TableSample / UsingSample) SampleEntry; None for a node of -1.
+    pub func optionalSample(node: int): SampleOptions? {
+        if (node < 0) {
+            return None;
+        }
+        # SampleClause <- TableSample / UsingSample; the latter is the sample of the query, not of the table
+        if (this.tree.rule(this.choiceAt(this.tree.firstChild(node), 0)) != RULE_USING_SAMPLE) {
+            this.checkDepth(1);
+        }
+        # SampleEntry <- SampleEntryFunction / SampleEntryCount
+        let entry = this.choiceAt(this.tree.child(node, 1), 0);
+        if (this.tree.rule(entry) == RULE_SAMPLE_ENTRY_FUNCTION) {
+            # SampleEntryFunction <- SampleFunction? Parens(SampleCount) RepeatableSample?
+            let sample = this.transformSampleCount(this.insideParens(this.tree.child(entry, 1)));
+            let method = this.optionalAt(entry, 0);
+            # RepeatableSample <- 'REPEATABLE' Parens(SampleSeed)
+            let repeatable = this.optionalAt(entry, 2);
+            let seed = if (repeatable >= 0) { this.insideParens(this.tree.child(repeatable, 1)) } else { -1 };
+            this.applySampleProperties(sample, method, seed);
+            return Some(sample);
+        }
+        # SampleEntryCount <- SampleCount Parens(SampleProperties)?, SampleProperties <- ColId (',' SampleSeed)?
+        let sample = this.transformSampleCount(this.tree.firstChild(entry));
+        let parens = this.optionalAt(entry, 1);
+        if (parens >= 0) {
+            let properties = this.insideParens(parens);
+            let seedPart = this.optionalAt(properties, 1);
+            this.applySampleProperties(sample, this.tree.firstChild(properties),
+                if (seedPart >= 0) { this.tree.child(seedPart, 1) } else { -1 });
+        }
+        return Some(sample);
+    }
+
+    ## The method and the seed of a sample, each a node or -1. SampleSeed <- NumberLiteral
+    func applySampleProperties(sample: SampleOptions, method: int, seed: int): void {
+        let target = sample;
+        if (method >= 0) {
+            let kind = sampleMethodOf(this.nameText(method));
+            safe {
+                target.method = kind;
+            }
+        }
+        if (seed >= 0) {
+            let literal = this.transformNumberLiteral(this.tree.firstChild(seed));
+            let constant: ConstantExpression = literal as ConstantExpression;
+            let number = integerOf(constant.value);
+            safe {
+                target.seed = number;
+                target.repeatable = true;
+            }
+        }
+    }
+
+    ## SampleCount <- SampleValue SampleUnit?
+    func transformSampleCount(node: int): SampleOptions {
+        # SampleValue <- NumberLiteral / Parameter
+        let valueNode = this.tree.firstChild(node);
+        let choice = this.choiceAt(valueNode, 0);
+        let isNumber = this.tree.rule(choice) == RULE_NUMBER_LITERAL;
+        let made: ParsedExpression = if (isNumber) { this.transformNumberLiteral(choice) }
+            else { this.transformParameter(choice) };
+        let expression = this.located(made, valueNode);
+        if (expression.exprClass != EXPRESSION_CLASS_CONSTANT) {
+            throw ParserException("Only constants are supported in sample clause currently", expression.queryLocation);
+        }
+        let constant: ConstantExpression = expression as ConstantExpression;
+        # SampleUnit <- SamplePercentage / SampleRows
+        let unit = this.optionalAt(node, 1);
+        if (unit >= 0 and this.tree.rule(this.choiceAt(unit, 0)) == RULE_SAMPLE_PERCENTAGE) {
+            # given in percent: system sampling
+            let percentage = realOf(constant.value);
+            if (percentage < 0.0 or percentage > 100.0) {
+                throw ParserException("Sample sample_size " + percentage.to_string()
+                    + " out of range, must be between 0 and 100");
+            }
+            let t = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+            return SampleOptions(realValue(t, percentage), true, SAMPLE_METHOD_SYSTEM_SAMPLE);
+        }
+        # given in rows: reservoir sampling
+        let rows = integerOf(constant.value);
+        if (rows < 0 or rows > MAX_SAMPLE_ROWS) {
+            throw ParserException("Sample rows " + rows.to_string() + " out of range, must be between 0 and "
+                + MAX_SAMPLE_ROWS.to_string());
+        }
+        let t = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        return SampleOptions(integerValue(t, rows), false, SAMPLE_METHOD_RESERVOIR_SAMPLE);
+    }
+}
+
+# Functions around methods, for the reason transform_expression gives.
+
+pub func targetsOf(transformer: SelectTransformer, node: int): list[ParsedExpression] {
+    let out = transformer.transformTargetList(node);
+    return out;
+}
+
+pub func pivotEntriesOf(transformer: SelectTransformer, node: int): list[PivotColumnEntry] {
+    let out = transformer.pivotEntries(node);
+    return out;
+}
