@@ -485,9 +485,13 @@
   texts); `general_cast.loup` and `function/cast/default_casts.loup` have what a cast reports.
 - The text of FLOAT and DOUBLE is fmt's own algorithm now (`lib/fmt/grisu.loup`): it prints 50331648 where the shortest
   FLOAT is 50331650. 400,000 texts agree with the reference (`all_real_texts.lpscr`).
-- E04.11: `common/operator/text_cast.loup`, with `integer_cast_operator.loup` and `lib/fast_float`: texts to booleans and
-  numbers, strict or not (`text_casts.tsv`; 40,000 random texts were compared once more). Upstream's oddities with
+- E04.11: `common/operator/text_cast.loup`, with `integer_cast_operator.loup` and `lib/fast_float`: texts to booleans
+  and numbers, strict or not (`text_casts.tsv`; 40,000 random texts were compared once more). Upstream's oddities with
   underscores and with 19 decimals are the same.
 - E04.12: `common/operator/decimal_cast.loup`: to, from and between DECIMALs, and from texts (`decimal_casts.tsv`;
   176,000 random casts were compared once more). `fixedText` of `double_text.loup` is fmt's "%f".
-- Next: E04.13 (dates, times, UUID, BLOB, BIT, geometry), then E04.14 and E04.15.
+- E04.13: `common/operator/temporal_cast.loup` (texts to dates, times and INTERVAL, and between dates, times and
+  timestamps) and `binary_cast.loup` (BLOB, BIT, UUID, GEOMETRY, pointers); `other_casts.tsv`, some 970,000 random casts
+  once more. Where ICU does the cast in the reference (zones with names, far years in TIMESTAMPTZ) nothing is compared:
+  that is for E31. CastFromType waits for LogicalType::Deserialize.
+- Next: E04.14, then E04.15.
