@@ -303,6 +303,16 @@
   demo extension on the statements of its tests. Still to come: `plan_function` with the table functions (E09), the
   setting and the registration (E20), so `loadable_parser_override.test` itself has to wait.
 - E05.53 is recorded under D3 in `specs/compatibility-target.md`.
+## 2026-12-22: E05.51: autocomplete without the catalog (cloud session)
+
+- `sqlAutoComplete` and `checkPegParser` (`source/extension/autocomplete/`) answer as the reference does: the 8,534
+  answers for whole and cut statements of the suite are all equal, names, order, scores and error texts.
+  They use upstream's grammar as it is; the parser uses it with our patches. `loadUpstreamMatcher` gives the former,
+  and `tokenShape` and the variant choices follow upstream there too (`1abc`, `t.e`).
+- An `AutoCompleteSource` gives the names. Still to come: one that reads the catalog (E06), the settings (E20) and the
+  file system (E01), and the table functions `sql_auto_complete` and `check_peg_parser` (E09).
+  `enable_peg_parser()` and `disable_peg_parser()` will do nothing: we have one parser.
+- `tests/harness/autocomplete_corpus.loup` compares a file of the reference's answers.
 
 ## Next
 
@@ -310,4 +320,4 @@
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   autocomplete (E05.51), extension hooks (E05.52) and what is left of E05.50.
+   the parser's speed (E05.58) and leaks (E05.59), then its remaining tests (E05.54).
