@@ -1,0 +1,347 @@
+@mode(host.dual)
+
+# Whole vectors of GEOMETRY in other forms: "shredded", where all geometries of a vector have one type and dimensions
+# and their numbers stand in columns, and as the spatial extension had them. Storage and Parquet use these.
+# Upstream: src/common/types/geometry.cpp (Geometry::ToVectorizedFormat, FromVectorizedFormat, GetVectorizedType,
+# GetSpecializedType), where each type has functions of its own. Here one class goes through the levels of lists: a
+# POINT has none, a LINESTRING or MULTIPOINT has a list of vertices, a POLYGON or MULTILINESTRING a list of those, a
+# MULTIPOLYGON a list of polygons.
+# Not ported here yet: Geometry::FromBinary for vectors, with the executors (E04).
+
+from common.enum_util import (GEOMETRY_STORAGE_TYPE_SPATIAL, GEOMETRY_STORAGE_TYPE_WKB,
+    GEOMETRY_TYPE_GEOMETRYCOLLECTION, GEOMETRY_TYPE_MULTIPOINT, GEOMETRY_TYPE_MULTIPOLYGON, GEOMETRY_TYPE_POINT,
+    LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_GEOMETRY);
+from common.exception import (InvalidInputException, NotImplementedException);
+from common.types.geometry import (BlobReader, GeometryKind, geometryFromSpatial, geometryMeta, geometryToSpatial,
+    vertexWidth);
+from common.types.logical_type import (listType, LogicalType, structType, withAlias);
+from common.types.string_type import (finalizeString, stringData, stringSize);
+from common.types.vector import (addString, emptyString, flatIsNull, flatSetNull, listBuffer, structBuffer, Vector);
+from os.memory import (copyMemory, load64, store32, store64, store8);
+
+## The byte order and the type.
+const HEAD_SIZE: int = 5;
+
+# ---- types
+
+## Geometry::GetSpatialGeometryType: how versions before 1.5 know a GEOMETRY.
+pub func spatialGeometryType(): LogicalType { return withAlias(LogicalType(LOGICAL_TYPE_ID_BLOB), "GEOMETRY"); }
+
+pub func isSpatialGeometryType(t: LogicalType): bool {
+    return t.id == LOGICAL_TYPE_ID_BLOB and t.alias() == "GEOMETRY";
+}
+
+## Geometry::GetSpecializedType: of a GeometryStorageType, which has 16, 32, 64 or 96 more than a GeometryType.
+pub func shreddedKind(storageType: int): GeometryKind {
+    let kind = storageType & 15;
+    let base = storageType - kind;
+    if (kind < GEOMETRY_TYPE_POINT or kind > GEOMETRY_TYPE_MULTIPOLYGON or
+        (base != 16 and base != 32 and base != 64 and base != 96)) {
+        throw InvalidInputException("Unsupported GeometryStorageType " + storageType.to_string());
+    }
+    return GeometryKind(kind = kind, vertexType = base / 32);
+}
+
+func levelsOf(kind: int): int {
+    if (kind == GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+        throw NotImplementedException("GEOMETRYCOLLECTION vectorized type not implemented");
+    }
+    if (kind < GEOMETRY_TYPE_POINT or kind > GEOMETRY_TYPE_MULTIPOLYGON) {
+        throw InvalidInputException("Unsupported geometry type " + kind.to_string());
+    }
+    return if (kind < GEOMETRY_TYPE_MULTIPOINT) { kind - 1 } else { kind - 3 };
+}
+
+func vertexNames(flags: int): list[string] {
+    var names: list[string] = ["x", "y"];
+    if ((flags & 1) != 0) {
+        names.push("z");
+    }
+    if ((flags & 2) != 0) {
+        names.push("m");
+    }
+    return names;
+}
+
+func vertexStruct(flags: int): LogicalType {
+    let names = vertexNames(flags);
+    var types: list[LogicalType] = [];
+    for (name in names) {
+        types.push(LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+    }
+    return structType(names, types);
+}
+
+func inLists(t: LogicalType, levels: int): LogicalType {
+    if (levels == 0) {
+        return t;
+    }
+    let inner = listType(t);
+    return inLists(inner, levels - 1);
+}
+
+## Geometry::GetVectorizedType
+pub func shreddedType(kind: int, vertexType: int): LogicalType {
+    let levels = levelsOf(kind);
+    let vertex = vertexStruct(vertexType);
+    return inLists(vertex, levels);
+}
+
+## Geometry::GetVectorizedType, for a GeometryStorageType.
+pub func geometryStorageLogicalType(storageType: int): LogicalType {
+    if (storageType == GEOMETRY_STORAGE_TYPE_WKB) {
+        return LogicalType(LOGICAL_TYPE_ID_GEOMETRY);
+    }
+    if (storageType == GEOMETRY_STORAGE_TYPE_SPATIAL) {
+        return spatialGeometryType();
+    }
+    let found = shreddedKind(storageType);
+    return shreddedType(found.kind, found.vertexType);
+}
+
+# ---- shredding
+
+class Shredder {
+    let kind: int;
+    let flags: int;
+    let width: int;
+    let levels: int;
+    ## Whether the parts have heads of their own, as those of the types that begin with MULTI.
+    let headed: bool;
+    ## For each level the memory of its list entries, how many elements all its lists have, and how many are done.
+    let entries: list[int] = [];
+    let totals: list[int] = [];
+    let done: list[int] = [];
+    ## The memory of the numbers, a column for each dimension.
+    let columns: list[int] = [];
+    ## Where the next byte of a geometry is written.
+    var at: int = 0;
+
+    pub func constructor(kind: int, flags: int) {
+        if (kind < GEOMETRY_TYPE_POINT or kind > GEOMETRY_TYPE_MULTIPOLYGON) {
+            throw NotImplementedException("Unsupported geometry type " + kind.to_string());
+        }
+        this.kind = kind;
+        this.flags = flags;
+        this.width = vertexWidth(flags);
+        this.levels = levelsOf(kind);
+        this.headed = kind >= GEOMETRY_TYPE_MULTIPOINT;
+        for (i in 0..this.levels) {
+            this.totals.push(0);
+            this.done.push(0);
+        }
+    }
+
+    ## Adds the sizes of a geometry's lists to `totals`.
+    pub safe func count(reader: BlobReader, level: int) {
+        let r = reader;
+        if (level == this.levels) {
+            r.skip(this.width * 8);
+            return;
+        }
+        let n = r.read32();
+        this.totals[level] = this.totals[level] + n;
+        let headed = this.headed and level == 0;
+        for (i in 0..n) {
+            if (headed) {
+                r.skip(HEAD_SIZE);
+            }
+            this.count(r, level + 1);
+        }
+    }
+
+    ## Finds the memory of a vector of the shredded type; with `make`, makes room for `totals` first.
+    pub safe func open(v: Vector, make: bool) {
+        this.openLevel(v, 0, make);
+    }
+
+    safe func openLevel(v: Vector, level: int, make: bool) {
+        if (level == this.levels) {
+            let holder = structBuffer(v);
+            for (child in holder.children) {
+                this.columns.push(child.data);
+            }
+            return;
+        }
+        let holder = listBuffer(v);
+        if (make) {
+            holder.reserve(this.totals[level]);
+            holder.setSize(this.totals[level]);
+        }
+        this.entries.push(v.data);
+        this.openLevel(holder.child, level + 1, make);
+    }
+
+    ## Puts a geometry, or a part of one, at a row of a level.
+    pub safe func read(reader: BlobReader, level: int, row: int) {
+        let r = reader;
+        if (level == this.levels) {
+            for (column in this.columns) {
+                store64(column + row * 8, r.read64());
+            }
+            return;
+        }
+        let n = r.read32();
+        let first = this.done[level];
+        this.done[level] = first + n;
+        let entry = this.entries[level] + row * 16;
+        store64(entry, first);
+        store64(entry + 8, n);
+        let headed = this.headed and level == 0;
+        for (i in 0..n) {
+            if (headed) {
+                r.skip(HEAD_SIZE);
+            }
+            this.read(r, level + 1, first + i);
+        }
+    }
+
+    ## How many bytes a row of a level has as WKB, without a head.
+    pub func sizeOf(level: int, row: int): int {
+        if (level == this.levels) {
+            return this.width * 8;
+        }
+        let entry = this.entries[level] + row * 16;
+        let first = load64(entry);
+        let n = load64(entry + 8);
+        let head = if (this.headed and level == 0) { HEAD_SIZE } else { 0 };
+        if (level + 1 == this.levels) {
+            return 4 + n * (head + this.width * 8);
+        }
+        var size = 4 + n * head;
+        for (i in 0..n) {
+            size = size + this.sizeOf(level + 1, first + i);
+        }
+        return size;
+    }
+
+    pub safe func startAt(a: int) { let me = this; me.at = a; }
+
+    pub safe func writeHead(kind: int) {
+        let me = this;
+        store8(me.at, 1);
+        store32(me.at + 1, geometryMeta(kind, me.flags));
+        me.at = me.at + HEAD_SIZE;
+    }
+
+    pub safe func write(level: int, row: int) {
+        let me = this;
+        if (level == me.levels) {
+            for (column in me.columns) {
+                copyMemory(me.at, column + row * 8, 8);
+                me.at = me.at + 8;
+            }
+            return;
+        }
+        let entry = me.entries[level] + row * 16;
+        let first = load64(entry);
+        let n = load64(entry + 8);
+        store32(me.at, n);
+        me.at = me.at + 4;
+        let headed = me.headed and level == 0;
+        for (i in 0..n) {
+            if (headed) {
+                me.writeHead(me.kind - 3);
+            }
+            me.write(level + 1, first + i);
+        }
+    }
+}
+
+func readerAt(v: Vector, row: int): BlobReader {
+    let a = v.data + row * 16;
+    return BlobReader(stringData(a), stringSize(a));
+}
+
+## Geometry::ToVectorizedFormat, for a type of geometry and of vertices. `source` becomes flat.
+pub safe func shredGeometries(source: Vector, target: Vector, count: int, kind: int, vertexType: int) {
+    let shredder = Shredder(kind, vertexType);
+    source.flatten(count);
+    for (row in 0..count) {
+        if (flatIsNull(source, row)) {
+            flatSetNull(target, row);
+        } else {
+            let reader = readerAt(source, row);
+            reader.skip(HEAD_SIZE);
+            shredder.count(reader, 0);
+        }
+    }
+    shredder.open(target, true);
+    for (row in 0..count) {
+        if (not flatIsNull(source, row)) {
+            let reader = readerAt(source, row);
+            reader.skip(HEAD_SIZE);
+            shredder.read(reader, 0, row);
+        }
+    }
+}
+
+## Geometry::FromVectorizedFormat, for a type of geometry and of vertices. `source` becomes flat.
+pub func unshredGeometries(source: Vector, target: Vector, count: int, kind: int, vertexType: int,
+    resultOffset: int) {
+    let shredder = Shredder(kind, vertexType);
+    source.flatten(count);
+    shredder.open(source, false);
+    for (row in 0..count) {
+        let to = resultOffset + row;
+        if (flatIsNull(source, row)) {
+            flatSetNull(target, to);
+            continue;
+        }
+        let a = target.data + to * 16;
+        shredder.startAt(emptyString(target, a, HEAD_SIZE + shredder.sizeOf(0, row)));
+        shredder.writeHead(kind);
+        shredder.write(0, row);
+        finalizeString(a);
+    }
+}
+
+# ---- by storage type
+
+## Geometry::ToSpatialGeometry, for a vector.
+func toSpatial(source: Vector, target: Vector, count: int) {
+    let format = source.toUnifiedFormat(count);
+    for (row in 0..count) {
+        if (format.isValid(row)) {
+            let a = format.data + format.index(row) * 16;
+            let made = geometryToSpatial(stringData(a), stringSize(a));
+            addString(target, target.data + row * 16, made.address, made.size);
+        } else {
+            flatSetNull(target, row);
+        }
+    }
+}
+
+func fromSpatial(source: Vector, target: Vector, count: int, resultOffset: int) {
+    let format = source.toUnifiedFormat(count);
+    for (row in 0..count) {
+        let to = resultOffset + row;
+        if (format.isValid(row)) {
+            let a = format.data + format.index(row) * 16;
+            let made = geometryFromSpatial(stringData(a), stringSize(a));
+            addString(target, target.data + to * 16, made.address, made.size);
+        } else {
+            flatSetNull(target, to);
+        }
+    }
+}
+
+## Geometry::ToVectorizedFormat, for a GeometryStorageType: `target` has the type of geometryStorageLogicalType.
+pub func geometriesToStorage(source: Vector, target: Vector, count: int, storageType: int) {
+    if (storageType == GEOMETRY_STORAGE_TYPE_SPATIAL) {
+        toSpatial(source, target, count);
+        return;
+    }
+    let found = shreddedKind(storageType);
+    shredGeometries(source, target, count, found.kind, found.vertexType);
+}
+
+## Geometry::FromVectorizedFormat, for a GeometryStorageType.
+pub func geometriesFromStorage(source: Vector, target: Vector, count: int, storageType: int, resultOffset: int) {
+    if (storageType == GEOMETRY_STORAGE_TYPE_SPATIAL) {
+        fromSpatial(source, target, count, resultOffset);
+        return;
+    }
+    let found = shreddedKind(storageType);
+    unshredGeometries(source, target, count, found.kind, found.vertexType, resultOffset);
+}

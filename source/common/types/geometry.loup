@@ -1,0 +1,1166 @@
+@mode(host.dual)
+
+# GEOMETRY values: little-endian WKB. Their text (WKT), reading other people's WKB, their type and extent, and the form
+# that the spatial extension had before DuckDB v1.5.
+# Upstream: src/common/types/geometry.cpp, src/include/duckdb/common/types/geometry.hpp. What works on whole vectors
+# is in geometry_vector.loup, because values, which vectors need, need this module for their text.
+
+from common.enum_util import (GEOMETRY_TYPE_GEOMETRYCOLLECTION, GEOMETRY_TYPE_INVALID, GEOMETRY_TYPE_LINESTRING,
+    GEOMETRY_TYPE_MULTILINESTRING, GEOMETRY_TYPE_MULTIPOINT, GEOMETRY_TYPE_MULTIPOLYGON, GEOMETRY_TYPE_POINT,
+    GEOMETRY_TYPE_POLYGON);
+from common.exception import (InvalidInputException);
+from common.numeric import (doubleBits, doubleOfBits, floatBits, floatOfBits);
+from common.types.double_text import (doubleToString, isNan);
+from lib.fast_float.from_chars import (ParsedNumber);
+from os.memory import (copyMemory, load16, load32, load64, load8, loadDouble, loadString, store16, store32, store64,
+    store8, storeString);
+from platform.allocator import (allocateBytes, freeBytes);
+
+pub const GEOMETRY_MAX_RECURSION_DEPTH: int = 16;
+## The storage version that knows GEOMETRY.
+pub const GEOMETRY_VERSION_ADDED: int = 7;
+
+const NAN_BITS: int = 9221120237041090560;
+const INFINITY_BITS: int = 9218868437227405312;
+const FLOAT_MAX_BITS: int = 2139095039;
+const FLOAT_SIGN: int = 2147483648;
+const LEAST_CAPACITY: int = 64;
+
+# ---- reading and writing bytes
+
+pub class BlobReader {
+    let start: int;
+    let end: int;
+    pub var at: int;
+
+    pub func constructor(data: int, size: int) {
+        this.start = data;
+        this.end = data + size;
+        this.at = data;
+    }
+
+    ## Goes over `n` bytes, and gives their address.
+    modifier func take(n: int, what: string): int {
+        let a = this.at;
+        if (a + n > this.end) {
+            throw InvalidInputException(what + " end of binary data at position " + (a - this.start).to_string());
+        }
+        this.at = a + n;
+        return a;
+    }
+
+    pub modifier func skip(n: int) { let a = this.take(n, "Skipping beyond"); }
+    pub modifier func reserve(n: int): int { return this.take(n, "Reserving beyond"); }
+    pub modifier func readBytes(n: int): int { return this.take(n, "Unexpected"); }
+    pub modifier func read8(): int { return load8(this.take(1, "Unexpected")); }
+    pub modifier func read32(): int { return load32(this.take(4, "Unexpected")); }
+    pub modifier func read64(): int { return load64(this.take(8, "Unexpected")); }
+
+    pub modifier func read32Of(littleEndian: bool): int {
+        let v = this.read32();
+        return if (littleEndian) { v } else { swap32(v) };
+    }
+
+    pub modifier func read64Of(littleEndian: bool): int {
+        let v = this.read64();
+        return if (littleEndian) { v } else { (swap32(v & 4294967295) << 32) | swap32((v >> 32) & 4294967295) };
+    }
+
+    pub func position(): int { return this.at - this.start; }
+    pub func isAtEnd(): bool { return this.at >= this.end; }
+    pub modifier func rewind() { this.at = this.start; }
+}
+
+func swap32(v: int): int {
+    return ((v & 255) << 24) | ((v & 65280) << 8) | ((v >> 8) & 65280) | ((v >> 24) & 255);
+}
+
+## Bytes that grow, or, with a limit, as many as were counted before.
+pub class BlobWriter implements Finalizable {
+    pub var address: int;
+    pub var size: int = 0;
+    var capacity: int;
+    let limit: int;
+
+    pub func constructor(limit: int = -1) {
+        this.limit = limit;
+        this.capacity = if (limit > LEAST_CAPACITY) { limit } else { LEAST_CAPACITY };
+        this.address = allocateBytes(this.capacity);
+    }
+
+    pub func finalize() { freeBytes(this.address, this.capacity); }
+
+    pub modifier func clear() { this.size = 0; }
+
+    ## `n` bytes more; gives their address, which holds until the next call.
+    pub modifier func room(n: int): int {
+        let size = this.size;
+        if (this.limit >= 0 and size + n > this.limit) {
+            throw InvalidInputException("Writing beyond end of binary data at position " + size.to_string());
+        }
+        if (size + n > this.capacity) {
+            var capacity = this.capacity * 2;
+            while (size + n > capacity) {
+                capacity = capacity * 2;
+            }
+            let grown = allocateBytes(capacity);
+            copyMemory(grown, this.address, size);
+            freeBytes(this.address, this.capacity);
+            this.address = grown;
+            this.capacity = capacity;
+        }
+        this.size = size + n;
+        return this.address + size;
+    }
+
+    pub modifier func write8(v: int) { store8(this.room(1), v); }
+    pub modifier func write16(v: int) { store16(this.room(2), v); }
+    pub modifier func write32(v: int) { store32(this.room(4), v); }
+    pub modifier func write64(v: int) { store64(this.room(8), v); }
+    pub modifier func writeData(a: int, n: int) { copyMemory(this.room(n), a, n); }
+
+    ## Four bytes that `put32` fills later; gives their offset.
+    pub modifier func reserve32(): int {
+        this.write32(0);
+        return this.size - 4;
+    }
+    pub func put32(offset: int, v: int) { store32(this.address + offset, v); }
+}
+
+# ---- the head of a geometry
+
+## The dimensions of a vertex, of which the flags (thousands of the type number) say 1 for Z and 2 for M.
+pub func vertexWidth(flags: int): int { return 2 + (flags & 1) + ((flags >> 1) & 1); }
+
+pub func geometryMeta(kind: int, flags: int): int { return kind + 1000 * flags; }
+
+func badByteOrder(order: int): InvalidInputException {
+    return InvalidInputException("Unsupported byte order " + order.to_string() + " in WKB");
+}
+
+func badType(kind: int): InvalidInputException {
+    return InvalidInputException("Unsupported geometry type " + kind.to_string() + " in WKB");
+}
+
+func depthText(): string {
+    return "exceeds maximum recursion depth of " + GEOMETRY_MAX_RECURSION_DEPTH.to_string();
+}
+
+## Reads the byte order and gives the number after it: type and flags.
+safe func readHead(reader: BlobReader): int {
+    let r = reader;
+    let order = r.read8();
+    if (order != 1) {
+        throw badByteOrder(order);
+    }
+    return r.read32();
+}
+
+pub struct GeometryKind {
+    pub kind: int;
+    ## A VertexType: 0 XY, 1 XYZ, 2 XYM, 3 XYZM.
+    pub vertexType: int;
+}
+
+func kindOf(meta: int): GeometryKind {
+    let kind = (meta & 65535) % 1000;
+    let flags = (meta & 65535) / 1000;
+    if (kind < 1 or kind > 7) {
+        throw badType(kind);
+    }
+    if (flags > 3) {
+        throw InvalidInputException("Unsupported geometry flag " + flags.to_string() + " in WKB");
+    }
+    return GeometryKind(kind = kind, vertexType = flags);
+}
+
+## Geometry::GetType
+pub safe func geometryKind(data: int, size: int): GeometryKind {
+    let reader = BlobReader(data, size);
+    return kindOf(readHead(reader));
+}
+
+# ---- from text
+
+## The words of WKT, those of the types at their numbers.
+let KEYWORDS: list[string] = ["srid", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon",
+    "geometrycollection", "z", "m", "empty"];
+const WORD_SRID: int = 0;
+const WORD_Z: int = 8;
+const WORD_M: int = 9;
+const WORD_EMPTY: int = 10;
+## Of a word in memory: its length in a byte, then its letters.
+const KEYWORD_SIZE: int = 24;
+
+var keywordMemory: int = 0;
+
+func keywords(): int {
+    if (keywordMemory == 0) {
+        let a = allocateBytes(KEYWORDS.length() * KEYWORD_SIZE);
+        for ((i, word) in KEYWORDS.enumerate()) {
+            store8(a + i * KEYWORD_SIZE, word.byteLength());
+            storeString(a + i * KEYWORD_SIZE + 1, word);
+        }
+        keywordMemory = a;
+    }
+    return keywordMemory;
+}
+
+class TextReader {
+    let start: int;
+    let end: int;
+    ## The place of the text in the query, or -1.
+    let queryLocation: int;
+    var at: int;
+    let number: ParsedNumber = ParsedNumber();
+
+    pub func constructor(data: int, size: int, queryLocation: int) {
+        this.start = data;
+        this.end = data + size;
+        this.at = data;
+        this.queryLocation = queryLocation;
+    }
+
+    pub func error(what: string): InvalidInputException {
+        let offset = this.at - this.start;
+        let position = if (this.queryLocation < 0) { -1 } else { this.queryLocation + offset };
+        return InvalidInputException("Failed to parse geometry: " + what + " at offset " + offset.to_string(),
+            position);
+    }
+
+    pub modifier func skipSpaces() {
+        var a = this.at;
+        while (a < this.end and isSpace(load8(a))) {
+            a = a + 1;
+        }
+        this.at = a;
+    }
+
+    ## One of the words of keywords(), in any case, with the spaces behind it.
+    pub modifier func tryWord(word: int): bool {
+        let a = keywords() + word * KEYWORD_SIZE;
+        let n = load8(a);
+        if (this.end - this.at < n) {
+            return false;
+        }
+        for (i in 0..n) {
+            if (lowerByte(load8(this.at + i)) != load8(a + 1 + i)) {
+                return false;
+            }
+        }
+        this.at = this.at + n;
+        this.skipSpaces();
+        return true;
+    }
+
+    pub modifier func tryByte(c: int): bool {
+        if (this.at < this.end and load8(this.at) == c) {
+            this.at = this.at + 1;
+            this.skipSpaces();
+            return true;
+        }
+        return false;
+    }
+
+    pub modifier func matchByte(c: int, shown: string) {
+        if (not this.tryByte(c)) {
+            if (this.at >= this.end) {
+                throw this.error("Expected '" + shown + "' but got end of input");
+            }
+            throw this.error("Expected '" + shown + "' but got '" + this.character() + "'");
+        }
+    }
+
+    ## The character here, all bytes of it.
+    func character(): string {
+        var n = 1;
+        while (this.at + n < this.end and (load8(this.at + n) & 192) == 128) {
+            n = n + 1;
+        }
+        return loadString(this.at, n);
+    }
+
+    ## The bits of the number here.
+    pub modifier func matchNumber(): int {
+        let number = this.number;
+        safe {
+            let a = number.parse(this.at, this.end, false, 46);
+            if (a == 0) {
+                throw this.error("Expected number");
+            }
+            this.at = a;
+        }
+        this.skipSpaces();
+        return number.bits;
+    }
+}
+
+func isSpace(c: int): bool { return c == 32 or (c >= 9 and c <= 13); }
+
+func lowerByte(c: int): int { return if (c >= 65 and c <= 90) { c + 32 } else { c }; }
+
+const OPEN: int = 40;
+const CLOSE: int = 41;
+const COMMA: int = 44;
+
+safe func parseVertex(reader: TextReader, writer: BlobWriter, width: int) {
+    let r = reader;
+    let w = writer;
+    for (i in 0..width) {
+        w.write64(r.matchNumber());
+    }
+}
+
+safe func writeEmptyVertex(writer: BlobWriter, width: int) {
+    let w = writer;
+    for (i in 0..width) {
+        w.write64(NAN_BITS);
+    }
+}
+
+## "(x y, ...)" with its count.
+safe func parseVertices(reader: TextReader, writer: BlobWriter, width: int) {
+    let r = reader;
+    let w = writer;
+    let offset = w.reserve32();
+    var count = 0;
+    r.matchByte(OPEN, "(");
+    var more = true;
+    while (more) {
+        parseVertex(r, w, width);
+        count = count + 1;
+        more = r.tryByte(COMMA);
+    }
+    r.matchByte(CLOSE, ")");
+    w.put32(offset, count);
+}
+
+## The parts of everything that has parts: rings, the members of a multi-geometry, or geometries. `flags` are those of
+## the whole, `kind` is its type.
+safe func parseParts(reader: TextReader, writer: BlobWriter, kind: int, flags: int, depth: int) {
+    let r = reader;
+    let w = writer;
+    let width = vertexWidth(flags);
+    let offset = w.reserve32();
+    var count = 0;
+    r.matchByte(OPEN, "(");
+    var more = true;
+    while (more) {
+        if (kind == GEOMETRY_TYPE_POLYGON) {
+            parseVertices(r, w, width);
+        } else if (kind == GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+            parseGeometry(r, w, depth + 1, flags);
+        } else {
+            parseMember(r, w, kind, flags);
+        }
+        count = count + 1;
+        more = r.tryByte(COMMA);
+    }
+    r.matchByte(CLOSE, ")");
+    w.put32(offset, count);
+}
+
+## A point, linestring or polygon of a multi-geometry.
+safe func parseMember(reader: TextReader, writer: BlobWriter, kind: int, flags: int) {
+    let r = reader;
+    let w = writer;
+    let width = vertexWidth(flags);
+    # points may have parentheses of their own
+    let open = kind == GEOMETRY_TYPE_MULTIPOINT and r.tryByte(OPEN);
+    w.write8(1);
+    w.write32(geometryMeta(kind - 3, flags));
+    let isEmpty = r.tryWord(WORD_EMPTY);
+    if (kind == GEOMETRY_TYPE_MULTIPOINT) {
+        if (isEmpty) {
+            writeEmptyVertex(w, width);
+        } else {
+            parseVertex(r, w, width);
+        }
+        if (open) {
+            r.matchByte(CLOSE, ")");
+        }
+    } else if (isEmpty) {
+        w.write32(0);
+    } else if (kind == GEOMETRY_TYPE_MULTILINESTRING) {
+        parseVertices(r, w, width);
+    } else {
+        parseParts(r, w, GEOMETRY_TYPE_POLYGON, flags, 0);
+    }
+}
+
+safe func parseKind(reader: TextReader): int {
+    let r = reader;
+    for (kind in GEOMETRY_TYPE_POINT..(GEOMETRY_TYPE_GEOMETRYCOLLECTION + 1)) {
+        if (r.tryWord(kind)) {
+            return kind;
+        }
+    }
+    throw r.error("Unknown geometry type");
+}
+
+safe func parseGeometry(reader: TextReader, writer: BlobWriter, depth: int, parentFlags: int) {
+    let r = reader;
+    let w = writer;
+    if (depth == GEOMETRY_MAX_RECURSION_DEPTH) {
+        throw r.error("Geometry string " + depthText());
+    }
+    r.skipSpaces();
+    # the SRID of EWKT is not kept
+    if (r.tryWord(WORD_SRID)) {
+        r.matchByte(61, "=");
+        let srid = r.matchNumber();
+        r.matchByte(59, ";");
+    }
+    let kind = parseKind(r);
+    let hasZ = r.tryWord(WORD_Z);
+    let hasM = r.tryWord(WORD_M);
+    let flags = (if (hasZ) { 1 } else { 0 }) + (if (hasM) { 2 } else { 0 });
+    let isEmpty = r.tryWord(WORD_EMPTY);
+    if (depth != 0 and flags != parentFlags) {
+        throw r.error("Geometry has inconsistent Z/M dimensions");
+    }
+    let width = vertexWidth(flags);
+    w.write8(1);
+    w.write32(geometryMeta(kind, flags));
+    if (kind == GEOMETRY_TYPE_POINT) {
+        if (isEmpty) {
+            writeEmptyVertex(w, width);
+        } else {
+            r.matchByte(OPEN, "(");
+            parseVertex(r, w, width);
+            r.matchByte(CLOSE, ")");
+        }
+    } else if (isEmpty) {
+        w.write32(0);
+    } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+        parseVertices(r, w, width);
+    } else {
+        parseParts(r, w, kind, flags, depth);
+    }
+}
+
+## Geometry::FromString: writes the geometry that the text begins with. What follows it is not looked at, as upstream.
+## `queryLocation` is where the text is in the query, for the position of an error, or -1.
+pub safe func geometryFromText(data: int, size: int, writer: BlobWriter, queryLocation: int) {
+    let reader = TextReader(data, size, queryLocation);
+    parseGeometry(reader, writer, 0, 0);
+}
+
+# ---- to text
+
+func numberText(bits: int): string {
+    # the sign of a NaN shows
+    if ((bits & (-1 ^ (1 << 63))) > INFINITY_BITS) {
+        return if (bits < 0) { "-nan" } else { "nan" };
+    }
+    let text = doubleToString(doubleOfBits(bits));
+    return if (text.endsWith(".0")) { text.substring(0, text.length() - 2) } else { text };
+}
+
+func isNanBits(bits: int): bool { return (bits & (-1 ^ (1 << 63))) > INFINITY_BITS; }
+
+class TextWriter {
+    pub let parts: list[string] = [];
+
+    pub func constructor() {}
+
+    pub safe func write(text: string) { this.parts.push(text); }
+
+    ## The numbers of a vertex, or EMPTY for a point without any.
+    pub safe func writeVertex(reader: BlobReader, width: int, isPoint: bool, open: string, close: string) {
+        let r = reader;
+        var allNan = true;
+        let bits: list[int] = [];
+        for (i in 0..width) {
+            let v = r.read64();
+            allNan = allNan and isNanBits(v);
+            bits.push(v);
+        }
+        if (allNan and isPoint) {
+            this.write("EMPTY");
+            return;
+        }
+        this.write(open);
+        for ((i, v) in bits.enumerate()) {
+            if (i > 0) {
+                this.write(" ");
+            }
+            this.write(numberText(v));
+        }
+        this.write(close);
+    }
+
+    pub safe func writeVertices(reader: BlobReader, width: int) {
+        let r = reader;
+        let count = r.read32();
+        if (count == 0) {
+            this.write("EMPTY");
+            return;
+        }
+        this.write("(");
+        for (i in 0..count) {
+            if (i > 0) {
+                this.write(", ");
+            }
+            this.writeVertex(r, width, false, "", "");
+        }
+        this.write(")");
+    }
+
+    pub safe func writeRings(reader: BlobReader, width: int) {
+        let r = reader;
+        let count = r.read32();
+        if (count == 0) {
+            this.write("EMPTY");
+            return;
+        }
+        this.write("(");
+        for (i in 0..count) {
+            if (i > 0) {
+                this.write(", ");
+            }
+            this.writeVertices(r, width);
+        }
+        this.write(")");
+    }
+
+    ## The members of a multi-geometry of this kind.
+    pub safe func writeMembers(reader: BlobReader, kind: int, flags: int) {
+        let r = reader;
+        let width = vertexWidth(flags);
+        let count = r.read32();
+        if (count == 0) {
+            this.write("EMPTY");
+            return;
+        }
+        this.write("(");
+        for (i in 0..count) {
+            let meta = readHead(r) & 65535;
+            if (meta % 1000 != kind - 3) {
+                throw InvalidInputException("Expected " + KIND_NAMES[kind - 3] + " in " + KIND_NAMES[kind] +
+                    " but got " + (meta % 1000).to_string());
+            }
+            if (((meta / 1000) & 3) != flags) {
+                throw InvalidInputException("Geometry has inconsistent Z/M dimensions in " + KIND_NAMES[kind] +
+                    ", starting at position " + r.position().to_string());
+            }
+            if (i > 0) {
+                this.write(", ");
+            }
+            if (kind == GEOMETRY_TYPE_MULTIPOINT) {
+                this.writeVertex(r, width, true, "", "");
+            } else if (kind == GEOMETRY_TYPE_MULTILINESTRING) {
+                this.writeVertices(r, width);
+            } else {
+                this.writeRings(r, width);
+            }
+        }
+        this.write(")");
+    }
+
+    pub safe func writeGeometry(reader: BlobReader, depth: int, parentFlags: int) {
+        let r = reader;
+        if (depth == GEOMETRY_MAX_RECURSION_DEPTH) {
+            throw InvalidInputException("Geometry " + depthText());
+        }
+        let meta = readHead(r) & 65535;
+        let kind = meta % 1000;
+        let flags = (meta / 1000) & 3;
+        if (depth != 0 and flags != parentFlags) {
+            throw InvalidInputException("Geometry has inconsistent Z/M dimensions, starting at position " +
+                r.position().to_string());
+        }
+        if (kind < 1 or kind > 7) {
+            throw badType(kind);
+        }
+        let width = vertexWidth(flags);
+        this.write(KIND_NAMES[kind]);
+        this.write(FLAG_NAMES[flags]);
+        if (kind == GEOMETRY_TYPE_POINT) {
+            this.writeVertex(r, width, true, "(", ")");
+        } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+            this.writeVertices(r, width);
+        } else if (kind == GEOMETRY_TYPE_POLYGON) {
+            this.writeRings(r, width);
+        } else if (kind == GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+            this.writeCollection(r, depth, flags);
+        } else {
+            this.writeMembers(r, kind, flags);
+        }
+    }
+
+    safe func writeCollection(reader: BlobReader, depth: int, flags: int) {
+        let r = reader;
+        let count = r.read32();
+        if (count == 0) {
+            this.write("EMPTY");
+            return;
+        }
+        this.write("(");
+        for (i in 0..count) {
+            if (i > 0) {
+                this.write(", ");
+            }
+            this.writeGeometry(r, depth + 1, flags);
+        }
+        this.write(")");
+    }
+}
+
+let KIND_NAMES: list[string] = ["", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON",
+    "GEOMETRYCOLLECTION"];
+let FLAG_NAMES: list[string] = [" ", " Z ", " M ", " ZM "];
+
+## Geometry::ToString
+pub safe func geometryToText(data: int, size: int): string {
+    let writer = TextWriter();
+    let reader = BlobReader(data, size);
+    writer.writeGeometry(reader, 0, 0);
+    return writer.parts.join("");
+}
+
+# ---- from WKB
+
+const EWKB_Z: int = 2147483648;
+const EWKB_M: int = 1073741824;
+const EWKB_SRID: int = 536870912;
+
+## The flags of a number in WKB, which EWKB has in its highest bits.
+func flagsOf(meta: int): int {
+    var flags = ((meta & 65535) / 1000) & 3;
+    if ((meta & EWKB_Z) != 0) {
+        flags = flags | 1;
+    }
+    if ((meta & EWKB_M) != 0) {
+        flags = flags | 2;
+    }
+    return flags;
+}
+
+## What AnalyzeWKB finds.
+class WkbAnalysis {
+    pub var size: int = 0;
+    ## Whether the bytes are not yet what a GEOMETRY has: big-endian or EWKB.
+    pub var needsConversion: bool = false;
+    pub var isUnknown: bool = false;
+
+    pub func constructor() {}
+
+    pub safe func analyze(reader: BlobReader) {
+        let r = reader;
+        let me = this;
+        while (not r.isAtEnd()) {
+            let little = r.read8() == 1;
+            let meta = r.read32Of(little);
+            let kind = (meta & 65535) % 1000;
+            if (not little or (meta & (EWKB_Z | EWKB_M | EWKB_SRID)) != 0) {
+                me.needsConversion = true;
+            }
+            if ((meta & EWKB_SRID) != 0) {
+                r.skip(4);
+            }
+            let vertexSize = vertexWidth(flagsOf(meta)) * 8;
+            me.size = me.size + 5;
+            if (kind == GEOMETRY_TYPE_POINT) {
+                r.skip(vertexSize);
+                me.size = me.size + vertexSize;
+            } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+                me.analyzeVertices(r, little, vertexSize);
+            } else if (kind == GEOMETRY_TYPE_POLYGON) {
+                let rings = r.read32Of(little);
+                me.size = me.size + 4;
+                for (i in 0..rings) {
+                    me.analyzeVertices(r, little, vertexSize);
+                }
+            } else if (kind >= GEOMETRY_TYPE_MULTIPOINT and kind <= GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+                r.skip(4);
+                me.size = me.size + 4;
+            } else {
+                me.isUnknown = true;
+                return;
+            }
+        }
+    }
+
+    safe func analyzeVertices(reader: BlobReader, little: bool, vertexSize: int) {
+        let r = reader;
+        let me = this;
+        let count = r.read32Of(little);
+        r.skip(count * vertexSize);
+        me.size = me.size + 4 + count * vertexSize;
+    }
+}
+
+safe func convertVertices(reader: BlobReader, writer: BlobWriter, little: bool, width: int) {
+    let r = reader;
+    let w = writer;
+    let count = r.read32Of(little);
+    w.write32(count);
+    convertNumbers(r, w, little, count * width);
+}
+
+safe func convertNumbers(reader: BlobReader, writer: BlobWriter, little: bool, count: int) {
+    let r = reader;
+    let w = writer;
+    if (little) {
+        w.writeData(r.reserve(count * 8), count * 8);
+        return;
+    }
+    for (i in 0..count) {
+        w.write64(r.read64Of(false));
+    }
+}
+
+safe func convertWkb(reader: BlobReader, writer: BlobWriter) {
+    let r = reader;
+    let w = writer;
+    while (not r.isAtEnd()) {
+        let little = r.read8() == 1;
+        let meta = r.read32Of(little);
+        let kind = (meta & 65535) % 1000;
+        if ((meta & EWKB_SRID) != 0) {
+            r.skip(4);
+        }
+        let flags = flagsOf(meta);
+        let width = vertexWidth(flags);
+        w.write8(1);
+        w.write32(geometryMeta(kind, flags));
+        if (kind == GEOMETRY_TYPE_POINT) {
+            convertNumbers(r, w, little, width);
+        } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+            convertVertices(r, w, little, width);
+        } else {
+            let count = r.read32Of(little);
+            w.write32(count);
+            if (kind == GEOMETRY_TYPE_POLYGON) {
+                for (i in 0..count) {
+                    convertVertices(r, w, little, width);
+                }
+            }
+        }
+    }
+}
+
+## Geometry::FromBinary: appends what a GEOMETRY of this WKB has. False for a type that is unknown, or an error when
+## `strict`.
+pub safe func geometryFromWkb(data: int, size: int, writer: BlobWriter, strict: bool): bool {
+    let reader = BlobReader(data, size);
+    let analysis = WkbAnalysis();
+    let w = writer;
+    analysis.analyze(reader);
+    if (analysis.isUnknown) {
+        if (strict) {
+            throw InvalidInputException("Unsupported geometry type in WKB");
+        }
+        return false;
+    }
+    if (analysis.needsConversion) {
+        reader.rewind();
+        convertWkb(reader, w);
+    } else {
+        w.writeData(data, size);
+    }
+    return true;
+}
+
+# ---- extents
+
+pub func unknownExtent(): GeometryExtent {
+    let infinity = doubleOfBits(INFINITY_BITS);
+    return GeometryExtent(0.0 - infinity, infinity);
+}
+
+## Merging with it changes nothing, and nothing intersects with it.
+pub func emptyExtent(): GeometryExtent {
+    let infinity = doubleOfBits(INFINITY_BITS);
+    return GeometryExtent(infinity, 0.0 - infinity);
+}
+
+func isFinite(v: float): bool { return v - v == 0.0; }
+
+# as upstream's MinValue and MaxValue: with a NaN they give the second number
+func lesser(a: float, b: float): float { return if (a < b) { a } else { b }; }
+func greater(a: float, b: float): float { return if (a > b) { a } else { b }; }
+
+pub class GeometryExtent {
+    pub var xMin: float;
+    pub var yMin: float;
+    pub var zMin: float;
+    pub var mMin: float;
+    pub var xMax: float;
+    pub var yMax: float;
+    pub var zMax: float;
+    pub var mMax: float;
+
+    pub func constructor(low: float, high: float) {
+        this.xMin = low;
+        this.yMin = low;
+        this.zMin = low;
+        this.mMin = low;
+        this.xMax = high;
+        this.yMax = high;
+        this.zMax = high;
+        this.mMax = high;
+    }
+
+    pub func hasX(): bool { return isFinite(this.xMin) and isFinite(this.xMax); }
+    pub func hasY(): bool { return isFinite(this.yMin) and isFinite(this.yMax); }
+    pub func hasXY(): bool { return this.hasX() and this.hasY(); }
+    ## One axis is enough to skip rows by: the other one then has room for everything.
+    pub func canPruneXY(): bool { return this.hasX() or this.hasY(); }
+    pub func hasZ(): bool { return isFinite(this.zMin) and isFinite(this.zMax); }
+    pub func hasM(): bool { return isFinite(this.mMin) and isFinite(this.mMax); }
+
+    ## Extend, by the vertex at an address.
+    pub modifier func extend(a: int, flags: int) {
+        let x = loadDouble(a);
+        let y = loadDouble(a + 8);
+        this.xMin = lesser(this.xMin, x);
+        this.xMax = greater(this.xMax, x);
+        this.yMin = lesser(this.yMin, y);
+        this.yMax = greater(this.yMax, y);
+        var at = a + 16;
+        if ((flags & 1) != 0) {
+            let z = loadDouble(at);
+            this.zMin = lesser(this.zMin, z);
+            this.zMax = greater(this.zMax, z);
+            at = at + 8;
+        }
+        if ((flags & 2) != 0) {
+            let m = loadDouble(at);
+            this.mMin = lesser(this.mMin, m);
+            this.mMax = greater(this.mMax, m);
+        }
+    }
+
+    pub modifier func merge(other: GeometryExtent) {
+        this.xMin = lesser(this.xMin, other.xMin);
+        this.yMin = lesser(this.yMin, other.yMin);
+        this.zMin = lesser(this.zMin, other.zMin);
+        this.mMin = lesser(this.mMin, other.mMin);
+        this.xMax = greater(this.xMax, other.xMax);
+        this.yMax = greater(this.yMax, other.yMax);
+        this.zMax = greater(this.zMax, other.zMax);
+        this.mMax = greater(this.mMax, other.mMax);
+    }
+
+    pub func intersectsXY(other: GeometryExtent): bool {
+        return not (this.xMin > other.xMax or this.xMax < other.xMin or this.yMin > other.yMax or
+            this.yMax < other.yMin);
+    }
+
+    pub func intersectsXYZM(other: GeometryExtent): bool {
+        return this.intersectsXY(other) and not (this.zMin > other.zMax or this.zMax < other.zMin or
+            this.mMin > other.mMax or this.mMax < other.mMin);
+    }
+
+    pub func containsXY(other: GeometryExtent): bool {
+        return this.xMin <= other.xMin and this.xMax >= other.xMax and this.yMin <= other.yMin and
+            this.yMax >= other.yMax;
+    }
+}
+
+func allNan(a: int, width: int): bool {
+    for (i in 0..width) {
+        if (not isNanBits(load64(a + i * 8))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub struct ExtentCounts {
+    pub vertices: int;
+    pub hasAnyEmpty: bool;
+}
+
+## Geometry::GetExtent: extends `extent` by a geometry.
+pub safe func extendByGeometry(data: int, size: int, extent: GeometryExtent): ExtentCounts {
+    let r = BlobReader(data, size);
+    let e = extent;
+    var vertices = 0;
+    var hasAnyEmpty = false;
+    while (not r.isAtEnd()) {
+        let found = kindOf(readHead(r));
+        let kind = found.kind;
+        let flags = found.vertexType;
+        let width = vertexWidth(flags);
+        if (kind == GEOMETRY_TYPE_POINT) {
+            let a = r.reserve(width * 8);
+            if (allNan(a, width)) {
+                hasAnyEmpty = true;
+            } else {
+                e.extend(a, flags);
+                vertices = vertices + 1;
+            }
+            continue;
+        }
+        # of rings, vertices or parts
+        let count = r.read32();
+        if (count == 0) {
+            hasAnyEmpty = true;
+        }
+        if (kind == GEOMETRY_TYPE_LINESTRING or kind == GEOMETRY_TYPE_POLYGON) {
+            let runs = if (kind == GEOMETRY_TYPE_POLYGON) { count } else { 1 };
+            for (i in 0..runs) {
+                let n = if (kind == GEOMETRY_TYPE_POLYGON) { r.read32() } else { count };
+                if (n == 0) {
+                    hasAnyEmpty = true;
+                }
+                let a = r.reserve(n * width * 8);
+                for (k in 0..n) {
+                    e.extend(a + k * width * 8, flags);
+                }
+                vertices = vertices + n;
+            }
+        }
+    }
+    return ExtentCounts(vertices = vertices, hasAnyEmpty = hasAnyEmpty);
+}
+
+# ---- the geometries of the spatial extension before v1.5
+
+func badLegacyType(): InvalidInputException {
+    return InvalidInputException("Unsupported geometry type in legacy geometry!");
+}
+
+## Reads the head: the type, flags, six unused bytes, and a bounding box that is not needed. Gives the flags.
+safe func readSpatialHead(reader: BlobReader): int {
+    let r = reader;
+    r.skip(1);
+    let flags = r.read8();
+    r.skip(2);
+    r.skip(4);
+    if ((flags & 192) != 0) {
+        throw InvalidInputException("Cannot import an unknown version of the spatial geometry format!");
+    }
+    if ((flags & 4) != 0) {
+        r.skip(8 * vertexWidth(flags & 3));
+    }
+    return flags & 3;
+}
+
+safe func spatialSize(reader: BlobReader): int {
+    let r = reader;
+    let vertexSize = vertexWidth(readSpatialHead(r)) * 8;
+    var size = 0;
+    while (not r.isAtEnd()) {
+        let kind = r.read32() + 1;
+        let count = r.read32();
+        size = size + 5;
+        if (kind == GEOMETRY_TYPE_POINT) {
+            r.skip(count * vertexSize);
+            size = size + vertexSize;
+        } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+            r.skip(count * vertexSize);
+            size = size + 4 + count * vertexSize;
+        } else if (kind == GEOMETRY_TYPE_POLYGON) {
+            size = size + 4;
+            # the sizes of the rings, padded to eight bytes, then their vertices
+            let sizes = r.at;
+            r.skip((count + count % 2) * 4);
+            for (i in 0..count) {
+                let n = load32(sizes + i * 4);
+                r.skip(vertexSize * n);
+                size = size + 4 + n * vertexSize;
+            }
+        } else if (kind >= GEOMETRY_TYPE_MULTIPOINT and kind <= GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+            size = size + 4;
+        } else {
+            throw badLegacyType();
+        }
+    }
+    return size;
+}
+
+## Geometry::FromSpatialGeometry
+pub safe func geometryFromSpatial(data: int, size: int): BlobWriter {
+    let r = BlobReader(data, size);
+    let writer = BlobWriter(spatialSize(r));
+    r.rewind();
+    let flags = readSpatialHead(r);
+    let width = vertexWidth(flags);
+    let vertexSize = width * 8;
+    while (not r.isAtEnd()) {
+        let kind = r.read32() + 1;
+        let count = r.read32();
+        writer.write8(1);
+        writer.write32(geometryMeta(kind, flags));
+        if (kind == GEOMETRY_TYPE_POINT) {
+            if (count == 0) {
+                writeEmptyVertex(writer, width);
+            } else {
+                writer.writeData(r.reserve(vertexSize), vertexSize);
+            }
+            continue;
+        }
+        writer.write32(count);
+        if (kind == GEOMETRY_TYPE_LINESTRING) {
+            writer.writeData(r.reserve(count * vertexSize), count * vertexSize);
+        } else if (kind == GEOMETRY_TYPE_POLYGON) {
+            let sizes = r.reserve((count + count % 2) * 4);
+            for (i in 0..count) {
+                let n = load32(sizes + i * 4);
+                writer.write32(n);
+                writer.writeData(r.reserve(n * vertexSize), n * vertexSize);
+            }
+        }
+    }
+    return writer;
+}
+
+## What ToSpatialGeometryAnalyze finds.
+class SpatialAnalysis {
+    pub let extent: GeometryExtent = emptyExtent();
+    pub var kind: int = GEOMETRY_TYPE_INVALID;
+    pub var flags: int = 0;
+    ## With the eight bytes of the head.
+    pub var size: int = 8;
+
+    pub func constructor() {}
+
+    pub safe func analyze(reader: BlobReader) {
+        let me = this;
+        let r = reader;
+        while (not r.isAtEnd()) {
+            if (r.read8() != 1) {
+                throw InvalidInputException(
+                    "Only little-endian legacy geometries are supported for conversion to spatial format!");
+            }
+            let meta = r.read32();
+            let kind = meta % 1000;
+            let flags = (meta / 1000) & 3;
+            if (me.kind == GEOMETRY_TYPE_INVALID) {
+                me.kind = kind;
+                me.flags = flags;
+            } else if ((me.flags & 1) != (flags & 1)) {
+                throw InvalidInputException("All geometries in a spatial blob must have the same Z presence");
+            } else if (me.flags != flags) {
+                throw InvalidInputException("All geometries in a spatial blob must have the same M presence");
+            }
+            me.size = me.size + 8;
+            if (kind == GEOMETRY_TYPE_POINT) {
+                let width = vertexWidth(flags);
+                let a = r.readBytes(width * 8);
+                if (not allNan(a, width)) {
+                    me.extent.extend(a, flags);
+                    me.size = me.size + width * 8;
+                }
+            } else if (kind == GEOMETRY_TYPE_LINESTRING) {
+                me.addVertices(r, flags);
+            } else if (kind == GEOMETRY_TYPE_POLYGON) {
+                let rings = r.read32();
+                for (i in 0..rings) {
+                    me.addVertices(r, flags);
+                }
+                me.size = me.size + (rings + rings % 2) * 4;
+            } else if (kind >= GEOMETRY_TYPE_MULTIPOINT and kind <= GEOMETRY_TYPE_GEOMETRYCOLLECTION) {
+                r.skip(4);
+            } else {
+                throw badLegacyType();
+            }
+        }
+        if (me.hasBox()) {
+            me.size = me.size + 8 * vertexWidth(me.flags);
+        }
+    }
+
+    safe func addVertices(reader: BlobReader, flags: int) {
+        let me = this;
+        let r = reader;
+        let count = r.read32();
+        let vertexSize = vertexWidth(flags) * 8;
+        for (i in 0..count) {
+            me.extent.extend(r.readBytes(vertexSize), flags);
+        }
+        me.size = me.size + count * vertexSize;
+    }
+
+    pub func hasBox(): bool { return this.kind != GEOMETRY_TYPE_POINT; }
+}
+
+## DoubleToFloatDown and DoubleToFloatUp: the bits of a FLOAT that is not greater, or not less.
+func floatBitsBeside(v: float, up: bool): int {
+    let greatest = floatOfBits(FLOAT_MAX_BITS);
+    if (v > greatest or (up and v == greatest)) {
+        return FLOAT_MAX_BITS;
+    }
+    if (v < 0.0 - greatest or (not up and v == 0.0 - greatest)) {
+        return FLOAT_MAX_BITS | FLOAT_SIGN;
+    }
+    let bits = floatBits(v);
+    let near = floatOfBits(bits);
+    if (isNan(v) or (if (up) { near >= v } else { near <= v })) {
+        return bits;
+    }
+    if ((bits & (FLOAT_SIGN - 1)) == 0) {
+        return if (up) { 1 } else { FLOAT_SIGN | 1 };
+    }
+    return if ((bits < FLOAT_SIGN) == up) { bits + 1 } else { bits - 1 };
+}
+
+safe func writeRange(writer: BlobWriter, low: float, high: float) {
+    let w = writer;
+    w.write32(floatBitsBeside(low, false));
+    w.write32(floatBitsBeside(high, true));
+}
+
+## Geometry::ToSpatialGeometry
+pub safe func geometryToSpatial(data: int, size: int): BlobWriter {
+    let r = BlobReader(data, size);
+    let analysis = SpatialAnalysis();
+    analysis.analyze(r);
+    r.rewind();
+    let writer = BlobWriter(analysis.size);
+    let flags = analysis.flags;
+    writer.write8((analysis.kind - 1) & 255);
+    writer.write8(flags | (if (analysis.hasBox()) { 4 } else { 0 }));
+    writer.write16(0);
+    writer.write32(0);
+    if (analysis.hasBox()) {
+        let extent = analysis.extent;
+        writer.write32(floatBitsBeside(extent.xMin, false));
+        writer.write32(floatBitsBeside(extent.yMin, false));
+        writer.write32(floatBitsBeside(extent.xMax, true));
+        writer.write32(floatBitsBeside(extent.yMax, true));
+        if ((flags & 1) != 0) {
+            writeRange(writer, extent.zMin, extent.zMax);
+        }
+        if ((flags & 2) != 0) {
+            writeRange(writer, extent.mMin, extent.mMax);
+        }
+    }
+    let width = vertexWidth(flags);
+    let vertexSize = width * 8;
+    while (not r.isAtEnd()) {
+        r.skip(1);
+        let kind = r.read32() % 1000;
+        writer.write32(kind - 1);
+        if (kind == GEOMETRY_TYPE_POINT) {
+            let a = r.reserve(vertexSize);
+            if (allNan(a, width)) {
+                writer.write32(0);
+            } else {
+                writer.write32(1);
+                writer.writeData(a, vertexSize);
+            }
+            continue;
+        }
+        let count = r.read32();
+        writer.write32(count);
+        if (kind == GEOMETRY_TYPE_LINESTRING) {
+            writer.writeData(r.reserve(count * vertexSize), count * vertexSize);
+        } else if (kind == GEOMETRY_TYPE_POLYGON) {
+            let sizes = writer.size;
+            for (i in 0..(count + count % 2)) {
+                writer.write32(0);
+            }
+            for (i in 0..count) {
+                let n = r.read32();
+                writer.put32(sizes + i * 4, n);
+                writer.writeData(r.reserve(n * vertexSize), n * vertexSize);
+            }
+        }
+    }
+    return writer;
+}

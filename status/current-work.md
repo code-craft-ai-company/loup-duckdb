@@ -443,8 +443,20 @@
   verification (E03.28), VARIANT (E03.35), TYPE in a vector.
 - `tests/unit/native.loup` finds modules next to a test, and its default files include the types, the vectors and the
   grammar. That showed two leaks in the parser (a number literal; an unknown window name), both fixed.
-- The interpreter of Loup 1.36.1 loses live objects in one long test: `status/loup-asks/A12-interpreter-loses-objects.md`
-  is a draft for the lead. `grammar_test.lpscr` is two files because of it.
+- The interpreter of Loup 1.36.1 loses live objects in one long test:
+  `status/loup-asks/A12-interpreter-loses-objects.md` is a draft for the lead. `grammar_test.lpscr` is two files
+  because of it.
 - `run.loup --check` with the strict PEG parser configuration: 4,096 files as upstream, 1 different (not looked into
   yet), 23 not compared; with forced storage 4,097 as upstream, none different.
-- Next: the binary serializer (E02.19, E02.20), then vectors and chunks as the WAL has them (E03.27).
+- E02.19 to E02.21, E02.23: the binary format (`common/serializer/`), blobs, FLOAT and all types' information in
+  `storage/serialization/`, memory streams, files through a buffer, `common/file_buffer.loup`; design in
+  `docs/design/serialization.md`. E03.27: `storage/serialization/serialize_vector.loup`. Entries of the reference's WAL
+  are read and written again with the same bytes (`tests/unit/types/wal_chunks.tsv`). Open: coordinate systems
+  of GEOMETRY (E03.34).
+- E03.28: `common/types/verify_vector.loup`; the table function `test_vector_types` waits for E19.
+- E03.20: `common/types/cast_helpers.loup` writes numbers, dates and times to memory; checked with 92 values of the
+  reference. E03.9: `common/types/type_map.loup`; `ConflictInfo` waits for the indexes (E16).
+- E03.31 to E03.33: `common/types/geometry.loup` (WKT, WKB, extents, the spatial extension's older form) and
+  `geometry_vector.loup` (shredding), numbers of texts through `lib/fast_float/from_chars.loup`. Checked with the texts
+  of upstream's geometry tests: `tests/unit/types/geometry_text.tsv`, `geometry_wkb.tsv`. The reference cuts a character
+  outside ASCII in the message "Expected '(' but got '...'"; ours shows all of it, because a Loup string is UTF-8.
