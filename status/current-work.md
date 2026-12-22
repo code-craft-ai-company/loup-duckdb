@@ -314,26 +314,31 @@
   `enable_peg_parser()` and `disable_peg_parser()` will do nothing: we have one parser.
 - `tests/harness/autocomplete_corpus.loup` compares a file of the reference's answers.
 
-## 2026-12-22: E05.58: the parser's speed, first part (cloud session)
+## 2026-12-22: E05.58: the parser's speed (cloud session)
 
 - Time to read a text to statements, as a multiple of the reference's (`extract_statements`), start-up not counted; the
-  range of several runs on a shared machine:
+  range of several runs on a shared machine, where the same program varies by up to a half:
 
   | texts | before | now |
   |---|---|---|
-  | 22 TPC-H queries | 123x | 8-14x |
-  | 99 TPC-DS queries | 97x | 8-11x |
-  | the giant query | 167x | 13-18x |
-  | VALUES, 10,000 rows | 86x | 7-12x |
-  | `SELECT 1` | 162x | 10-13x |
+  | 22 TPC-H queries | 123x | 7x |
+  | 99 TPC-DS queries | 97x | 8-9x |
+  | the giant query | 167x | 7-14x |
+  | VALUES, 10,000 rows | 86x | 7-9x |
+  | `SELECT 1` | 162x | 8-11x |
 
-- What did it: a token is a number for its kind, and a table says which matchers can start with it; the levels of an
-  expression are passed over at once and leave the tree when they hold no operator; tree nodes are two numbers; the
-  matcher reads the scanner's tokens in place. The results are the same: all corpora agree as before.
+- A program reads its first statement after 4 ms, before it was 48: `tools/codegen/compile_grammar.loup` compiles the
+  patched grammar to `source/parser/peg/compiled_grammar.loup`. Run it after `inline_grammar.loup` and
+  `peg_rules.loup`; a unit test fails when it is stale. Autocomplete still compiles upstream's grammar when it is used.
+- What else did it: a token is a number for its kind, and a table says which matchers can start with it, and with the
+  token after it; the levels of an expression are passed over at once and leave the tree when they hold no operator;
+  tree nodes are two numbers; the matcher reads the scanner's tokens in place. The results are the same: all corpora
+  agree as before.
 - The statements generated from the grammar (E05.49) found two readers of the tree that the change broke, `IN ARRAY
   (SELECT ..)` and the header of PIVOT, which no unit test did; `transformer_test.lpscr` has them now.
-- Left: the target of 2x; most of the time is in `matchNode` and in making the tree's objects. A program needs 45 ms to
-  load the grammar before its first statement.
+- The target of 2x is not reached. For long texts more than half of the time is now the making of the tree's objects:
+  allocation, reference counts and list growth in the Loup runtime, spread over many places. Next gains are fewer
+  objects for each constant (`Value`, its type, the lists they hold) or a faster allocator.
 
 ## Next
 
@@ -341,4 +346,4 @@
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   the parser's speed (E05.58) and leaks (E05.59), then its remaining tests (E05.54).
+   the parser's leaks (E05.59), then its remaining tests (E05.54).
