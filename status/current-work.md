@@ -527,3 +527,8 @@
 - E04.33: `common/sorting/sort_key.loup` and `sort_projection_column.loup`.
 - E04.34: `function/scalar/create_sort_key.loup`: keys and back, byte for byte (`tests/unit/sorting/keys.tsv`; 3,000
   random chunks once more). The two SQL functions are registered with E18.
+- E32.1, E32.3, E32.5, E32.6: `lib/fmt`: `writer.loup` (one argument), `printf.loup` and `format.loup` (the two kinds of
+  format strings); `docs/design/number-text.md`. `tests/unit/numfmt/formats.tsv` has formats of the reference, errors
+  included; 200,000 more had no differences. The SQL functions (E32.7) come with E18.
+- E02.11: `common/format.loup`: the texts of errors from a format and values. A value of the wrong type gives upstream's
+  INTERNAL error, as for `USING COMPRESSION auto`.
