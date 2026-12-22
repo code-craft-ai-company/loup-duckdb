@@ -127,6 +127,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
 - Natively a list literal of objects of different subclasses, and a `let` of the base type bound to an `if` of two
   subclasses, lose their type (`E_OWN_UNKNOWN_TYPE`): give each part the base type first.
+- A struct (`struct`) lives on the heap natively: making one costs some 50 ns, so a loop over rows makes none. A
+  function that returns `if (b) { makeStruct(...) } else { existing }` leaks the new one: write two `return`s. Nothing
+  in the live count of objects shows it, only `vobj`.
 - An object built inside the argument list of a call leaks natively when the callee throws: `f(path, Flags(1))`. Bind it
   first (`let flags = Flags(1); f(path, flags)`). Strings built there are freed. `tests/unit/native.loup` finds these.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
