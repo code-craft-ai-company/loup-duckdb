@@ -3,21 +3,29 @@
 # The buffer manager of a database: gives out blocks of memory, keeps those that are pinned, and lets the pool evict the
 # others when the memory limit is reached.
 # Upstream: src/storage/standard_buffer_manager.cpp, src/include/duckdb/storage/standard_buffer_manager.hpp.
-# Not ported here yet: temporary files (E13.10), so there is no temporary directory and a block that may not be
-# destroyed stays in memory; the block allocator, whose place the default allocator takes (E13.9).
+# Not ported here yet: encrypted temporary files (E13.46); the block allocator, whose place the default allocator takes
+# (E13.9).
 
 from common.allocator import (Allocator, defaultAllocator);
 from common.enums.memory_tag import (MEMORY_TAG_ALLOCATOR, MEMORY_TAG_BASE_TABLE, MEMORY_TAG_COUNT,
     MEMORY_TAG_EXTENSION, MEMORY_TAG_EXTERNAL_FILE_CACHE, MEMORY_TAG_IN_MEMORY_TABLE);
-from common.exception import (InternalException, NotImplementedException, OutOfMemoryException);
+from common.exception import (InternalException, InvalidInputException, IOException, NotImplementedException,
+    OutOfMemoryException);
 from common.file_buffer import (DEBUG_INITIALIZE_NO_INITIALIZE, FILE_BUFFER_TYPE_EXTERNAL_FILE,
     FILE_BUFFER_TYPE_MANAGED_BUFFER, FILE_BUFFER_TYPE_TINY_BUFFER, FileBuffer);
+from common.file_open_flags import (FILE_FLAGS_FILE_CREATE, FILE_FLAGS_NULL_IF_NOT_EXISTS, FILE_FLAGS_READ,
+    FILE_FLAGS_WRITE, FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem, joinPath);
+from common.numeric import (uint64ToString);
 from common.string_util import (bytesToHumanReadable);
-from platform.thread import (AtomicWord);
+from os.memory import (freeSmall, getSmall, load64, store64);
+from platform.thread import (AtomicWord, Lock);
 from storage.buffer.block_handle import (BlockHandle, BlockManager, BlockMemory, BufferHandle, BufferManager,
     DESTROY_BUFFER_UPON_BLOCK, DESTROY_BUFFER_UPON_EVICTION, InMemoryBlockManager, managedAllocSize);
 from storage.buffer.buffer_pool import (BufferPool, EvictionResult);
 from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE, MAXIMUM_BLOCK);
+from storage.temporary_file_manager import (SwapSpace, TemporaryDirectory, TemporaryFileInformation,
+    TemporaryFileManager);
 
 const IN_MEMORY_WARNING: string = "\nDatabase is launched in in-memory mode and no temporary directory is specified."
     + "\nUnused blocks cannot be offloaded to disk.\n\nLaunch the database with a persistent storage back-end"
@@ -39,13 +47,26 @@ pub class MemoryInformation {
 pub class StandardBufferManager : BufferManager {
     pub let bufferPool: BufferPool;
     let allocator: Allocator;
+    let files: FileSystem;
+    let temporary: TemporaryFileData;
+    let evictedBytes: list[AtomicWord];
     ## The setting debug_initialize.
     let debugInitialize: int;
     let temporaryId: AtomicWord;
 
-    pub func constructor(bufferPool: BufferPool, debugInitialize: int = DEBUG_INITIALIZE_NO_INITIALIZE) {
+    ## Without a temporary directory, "", blocks that may not be destroyed stay in memory.
+    pub func constructor(bufferPool: BufferPool, files: FileSystem, temporaryDirectory: string = "",
+        debugInitialize: int = DEBUG_INITIALIZE_NO_INITIALIZE, directIo: bool = false) {
         super();
         this.bufferPool = bufferPool;
+        this.files = files;
+        this.temporary = TemporaryFileData(temporaryDirectory, directIo);
+        var evicted: list[AtomicWord] = [];
+        for (i in 0..MEMORY_TAG_COUNT) {
+            let word = AtomicWord();
+            evicted.push(word);
+        }
+        this.evictedBytes = evicted;
         this.allocator = defaultAllocator();
         this.debugInitialize = debugInitialize;
         this.temporaryId = AtomicWord(MAXIMUM_BLOCK);
@@ -316,7 +337,7 @@ pub class StandardBufferManager : BufferManager {
     pub func memoryUsageInfo(): list[MemoryInformation] {
         var out: list[MemoryInformation] = [];
         for (tag in 0..MEMORY_TAG_COUNT) {
-            let info = MemoryInformation(tag, this.bufferPool.usedMemoryOf(tag), 0);
+            let info = MemoryInformation(tag, this.bufferPool.usedMemoryOf(tag), this.evictedBytes[tag].load());
             out.push(info);
         }
         return out;
@@ -327,17 +348,309 @@ pub class StandardBufferManager : BufferManager {
         return InMemoryBlockManager(this, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
     }
 
-    pub override func hasTemporaryDirectory(): bool { return false; }
+    # ---- temporary files
 
+    pub override func hasTemporaryDirectory(): bool { return this.temporary.path != ""; }
+
+    pub func setTemporaryDirectory(path: string) {
+        let temporary = this.temporary;
+        safe {
+            temporary.setPath(path);
+        }
+    }
+
+    ## GetUsedSwap, and GetMaxSwap: -1 while the directory was not used.
+    pub func usedSwap(): int { return this.temporary.swap.usedBytes(); }
+
+    pub func maxSwap(): int {
+        return match (this.temporary.current()) {
+            Some(directory) => this.temporary.swap.maximumBytes(),
+            None => -1
+        };
+    }
+
+    ## SetSwapLimit; -1 for the default.
+    pub func setSwapLimit(limit: int) {
+        let temporary = this.temporary;
+        safe {
+            temporary.setLimit(limit);
+        }
+    }
+
+    ## Blocks of the usual size share files, others have one each: their size, the size of the header, and the bytes.
     pub override func writeTemporaryBuffer(tag: int, blockId: int, buffer: FileBuffer) {
-        throw NotImplementedException("This type of BufferManager does not support 'WriteTemporaryBuffer");
+        let grouped = this.requireDirectory();
+        if (buffer.allocSize == DEFAULT_BLOCK_ALLOC_SIZE) {
+            var written = 0;
+            safe {
+                written = grouped.write(blockId, buffer);
+            }
+            this.evictedBytes[tag].add(written);
+            return;
+        }
+        this.evictedBytes[tag].add(buffer.allocSize);
+        let path = this.temporaryPath(blockId);
+        let flags = FileOpenFlags(FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE);
+        let handle = this.files.openFile(path, flags);
+        # as in upstream, 16 bytes more than the file gets and gives back
+        grouped.swap.increase(buffer.allocSize + 2 * OWN_FILE_HEADER);
+        writeOwnFile(handle, buffer);
+    }
+
+    ## RequireTemporaryDirectory
+    func requireDirectory(): TemporaryFileManager {
+        if (not this.hasTemporaryDirectory()) {
+            throw InvalidInputException("Out-of-memory: cannot write buffer because no temporary directory is "
+                + "specified!\nTo enable temporary buffer eviction set a temporary directory using PRAGMA "
+                + "temp_directory='/path/to/tmp.tmp'");
+        }
+        let temporary = this.temporary;
+        var made: TemporaryFileManager? = None;
+        safe {
+            made = Some(temporary.require(this.files));
+        }
+        match (made) {
+            Some(manager) => { return manager; }
+            None => {}
+        }
+        throw InternalException("There is no temporary directory");
+    }
+
+    ## GetTemporaryPath
+    func temporaryPath(blockId: int): string {
+        return joinPath(this.temporary.path, "duckdb_temp_block-" + blockId.to_string() + ".block");
     }
 
     pub override func readTemporaryBuffer(handle: BlockHandle, reusable: FileBuffer?): FileBuffer {
-        throw NotImplementedException("This type of BufferManager does not support 'ReadTemporaryBuffer");
+        let blockId = handle.memory.blockId;
+        match (this.temporary.current()) {
+            Some(directory) => {
+                let grouped = directory.manager;
+                if (grouped.contains(blockId)) {
+                    let headerSize = grouped.headerSizeOf(blockId);
+                    let buffer = this.managedBuffer(DEFAULT_BLOCK_ALLOC_SIZE - headerSize, headerSize, reusable,
+                        FILE_BUFFER_TYPE_MANAGED_BUFFER);
+                    var read = 0;
+                    safe {
+                        read = grouped.read(blockId, buffer);
+                    }
+                    this.evictedBytes[handle.memory.tag].add(0 - read);
+                    return buffer;
+                }
+                return this.readOwnFile(handle, reusable);
+            }
+            None => {}
+        }
+        throw InternalException("ReadTemporaryBuffer called but temporary directory has not been instantiated yet");
     }
 
-    pub override func deleteTemporaryFile(blockId: int, tag: int, memoryUsage: int) {}
+    func readOwnFile(handle: BlockHandle, reusable: FileBuffer?): FileBuffer {
+        let memory = handle.memory;
+        let path = this.temporaryPath(memory.blockId);
+        let flags = FileOpenFlags(FILE_FLAGS_READ);
+        let file = this.files.openFile(path, flags);
+        let sizes = readOwnHeader(file);
+        let blockSize = sizes[0];
+        let headerSize = sizes[1];
+        let fileSize = file.getFileSize();
+        # what is read from a file is not believed
+        if (headerSize < 0 or headerSize > fileSize or blockSize < 0 or blockSize > fileSize) {
+            throw IOException("Corrupt temporary file \"" + path + "\": block header size ("
+                + uint64ToString(headerSize) + ") or block size (" + uint64ToString(blockSize) + ") exceeds file size "
+                + fileSize.to_string());
+        }
+        let described = OWN_FILE_HEADER + managedAllocSize(headerSize + blockSize);
+        if (described != fileSize) {
+            throw IOException("Corrupt temporary file \"" + path + "\": header describes " + described.to_string()
+                + " bytes but file is " + fileSize.to_string());
+        }
+        let buffer = this.managedBuffer(blockSize, headerSize, reusable, FILE_BUFFER_TYPE_MANAGED_BUFFER);
+        buffer.read(file, OWN_FILE_HEADER);
+        safe {
+            file.close();
+        }
+        this.deleteTemporaryFile(memory.blockId, memory.tag, memory.memoryUsage);
+        return buffer;
+    }
+
+    ## Of a block that is not loaded.
+    pub override func deleteTemporaryFile(blockId: int, tag: int, memoryUsage: int) {
+        match (this.temporary.current()) {
+            Some(directory) => {
+                let grouped = directory.manager;
+                if (grouped.contains(blockId)) {
+                    var erased = 0;
+                    safe {
+                        erased = grouped.erase(blockId);
+                    }
+                    this.evictedBytes[tag].add(0 - erased);
+                    return;
+                }
+                let path = this.temporaryPath(blockId);
+                if (this.files.fileExists(path, None)) {
+                    this.evictedBytes[tag].add(0 - memoryUsage);
+                    let flags = FileOpenFlags(FILE_FLAGS_READ);
+                    let file = this.files.openFile(path, flags);
+                    let size = file.getFileSize();
+                    safe {
+                        file.close();
+                    }
+                    this.files.removeFile(path, None);
+                    grouped.swap.decrease(size);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func hasFilesInTemporaryDirectory(): bool {
+        if (not this.hasTemporaryDirectory()) {
+            return false;
+        }
+        let listing = this.files.listFiles(this.temporary.path, None);
+        for (file in listing.files) {
+            if (not file.isDirectory() and (file.path.endsWith(".block") or file.path.endsWith(".tmp"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## GetTemporaryFiles, for duckdb_temporary_files().
+    pub func temporaryFiles(): list[TemporaryFileInformation] {
+        var out: list[TemporaryFileInformation] = [];
+        if (not this.hasTemporaryDirectory()) {
+            return out;
+        }
+        match (this.temporary.current()) {
+            Some(directory) => {
+                let grouped = directory.manager;
+                let infos = grouped.information();
+                for (info in infos) {
+                    out.push(info);
+                }
+            }
+            None => {}
+        }
+        let listing = this.files.listFiles(this.temporary.path, None);
+        for (file in listing.files) {
+            if (not file.isDirectory() and file.path.endsWith(".block")) {
+                # upstream opens the name without its directory, so it finds these only in the working directory
+                this.addOwnFile(file.path, edits: out);
+            }
+        }
+        return out;
+    }
+
+    func addOwnFile(name: string, edits out: list[TemporaryFileInformation]) {
+        let flags = FileOpenFlags(FILE_FLAGS_READ | FILE_FLAGS_NULL_IF_NOT_EXISTS);
+        match (this.files.tryOpenFile(name, flags, None)) {
+            Some(file) => {
+                let info = TemporaryFileInformation(name, file.getFileSize());
+                out.push(info);
+            }
+            None => {}
+        }
+    }
+}
+
+## What a file of a block of another size begins with.
+const OWN_FILE_HEADER: int = 16;
+
+func writeOwnFile(handle: FileHandle, buffer: FileBuffer) {
+    let words = getSmall(OWN_FILE_HEADER);
+    try {
+        store64(words, buffer.size);
+        store64(words + 8, buffer.getHeaderSize());
+        handle.writeAt(words, OWN_FILE_HEADER, 0);
+    } finally {
+        freeSmall(words, OWN_FILE_HEADER);
+    }
+    buffer.write(handle, OWN_FILE_HEADER);
+    let file = handle;
+    safe {
+        file.close();
+    }
+}
+
+func readOwnHeader(handle: FileHandle): list[int] {
+    let words = getSmall(OWN_FILE_HEADER);
+    try {
+        handle.readAt(words, OWN_FILE_HEADER, 0);
+        let sizes: list[int] = [load64(words), load64(words + 8)];
+        return sizes;
+    } finally {
+        freeSmall(words, OWN_FILE_HEADER);
+    }
+}
+
+## TemporaryFileData
+class TemporaryFileData {
+    pub var path: string;
+    pub let swap: SwapSpace;
+    let lock: Lock;
+    let directIo: bool;
+    var directory: TemporaryDirectory? = None;
+    var maxSwap: int = -1;
+
+    pub func constructor(path: string, directIo: bool) {
+        this.path = path;
+        this.directIo = directIo;
+        this.swap = SwapSpace();
+        this.lock = Lock();
+    }
+
+    ## The directory if it was used.
+    pub func current(): TemporaryDirectory? {
+        this.lock.acquire();
+        let directory = this.directory;
+        this.lock.release();
+        return directory;
+    }
+
+    func isUsed(): bool {
+        return match (this.directory) { Some(directory) => true, None => false };
+    }
+
+    pub modifier func setPath(path: string) {
+        this.lock.acquire();
+        let isUsed = this.isUsed();
+        if (not isUsed) {
+            this.path = path;
+        }
+        this.lock.release();
+        if (isUsed) {
+            throw NotImplementedException("Cannot switch temporary directory after the current one has been used");
+        }
+    }
+
+    pub modifier func setLimit(limit: int) {
+        this.lock.acquire();
+        try {
+            if (this.isUsed()) {
+                this.swap.setMaximum(limit, this.path);
+            } else {
+                this.maxSwap = limit;
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    pub modifier func require(files: FileSystem): TemporaryFileManager {
+        this.lock.acquire();
+        try {
+            match (this.directory) {
+                Some(directory) => { return directory.manager; }
+                None => {}
+            }
+            let made = TemporaryDirectory(files, this.path, this.swap, this.maxSwap, this.directIo);
+            this.directory = Some(made);
+            return made.manager;
+        } finally {
+            this.lock.release();
+        }
+    }
 }
 
 func compareIds(a: int, b: int): int { return a - b; }

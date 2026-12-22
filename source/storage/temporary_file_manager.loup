@@ -1,0 +1,536 @@
+@mode(host.dual)
+
+# The temporary files that blocks go to when there is not enough memory: files of blocks of one size, in a directory
+# that is made when it is needed and goes with the database.
+# Upstream: src/storage/temporary_file_manager.cpp, src/include/duckdb/storage/temporary_file_manager.hpp,
+# src/include/duckdb/storage/buffer/temporary_file_information.hpp.
+# Not ported here yet: encrypted files (temp_file_encryption, E13.46); compression, for which there is no zstd yet
+# (E13.12): every block is written as it is, to the files of the size "DEFAULT". E29.16 adds
+# TemporaryFileCompressionAdaptivity and CompressBuffer, and the other sizes come into use with them.
+
+from common.exception import (InternalException, OutOfMemoryException);
+from common.file_buffer import (FileBuffer);
+from common.file_open_flags import (FILE_FLAGS_DIRECT_IO, FILE_FLAGS_FILE_CREATE, FILE_FLAGS_READ, FILE_FLAGS_WRITE,
+    FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem, getAvailableDiskSpace, joinPath);
+from common.string_util import (bytesToHumanReadable);
+from platform.thread import (AtomicWord, Lock);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE);
+
+## TemporaryBufferSize: the sizes of the blocks in a file, multiples of 32 KiB. The last is for whole blocks.
+pub const TEMPORARY_BUFFER_SIZE_GRANULARITY: int = 32768;
+pub const TEMPORARY_BUFFER_SIZE_DEFAULT: int = 262144;
+
+const MAX_ALLOWED_INDEX_BASE: int = 4000;
+## DConstants::INVALID_INDEX - 1, as much of it as fits.
+const NO_LIMIT: int = 9223372036854775807;
+
+func temporaryBufferSizeName(size: int): string {
+    return if (size == TEMPORARY_BUFFER_SIZE_DEFAULT) { "DEFAULT" } else { "S" + (size / 1024).to_string() + "K" };
+}
+
+## TemporaryFileInformation, a row of duckdb_temporary_files().
+pub class TemporaryFileInformation {
+    pub let path: string;
+    pub let size: int;
+
+    pub func constructor(path: string, size: int) {
+        this.path = path;
+        this.size = size;
+    }
+}
+
+## The bytes in temporary files, and how many there may be (size_on_disk and max_swap_space).
+pub class SwapSpace {
+    let used: AtomicWord;
+    let maximum: AtomicWord;
+
+    pub func constructor() {
+        this.used = AtomicWord();
+        this.maximum = AtomicWord();
+    }
+
+    ## GetTotalUsedSpaceInBytes
+    pub func usedBytes(): int { return this.used.load(); }
+    pub func maximumBytes(): int { return this.maximum.load(); }
+
+    ## SetMaxSwapSpace; -1 for 90% of what is free where `directory` is.
+    pub func setMaximum(limit: int, directory: string) {
+        let wanted = if (limit >= 0) { limit } else { defaultMaximum(directory) };
+        let current = this.usedBytes();
+        if (current > wanted) {
+            let usedText = bytesToHumanReadable(current);
+            let maxText = bytesToHumanReadable(wanted);
+            throw OutOfMemoryException("failed to adjust the 'max_temp_directory_size', currently used space ("
+                + usedText + ") exceeds the new limit (" + maxText + ")\nPlease increase the limit or destroy the "
+                + "buffers stored in the temp directory by e.g removing temporary tables.\nTo get usage information of "
+                + "the temp_directory, use 'CALL duckdb_temporary_files();'\n\t\t");
+        }
+        this.maximum.store(wanted);
+    }
+
+    ## IncreaseSizeOnDisk
+    pub func increase(bytes: int) {
+        let current = this.usedBytes();
+        # not `current + bytes`, which may not fit
+        if (bytes > this.maximumBytes() - current) {
+            let usedText = bytesToHumanReadable(current);
+            let maxText = bytesToHumanReadable(this.maximumBytes());
+            let sizeText = bytesToHumanReadable(bytes);
+            throw OutOfMemoryException("failed to offload data block of size " + sizeText + " (" + usedText + "/"
+                + maxText + " used).\nThis limit was set by the 'max_temp_directory_size' setting.\nBy default, this "
+                + "setting utilizes the available disk space on the drive where the 'temp_directory' is located.\n"
+                + "You can adjust this setting, by using (for example) PRAGMA max_temp_directory_size='10GiB'");
+        }
+        this.used.add(bytes);
+    }
+
+    ## DecreaseSizeOnDisk
+    pub func decrease(bytes: int) { this.used.add(0 - bytes); }
+}
+
+func defaultMaximum(directory: string): int {
+    let available = getAvailableDiskSpace(directory);
+    if (available < 0) {
+        return NO_LIMIT;
+    }
+    return ((available as float) * 0.9) as int;
+}
+
+## BlockIndexManager: numbers in use, the lowest free one first. The free ones are those below `maxIndex` that are not
+## in use.
+class BlockIndexes {
+    ## None for the numbers of files, which take no space.
+    let swap: SwapSpace?;
+    let blockSize: int;
+    var isUsed: list[bool] = [];
+    pub var maxIndex: int = 0;
+    pub var usedCount: int = 0;
+    ## Nothing below it is free.
+    var firstFree: int = 0;
+
+    pub func constructor(swap: SwapSpace?, blockSize: int) {
+        this.swap = swap;
+        this.blockSize = blockSize;
+    }
+
+    pub func hasFree(): bool { return this.usedCount < this.maxIndex; }
+
+    ## GetNewBlockIndex
+    pub modifier func take(): int {
+        var index = this.firstFree;
+        while (index < this.maxIndex and this.isUsed[index]) {
+            index = index + 1;
+        }
+        if (index == this.maxIndex) {
+            # this may throw, so it comes first
+            match (this.swap) {
+                Some(space) => { space.increase(this.blockSize); }
+                None => {}
+            }
+            this.maxIndex = index + 1;
+            if (index < this.isUsed.length()) {
+                this.isUsed[index] = true;
+            } else {
+                this.isUsed.push(true);
+            }
+        } else {
+            this.isUsed[index] = true;
+        }
+        this.firstFree = index + 1;
+        this.usedCount = this.usedCount + 1;
+        return index;
+    }
+
+    ## RemoveIndex: whether `maxIndex` is less now.
+    pub modifier func giveBack(index: int): bool {
+        if (index >= this.maxIndex or not this.isUsed[index]) {
+            throw InternalException("RemoveIndex - index " + index.to_string() + " not found in indexes_in_use");
+        }
+        this.isUsed[index] = false;
+        this.usedCount = this.usedCount - 1;
+        if (index < this.firstFree) {
+            this.firstFree = index;
+        }
+        var top = this.maxIndex;
+        while (top > 0 and not this.isUsed[top - 1]) {
+            top = top - 1;
+        }
+        if (top == this.maxIndex) {
+            return false;
+        }
+        match (this.swap) {
+            Some(space) => { space.decrease((this.maxIndex - top) * this.blockSize); }
+            None => {}
+        }
+        this.maxIndex = top;
+        return true;
+    }
+}
+
+## TemporaryFileHandle
+class TemporaryFile {
+    let files: FileSystem;
+    pub let path: string;
+    ## TemporaryFileIdentifier
+    pub let blockSize: int;
+    pub let fileIndex: int;
+    let maxAllowedIndex: int;
+    let directIo: bool;
+    let lock: Lock;
+    let indexes: BlockIndexes;
+    var handle: FileHandle? = None;
+
+    pub func constructor(files: FileSystem, path: string, blockSize: int, fileIndex: int, fileCount: int,
+        swap: SwapSpace, directIo: bool) {
+        this.files = files;
+        this.path = path;
+        this.blockSize = blockSize;
+        this.fileIndex = fileIndex;
+        this.maxAllowedIndex = (1 << fileCount) * MAX_ALLOWED_INDEX_BASE;
+        this.directIo = directIo;
+        this.lock = Lock();
+        this.indexes = BlockIndexes(Some(swap), blockSize);
+    }
+
+    ## TryGetBlockIndex: where to write a block, or -1 when the file is full. Opens the file.
+    pub modifier func tryTake(): int {
+        this.lock.acquire();
+        try {
+            let indexes = this.indexes;
+            if (indexes.maxIndex >= this.maxAllowedIndex and not indexes.hasFree()) {
+                return -1;
+            }
+            this.openIfNeeded();
+            var index = 0;
+            safe {
+                index = indexes.take();
+            }
+            return index;
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## CreateFileIfNotExists
+    modifier func openIfNeeded() {
+        let isOpen = match (this.handle) { Some(handle) => true, None => false };
+        if (isOpen) {
+            return;
+        }
+        let direct = if (this.directIo) { FILE_FLAGS_DIRECT_IO } else { 0 };
+        let flags = FileOpenFlags(FILE_FLAGS_READ | FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE | direct);
+        let opened = this.files.openFile(this.path, flags);
+        this.handle = Some(opened);
+    }
+
+    func openHandle(): FileHandle {
+        match (this.handle) {
+            Some(handle) => { return handle; }
+            None => {}
+        }
+        throw InternalException("The temporary file \"" + this.path + "\" is not open");
+    }
+
+    ## ReadTemporaryBuffer and WriteTemporaryBuffer
+    pub func readBlock(buffer: FileBuffer, index: int) {
+        let handle = this.openHandle();
+        buffer.read(handle, index * this.blockSize);
+    }
+
+    pub func writeBlock(buffer: FileBuffer, index: int) {
+        let handle = this.openHandle();
+        buffer.write(handle, index * this.blockSize);
+    }
+
+    ## EraseBlockIndex and DeleteIfEmpty: whether the file is gone.
+    pub modifier func eraseBlock(index: int): bool {
+        this.lock.acquire();
+        try {
+            let indexes = this.indexes;
+            var isLess = false;
+            safe {
+                isLess = indexes.giveBack(index);
+            }
+            if (isLess) {
+                # upstream leaves one block more than there are
+                let handle = this.openHandle();
+                handle.truncate((indexes.maxIndex + 1) * this.blockSize);
+            }
+            if (indexes.maxIndex > 0) {
+                return false;
+            }
+            this.close();
+            this.files.removeFile(this.path, None);
+            return true;
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    pub modifier func close() {
+        let held = this.handle;
+        this.handle = None;
+        match (held) {
+            Some(handle) => {
+                safe {
+                    handle.close();
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## GetTemporaryFile
+    pub func information(): TemporaryFileInformation {
+        this.lock.acquire();
+        let size = this.indexes.usedCount * this.blockSize;
+        this.lock.release();
+        return TemporaryFileInformation(this.path, size);
+    }
+}
+
+## TemporaryFileIndex: where a block is.
+class TemporaryBlock {
+    pub let file: TemporaryFile;
+    pub let index: int;
+    pub let blockHeaderSize: int;
+
+    pub func constructor(file: TemporaryFile, index: int, blockHeaderSize: int) {
+        this.file = file;
+        this.index = index;
+        this.blockHeaderSize = blockHeaderSize;
+    }
+}
+
+pub class TemporaryFileManager {
+    let files: FileSystem;
+    let directory: string;
+    let directIo: bool;
+    pub let swap: SwapSpace;
+    let lock: Lock;
+    ## TemporaryFileMap, one after the other.
+    var open: list[TemporaryFile] = [];
+    ## used_blocks
+    var blocks: dict[int, TemporaryBlock] = {};
+    ## index_managers: the numbers of the files, by size.
+    var fileNumbers: dict[int, BlockIndexes] = {};
+
+    pub func constructor(files: FileSystem, directory: string, swap: SwapSpace, directIo: bool) {
+        this.files = files;
+        this.directory = directory;
+        this.swap = swap;
+        this.directIo = directIo;
+        this.lock = Lock();
+    }
+
+    ## WriteTemporaryBuffer: how many bytes it took.
+    pub modifier func write(blockId: int, buffer: FileBuffer): int {
+        let blockSize = TEMPORARY_BUFFER_SIZE_DEFAULT;
+        let place = this.place(blockId, blockSize, buffer.getHeaderSize());
+        let file = place.file;
+        file.writeBlock(buffer, place.index);
+        return blockSize;
+    }
+
+    modifier func place(blockId: int, blockSize: int, blockHeaderSize: int): TemporaryBlock {
+        this.lock.acquire();
+        try {
+            var fileCount = 0;
+            for (i in 0..this.open.length()) {
+                let file: TemporaryFile = this.open[i];
+                if (file.blockSize == blockSize) {
+                    fileCount = fileCount + 1;
+                    let made = placeIn(file, blockHeaderSize);
+                    if (made.index >= 0) {
+                        this.blocks[blockId] = made;
+                        return made;
+                    }
+                }
+            }
+            let file = this.createFile(blockSize, fileCount);
+            this.open.push(file);
+            let made = placeIn(file, blockHeaderSize);
+            this.blocks[blockId] = made;
+            return made;
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    modifier func createFile(blockSize: int, fileCount: int): TemporaryFile {
+        if (not this.fileNumbers.contains_key(blockSize)) {
+            let made = BlockIndexes(None, 0);
+            this.fileNumbers[blockSize] = made;
+        }
+        let numbers: BlockIndexes = this.fileNumbers[blockSize];
+        var number = 0;
+        safe {
+            number = numbers.take();
+        }
+        # CreateTemporaryFileName
+        let sizeName = temporaryBufferSizeName(blockSize);
+        let name = "duckdb_temp_storage_" + sizeName + "-" + number.to_string() + ".tmp";
+        let path = joinPath(this.directory, name);
+        return TemporaryFile(this.files, path, blockSize, number, fileCount, this.swap, this.directIo);
+    }
+
+    ## HasTemporaryBuffer
+    pub func contains(blockId: int): bool {
+        this.lock.acquire();
+        let isThere = this.blocks.contains_key(blockId);
+        this.lock.release();
+        return isThere;
+    }
+
+    func find(blockId: int): TemporaryBlock {
+        this.lock.acquire();
+        try {
+            if (this.blocks.contains_key(blockId)) {
+                let found: TemporaryBlock = this.blocks[blockId];
+                return found;
+            }
+            throw InternalException("EraseUsedBlock - Block " + blockId.to_string() + " not found in used blocks");
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## The size of the block's header, which its buffer needs before it can be read.
+    pub func headerSizeOf(blockId: int): int {
+        let place = this.find(blockId);
+        return place.blockHeaderSize;
+    }
+
+    ## ReadTemporaryBuffer: into a buffer of the size of a block. The block is not in the file any more then. How many
+    ## bytes it took there.
+    pub modifier func read(blockId: int, buffer: FileBuffer): int {
+        let place = this.find(blockId);
+        let file = place.file;
+        file.readBlock(buffer, place.index);
+        return this.erase(blockId);
+    }
+
+    ## DeleteTemporaryBuffer
+    pub modifier func erase(blockId: int): int {
+        let place = this.find(blockId);
+        let file = place.file;
+        this.lock.acquire();
+        try {
+            this.blocks.remove(blockId);
+            var isGone = false;
+            safe {
+                isGone = file.eraseBlock(place.index);
+            }
+            if (isGone) {
+                this.forget(file);
+            }
+            return file.blockSize;
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## EraseFileHandle
+    modifier func forget(file: TemporaryFile) {
+        var kept: list[TemporaryFile] = [];
+        for (i in 0..this.open.length()) {
+            let other: TemporaryFile = this.open[i];
+            if (other.blockSize != file.blockSize or other.fileIndex != file.fileIndex) {
+                kept.push(other);
+            }
+        }
+        this.open = kept;
+        let numbers: BlockIndexes = this.fileNumbers[file.blockSize];
+        safe {
+            let isLess = numbers.giveBack(file.fileIndex);
+        }
+    }
+
+    ## GetTemporaryFiles
+    pub func information(): list[TemporaryFileInformation] {
+        this.lock.acquire();
+        var out: list[TemporaryFileInformation] = [];
+        for (i in 0..this.open.length()) {
+            let file: TemporaryFile = this.open[i];
+            let info = file.information();
+            out.push(info);
+        }
+        this.lock.release();
+        return out;
+    }
+
+    ## Closes the files; the directory removes them.
+    pub modifier func closeAll() {
+        for (i in 0..this.open.length()) {
+            let file: TemporaryFile = this.open[i];
+            safe {
+                file.close();
+            }
+        }
+        this.open = [];
+        this.blocks = {};
+    }
+}
+
+func placeIn(file: TemporaryFile, blockHeaderSize: int): TemporaryBlock {
+    let target = file;
+    var index = 0;
+    safe {
+        index = target.tryTake();
+    }
+    return TemporaryBlock(target, index, blockHeaderSize);
+}
+
+## TemporaryDirectoryHandle: the directory, made if it is not there. What is ours in it goes with this object.
+pub class TemporaryDirectory implements Finalizable {
+    let files: FileSystem;
+    let path: string;
+    let created: bool;
+    pub let manager: TemporaryFileManager;
+
+    ## `maxSwap` is -1 when the setting max_temp_directory_size was not given.
+    pub func constructor(files: FileSystem, path: string, swap: SwapSpace, maxSwap: int, directIo: bool) {
+        this.files = files;
+        this.path = path;
+        this.manager = TemporaryFileManager(files, path, swap, directIo);
+        this.created = createIfMissing(files, path);
+        swap.setMaximum(maxSwap, path);
+    }
+
+    pub modifier func finalize() {
+        let manager = this.manager;
+        try {
+            safe {
+                manager.closeAll();
+            }
+            removeTemporaryFiles(this.files, this.path, this.created);
+        } catch (Exception as e) {
+            # nobody is there to hear of it
+        }
+    }
+}
+
+func createIfMissing(files: FileSystem, path: string): bool {
+    if (files.directoryExists(path, None)) {
+        return false;
+    }
+    files.createDirectory(path, None);
+    return true;
+}
+
+func removeTemporaryFiles(files: FileSystem, path: string, isOurs: bool) {
+    if (isOurs) {
+        files.removeDirectory(path, None);
+        return;
+    }
+    let listing = files.listFiles(path, None);
+    var names: list[string] = [];
+    for (file in listing.files) {
+        if (not file.isDirectory() and file.path.startsWith("duckdb_temp_")) {
+            let full = joinPath(path, file.path);
+            names.push(full);
+        }
+    }
+    files.removeFiles(names);
+}

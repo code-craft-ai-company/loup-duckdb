@@ -507,4 +507,6 @@
   (handles, pins, the interfaces of the two managers), `buffer_pool.loup` (counts and eviction queues) and
   `standard_buffer_manager.loup`. Upstream's own C++ tests of them are ported. They wait for a database: the settings,
   the object cache, and the readers of files (E13.3 on).
-- Next: temporary files (E13.10, E13.12), then the states, segments and iterator of E04.17, and E04.18 on.
+- E13.10 and E13.12: `storage/temporary_file_manager.loup`: blocks of the usual size share files, others have one each;
+  nothing is compressed until there is zstd (E29.16).
+- Next: the states, segments and iterator of E04.17, and E04.18 on.
