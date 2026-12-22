@@ -476,4 +476,7 @@
 - E04.1 is not at its goal: the checked addition of INTEGER takes 1.7 ns a row at best, the reference 0.68; the goal is
   twice that. E04.15 writes that loop. The upstream tests the other items name need functions and a planner.
 - The larger tests (`all_comparisons.lpscr`, `all_executors.lpscr`) run natively only.
-- Next: E04.8 (hashes of 10,000 values a type), E04.9, then casts and arithmetic (E04.10 to E04.15).
+- E04.8: `vector_hash.loup` chooses its loop once a vector; 10,000 hashes of each of 21 types are those of the reference
+  (`hashes.tsv`, `all_hashes.lpscr`), also through dictionaries, constants and selections.
+- Of upstream's statement classes only `relation_statement` is left; it goes with the Relation API.
+- Next: E04.9, then casts and arithmetic (E04.10 to E04.15).
