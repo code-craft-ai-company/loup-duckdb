@@ -126,6 +126,7 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its
   field was called `sql`; under another name (`sourceText`) the build leaves that out. Not reduced: a small test with a
   field of the same name in two classes does not show it. Look for `value_hold` in the LLVM text of hot code.
+- A list of lists written as one literal, `[["a"], [], ["b", "c"]][k]`, crashed natively: use texts and `split`.
 - `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
 - Natively a list literal of objects of different subclasses, and a `let` of the base type bound to an `if` of two
