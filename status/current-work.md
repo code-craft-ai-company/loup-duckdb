@@ -539,3 +539,10 @@
 - E02.14: `common/bind_helpers.loup`, `common/printer.loup`, `common/unicode_bar.loup`, `replaceTypes` of
   `common/types/logical_type.loup` (TypeVisitor). ExtraOperatorInfo comes with the planner (E07), the primitive
   dictionary with the Parquet writer (E23).
+- E02.31 to E02.33: `common/render_tree.loup` and `common/tree_renderer/`: a plan as boxes, JSON, HTML, Graphviz, YAML
+  and Mermaid. 60,000 random trees give the reference's bytes (`tests/unit/common/render_trees.tsv` has 62). Operators
+  and profiler nodes become `RenderItem`s with E07 and E09.
+- E02.34, E02.35: `common/box_renderer.loup` and `box_renderer_values.loup`: results as boxes with nested values over
+  several lines. 3,000 random results (and 500 with up to thousands of rows) with random settings are the reference's,
+  with every name, type, value, NULL and quoted text marked. Values become text one by one until the casts of vectors
+  are there (E18).
