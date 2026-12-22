@@ -496,4 +496,8 @@
   that is for E31. CastFromType waits for LogicalType::Deserialize.
 - E04.14: `common/operator/string_cast.loup`: numbers, DECIMALs, dates, times and INTERVAL to VARCHAR, on the writers of
   `cast_helpers.loup`. All tests of casts read their results through it.
-- Next: E04.15 (checked arithmetic), then E04.16 (rows).
+- E04.15: `common/operator/numeric_arithmetic.loup` (+ - * / % of numbers and DECIMALs, negation, absolute value) and
+  `temporal_arithmetic.loup` (dates, times, INTERVALs), `interpolate.loup` for the quantiles. The loops of INTEGER,
+  BIGINT and DOUBLE are in `os.loops`, natively with `Volatile` accesses and one check at the end; a vector with an
+  overflow goes row by row for the message. `integer_access.loup` has the loads by size that several kernels share.
+- Next: E04.16 (rows).

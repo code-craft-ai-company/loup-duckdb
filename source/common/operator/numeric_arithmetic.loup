@@ -1,0 +1,553 @@
+@mode(host.dual)
+
+# + - * / % of numbers and of DECIMALs, the negation and the absolute value.
+# Upstream: src/include/duckdb/common/operator/{add,subtract,multiply,numeric_binary_operators,abs,negate}.hpp,
+# src/function/scalar/operator/{add,subtract,multiply}.cpp, and from arithmetic.cpp the operators for / and % with their
+# wrappers (BinaryNumericDivideWrapper, BinaryZeroIsNullWrapper). The functions themselves come with E18. Dates, times
+# and intervals: temporal_arithmetic.loup.
+#
+# A kernel is made for an operator and a physical type. INTEGER, BIGINT and DOUBLE, and the DECIMALs in a BIGINT, have
+# loops of their own behind the platform seam (os.loops); everything else goes row by row.
+
+from common.exception import (InternalException, OutOfRangeException);
+from common.numeric import (addWrap, floatBits, floatOfBits, mulWrap, subWrap, uint64ToString, unsignedDivide,
+    unsignedLess);
+from common.operator.integer_access import (isSignedInteger, loadSigned, loadUnsigned, storeInteger);
+from common.types.hugeint import (add128, Hugeint, hugeint, hugeintAddOverflows, hugeintDivideOverflows, hugeintDivMod,
+    hugeintLess, hugeintMultiplyOverflows, hugeintNegateOverflows, hugeintSubtractOverflows, hugeintToString, isZero,
+    multiply128, multiply64, negate128, powerOfTen, subtract128, uhugeintAddOverflows, uhugeintDivMod,
+    uhugeintMultiplyOverflows, uhugeintSubtractOverflows, uhugeintToString);
+from common.types.logical_type import (PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_UINT128, physicalTypeSize, physicalTypeToString);
+from common.types.validity_mask import (ValidityMask);
+from common.vector_operations.binary_executor import (BinaryKernel);
+from common.vector_operations.unary_executor import (UnaryKernel);
+from os.loops import (addDouble, addInt32, addInt64, isOutsideInt64, multiplyDouble, multiplyInt32, multiplyInt64,
+    subtractDouble, subtractInt32, subtractInt64);
+from os.memory import (load32, load64, loadDouble, store32, store64, storeDouble);
+
+const INT64_MIN: int = -9223372036854775807 - 1;
+const INT64_MAX: int = 9223372036854775807;
+
+pub const ARITHMETIC_ADD: int = 0;
+pub const ARITHMETIC_SUBTRACT: int = 1;
+pub const ARITHMETIC_MULTIPLY: int = 2;
+pub const ARITHMETIC_DIVIDE: int = 3;
+pub const ARITHMETIC_MODULO: int = 4;
+
+## What a result has to fit: nothing (AddOperator, for DECIMALs that are wide enough), the type
+## (AddOperatorOverflowCheck), or the digits of the widest DECIMAL in the type (DecimalAddOverflowCheck).
+pub const CHECK_NONE: int = 0;
+pub const CHECK_TYPE: int = 1;
+pub const CHECK_DECIMAL: int = 2;
+
+# ---- what the errors say
+
+func signOf(op: int): string {
+    return if (op == ARITHMETIC_ADD) { " + " } else { if (op == ARITHMETIC_SUBTRACT) { " - " } else { " * " } };
+}
+
+func overflowText(op: int, physical: int, check: int, left: string, right: string): string {
+    let shown = left + signOf(op) + right + ")";
+    if (check == CHECK_DECIMAL) {
+        let name = if (op == ARITHMETIC_ADD) { "addition" } else {
+            if (op == ARITHMETIC_SUBTRACT) { "subtract" } else { "multiplication" } };
+        let advice = ". You might want to add an explicit cast to a ";
+        if (physical != PHYSICAL_TYPE_INT128) {
+            return "Overflow in " + name + " of DECIMAL(18) (" + shown + advice + "bigger decimal.";
+        }
+        let end = if (op == ARITHMETIC_MULTIPLY) { advice + "decimal with a smaller scale." } else { ";" };
+        return "Overflow in " + name + " of DECIMAL(38) (" + shown + end;
+    }
+    let name = if (op == ARITHMETIC_ADD) { "addition" } else {
+        if (op == ARITHMETIC_SUBTRACT) { "subtraction" } else { "multiplication" } };
+    return "Overflow in " + name + " of " + physicalTypeToString(physical) + " (" + shown + "!";
+}
+
+func divisionOverflow(left: string, right: string): OutOfRangeException {
+    return OutOfRangeException("Overflow in division of " + left + " / " + right);
+}
+
+# ---- + - * of integers
+
+## Whether a product of two signed numbers of 64 bits is outside of 64 bits.
+pub func multiplyOverflows(a: int, b: int): bool {
+    if (a >= -2147483648 and a <= 2147483647 and b >= -2147483648 and b <= 2147483647) {
+        return false;
+    }
+    let product = multiply64(if (a < 0) { subWrap(0, a) } else { a }, if (b < 0) { subWrap(0, b) } else { b });
+    if (product.upper != 0) {
+        return true;
+    }
+    # 2^63 fits, but only below zero
+    return product.lower < 0 and ((a < 0) == (b < 0) or product.lower != INT64_MIN);
+}
+
+## Whether a sum, difference or product of two unsigned numbers of 64 bits is outside of 64 bits.
+func overflowsUnsigned(op: int, a: int, b: int): bool {
+    if (op == ARITHMETIC_ADD) {
+        return unsignedLess(addWrap(a, b), a);
+    }
+    if (op == ARITHMETIC_SUBTRACT) {
+        return unsignedLess(a, b);
+    }
+    let product = multiply64(a, b);
+    return product.upper != 0;
+}
+
+func overflowsSigned(op: int, a: int, b: int): bool {
+    if (op == ARITHMETIC_ADD) {
+        let sum = addWrap(a, b);
+        return ((a ^ sum) & (b ^ sum)) < 0;
+    }
+    if (op == ARITHMETIC_SUBTRACT) {
+        return ((a ^ b) & (a ^ subWrap(a, b))) < 0;
+    }
+    return multiplyOverflows(a, b);
+}
+
+func combined(op: int, a: int, b: int): int {
+    if (op == ARITHMETIC_ADD) {
+        return addWrap(a, b);
+    }
+    return if (op == ARITHMETIC_SUBTRACT) { subWrap(a, b) } else { mulWrap(a, b) };
+}
+
+## MultiplyOperatorOverflowCheck and the others, of two values of INTEGER or BIGINT.
+pub func checkedArithmetic(op: int, physical: int, a: int, b: int): int {
+    let v = combined(op, a, b);
+    let isInt32 = physical == PHYSICAL_TYPE_INT32;
+    if ((isInt32 and (v < -2147483648 or v > 2147483647)) or (not isInt32 and overflowsSigned(op, a, b))) {
+        throw OutOfRangeException(overflowText(op, physical, CHECK_TYPE, a.to_string(), b.to_string()));
+    }
+    return v;
+}
+
+## The highest DECIMAL that a type of `size` bytes holds.
+func highestDecimal(size: int): int {
+    if (size == 8) {
+        return 999999999999999999;
+    }
+    return if (size == 4) { 999999999 } else { 9999 };
+}
+
+class IntegerArithmetic : BinaryKernel {
+    let op: int;
+    let physical: int;
+    let check: int;
+    let isSigned: bool;
+    ## The limits of a result, for the types below 64 bits and for DECIMALs.
+    let low: int;
+    let high: int;
+
+    pub func constructor(op: int, physical: int, check: int) {
+        let size = physicalTypeSize(physical);
+        super(size, size, size);
+        this.op = op;
+        this.physical = physical;
+        this.check = check;
+        let isSigned = isSignedInteger(physical);
+        this.isSigned = isSigned;
+        var high = INT64_MAX;
+        var low = INT64_MIN;
+        if (check == CHECK_DECIMAL) {
+            high = highestDecimal(size);
+            low = 0 - high;
+        } else if (size < 8) {
+            high = (1 << (size * 8 - (if (isSigned) { 1 } else { 0 }))) - 1;
+            low = if (isSigned) { -1 - high } else { 0 };
+        }
+        this.low = low;
+        this.high = high;
+    }
+
+    func fails(a: int, b: int): OutOfRangeException {
+        let isWide = not this.isSigned and this.resultSize == 8;
+        let left: string = if (isWide) { uint64ToString(a) } else { a.to_string() };
+        let right: string = if (isWide) { uint64ToString(b) } else { b.to_string() };
+        return OutOfRangeException(overflowText(this.op, this.physical, this.check, left, right));
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let size = this.resultSize;
+        let a = if (this.isSigned) { loadSigned(left, size) } else { loadUnsigned(left, size) };
+        let b = if (this.isSigned) { loadSigned(right, size) } else { loadUnsigned(right, size) };
+        let v = combined(this.op, a, b);
+        if (this.check != CHECK_NONE) {
+            # below 64 bits a result wraps around only when two UINTEGERs are multiplied, and is below zero then
+            var isBad = v < this.low or v > this.high;
+            if (size == 8 and not isBad) {
+                isBad = if (this.isSigned) { overflowsSigned(this.op, a, b) } else {
+                    overflowsUnsigned(this.op, a, b) };
+            }
+            if (isBad) {
+                throw this.fails(a, b);
+            }
+        }
+        storeInteger(result, size, v);
+        return true;
+    }
+
+    pub override func rows(left: int, leftStep: int, right: int, rightStep: int, result: int, first: int, end: int,
+        validity: ValidityMask) {
+        let op = this.op;
+        let physical = this.physical;
+        let check = this.check;
+        let count = end - first;
+        var isDone = false;
+        if (physical == PHYSICAL_TYPE_INT32 and check != CHECK_DECIMAL) {
+            isDone = check == CHECK_NONE;
+            let isBad = if (op == ARITHMETIC_ADD) { addInt32(left, leftStep, right, rightStep, result, count) } else {
+                if (op == ARITHMETIC_SUBTRACT) { subtractInt32(left, leftStep, right, rightStep, result, count) } else {
+                    multiplyInt32(left, leftStep, right, rightStep, result, count) } };
+            isDone = isDone or not isBad;
+        } else if (physical == PHYSICAL_TYPE_INT64) {
+            let isBad = if (op == ARITHMETIC_ADD) { addInt64(left, leftStep, right, rightStep, result, count) } else {
+                if (op == ARITHMETIC_SUBTRACT) { subtractInt64(left, leftStep, right, rightStep, result, count) } else {
+                    multiplyInt64(left, leftStep, right, rightStep, result, count) } };
+            isDone = check == CHECK_NONE or
+                (not isBad and (check == CHECK_TYPE or not isOutsideInt64(result, count, this.low, this.high)));
+        }
+        if (not isDone) {
+            # one that fails is among them, or this is a type without a loop
+            super.rows(left, leftStep, right, rightStep, result, first, end, validity);
+        }
+    }
+}
+
+class HugeintArithmetic : BinaryKernel {
+    let op: int;
+    let physical: int;
+    let check: int;
+
+    pub func constructor(op: int, physical: int, check: int) {
+        super(16, 16, 16);
+        this.op = op;
+        this.physical = physical;
+        this.check = check;
+    }
+
+    func overflows(a: Hugeint, b: Hugeint): bool {
+        let op = this.op;
+        if (this.physical == PHYSICAL_TYPE_UINT128) {
+            if (op == ARITHMETIC_ADD) {
+                return uhugeintAddOverflows(a, b);
+            }
+            return if (op == ARITHMETIC_SUBTRACT) { uhugeintSubtractOverflows(a, b) } else {
+                uhugeintMultiplyOverflows(a, b) };
+        }
+        if (op == ARITHMETIC_ADD) {
+            return hugeintAddOverflows(a, b);
+        }
+        return if (op == ARITHMETIC_SUBTRACT) { hugeintSubtractOverflows(a, b) } else {
+            hugeintMultiplyOverflows(a, b) };
+    }
+
+    func fails(a: Hugeint, b: Hugeint): OutOfRangeException {
+        let isSigned = this.physical == PHYSICAL_TYPE_INT128;
+        let left: string = if (isSigned) { hugeintToString(a.upper, a.lower) } else {
+            uhugeintToString(a.upper, a.lower) };
+        let right: string = if (isSigned) { hugeintToString(b.upper, b.lower) } else {
+            uhugeintToString(b.upper, b.lower) };
+        return OutOfRangeException(overflowText(this.op, this.physical, this.check, left, right));
+    }
+
+    func finish(a: Hugeint, b: Hugeint, v: Hugeint, result: int): bool {
+        if (this.check != CHECK_NONE and this.overflows(a, b)) {
+            throw this.fails(a, b);
+        }
+        if (this.check == CHECK_DECIMAL) {
+            let high = powerOfTen(38);
+            let low = negate128(high);
+            if (not hugeintLess(v, high) or not hugeintLess(low, v)) {
+                throw this.fails(a, b);
+            }
+        }
+        store64(result, v.lower);
+        store64(result + 8, v.upper);
+        return true;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let a = hugeint(load64(left + 8), load64(left));
+        let b = hugeint(load64(right + 8), load64(right));
+        let op = this.op;
+        if (op == ARITHMETIC_ADD) {
+            let sum = add128(a, b);
+            return this.finish(a, b, sum, result);
+        }
+        if (op == ARITHMETIC_SUBTRACT) {
+            let difference = subtract128(a, b);
+            return this.finish(a, b, difference, result);
+        }
+        let product = multiply128(a, b);
+        return this.finish(a, b, product, result);
+    }
+}
+
+# ---- FLOAT and DOUBLE
+
+## With `zeroIsNull`, what is divided by zero is NULL: ieee_floating_point_ops is off.
+class RealArithmetic : BinaryKernel {
+    let op: int;
+    let zeroIsNull: bool;
+
+    pub func constructor(op: int, physical: int, zeroIsNull: bool) {
+        let size = physicalTypeSize(physical);
+        super(size, size, size, zeroIsNull);
+        this.op = op;
+        this.zeroIsNull = zeroIsNull;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let isFloat = this.resultSize == 4;
+        let a = if (isFloat) { floatOfBits(load32(left)) } else { loadDouble(left) };
+        let b = if (isFloat) { floatOfBits(load32(right)) } else { loadDouble(right) };
+        if (this.zeroIsNull and b == 0.0) {
+            return false;
+        }
+        let op = this.op;
+        # a result of two FLOATs that is rounded to a DOUBLE first is the same FLOAT
+        var v = a;
+        if (op == ARITHMETIC_ADD) {
+            v = a + b;
+        } else if (op == ARITHMETIC_SUBTRACT) {
+            v = a - b;
+        } else if (op == ARITHMETIC_MULTIPLY) {
+            v = a * b;
+        } else if (op == ARITHMETIC_DIVIDE) {
+            v = a / b;
+        } else {
+            v = a % b;
+        }
+        if (isFloat) {
+            store32(result, floatBits(v));
+        } else {
+            storeDouble(result, v);
+        }
+        return true;
+    }
+
+    pub override func rows(left: int, leftStep: int, right: int, rightStep: int, result: int, first: int, end: int,
+        validity: ValidityMask) {
+        let op = this.op;
+        if (this.resultSize == 4 or op > ARITHMETIC_MULTIPLY) {
+            super.rows(left, leftStep, right, rightStep, result, first, end, validity);
+        } else if (op == ARITHMETIC_ADD) {
+            addDouble(left, leftStep, right, rightStep, result, end - first);
+        } else if (op == ARITHMETIC_SUBTRACT) {
+            subtractDouble(left, leftStep, right, rightStep, result, end - first);
+        } else {
+            multiplyDouble(left, leftStep, right, rightStep, result, end - first);
+        }
+    }
+}
+
+# ---- / and % of integers
+
+## Both are towards zero, and NULL for a zero on the right.
+class IntegerDivision : BinaryKernel {
+    let isModulo: bool;
+    let isSigned: bool;
+    let low: int;
+
+    pub func constructor(op: int, physical: int) {
+        let size = physicalTypeSize(physical);
+        super(size, size, size, true);
+        this.isModulo = op == ARITHMETIC_MODULO;
+        this.isSigned = isSignedInteger(physical);
+        this.low = -1 << (size * 8 - 1);
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let size = this.resultSize;
+        if (this.isSigned) {
+            let a = loadSigned(left, size);
+            let b = loadSigned(right, size);
+            if (b == 0) {
+                return false;
+            }
+            if (b == -1 and a == this.low) {
+                throw divisionOverflow(a.to_string(), "-1");
+            }
+            storeInteger(result, size, if (this.isModulo) { a % b } else { a / b });
+            return true;
+        }
+        let a = loadUnsigned(left, size);
+        let b = loadUnsigned(right, size);
+        if (b == 0) {
+            return false;
+        }
+        var quotient = 0;
+        if (b > 0) {
+            quotient = unsignedDivide(a, b);
+        } else if (not unsignedLess(a, b)) {
+            quotient = 1;
+        }
+        storeInteger(result, size, if (this.isModulo) { subWrap(a, mulWrap(quotient, b)) } else { quotient });
+        return true;
+    }
+}
+
+class HugeintDivision : BinaryKernel {
+    let isModulo: bool;
+    let isSigned: bool;
+
+    pub func constructor(op: int, physical: int) {
+        super(16, 16, 16, true);
+        this.isModulo = op == ARITHMETIC_MODULO;
+        this.isSigned = physical == PHYSICAL_TYPE_INT128;
+    }
+
+    func store(v: Hugeint, result: int): bool {
+        store64(result, v.lower);
+        store64(result + 8, v.upper);
+        return true;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let a = hugeint(load64(left + 8), load64(left));
+        let b = hugeint(load64(right + 8), load64(right));
+        if (isZero(b)) {
+            return false;
+        }
+        if (this.isSigned) {
+            if (hugeintDivideOverflows(a, b)) {
+                throw divisionOverflow(hugeintToString(a.upper, a.lower), "-1");
+            }
+            let parts = hugeintDivMod(a, b);
+            return if (this.isModulo) { this.store(parts.remainder, result) } else {
+                this.store(parts.quotient, result) };
+        }
+        let parts = uhugeintDivMod(a, b);
+        return if (this.isModulo) { this.store(parts.remainder, result) } else { this.store(parts.quotient, result) };
+    }
+}
+
+# ---- which kernel
+
+func isReal(physical: int): bool { return physical == PHYSICAL_TYPE_FLOAT or physical == PHYSICAL_TYPE_DOUBLE; }
+
+func is128(physical: int): bool { return physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128; }
+
+## +, - or * of two values of a physical type.
+pub func arithmeticKernel(op: int, physical: int, check: int = CHECK_TYPE): BinaryKernel {
+    if (op > ARITHMETIC_MULTIPLY) {
+        throw InternalException("arithmeticKernel called with an operator that is not here");
+    }
+    if (isReal(physical)) {
+        return RealArithmetic(op, physical, false);
+    }
+    if (is128(physical)) {
+        return HugeintArithmetic(op, physical, check);
+    }
+    return IntegerArithmetic(op, physical, check);
+}
+
+## / or % of two values of a physical type (GetBinaryFunctionIgnoreZero). `ieee` is the setting ieee_floating_point_ops:
+## with it, a FLOAT or DOUBLE divided by zero is no NULL.
+pub func divisionKernel(op: int, physical: int, ieee: bool = false): BinaryKernel {
+    if (op != ARITHMETIC_DIVIDE and op != ARITHMETIC_MODULO) {
+        throw InternalException("divisionKernel called with an operator that is not here");
+    }
+    if (isReal(physical)) {
+        return RealArithmetic(op, physical, not ieee);
+    }
+    if (is128(physical)) {
+        return HugeintDivision(op, physical);
+    }
+    return IntegerDivision(op, physical);
+}
+
+# ---- negation and absolute value
+
+class NegateNumber : UnaryKernel {
+    let physical: int;
+    let isSigned: bool;
+
+    pub func constructor(physical: int) {
+        let size = physicalTypeSize(physical);
+        super(size, size);
+        this.physical = physical;
+        this.isSigned = isSignedInteger(physical);
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let size = this.inputSize;
+        if (size == 16) {
+            let v = hugeint(load64(input + 8), load64(input));
+            if (this.isSigned and hugeintNegateOverflows(v)) {
+                throw OutOfRangeException(NEGATION_OVERFLOW);
+            }
+            let negated = negate128(v);
+            store64(result, negated.lower);
+            store64(result + 8, negated.upper);
+            return true;
+        }
+        if (this.physical == PHYSICAL_TYPE_DOUBLE) {
+            store64(result, load64(input) ^ INT64_MIN);
+            return true;
+        }
+        if (this.physical == PHYSICAL_TYPE_FLOAT) {
+            store32(result, load32(input) ^ 2147483648);
+            return true;
+        }
+        let v = loadSigned(input, size);
+        if (this.isSigned and v == -1 << (size * 8 - 1)) {
+            throw OutOfRangeException(NEGATION_OVERFLOW);
+        }
+        storeInteger(result, size, subWrap(0, v));
+        return true;
+    }
+}
+
+pub const NEGATION_OVERFLOW: string = "Overflow in negation of numeric value!";
+
+## NegateOperator
+pub func negateKernel(physical: int): UnaryKernel { return NegateNumber(physical); }
+
+class AbsoluteNumber : UnaryKernel {
+    let physical: int;
+    let isChecked: bool;
+
+    pub func constructor(physical: int, isChecked: bool) {
+        let size = physicalTypeSize(physical);
+        super(size, size);
+        this.physical = physical;
+        this.isChecked = isChecked;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let size = this.inputSize;
+        if (size == 16) {
+            let v = hugeint(load64(input + 8), load64(input));
+            if (this.isChecked and hugeintNegateOverflows(v)) {
+                throw OutOfRangeException("Overflow on abs(" + hugeintToString(v.upper, v.lower) + ")");
+            }
+            let negated = negate128(v);
+            store64(result, if (v.upper < 0) { negated.lower } else { v.lower });
+            store64(result + 8, if (v.upper < 0) { negated.upper } else { v.upper });
+            return true;
+        }
+        if (this.physical == PHYSICAL_TYPE_DOUBLE) {
+            store64(result, load64(input) & INT64_MAX);
+            return true;
+        }
+        if (this.physical == PHYSICAL_TYPE_FLOAT) {
+            store32(result, load32(input) & 2147483647);
+            return true;
+        }
+        let v = loadSigned(input, size);
+        if (this.isChecked and v == -1 << (size * 8 - 1)) {
+            throw OutOfRangeException("Overflow on abs(" + v.to_string() + ")");
+        }
+        storeInteger(result, size, if (v < 0) { subWrap(0, v) } else { v });
+        return true;
+    }
+}
+
+## TryAbsOperator, or AbsOperator (for DECIMALs) when nothing is checked. Of the unsigned types it is the value itself:
+## they need no kernel.
+pub func absoluteKernel(physical: int, isChecked: bool = true): UnaryKernel {
+    return AbsoluteNumber(physical, isChecked);
+}

@@ -28,6 +28,7 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.files`: open, close, read, write, positional read and write, seek, truncate, sync, punch a hole, stat (of a
   path and of an open file), lock and ask who holds a lock, make and remove directories, unlink, rename, list a
   directory, read a link;
+- `os.loops`: + - * over whole vectors of INTEGER, BIGINT and DOUBLE (E04.15);
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes;
 - `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread
   (docs/design/threads.md).

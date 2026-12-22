@@ -26,8 +26,9 @@ So:
   date part, a string function or a cast. The executors of E04 come in both forms.
 - **What still costs**: a call that is not inlined away, and after each such access the test for a pending exception
   (`load32` of `os.memory` has both). A kernel with `Volatile` accesses has to be a native module, so the few loops
-  worth it (E04.15) go behind the platform seam, as `copyMemory` does. Through the executor, for 2,048 rows without
-  NULLs: a virtual `row` 4.3 ns, a loop over `os.memory` 3.4, a comparison to booleans 3.0, a selection 5.9.
+  worth it are in `os.loops`, behind the platform seam, as `copyMemory` is: + - * of INTEGER, BIGINT and DOUBLE.
+  Through the executor, for 2,048 rows without NULLs: a virtual `row` 4.3 ns, a loop over `os.memory` 3.4, a
+  comparison to booleans 3.0, a selection 5.9.
 - **Class hierarchies** (operators, expressions, catalog entries) are abstract classes. A virtual call per vector costs
   nothing that can be measured.
 - **Generics**: a generic function that calls a method of its type parameter does not build natively in 1.36.1
