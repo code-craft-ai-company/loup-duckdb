@@ -263,6 +263,19 @@
   Of statements changed at random 95.7% agree; the rest is E05.48-E05.50.
 - Trees as before: SELECT 36,058 of 36,060, CREATE and ALTER 6,331 of 6,333.
 
+## 2026-12-22: E05.48, E05.50: the grammar of the default parser as recorded patches (cloud session)
+
+- `source/parser/peg/grammar/patches/default_parser.gram` replaces and adds rules where upstream's PEG grammar and its
+  default parser differ; its header explains the notation (variants `Name1`, `!X`, `'NOT LA'`, `'NO TOKEN'`,
+  `'RAISE …'`). The files in `statements/` stay upstream's. The autocomplete extension is to read those alone.
+- A syntax error now has the text and the place of the default parser: the furthest token the patched grammar reaches.
+  Without a parser extension a query is not parsed again statement by statement (`ParserOptions.hasParserExtensions`).
+- Errors of the grammar's actions have the place of `errposition`, in characters (`refusal` in `peg_transformer.loup`).
+- `enum_util.loup` names the candidates for an unknown name (parts of E02.12: `similarityRating`, `topNJaroWinkler`).
+- `check_transformer.loup` now follows the patched grammar from `Statement`: 753 rules covered, 0 without code.
+- Checks against the reference: 38,163 statements of the suite changed at random, all with the same error and place
+  (1,631 differed before); 36,060 SELECT texts, all trees and locations equal; CREATE and ALTER 6,331 of 6,333.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
