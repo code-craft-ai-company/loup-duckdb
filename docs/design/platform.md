@@ -29,7 +29,8 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
   path and of an open file), lock and ask who holds a lock, make and remove directories, unlink, rename, list a
   directory, read a link;
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes;
-- `os.futex` (with E01.11): wait on a word of memory, with a time limit, and wake the waiters (docs/design/threads.md).
+- `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread
+  (docs/design/threads.md).
 
 Clocks come from the runtime's `system.time`, the environment from the prelude's `env`: both work on every lane.
 

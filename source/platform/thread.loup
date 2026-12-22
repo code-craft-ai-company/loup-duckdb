@@ -1,0 +1,333 @@
+@mode(host.dual)
+
+# Threads and what they use to wait for each other (docs/design/threads.md).
+# Upstream: src/common/thread_util.cpp, src/include/duckdb/common/thread.hpp, src/include/duckdb/common/mutex.hpp,
+# src/include/duckdb/common/shared_mutex.hpp, src/include/duckdb/common/atomic.hpp; the condition variable is that of
+# the C++ library, the semaphore LightweightSemaphore of third_party/concurrentqueue.
+# Each of these is a word or two of raw memory, so its fields never change and threads may share it. On x86-64 an
+# aligned load sees what was stored before the value it reads, and a store comes after everything written before it.
+# Not ported here yet: SleepMs that ends when its query is interrupted takes the check as a class (E09 passes the client
+# context).
+
+import system.time as time;
+from os.memory import (compareExchange, exchange, fetchAdd, freeSmall, getSmall, load64, store64);
+from os.threads import (currentThread, futexWait, futexWake, spinHint);
+
+const EVERYONE: int = 2147483647;
+const NANOS_PER_MICRO: int = 1000;
+const MICROS_PER_MSEC: int = 1000;
+## How often a lock is looked at again before its thread goes to sleep.
+const SPINS: int = 64;
+
+## atomic<idx_t>. The memory goes with the last reference.
+pub class AtomicWord implements Finalizable, Sendable {
+    pub let address: int;
+
+    pub func constructor(value: int = 0) {
+        this.address = getSmall(8);
+        store64(this.address, value);
+    }
+
+    pub modifier func finalize(): void {
+        freeSmall(this.address, 8);
+    }
+
+    pub func load(): int { return load64(this.address); }
+    pub func store(v: int): void { exchange(this.address, v); }
+    ## The value before.
+    pub func add(v: int): int { return fetchAdd(this.address, v); }
+    pub func swap(v: int): int { return exchange(this.address, v); }
+    ## Store `desired` if the word holds `expected`; whether it did.
+    pub func replace(expected: int, desired: int): bool {
+        return compareExchange(this.address, expected, desired) == expected;
+    }
+}
+
+# A lock is 0 when it is free, 1 when it is held, and 2 when it is held and someone may be asleep for it.
+
+func acquireSlowly(a: int): void {
+    for (i in 0..SPINS) {
+        if (load64(a) == 0 and compareExchange(a, 0, 1) == 0) {
+            return;
+        }
+        spinHint();
+    }
+    while (exchange(a, 2) != 0) {
+        futexWait(a, 2);
+    }
+}
+
+pub func acquireWord(a: int): void {
+    if (compareExchange(a, 0, 1) != 0) {
+        acquireSlowly(a);
+    }
+}
+
+pub func releaseWord(a: int): void {
+    if (exchange(a, 0) == 2) {
+        futexWake(a, 1);
+    }
+}
+
+## std::mutex. Whoever may throw while holding it releases it in a `finally`.
+pub class Lock implements Finalizable, Sendable {
+    pub let address: int;
+
+    pub func constructor() {
+        this.address = getSmall(8);
+    }
+
+    pub modifier func finalize(): void {
+        freeSmall(this.address, 8);
+    }
+
+    pub func acquire(): void { acquireWord(this.address); }
+    pub func tryAcquire(): bool { return compareExchange(this.address, 0, 1) == 0; }
+    pub func release(): void { releaseWord(this.address); }
+}
+
+const WRITER: int = 1073741824;
+
+## std::shared_mutex: many readers or one writer. The first word counts the readers, or is WRITER; the second counts
+## those asleep.
+pub class SharedLock implements Finalizable, Sendable {
+    pub let address: int;
+
+    pub func constructor() {
+        this.address = getSmall(16);
+    }
+
+    pub modifier func finalize(): void {
+        freeSmall(this.address, 16);
+    }
+
+    func waitWhile(found: int): void {
+        fetchAdd(this.address + 8, 1);
+        futexWait(this.address, found);
+        fetchAdd(this.address + 8, -1);
+    }
+
+    func wakeAll(): void {
+        if (load64(this.address + 8) != 0) {
+            futexWake(this.address, EVERYONE);
+        }
+    }
+
+    pub func acquire(): void {
+        while (true) {
+            let found = compareExchange(this.address, 0, WRITER);
+            if (found == 0) {
+                return;
+            }
+            this.waitWhile(found);
+        }
+    }
+
+    pub func release(): void {
+        exchange(this.address, 0);
+        this.wakeAll();
+    }
+
+    pub func acquireShared(): void {
+        while (true) {
+            let found = load64(this.address);
+            if (found == WRITER) {
+                this.waitWhile(found);
+            } else if (compareExchange(this.address, found, found + 1) == found) {
+                return;
+            }
+        }
+    }
+
+    pub func releaseShared(): void {
+        if (fetchAdd(this.address, -1) == 1) {
+            this.wakeAll();
+        }
+    }
+}
+
+## std::condition_variable. Its word counts the notifications.
+pub class Signal implements Finalizable, Sendable {
+    pub let address: int;
+
+    pub func constructor() {
+        this.address = getSmall(8);
+    }
+
+    pub modifier func finalize(): void {
+        freeSmall(this.address, 8);
+    }
+
+    ## Give `lock` back, sleep until a notification, and take the lock again. It may also return without one, so wait
+    ## in a loop that checks the condition.
+    pub func wait(lock: Lock): void {
+        let seen = load64(this.address);
+        lock.release();
+        futexWait(this.address, seen);
+        lock.acquire();
+    }
+
+    ## The same for `micros` at most; false when the time ran out.
+    pub func waitFor(lock: Lock, micros: int): bool {
+        let seen = load64(this.address);
+        lock.release();
+        let woken = futexWait(this.address, seen, atLeastZero(micros) * NANOS_PER_MICRO);
+        lock.acquire();
+        return woken;
+    }
+
+    pub func notifyOne(): void {
+        fetchAdd(this.address, 1);
+        futexWake(this.address, 1);
+    }
+
+    pub func notifyAll(): void {
+        fetchAdd(this.address, 1);
+        futexWake(this.address, EVERYONE);
+    }
+}
+
+func atLeastZero(v: int): int {
+    return if (v < 0) { 0 } else { v };
+}
+
+## LightweightSemaphore: the first word is what can be taken, the second counts those asleep.
+pub class Semaphore implements Finalizable, Sendable {
+    pub let address: int;
+
+    pub func constructor(count: int = 0) {
+        this.address = getSmall(16);
+        store64(this.address, count);
+    }
+
+    pub modifier func finalize(): void {
+        freeSmall(this.address, 16);
+    }
+
+    pub func signal(count: int = 1): void {
+        fetchAdd(this.address, count);
+        if (load64(this.address + 8) != 0) {
+            futexWake(this.address, count);
+        }
+    }
+
+    pub func tryWait(): bool {
+        var found = load64(this.address);
+        while (found > 0) {
+            let now = compareExchange(this.address, found, found - 1);
+            if (now == found) {
+                return true;
+            }
+            found = now;
+        }
+        return false;
+    }
+
+    pub func wait(): void {
+        while (not this.tryWait()) {
+            fetchAdd(this.address + 8, 1);
+            futexWait(this.address, 0);
+            fetchAdd(this.address + 8, -1);
+        }
+    }
+
+    ## Wait for `micros` at most; whether it got one.
+    pub func waitFor(micros: int): bool {
+        let end = monotonicMicros() + micros;
+        while (not this.tryWait()) {
+            let left = end - monotonicMicros();
+            if (left <= 0) {
+                return false;
+            }
+            fetchAdd(this.address + 8, 1);
+            futexWait(this.address, 0, left * NANOS_PER_MICRO);
+            fetchAdd(this.address + 8, -1);
+        }
+        return true;
+    }
+
+    pub func availableApprox(): int { return load64(this.address); }
+}
+
+## What a thread does. It has to catch what it throws: an error that leaves `run` is lost.
+pub abstract class ThreadBody {
+    pub func constructor() { }
+    pub abstract func run(): void;
+}
+
+## A started thread. Its body may hold whatever objects it likes; that their use is safe is up to their locks, as in
+## upstream. The handle of the runtime is not kept: natively it cannot be joined from a field. The runtime takes back
+## the stack of a thread that ended when the next one starts.
+pub class RunningThread implements Sendable {
+    let body: ThreadBody;
+    let ended: AtomicWord;
+
+    pub func constructor(body: ThreadBody) {
+        this.body = body;
+        this.ended = AtomicWord();
+    }
+
+    func runBody(): void {
+        try {
+            this.body.run();
+        } catch (Exception as e) { }
+        this.ended.store(1);
+        futexWake(this.ended.address, EVERYONE);
+    }
+
+    ## std::thread::join; any thread may, and more than once.
+    pub func waitForEnd(): void {
+        while (this.ended.load() == 0) {
+            futexWait(this.ended.address, 0);
+        }
+    }
+}
+
+## Run `body` in a thread of its own; in the interpreter it has ended when this returns.
+pub func startThread(body: ThreadBody): RunningThread {
+    let running = RunningThread(body);
+    let handle: ThreadHandle[int] = Thread.spawnWith(func(): int {
+        running.runBody();
+        return 0;
+    });
+    return running;
+}
+
+## ThreadUtil::GetThreadId and GetThreadIdString
+pub func threadId(): int { return currentThread(); }
+pub func threadIdText(): string { return currentThread().to_string(); }
+
+func monotonicMicros(): int { return time.monotonicNs() / NANOS_PER_MICRO; }
+
+## ThreadUtil::SleepMicroSeconds
+pub func sleepMicros(micros: int): void {
+    if (micros > 0) {
+        time.sleepNs(micros * NANOS_PER_MICRO);
+    }
+}
+
+## What may end a sleep early, by throwing.
+pub abstract class SleepCheck {
+    pub func constructor() { }
+    pub abstract func check(): void;
+}
+
+const SLEEP_INTERVAL_MICROS: int = 100000;
+
+## ThreadUtil::SleepMs: it asks `interruption` every 100 ms.
+pub func sleepMillis(millis: int, interruption: Option[SleepCheck] = None): void {
+    let end = monotonicMicros() + millis * MICROS_PER_MSEC;
+    while (true) {
+        match (interruption) {
+            Some(i) => {
+                i.check();
+            }
+            None => { }
+        }
+        let left = end - monotonicMicros();
+        if (left <= 0) {
+            return;
+        }
+        sleepMicros(if (left < SLEEP_INTERVAL_MICROS) { left } else { SLEEP_INTERVAL_MICROS });
+    }
+}

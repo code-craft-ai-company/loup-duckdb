@@ -1,0 +1,184 @@
+@mode(host.dual)
+
+# The memory behind every buffer (docs/design/memory.md): what malloc, realloc and free do for upstream.
+# Upstream: src/common/allocator/allocator_standard.cpp; allocator_jemalloc.cpp and third_party/jemalloc have no
+# counterpart.
+# Callers know the size of what they give back, so blocks carry nothing. Up to 2 KiB they come from the runtime's heap,
+# up to 512 KiB from classes, four for each doubling, above that from the system. A free block of a class holds the
+# address of the next one in its first word. A size that is a multiple of 4 KiB gets an address that is one too.
+
+from platform.time import (monotonicNanos);
+from os.memory import (checksBlocks, copyMemory, dropPages, freePages, freeSmall, getPages, getSmall, load64,
+    resizePages, store64);
+from platform.thread import (acquireWord, releaseWord);
+
+const PAGE: int = 4096;
+const LARGEST_SMALL: int = 2048;
+const LARGEST_CLASS: int = 524288;
+const CLASSES: int = 32;
+const CHUNK: int = 4194304;
+## What a class takes from the chunk at a time, at least one block.
+const RUN: int = 65536;
+
+# The words of the heap: for each class its lock and its first free block, then the lock, the next free byte and the end
+# of the chunk, and when memory was last given back.
+const CHUNK_LOCK: int = 512;
+const CHUNK_NEXT: int = 520;
+const CHUNK_END: int = 528;
+const LAST_TRIM: int = 536;
+const HEAP_SIZE: int = 544;
+
+var heapWord: int = 0;
+
+## Made by the first allocation, which comes before the first thread.
+func heap(): int {
+    if (heapWord == 0) {
+        heapWord = getSmall(HEAP_SIZE);
+    }
+    return heapWord;
+}
+
+func pagesOf(size: int): int {
+    return (size + PAGE - 1) & (0 - PAGE);
+}
+
+## The class for a size of 2049 to 524288 bytes: 0 is 2560, 3 is 4096, 7 is 8192, 31 is 524288.
+pub func classOf(size: int): int {
+    var c = 0;
+    var top = LARGEST_SMALL * 2;
+    while (size > top) {
+        top = top * 2;
+        c = c + 4;
+    }
+    return c + (size - 1 - top / 2) / (top / 8);
+}
+
+pub func classSize(c: int): int {
+    let half = LARGEST_SMALL << (c / 4);
+    return half + (c % 4 + 1) * (half / 4);
+}
+
+## Free blocks of a class, linked, straight from the chunk: the first of them, or 0 when the system has no memory left.
+func carve(h: int, size: int): int {
+    let count: int = if (size >= RUN) { 1 } else { RUN / size };
+    let bytes = pagesOf(size * count);
+    acquireWord(h + CHUNK_LOCK);
+    var a = load64(h + CHUNK_NEXT);
+    if (a + bytes > load64(h + CHUNK_END) or a == 0) {
+        # what is left of the old chunk is lost: less than one run in 4 MiB
+        a = getPages(CHUNK);
+        if (a != 0) {
+            store64(h + CHUNK_END, a + CHUNK);
+        }
+    }
+    if (a != 0) {
+        store64(h + CHUNK_NEXT, a + bytes);
+    }
+    releaseWord(h + CHUNK_LOCK);
+    if (a == 0) {
+        return 0;
+    }
+    for (i in 0..count) {
+        let next: int = if (i + 1 < count) { a + (i + 1) * size } else { 0 };
+        store64(a + i * size, next);
+    }
+    return a;
+}
+
+## `size` bytes with any content, or 0 when the system has no memory left.
+pub func allocateBytes(size: int): int {
+    if (checksBlocks()) {
+        return getPages(size);
+    }
+    if (size <= LARGEST_SMALL) {
+        return getSmall(size);
+    }
+    if (size > LARGEST_CLASS) {
+        return getPages(pagesOf(size));
+    }
+    let c = classOf(size);
+    let h = heap();
+    let lock = h + c * 16;
+    acquireWord(lock);
+    var a = load64(lock + 8);
+    if (a == 0) {
+        a = carve(h, classSize(c));
+    }
+    if (a != 0) {
+        store64(lock + 8, load64(a));
+    }
+    releaseWord(lock);
+    return a;
+}
+
+pub func freeBytes(a: int, size: int): void {
+    if (checksBlocks()) {
+        freePages(a, size);
+    } else if (size <= LARGEST_SMALL) {
+        freeSmall(a, size);
+    } else if (size > LARGEST_CLASS) {
+        freePages(a, pagesOf(size));
+    } else {
+        let lock = heap() + classOf(size) * 16;
+        acquireWord(lock);
+        store64(a, load64(lock + 8));
+        store64(lock + 8, a);
+        releaseWord(lock);
+    }
+}
+
+## The same bytes in a block of another size; 0 when the system has no memory left, and then the old one is still there.
+pub func reallocateBytes(a: int, oldSize: int, size: int): int {
+    if (not checksBlocks() and oldSize > LARGEST_SMALL and size > LARGEST_SMALL) {
+        if (oldSize > LARGEST_CLASS and size > LARGEST_CLASS) {
+            let before = pagesOf(oldSize);
+            let after = pagesOf(size);
+            return if (before == after) { a } else { resizePages(a, before, after) };
+        }
+        if (oldSize <= LARGEST_CLASS and size <= LARGEST_CLASS and classOf(oldSize) == classOf(size)) {
+            return a;
+        }
+    }
+    let b = allocateBytes(size);
+    if (b != 0) {
+        copyMemory(b, a, if (oldSize < size) { oldSize } else { size });
+        freeBytes(a, oldSize);
+    }
+    return b;
+}
+
+const TRIM_INTERVAL_NANOS: int = 100000000;
+
+## Allocator::MallocTrim: give the pages of free blocks back to the system, at most every 100 ms. Blocks up to 4 KiB
+## stay: their first word is in use.
+pub func trimFreeBytes(): void {
+    if (checksBlocks()) {
+        return;
+    }
+    let h = heap();
+    let now = monotonicNanos();
+    acquireWord(h + CHUNK_LOCK);
+    let last = load64(h + LAST_TRIM);
+    let due = last == 0 or now - last >= TRIM_INTERVAL_NANOS;
+    if (due) {
+        store64(h + LAST_TRIM, now);
+    }
+    releaseWord(h + CHUNK_LOCK);
+    if (not due) {
+        return;
+    }
+    for (c in 0..CLASSES) {
+        let size = classSize(c);
+        if (size < 2 * PAGE or size % PAGE != 0) {
+            continue;
+        }
+        let lock = h + c * 16;
+        acquireWord(lock);
+        var a = load64(lock + 8);
+        while (a != 0) {
+            dropPages(a + PAGE, size - PAGE);
+            a = load64(a);
+        }
+        releaseWord(lock);
+    }
+}

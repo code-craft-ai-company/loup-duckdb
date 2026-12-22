@@ -1,0 +1,382 @@
+@mode(host.dual)
+
+# The file system of a database: it finds the one a path belongs to and opens compressed files and pipes.
+# Upstream: src/common/virtual_file_system.cpp, src/include/duckdb/common/virtual_file_system.hpp.
+# Not ported here yet: the GZIP file system (E02), so a .gz file cannot be opened; the caching file systems (E13);
+# loading the extension for a remote path, and the error that asks for it (E30).
+
+from common.enums.file_compression_type import (isFileCompressed, FILE_COMPRESSION_AUTO_DETECT, FILE_COMPRESSION_GZIP,
+    FILE_COMPRESSION_UNCOMPRESSED, FILE_COMPRESSION_ZSTD);
+from common.enums.file_glob_options import (FileGlobInput);
+from common.exception import (InvalidInputException, NotImplementedException, PermissionException);
+from common.file_open_flags import (FileOpenFlags, FILE_FLAGS_WRITE);
+from common.file_opener import (FileOpener);
+from common.file_system import (FileHandle, FileListing, FileMetadata, FileSystem, FILE_TYPE_FIFO);
+from common.local_file_system import (createLocalFileSystem);
+from common.multi_file.multi_file_list import (MultiFileList);
+from common.pipe_file_system import (openPipe);
+from platform.thread import (Lock);
+
+## The file systems in use. It never changes: a change makes a new one, so a query keeps the one it started with.
+class FileSystemRegistry {
+    pub let defaultFileSystem: FileSystem;
+    pub let subSystems: list[FileSystem];
+    pub let compressed: dict[int, FileSystem];
+    pub let disabled: list[string];
+
+    pub func constructor(defaultFileSystem: FileSystem, subSystems: list[FileSystem],
+        compressed: dict[int, FileSystem], disabled: list[string]) {
+        this.defaultFileSystem = defaultFileSystem;
+        this.subSystems = subSystems;
+        this.compressed = compressed;
+        this.disabled = disabled;
+    }
+
+    pub func isDisabled(name: string): bool {
+        return this.disabled.indexOf(name) >= 0;
+    }
+
+    ## FindFileSystemInternal: the last sub-system that takes the path, or the first set by hand; else the default.
+    pub func find(path: string): FileSystem {
+        var found = this.defaultFileSystem;
+        for (fs in this.subSystems) {
+            if (fs.canHandleFile(path)) {
+                found = fs;
+                if (fs.isManuallySet()) {
+                    break;
+                }
+            }
+        }
+        return found;
+    }
+
+    pub func named(name: string): Option[FileSystem] {
+        for (fs in this.subSystems) {
+            let other = fs.getName();
+            if (other == name) {
+                return Some(fs);
+            }
+        }
+        return None;
+    }
+
+    pub func findEnabled(path: string): FileSystem {
+        let fs = this.find(path);
+        let name = fs.getName();
+        if (this.isDisabled(name)) {
+            throw disabledError(name);
+        }
+        return fs;
+    }
+}
+
+func disabledError(name: string): PermissionException {
+    return PermissionException("File system " + name + " has been disabled by configuration");
+}
+
+func withSubSystem(registry: FileSystemRegistry, fs: FileSystem): FileSystemRegistry {
+    let name = fs.getName();
+    var subSystems: list[FileSystem] = [];
+    for (other in registry.subSystems) {
+        let otherName = other.getName();
+        if (otherName == name) {
+            throw InvalidInputException("Filesystem with name " + name
+                + " has already been registered, cannot re-register!");
+        }
+        subSystems.push(other);
+    }
+    subSystems.push(fs);
+    return FileSystemRegistry(registry.defaultFileSystem, subSystems, registry.compressed, registry.disabled);
+}
+
+func withoutSubSystem(registry: FileSystemRegistry, name: string): FileSystemRegistry {
+    var subSystems: list[FileSystem] = [];
+    for (fs in registry.subSystems) {
+        let other = fs.getName();
+        if (other != name) {
+            subSystems.push(fs);
+        }
+    }
+    return FileSystemRegistry(registry.defaultFileSystem, subSystems, registry.compressed, registry.disabled);
+}
+
+func withCompressed(registry: FileSystemRegistry, compression: int, fs: FileSystem): FileSystemRegistry {
+    var compressed: dict[int, FileSystem] = {};
+    for (k in registry.compressed) {
+        compressed[k] = registry.compressed[k];
+    }
+    compressed[compression] = fs;
+    return FileSystemRegistry(registry.defaultFileSystem, registry.subSystems, compressed, registry.disabled);
+}
+
+func withDisabled(registry: FileSystemRegistry, names: list[string]): FileSystemRegistry {
+    var disabled: list[string] = [];
+    for (name in names) {
+        if (name == "") {
+            continue;
+        }
+        if (disabled.indexOf(name) >= 0) {
+            throw InvalidInputException("Duplicate disabled file system \"" + name + "\"");
+        }
+        disabled.push(name);
+    }
+    for (name in registry.disabled) {
+        if (disabled.indexOf(name) < 0) {
+            throw InvalidInputException("File system \"" + name
+                + "\" has been disabled previously, it cannot be re-enabled");
+        }
+    }
+    return FileSystemRegistry(registry.defaultFileSystem, registry.subSystems, registry.compressed, disabled);
+}
+
+pub class VirtualFileSystem : FileSystem {
+    let lock: Lock;
+    let changes: Lock;
+    var registry: FileSystemRegistry;
+
+    pub func constructor(inner: FileSystem) {
+        super();
+        this.lock = Lock();
+        this.changes = Lock();
+        this.registry = FileSystemRegistry(inner, [], {}, []);
+    }
+
+    ## The field changes under the lock, so it is also read under it.
+    func current(): FileSystemRegistry {
+        this.lock.acquire();
+        let registry = this.registry;
+        this.lock.release();
+        return registry;
+    }
+
+    modifier func replace(registry: FileSystemRegistry): void {
+        this.lock.acquire();
+        this.registry = registry;
+        this.lock.release();
+    }
+
+    func find(path: string): FileSystem {
+        let registry = this.current();
+        return registry.findEnabled(path);
+    }
+
+    pub override func getName(): string { return "VirtualFileSystem"; }
+
+    pub func getDefaultFileSystem(): FileSystem {
+        let registry = this.current();
+        let name = registry.defaultFileSystem.getName();
+        if (registry.isDisabled(name)) {
+            throw disabledError(name);
+        }
+        return registry.defaultFileSystem;
+    }
+
+    pub override func tryOpenFile(path: string, flags: FileOpenFlags, opener: Option[FileOpener]): Option[FileHandle] {
+        var compression = flags.compression;
+        if (compression == FILE_COMPRESSION_AUTO_DETECT) {
+            compression = FILE_COMPRESSION_UNCOMPRESSED;
+            if (isFileCompressed(path, FILE_COMPRESSION_GZIP)) {
+                compression = FILE_COMPRESSION_GZIP;
+            } else if (isFileCompressed(path, FILE_COMPRESSION_ZSTD)) {
+                compression = FILE_COMPRESSION_ZSTD;
+            }
+        }
+        let registry = this.current();
+        let fs = registry.findEnabled(path);
+        let plainly = FileOpenFlags(flags.flags, flags.lock);
+        let opened: Option[FileHandle] = fs.tryOpenFile(path, plainly, opener);
+        match (opened) {
+            Some(handle) => {
+                if (handle.getType() == FILE_TYPE_FIFO) {
+                    return Some(openPipe(handle));
+                }
+                if (compression == FILE_COMPRESSION_UNCOMPRESSED) {
+                    return opened;
+                }
+                let found: Option[FileSystem] = registry.compressed.get(compression);
+                match (found) {
+                    Some(compressedFs) => {
+                        return Some(compressedFs.openCompressedFile(handle, flags.has(FILE_FLAGS_WRITE)));
+                    }
+                    None => { }
+                }
+                var message = "Attempting to open a compressed file, but the compression type is not supported";
+                if (compression == FILE_COMPRESSION_ZSTD) {
+                    message = message + ".\nConsider explicitly \"INSTALL parquet; LOAD parquet;\" to support this "
+                        + "compression scheme";
+                }
+                throw NotImplementedException(message);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+
+    # What a handle can do is up to the file system that opened it.
+
+    pub override func readAt(handle: FileHandle, a: int, n: int, location: int): void {
+        handle.fileSystem.readAt(handle, a, n, location);
+    }
+
+    pub override func writeAt(handle: FileHandle, a: int, n: int, location: int): void {
+        handle.fileSystem.writeAt(handle, a, n, location);
+    }
+
+    pub override func read(handle: FileHandle, a: int, n: int): int { return handle.fileSystem.read(handle, a, n); }
+    pub override func write(handle: FileHandle, a: int, n: int): int { return handle.fileSystem.write(handle, a, n); }
+    pub override func getFileSize(handle: FileHandle): int { return handle.fileSystem.getFileSize(handle); }
+
+    pub override func getLastModifiedTime(handle: FileHandle): int {
+        return handle.fileSystem.getLastModifiedTime(handle);
+    }
+
+    pub override func getVersionTag(handle: FileHandle): string {
+        let tag = handle.fileSystem.getVersionTag(handle);
+        return tag;
+    }
+
+    pub override func getFileType(handle: FileHandle): int { return handle.fileSystem.getFileType(handle); }
+    pub override func stats(handle: FileHandle): FileMetadata { return handle.fileSystem.stats(handle); }
+    pub override func truncate(handle: FileHandle, size: int): void { handle.fileSystem.truncate(handle, size); }
+    pub override func fileSync(handle: FileHandle): void { handle.fileSystem.fileSync(handle); }
+
+    # What is done with a path is up to the file system it belongs to.
+
+    pub override func directoryExists(directory: string, opener: Option[FileOpener]): bool {
+        return this.find(directory).directoryExists(directory, opener);
+    }
+
+    pub override func createDirectory(directory: string, opener: Option[FileOpener]): void {
+        this.find(directory).createDirectory(directory, opener);
+    }
+
+    pub override func removeDirectory(directory: string, opener: Option[FileOpener]): void {
+        this.find(directory).removeDirectory(directory, opener);
+    }
+
+    pub override func listFiles(directory: string, opener: Option[FileOpener]): FileListing {
+        return this.find(directory).listFiles(directory, opener);
+    }
+
+    pub override func moveFile(source: string, target: string, opener: Option[FileOpener]): void {
+        this.find(source).moveFile(source, target, opener);
+    }
+
+    pub override func fileExists(filename: string, opener: Option[FileOpener]): bool {
+        return this.find(filename).fileExists(filename, opener);
+    }
+
+    pub override func isPipe(filename: string, opener: Option[FileOpener]): bool {
+        return this.find(filename).isPipe(filename, opener);
+    }
+
+    pub override func removeFile(filename: string, opener: Option[FileOpener]): void {
+        this.find(filename).removeFile(filename, opener);
+    }
+
+    pub override func tryRemoveFile(filename: string, opener: Option[FileOpener] = None): bool {
+        return this.find(filename).tryRemoveFile(filename, opener);
+    }
+
+    pub override func canonicalizePath(path: string, opener: Option[FileOpener]): string {
+        let fs = this.find(path);
+        let canonical = fs.canonicalizePath(path, opener);
+        return canonical;
+    }
+
+    pub override func globLazily(path: string, input: FileGlobInput, opener: Option[FileOpener]): MultiFileList {
+        return this.find(path).globFileList(path, input, opener);
+    }
+
+    # The changes of the registry, one after the other.
+
+    pub override func registerSubSystem(fs: FileSystem): void {
+        this.changes.acquire();
+        try {
+            let changed = withSubSystem(this.current(), fs);
+            safe {
+                this.replace(changed);
+            }
+        } finally {
+            this.changes.release();
+        }
+    }
+
+    pub override func registerCompressedFileSystem(compression: int, fs: FileSystem): void {
+        this.changes.acquire();
+        try {
+            let changed = withCompressed(this.current(), compression, fs);
+            safe {
+                this.replace(changed);
+            }
+        } finally {
+            this.changes.release();
+        }
+    }
+
+    pub override func unregisterSubSystem(name: string): void {
+        this.extractSubSystem(name);
+    }
+
+    ## None when it is disabled or not there. Handles keep the file system they came from.
+    pub override func extractSubSystem(name: string): Option[FileSystem] {
+        var found: Option[FileSystem] = None;
+        this.changes.acquire();
+        try {
+            let before = this.current();
+            if (not before.isDisabled(name)) {
+                found = before.named(name);
+                if (found != None) {
+                    let changed = withoutSubSystem(before, name);
+                    safe {
+                        this.replace(changed);
+                    }
+                }
+            }
+        } finally {
+            this.changes.release();
+        }
+        return found;
+    }
+
+    pub override func setDisabledFileSystems(names: list[string]): void {
+        this.changes.acquire();
+        try {
+            let changed = withDisabled(this.current(), names);
+            safe {
+                this.replace(changed);
+            }
+        } finally {
+            this.changes.release();
+        }
+    }
+
+    pub override func subSystemIsDisabled(name: string): bool {
+        return this.current().isDisabled(name);
+    }
+
+    pub override func isDisabledForPath(path: string): bool {
+        let registry = this.current();
+        if (registry.disabled.length() == 0) {
+            return false;
+        }
+        let name = registry.find(path).getName();
+        return registry.isDisabled(name);
+    }
+
+    pub override func listSubSystems(): list[string] {
+        var names: list[string] = [];
+        let registry = this.current();
+        for (fs in registry.subSystems) {
+            let name = fs.getName();
+            names.push(name);
+        }
+        return names;
+    }
+}
+
+## A virtual file system over the local one.
+pub func createVirtualFileSystem(): VirtualFileSystem {
+    return VirtualFileSystem(createLocalFileSystem());
+}

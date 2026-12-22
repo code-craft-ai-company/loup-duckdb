@@ -420,5 +420,10 @@
   an object built in the argument list of a call leaks when the callee throws (`docs/conventions.md`).
 - `run.loup --check` with the outcomes recorded under `force_storage`: 4,097 files as upstream, 0 different, 23 not
   compared. The recording for `peg_parser_strict` is still running.
-- Next: E01.9 allocator, E01.11 threads, E01.12 resources, E01.13 clocks, E01.6
-  compressed files; then E03.
+- E01.9 `platform/allocator.loup` (size classes and pages) and `common/allocator.loup` (`Allocator`, `AllocatedData`);
+  E01.11 `platform/thread.loup` over `os.threads` (locks, signals, semaphores, atomic words, threads); E01.12
+  `common/cgroups.loup` (natively the same memory limit and processor count as the reference reports on this machine);
+  E01.13 `platform/time.loup`, `platform/env.loup`; E01.6 `common/virtual_file_system.loup` and pipes; E01.7
+  `common/opener_file_system.loup`. The thread test ran 60 times and the allocator test 20 times natively without a
+  wrong count or a leak. These items stay open: their "done when" needs SQL (settings, extensions, compressed files).
+- Next: E02 as far as E03 needs it, then E03 types and vectors.
