@@ -494,4 +494,6 @@
   timestamps) and `binary_cast.loup` (BLOB, BIT, UUID, GEOMETRY, pointers); `other_casts.tsv`, some 970,000 random casts
   once more. Where ICU does the cast in the reference (zones with names, far years in TIMESTAMPTZ) nothing is compared:
   that is for E31. CastFromType waits for LogicalType::Deserialize.
-- Next: E04.14, then E04.15.
+- E04.14: `common/operator/string_cast.loup`: numbers, DECIMALs, dates, times and INTERVAL to VARCHAR, on the writers of
+  `cast_helpers.loup`. All tests of casts read their results through it.
+- Next: E04.15 (checked arithmetic), then E04.16 (rows).
