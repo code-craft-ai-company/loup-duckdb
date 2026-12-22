@@ -33,7 +33,7 @@ EPIC = {
              'schemes (file://, s3:// kept as opaque prefixes); AddSuffixToPath. Done when: unit tests with '
              'upstream\'s cases pass, including the file:// forms.'),
             ('E01.4', 'Host backend: POSIX file operations', F, 'p1',
-             'Upstream: src/common/local_file_system.cpp. Loup: source/platform/host/local_file_system.loup. Part '
+             'Upstream: src/common/local_file_system.cpp. Loup: source/common/local_file_system.loup. Part '
              '1 of the file (its first 835 lines; the Windows branch, lines 836-1441, is dropped): open with '
              'O_CLOEXEC and optional O_DIRECT, read/write loops with pread/pwrite, short-read and EINTR handling, '
              'Trim via fallocate punch-hole, Truncate, FileSync (fdatasync / F_FULLFSYNC), stat into '
@@ -43,7 +43,7 @@ EPIC = {
              'test/sql/attach. Done when: platform unit tests pass and two processes contend for one .duckdb file '
              'with the reference\'s message.'),
             ('E01.5', 'Host backend: directories, listing, glob and canonical paths', F, 'p1',
-             'Upstream: src/common/local_file_system.cpp. Loup: source/platform/host/local_file_system.loup. Part '
+             'Upstream: src/common/local_file_system.cpp. Loup: source/common/local_file_system.loup. Part '
              '2 of the file (lines 1443-1844): DirectoryExists, CreateDirectory, recursive RemoveDirectory, '
              'MoveFile, ListFiles with the directory flag, Glob with *, ?, [..], ** crawling (only one ** per '
              'pattern, symlinks not followed in a crawl), results in sorted order, CanonicalizePath and '

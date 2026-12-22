@@ -7,8 +7,8 @@
 | `harness/run.loup` | the suite, one process per file | `loup run tests/harness/run.loup -- --engine loup [SPEC]` |
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 
-`loup run tools/ci.loup --` runs everything: build, generated modules, unit tests, and the suite against the last
-scoreboard. It is what the state of main means (E00.4).
+`loup run tools/ci.loup --` runs everything: build, generated modules, unit tests (interpreted, and those of the
+platform layer natively too), and the suite against the last scoreboard. It is what the state of main means (E00.4).
 
 The upstream suite is `third_party/duckdb-1.5.6/test` (4,870 `.test`/`.test_slow` files), with its data in
 `third_party/duckdb-1.5.6/data`. It is never copied or edited: `tools/fetch-upstream.sh` fails if the clone has

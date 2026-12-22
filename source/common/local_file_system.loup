@@ -1,0 +1,840 @@
+@mode(host.dual)
+
+# The files of the machine, over the os seam of source/platform (docs/design/platform.md), and globs over them.
+# Upstream: src/common/local_file_system.cpp, src/include/duckdb/common/local_file_system.hpp.
+# Every lane shares this module; the Windows and macOS branches are not ported. The version tag is the text of the 32
+# bytes that upstream's is. Not ported here yet: the logging of opened, read, written and closed files (E30).
+
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_BLOB);
+from common.enums.file_compression_type import (FILE_COMPRESSION_UNCOMPRESSED);
+from common.enums.file_glob_options import (FileGlobInput);
+from common.exception import (IOException, FatalException, InternalException, NotImplementedException);
+from common.file_open_flags import (FileOpenFlags, FILE_FLAGS_READ, FILE_FLAGS_WRITE, FILE_FLAGS_DIRECT_IO,
+    FILE_FLAGS_FILE_CREATE, FILE_FLAGS_FILE_CREATE_NEW, FILE_FLAGS_APPEND, FILE_FLAGS_PRIVATE,
+    FILE_FLAGS_NULL_IF_NOT_EXISTS, FILE_FLAGS_EXCLUSIVE_CREATE, FILE_FLAGS_NULL_IF_EXISTS, FILE_LOCK_NONE,
+    FILE_LOCK_READ, FILE_LOCK_WRITE);
+from common.file_opener import (FileOpener, settingText);
+from common.file_system import (FileHandle, FileListing, FileMetadata, FileSystem, canonicalText, expandPath,
+    extractName, getHomeDirectory, getWorkingDirectory, hasGlob, isPathAbsolute, joinPath, readLine, FILE_TYPE_REGULAR,
+    FILE_TYPE_DIR, FILE_TYPE_FIFO, FILE_TYPE_SOCKET, FILE_TYPE_LINK, FILE_TYPE_BLOCKDEV, FILE_TYPE_CHARDEV,
+    FILE_TYPE_INVALID);
+from common.glob import (globMatches);
+from common.multi_file.multi_file_list import (LazyMultiFileList, MultiFileList);
+from common.open_file_info import (OpenFileInfo, plainFile);
+from common.string_util import (splitLines);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, blobByteText, integerValue, textValue, varcharValue);
+from os.files import (openFile, closeFile, readFile, writeFile, readFileAt, writeFileAt, seekFile, truncateFile,
+    syncFile, punchHole, statPath, statFile, lockFile, lockHolder, makeDirectory, removeDirectory, unlinkFile,
+    renameFile, listDirectory, readLink);
+from os.process import (processId);
+from platform.errno import (EEXIST, EIO, ENOENT, EOPNOTSUPP, errorText);
+from platform.file_stat import (FileStat, MODE_BLOCKDEV, MODE_CHARDEV, MODE_DIRECTORY, MODE_FIFO, MODE_LINK,
+    MODE_REGULAR, MODE_SOCKET);
+from platform.open_flags import (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_DIRECT, O_CLOEXEC,
+    SEEK_CUR, SEEK_SET, LOCK_READ, LOCK_WRITE);
+
+const MICROS_PER_SEC: int = 1000000;
+const MAX_WRITE: int = 2147483647;
+
+func failure(message: string, result: int): IOException {
+    return IOException(message + ": " + errorText(0 - result), 0 - result);
+}
+
+pub class UnixFileHandle : FileHandle {
+    pub var fd: int;
+
+    pub func constructor(fileSystem: FileSystem, path: string, fd: int, flags: FileOpenFlags) {
+        super(fileSystem, path, flags);
+        this.fd = fd;
+    }
+
+    pub override modifier func close(): void {
+        if (this.fd != -1) {
+            closeFile(this.fd);
+            this.fd = -1;
+        }
+    }
+
+    pub modifier func finalize(): void {
+        this.close();
+    }
+}
+
+func fdOf(handle: FileHandle): int {
+    return (handle as UnixFileHandle).fd;
+}
+
+func fileTypeOf(s: FileStat): int {
+    let t = s.fileType();
+    if (t == MODE_REGULAR) { return FILE_TYPE_REGULAR; }
+    if (t == MODE_DIRECTORY) { return FILE_TYPE_DIR; }
+    if (t == MODE_FIFO) { return FILE_TYPE_FIFO; }
+    if (t == MODE_SOCKET) { return FILE_TYPE_SOCKET; }
+    if (t == MODE_LINK) { return FILE_TYPE_LINK; }
+    if (t == MODE_BLOCKDEV) { return FILE_TYPE_BLOCKDEV; }
+    if (t == MODE_CHARDEV) { return FILE_TYPE_CHARDEV; }
+    return FILE_TYPE_INVALID;
+}
+
+func statHandle(fd: int, path: string): FileStat {
+    let s = statFile(fd);
+    if (s.result < 0) {
+        throw failure("Failed to get stats for file \"" + path + "\"", s.result);
+    }
+    return s;
+}
+
+## Whether a path leads to something of this type (one of platform.file_stat's MODE_).
+func leadsTo(path: string, opener: Option[FileOpener], mode: int): bool {
+    if (path == "") {
+        return false;
+    }
+    let real = expandPath(path, opener);
+    let s = statPath(real, true);
+    return s.result == 0 and s.fileType() == mode;
+}
+
+func addWord(v: int, edits out: list[string]): void {
+    for (i in 0..8) {
+        out.push(blobByteText((v >> (i * 8)) & 255));
+    }
+}
+
+## GetPosixVersionTag. Device and inode should be enough, the size and the time are there for a file changed in place.
+func versionTagOf(s: FileStat): string {
+    var out: list[string] = [];
+    addWord(s.device, edits: out);
+    addWord(s.inode, edits: out);
+    addWord(s.size, edits: out);
+    addWord(s.modified * MICROS_PER_SEC, edits: out);
+    return out.join("");
+}
+
+pub class LocalFileSystem : FileSystem {
+    pub func constructor() {
+        super();
+    }
+
+    pub override func getName(): string { return "LocalFileSystem"; }
+    pub override func isLocalFileSystem(): bool { return true; }
+
+    ## Whether a sub-system of the virtual file system reads the path; the local one takes what no other does.
+    pub override func canHandleFile(path: string): bool { return false; }
+
+    pub override func canSeek(): bool { return true; }
+    pub override func onDiskFile(handle: FileHandle): bool { return true; }
+
+    pub override func fileExists(filename: string, opener: Option[FileOpener]): bool {
+        return leadsTo(filename, opener, MODE_REGULAR);
+    }
+
+    pub override func isPipe(filename: string, opener: Option[FileOpener]): bool {
+        return leadsTo(filename, opener, MODE_FIFO);
+    }
+
+    pub override func directoryExists(directory: string, opener: Option[FileOpener]): bool {
+        return leadsTo(directory, opener, MODE_DIRECTORY);
+    }
+
+    pub override func tryOpenFile(path: string, flags: FileOpenFlags, opener: Option[FileOpener]): Option[FileHandle] {
+        let real = expandPath(path, opener);
+        if (flags.compression != FILE_COMPRESSION_UNCOMPRESSED) {
+            throw NotImplementedException("Unsupported compression type for default file system");
+        }
+        let mode: int = if (flags.has(FILE_FLAGS_PRIVATE)) { 384 } else { 438 };
+        let fd = openFile(real, systemFlags(flags), mode);
+        if (fd < 0) {
+            if (flags.has(FILE_FLAGS_NULL_IF_NOT_EXISTS) and fd == 0 - ENOENT) {
+                return None;
+            }
+            if (flags.has(FILE_FLAGS_NULL_IF_EXISTS) and fd == 0 - EEXIST) {
+                return None;
+            }
+            throw failure("Cannot open file \"" + real + "\"", fd);
+        }
+        if (flags.lock != FILE_LOCK_NONE) {
+            lockHandle(this, fd, real, flags.lock);
+        }
+        let handle: FileHandle = UnixFileHandle(this, real, fd, flags);
+        return Some(handle);
+    }
+
+    pub override func readAt(handle: FileHandle, a: int, n: int, location: int): void {
+        let fd = fdOf(handle);
+        var done = 0;
+        while (done < n) {
+            let r = readFileAt(fd, a + done, n - done, location + done);
+            if (r < 0) {
+                throw failure("Could not read from file \"" + handle.path + "\"", r);
+            }
+            if (r == 0) {
+                throw IOException("Could not read enough bytes from file \"" + handle.path + "\": attempted to read "
+                    + (n - done).to_string() + " bytes from location " + (location + done).to_string());
+            }
+            done = done + r;
+        }
+    }
+
+    pub override func read(handle: FileHandle, a: int, n: int): int {
+        let r = readFile(fdOf(handle), a, n);
+        if (r < 0) {
+            throw failure("Could not read from file \"" + handle.path + "\"", r);
+        }
+        return r;
+    }
+
+    pub override func writeAt(handle: FileHandle, a: int, n: int, location: int): void {
+        let fd = fdOf(handle);
+        var done = 0;
+        while (done < n) {
+            let r = writeFileAt(fd, a + done, n - done, location + done);
+            if (r < 0) {
+                throw failure("Could not write file \"" + handle.path + "\"", r);
+            }
+            if (r == 0) {
+                throw failure("Could not write to file \"" + handle.path + "\" - attempted to write 0 bytes", r);
+            }
+            done = done + r;
+        }
+    }
+
+    pub override func write(handle: FileHandle, a: int, n: int): int {
+        let fd = fdOf(handle);
+        var done = 0;
+        while (done < n) {
+            let part: int = if (n - done > MAX_WRITE) { MAX_WRITE } else { n - done };
+            let r = writeFile(fd, a + done, part);
+            if (r <= 0) {
+                throw failure("Could not write file \"" + handle.path + "\"", r);
+            }
+            done = done + r;
+        }
+        return n;
+    }
+
+    pub override func trim(handle: FileHandle, offset: int, n: int): bool {
+        return punchHole(fdOf(handle), offset, n) == 0;
+    }
+
+    pub override func stats(handle: FileHandle): FileMetadata {
+        let s = statHandle(fdOf(handle), handle.path);
+        return FileMetadata(s.size, s.modified * MICROS_PER_SEC, fileTypeOf(s));
+    }
+
+    pub override func getFileSize(handle: FileHandle): int { return statHandle(fdOf(handle), handle.path).size; }
+
+    pub override func getLastModifiedTime(handle: FileHandle): int {
+        return statHandle(fdOf(handle), handle.path).modified * MICROS_PER_SEC;
+    }
+
+    pub override func getFileType(handle: FileHandle): int {
+        return fileTypeOf(statHandle(fdOf(handle), handle.path));
+    }
+
+    pub override func getVersionTag(handle: FileHandle): string {
+        let s = statFile(fdOf(handle));
+        if (s.result < 0) {
+            throw failure("Failed to get file size for file \"" + handle.path + "\"", s.result);
+        }
+        let tag = versionTagOf(s);
+        return tag;
+    }
+
+    pub override func truncate(handle: FileHandle, size: int): void {
+        let r = truncateFile(fdOf(handle), size);
+        if (r < 0) {
+            throw failure("Could not truncate file \"" + handle.path + "\"", r);
+        }
+    }
+
+    pub override func seek(handle: FileHandle, location: int): void {
+        let r = seekFile(fdOf(handle), location, SEEK_SET);
+        if (r < 0) {
+            throw failure("Could not seek to location " + location.to_string() + " for file \"" + handle.path + "\"",
+                r);
+        }
+    }
+
+    pub override func seekPosition(handle: FileHandle): int {
+        let r = seekFile(fdOf(handle), 0, SEEK_CUR);
+        if (r < 0) {
+            throw failure("Could not get file position file \"" + handle.path + "\"", r);
+        }
+        return r;
+    }
+
+    pub override func fileSync(handle: FileHandle): void {
+        let r = syncFile(fdOf(handle));
+        if (r == 0 - EIO) {
+            # the system reports it only once, so what was written before is lost for good
+            throw FatalException("fsync failed!");
+        }
+        if (r < 0) {
+            throw IOException("Could not fsync file \"" + handle.path + "\": " + errorText(0 - r));
+        }
+    }
+
+    pub override func createDirectory(directory: string, opener: Option[FileOpener]): void {
+        let real = expandPath(directory, opener);
+        let s = statPath(real, true);
+        if (s.result < 0) {
+            let r = makeDirectory(real, 493);
+            # another process may have made it meanwhile
+            if (r < 0 and r != 0 - EEXIST) {
+                throw failure("Failed to create directory \"" + directory + "\"", r);
+            }
+        } else if (s.fileType() != MODE_DIRECTORY) {
+            throw IOException("Failed to create directory \"" + directory
+                + "\": path exists but is not a directory!");
+        }
+    }
+
+    ## Errors are not reported, as upstream's are not.
+    pub override func removeDirectory(directory: string, opener: Option[FileOpener]): void {
+        let real = expandPath(directory, opener);
+        removeRecursively(real);
+    }
+
+    pub override func removeFile(filename: string, opener: Option[FileOpener]): void {
+        let real = expandPath(filename, opener);
+        let r = removePath(real);
+        if (r < 0) {
+            throw failure("Could not remove file \"" + filename + "\"", r);
+        }
+    }
+
+    pub override func moveFile(source: string, target: string, opener: Option[FileOpener]): void {
+        let realSource = expandPath(source, opener);
+        let realTarget = expandPath(target, opener);
+        let r = renameFile(realSource, realTarget);
+        if (r < 0) {
+            throw failure("Could not rename file \"" + source + "\" to \"" + target + "\"", r);
+        }
+    }
+
+    ## The files and directories in a directory, in the order of the system; other things are left out.
+    pub override func listFiles(directory: string, opener: Option[FileOpener]): FileListing {
+        let real = expandPath(directory, opener);
+        var names: list[string] = [];
+        var files: list[OpenFileInfo] = [];
+        if (listDirectory(real, edits: names) < 0) {
+            return FileListing(false, files);
+        }
+        for (name in names) {
+            let path = joinPath(real, name);
+            let s = statPath(path, true);
+            if (s.result == 0 and (s.fileType() == MODE_REGULAR or s.fileType() == MODE_DIRECTORY)) {
+                files.push(listedFile(name, s));
+            }
+        }
+        return FileListing(true, files);
+    }
+
+    pub override func globLazily(path: string, input: FileGlobInput, opener: Option[FileOpener]): MultiFileList {
+        return LocalGlobResult(this, path, opener);
+    }
+
+    ## The path with every link followed, as far as it exists. What does not exist is only cleaned up.
+    pub override func canonicalizePath(path: string, opener: Option[FileOpener]): string {
+        let absolute = makePathAbsolute(path, opener);
+        let canonical = canonicalPath(absolute);
+        return canonical;
+    }
+}
+
+func systemFlags(flags: FileOpenFlags): int {
+    let reading = flags.has(FILE_FLAGS_READ);
+    let writing = flags.has(FILE_FLAGS_WRITE);
+    if (not reading and not writing) {
+        throw InternalException("READ, WRITE or both should be specified when opening a file");
+    }
+    var out: int = O_RDONLY;
+    if (writing) {
+        out = (if (reading) { O_RDWR } else { O_WRONLY }) | O_CLOEXEC;
+        if (flags.has(FILE_FLAGS_FILE_CREATE)) {
+            out = out | O_CREAT;
+        } else if (flags.has(FILE_FLAGS_FILE_CREATE_NEW)) {
+            out = out | O_CREAT | O_TRUNC;
+        }
+        if (flags.has(FILE_FLAGS_APPEND)) {
+            out = out | O_APPEND;
+        }
+    }
+    if (flags.has(FILE_FLAGS_DIRECT_IO)) {
+        out = out | O_DIRECT;
+    }
+    # a private file must be new, or its permissions would stay as they are
+    if (flags.has(FILE_FLAGS_PRIVATE) or flags.has(FILE_FLAGS_EXCLUSIVE_CREATE)) {
+        out = out | O_EXCL;
+    }
+    return out;
+}
+
+func listedFile(name: string, s: FileStat): OpenFileInfo {
+    let kind: string = if (s.fileType() == MODE_DIRECTORY) { "directory" } else { "file" };
+    let tag = versionTagOf(s);
+    let options: dict[string, Value] = {
+        "type": varcharValue(kind),
+        "file_size": integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), s.size),
+        "last_modified": integerValue(LogicalType(LOGICAL_TYPE_ID_TIMESTAMP), s.modified * MICROS_PER_SEC),
+        "etag": textValue(LogicalType(LOGICAL_TYPE_ID_BLOB), tag)
+    };
+    return OpenFileInfo(name, options);
+}
+
+## std::remove: a file, or an empty directory.
+func removePath(path: string): int {
+    let s = statPath(path, false);
+    if (s.result == 0 and s.fileType() == MODE_DIRECTORY) {
+        return removeDirectory(path);
+    }
+    return unlinkFile(path);
+}
+
+func removeRecursively(path: string): int {
+    var names: list[string] = [];
+    let listed = listDirectory(path, edits: names);
+    if (listed < 0) {
+        return listed;
+    }
+    for (name in names) {
+        let below = path + "/" + name;
+        let s = statPath(below, true);
+        # upstream stops at a link that leads nowhere
+        let r: int = if (s.result < 0) { s.result } else {
+            if (s.fileType() == MODE_DIRECTORY) { removeRecursively(below) } else { unlinkFile(below) } };
+        if (r < 0) {
+            return r;
+        }
+    }
+    return removeDirectory(path);
+}
+
+## Whether nobody but the owner has any right to a file.
+pub func isPrivateFile(path: string, opener: Option[FileOpener]): bool {
+    let real = expandPath(path, opener);
+    let s = statPath(real, false);
+    if (s.result < 0) {
+        throw IOException("Failed to stat '" + path + "' when checking file permissions, file may be missing or have "
+            + "incorrect permissions");
+    }
+    return (s.mode & 63) == 0;
+}
+
+# ---- Locks ----
+
+func firstLine(fs: FileSystem, path: string): string {
+    let reading = FileOpenFlags(FILE_FLAGS_READ);
+    let handle = fs.openFile(path, reading);
+    let line = readLine(handle);
+    return line;
+}
+
+## The name of the program: the whole path if we may see it.
+func programOf(fs: FileSystem, pid: int): string {
+    let folder = "/proc/" + pid.to_string();
+    let program = readLink(folder + "/exe");
+    if (program != "") {
+        return program;
+    }
+    var name = "";
+    try {
+        # the arguments follow, each after a zero byte
+        let line = firstLine(fs, folder + "/cmdline");
+        let command = line.split("\0")[0];
+        name = extractName(command);
+    } catch (Exception as e) { }
+    return name;
+}
+
+## The user who logged in to start the process, by the names of /etc/passwd (getpwuid).
+func ownerOf(fs: FileSystem, pid: int): string {
+    var owner = "";
+    try {
+        let uid = firstLine(fs, "/proc/" + pid.to_string() + "/loginuid");
+        let reading = FileOpenFlags(FILE_FLAGS_READ);
+        let users = fs.openFile("/etc/passwd", reading);
+        var line = readLine(users);
+        while (line != "" and owner == "") {
+            let fields = line.split(":");
+            if (fields.length() > 2 and fields[2] == uid) {
+                owner = fields[0];
+            }
+            let next = readLine(users);
+            line = next;
+        }
+    } catch (Exception as e) { }
+    return owner;
+}
+
+func holderText(fs: FileSystem, pid: int): string {
+    if (pid == processId()) {
+        return "Lock is already held in current process, likely another DuckDB instance";
+    }
+    let program = programOf(fs, pid);
+    let owner = ownerOf(fs, pid);
+    var out = "Conflicting lock is held in ";
+    if (program != "") {
+        out = out + program + " (PID " + pid.to_string() + ")";
+    } else {
+        out = out + "PID " + pid.to_string();
+    }
+    if (owner != "") {
+        out = out + " by user " + owner;
+    }
+    return out;
+}
+
+## Lock a file that was just opened; when that fails, close it and tell who holds the lock.
+func lockHandle(fs: FileSystem, fd: int, path: string, lock: int): void {
+    let kind = fileTypeOf(statHandle(fd, path));
+    if (kind == FILE_TYPE_FIFO or kind == FILE_TYPE_SOCKET) {
+        return;
+    }
+    let wanted: int = if (lock == FILE_LOCK_READ) { LOCK_READ } else { LOCK_WRITE };
+    let r = lockFile(fd, wanted);
+    if (r >= 0) {
+        return;
+    }
+    var reason = "";
+    if (r == 0 - EOPNOTSUPP) {
+        if (lock == FILE_LOCK_READ) {
+            return;
+        }
+        reason = "File locks are not supported for this file system, cannot open the file in read-write mode. "
+            + "Try opening the file in read-only mode";
+    } else {
+        let holder = lockHolder(fd, wanted);
+        let who: string = if (holder < 0) { errorText(0 - holder) } else { holderText(fs, holder) };
+        reason = who;
+        if (lock == FILE_LOCK_WRITE and lockFile(fd, LOCK_READ) >= 0) {
+            reason = reason + ". However, you would be able to open this database in read-only mode, e.g. by using "
+                + "the -readonly parameter in the CLI";
+        }
+    }
+    if (closeFile(fd) < 0) {
+        reason = reason + ". Also, failed closing file";
+    }
+    reason = reason + ". See also https://duckdb.org/docs/stable/connect/concurrency";
+    throw IOException("Could not set lock on file \"" + path + "\": " + reason, 0 - r);
+}
+
+# ---- Canonical paths ----
+
+pub func makePathAbsolute(path: string, opener: Option[FileOpener]): string {
+    let real = expandPath(path, opener);
+    if (isPathAbsolute(real)) {
+        return real;
+    }
+    let here = getWorkingDirectory();
+    return joinPath(here, real);
+}
+
+const MAX_LINKS: int = 40;
+
+## realpath: the path without links, ".", ".." and doubled slashes; empty when a part of it does not exist.
+func realPath(path: string): string {
+    var rest = path.split("/");
+    var out: list[string] = [];
+    var links = 0;
+    var i = 0;
+    while (i < rest.length()) {
+        let part = rest[i];
+        i = i + 1;
+        if (part == "" or part == ".") {
+            # "a/." asks for a directory, as "a/" does
+            if (out.length() > 0 and statPath("/" + out.join("/"), true).fileType() != MODE_DIRECTORY) {
+                return "";
+            }
+            continue;
+        }
+        if (part == "..") {
+            if (out.length() > 0) {
+                if (statPath("/" + out.join("/"), true).fileType() != MODE_DIRECTORY) {
+                    return "";
+                }
+                out.pop();
+            }
+            continue;
+        }
+        out.push(part);
+        let here = "/" + out.join("/");
+        let s = statPath(here, false);
+        if (s.result < 0) {
+            return "";
+        }
+        if (s.fileType() == MODE_LINK) {
+            links = links + 1;
+            let target = readLink(here);
+            if (links > MAX_LINKS or target == "") {
+                return "";
+            }
+            var next = target.split("/");
+            while (i < rest.length()) {
+                next.push(rest[i]);
+                i = i + 1;
+            }
+            rest = next;
+            i = 0;
+            out.pop();
+            if (target.starts_with("/")) {
+                out = [];
+            }
+        }
+    }
+    return "/" + out.join("/");
+}
+
+func canonicalPath(path: string): string {
+    var current = path;
+    var remainder = "";
+    var dotDots = 0;
+    while (current != "") {
+        if (dotDots == 0) {
+            let real = realPath(current);
+            if (real != "") {
+                if (remainder == "") {
+                    return real;
+                }
+                if (real.ends_with("/")) {
+                    return real + remainder;
+                }
+                return real + "/" + remainder;
+            }
+        }
+        # up one directory
+        let slash = current.last_index_of("/");
+        if (slash < 0) {
+            break;
+        }
+        let component = current.substring(slash + 1, current.length());
+        if (component == "..") {
+            dotDots = dotDots + 1;
+        } else if (component != "" and component != ".") {
+            if (dotDots > 0) {
+                dotDots = dotDots - 1;
+            } else {
+                remainder = if (remainder == "") { component } else { component + "/" + remainder };
+            }
+        }
+        current = current.substring(0, slash);
+    }
+    let text = canonicalText(path);
+    return text;
+}
+
+# ---- Globs ----
+
+## The path itself if it is a file or a pipe, else what it names in the directories of file_search_path.
+func fetchFileWithoutGlob(fs: LocalFileSystem, path: string, opener: Option[FileOpener],
+    absolutePath: bool): list[OpenFileInfo] {
+    var out: list[OpenFileInfo] = [];
+    if (fs.fileExists(path, opener) or fs.isPipe(path, opener)) {
+        out.push(plainFile(path));
+    } else if (not absolutePath) {
+        for (directory in searchPaths(opener)) {
+            let joined = joinPath(directory, path);
+            if (fs.fileExists(joined, opener) or fs.isPipe(joined, opener)) {
+                out.push(plainFile(joined));
+            }
+        }
+    }
+    return out;
+}
+
+func searchPaths(opener: Option[FileOpener]): list[string] {
+    let configured = settingText(opener, "file_search_path", "");
+    let paths = splitLines(configured, ",");
+    return paths;
+}
+
+## A directory that is still to be looked into, for the part `splitIndex` of the glob.
+class ExpandDirectory {
+    pub let path: string;
+    pub let splitIndex: int;
+    ## The working directory: nothing stands before the names found in it.
+    pub let isEmpty: bool;
+
+    pub func constructor(path: string, splitIndex: int, isEmpty: bool = false) {
+        this.path = path;
+        this.splitIndex = splitIndex;
+        this.isEmpty = isEmpty;
+    }
+}
+
+func splitGlob(path: string): list[string] {
+    var splits: list[string] = [];
+    let n = path.length();
+    var last = 0;
+    var i = 0;
+    for (c in path) {
+        if (c == '/' or c == '\\') {
+            if (i == last) {
+                # nothing between two slashes
+                last = i + 1;
+            } else {
+                # the first part keeps the slash before it
+                let begin: int = if (splits.length() == 0) { 0 } else { last };
+                splits.push(path.substring(begin, i));
+                last = i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    splits.push(path.substring(last, n));
+    return splits;
+}
+
+## The files of a glob, directory by directory, the first in the order of the alphabet first. Within a directory the
+## files come as the system lists them.
+pub class LocalGlobResult : LazyMultiFileList {
+    let fs: LocalFileSystem;
+    let path: string;
+    let opener: Option[FileOpener];
+    var splits: list[string];
+    var absolutePath: bool;
+    var directories: list[ExpandDirectory];
+    var finished: bool;
+
+    pub func constructor(fs: LocalFileSystem, pattern: string, opener: Option[FileOpener]) {
+        super();
+        this.fs = fs;
+        this.opener = opener;
+        let path = expandPath(pattern, opener);
+        this.path = path;
+        this.splits = splitGlob(path);
+        this.absolutePath = isPathAbsolute(path) or this.splits[0].contains(":");
+        this.directories = [];
+        this.finished = false;
+        if (path == "") {
+            this.finished = true;
+            return;
+        }
+        if (not hasGlob(path)) {
+            this.addPlainFiles();
+            this.finished = true;
+            return;
+        }
+        if (this.absolutePath) {
+            # a glob in the first part of an absolute path is not supported: /*/x finds nothing
+            if (this.splits.length() > 1) {
+                this.addDirectory(ExpandDirectory(this.splits[0], 1));
+            }
+        } else {
+            for (directory in searchPaths(opener)) {
+                this.addDirectory(ExpandDirectory(directory, 0));
+            }
+            if (this.directories.length() == 0) {
+                this.addDirectory(ExpandDirectory(".", 0, true));
+            }
+        }
+        var crawls = 0;
+        for (s in this.splits) {
+            if (s == "**") {
+                crawls = crawls + 1;
+            }
+        }
+        if (crawls > 1) {
+            throw IOException("Cannot use multiple '**' in one path");
+        }
+    }
+
+    modifier func addPlainFiles(): void {
+        let files = fetchFileWithoutGlob(this.fs, this.path, this.opener, this.absolutePath);
+        for (f in files) {
+            this.addFile(f);
+        }
+    }
+
+    modifier func addDirectory(directory: ExpandDirectory): void {
+        this.directories.push(directory);
+    }
+
+    modifier func takeFirstDirectory(): ExpandDirectory {
+        var best = 0;
+        for (i in 1..this.directories.length()) {
+            if (this.directories[i].path < this.directories[best].path) {
+                best = i;
+            }
+        }
+        let found = this.directories[best];
+        this.directories.remove(best);
+        return found;
+    }
+
+    ## CrawlDirectoryLevel: everything in a directory but links; directories are looked into later.
+    modifier func crawl(path: string, splitIndex: int, wantFiles: bool): void {
+        let listing = this.fs.listFiles(path, None);
+        for (info in listing.files) {
+            let full = joinPath(path, info.path);
+            if (statPath(full, false).fileType() == MODE_LINK) {
+                continue;
+            }
+            if (info.isDirectory()) {
+                this.addDirectory(ExpandDirectory(full, splitIndex));
+            } else if (wantFiles) {
+                this.addFile(OpenFileInfo(full, info.options));
+            }
+        }
+    }
+
+    ## GlobFilesInternal: the files, or the directories, in `path` whose name matches.
+    modifier func matchNames(path: string, glob: string, splitIndex: int, isLast: bool): void {
+        let listing = this.fs.listFiles(path, None);
+        for (info in listing.files) {
+            if (info.isDirectory() == isLast or not globMatches(info.path, glob)) {
+                continue;
+            }
+            let full = joinPath(path, info.path);
+            if (isLast) {
+                this.addFile(OpenFileInfo(full, info.options));
+            } else {
+                this.addDirectory(ExpandDirectory(full, splitIndex + 1));
+            }
+        }
+    }
+
+    pub override modifier func expandNextPath(): bool {
+        if (this.finished) {
+            return false;
+        }
+        if (this.directories.length() == 0) {
+            if (this.expandedFiles.length() == 0) {
+                # nothing matches: the glob may be the name of a file
+                this.addPlainFiles();
+            }
+            this.finished = true;
+            return false;
+        }
+        let next = this.takeFirstDirectory();
+        let component = this.splits[next.splitIndex];
+        let isLast = next.splitIndex + 1 == this.splits.length();
+        if (hasGlob(component)) {
+            if (component != "**") {
+                this.matchNames(next.path, component, next.splitIndex, isLast);
+            } else {
+                if (not isLast) {
+                    # "**" also stands for no directory: dir/**/file matches dir/file
+                    this.addDirectory(ExpandDirectory(next.path, next.splitIndex + 1));
+                }
+                this.crawl(next.path, next.splitIndex, isLast);
+            }
+        } else if (next.isEmpty) {
+            this.addDirectory(ExpandDirectory(component, next.splitIndex + 1));
+        } else {
+            let full = joinPath(next.path, component);
+            if (not isLast) {
+                this.addDirectory(ExpandDirectory(full, next.splitIndex + 1));
+            } else if (this.fs.fileExists(full, this.opener) or this.fs.directoryExists(full, this.opener)) {
+                this.addFile(plainFile(full));
+            }
+        }
+        return true;
+    }
+}
+
+## FileSystem::CreateLocal
+pub func createLocalFileSystem(): FileSystem {
+    return LocalFileSystem();
+}

@@ -28,7 +28,8 @@ Every module starts with its mode, then a comment naming the upstream files it p
 @mode(host.dual)
 
 # Binder for CREATE TABLE.
-# Upstream: src/planner/binder/statement/bind_create_table.cpp, src/include/duckdb/planner/binder.hpp (BindCreateTableInfo).
+# Upstream: src/planner/binder/statement/bind_create_table.cpp, src/include/duckdb/planner/binder.hpp
+# (BindCreateTableInfo).
 # Not ported here: ...
 ```
 
@@ -89,10 +90,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Natively the string (or list) that a method returns is freed by its caller only if **every** method of that name, in
   every class of the program, returns one: the compiler decides it by the bare name (`user_str_methods_g` in
   `codegen_llvm.loup` of the loup repository). Five `toString` methods that only threw made the texts of others leak
-  (measured in the parser, not reproduced in a small program), as does an `abstract func`. So a `toString` that is not supported ends with `return` (`noText` of `source/common/exception.loup`),
-  a base class gets a body (`return "";`, `return [];`), and no name returns a string in one class and something else in
-  another. Abstract methods that return objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like `xs.slice(1, n).join(", ")` leak too:
-  bind the result first (`status/loup-asks/repro-native-leaks.loup`).
+  (measured in the parser, not reproduced in a small program), as does an `abstract func`. So a `toString` that is not
+  supported ends with `return` (`noText` of `source/common/exception.loup`), a base class gets a body (`return "";`,
+  `return [];`), and no name returns a string in one class and something else in another. Abstract methods that return
+  objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like
+  `xs.slice(1, n).join(", ")` leak too: bind the result first (`status/loup-asks/repro-native-leaks.loup`).
 - `LOUP_ARC_LIVE=1` before a native program prints how many objects (`total`) and struct values (`vobj`) are still alive
   at its end: run the code 10 and 20 times and compare. It does not see lists and strings; for those compare the
   peak memory of 10,000 and 20,000 runs. The transformer (E05.2) leaked natively in these ways:
@@ -125,6 +127,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
 - Natively a list literal of objects of different subclasses, and a `let` of the base type bound to an `if` of two
   subclasses, lose their type (`E_OWN_UNKNOWN_TYPE`): give each part the base type first.
+- An object built inside the argument list of a call leaks natively when the callee throws: `f(path, Flags(1))`. Bind it
+  first (`let flags = Flags(1); f(path, flags)`). Strings built there are freed. `tests/unit/native.loup` finds these.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold

@@ -9,7 +9,9 @@
 - Scaffold: `loup-duckdb.lppkg`, `tools/{env,build,test,fetch-upstream}.sh`, the CLI stub
   (`build/duckdb -version` prints upstream's version line), one unit test.
 - Runtime asks A1 (tables), A2 (JSON), A3 (codecs) drafted in `status/loup-asks/`, to be filed with project `loup`.
-- Link-AI: workspace paired (tc-app-server:loup-duckdb), `loup-duckdb:lead` enrolled and holds the lead; liaison of `loup` approved (ar_WSFA889QDECA); asks filed 2026-12-19: A1 tables ak_04XH9802KRNA, A2 JSON ak_NGCBGS0FXJCM, A3 codecs ak_N49F02WTRCVJ, A4 AES-GCM ak_WX649SEZ09JR (status/loup-asks/FILED.md).
+- Link-AI: workspace paired (tc-app-server:loup-duckdb), `loup-duckdb:lead` enrolled and holds the lead; liaison of
+  `loup` approved (ar_WSFA889QDECA); asks filed 2026-12-19: A1 tables ak_04XH9802KRNA, A2 JSON ak_NGCBGS0FXJCM, A3
+  codecs ak_N49F02WTRCVJ, A4 AES-GCM ak_WX649SEZ09JR (status/loup-asks/FILED.md).
 
 ## 2026-12-19: roadmap deep pass (lead + 8 agents)
 
@@ -99,7 +101,8 @@
   roadmap tools. Only the first are in the build path; they move into Loup before E34.
 - The user asked for a reference extension showing how to extend loup-duckdb in Loup, as upstream's demo
   extensions do in C++: new items E24.40 (examples/extension-demo, docs/extending.md) and E24.41 (embedding
-  examples). Not yet on the board (lead lease lost): `build_roadmap.py --sync E24.40 E24.41 E24.32 E35.13 E00.28 E01.17`.
+  examples). Not yet on the board (lead lease lost): `build_roadmap.py --sync E24.40 E24.41 E24.32 E35.13 E00.28
+  E01.17`.
 - "Helios is all Loup": D12 widened to every tool of ours. The code generators (E00.34-E00.40, E05.6, E23.3), CI
   (E00.4), the scoreboard (E00.30), the Helios image builder and lint (E34.13, E34.2) and the leak harness (E35.22)
   are now planned in Loup. New E00.49 records the reference's answers as data so comparisons run without it, and
@@ -182,11 +185,11 @@
   hand until E00.35's generator covers all of upstream's 18 specs.
 - JSON form (parts of E22): `source/extension/json/json_{,de}serializer.loup`, on the adapter `source/lib/json/`
   until ask A7 delivers.
-- Check: `tests/harness/tree_corpus.loup` takes the SELECT statements of the `.test` files (36,058 and 36,060 texts) through the
-  reference's `json_serialize_sql` and `json_deserialize_sql`, for storage versions v0.10.2 and latest. All 72,118
-  agree: same SQL text, same JSON (sets compared as sets), equal copies, and the same error for the 12 the reference
-  cannot read back. A native build runs it in 7 seconds and holds its memory steady over repeated passes, apart from
-  about 80 bytes for each DOUBLE constant read (not explained).
+- Check: `tests/harness/tree_corpus.loup` takes the SELECT statements of the `.test` files (36,058 and 36,060 texts)
+  through the reference's `json_serialize_sql` and `json_deserialize_sql`, for storage versions v0.10.2 and latest.
+  All 72,118 agree: same SQL text, same JSON (sets compared as sets), equal copies, and the same error for the 12 the
+  reference cannot read back. A native build runs it in 7 seconds and holds its memory steady over repeated passes,
+  apart from about 80 bytes for each DOUBLE constant read (not explained).
 - Not there yet: Hash and `parsed_expression_iterator`/`expression_util` (E05.10), StatementNode (E05.13),
   ColumnDataRef, DelimGetRef and BoundRefWrapper (E05.14), type names bound to built-in types and casts of constants
   in pivot lists for old storage versions (E04), and the binary format (E02.20). The listed upstream tests need the
@@ -401,3 +404,21 @@
    the differential harness (E00.9).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: what is
    left of it (E05.51, E05.55 to E05.57) needs the runner, functions, settings and the shell.
+
+## 2026-12-22: the platform layer (E01), first half
+
+- Designs: `docs/design/platform.md` (one os seam, lanes chosen through LOUPPATH: `source/platform/host` compiled,
+  `source/platform/scripted` for `loup run` and `loup test`), `docs/design/memory.md`, `docs/design/threads.md`.
+- E01.1 the seam: `os.memory`, `os.files`, `os.process` for both lanes; Linux error texts, file status, open flags.
+  Natively these are Linux x86-64 system calls written in Loup, no libc.
+- E01.3 `common/path.loup`; E01.2 `common/file_system.loup` with open flags, file handles, `open_file_info`,
+  `multi_file/multi_file_list`; E01.4 and E01.5 `common/local_file_system.loup`: files, locks and who holds them,
+  canonical paths, globs that look into directories only as far as asked. Glob results and the messages for a locked
+  file (held for writing, held for reading) compared by hand with the reference build; the message that names the user
+  who holds the lock could not be, this machine has no login ids.
+- `tests/unit/native.loup` (CI step `native`): compiles unit tests natively and counts the objects left. It showed that
+  an object built in the argument list of a call leaks when the callee throws (`docs/conventions.md`).
+- `run.loup --check` with the outcomes recorded under `force_storage`: 4,097 files as upstream, 0 different, 23 not
+  compared. The recording for `peg_parser_strict` is still running.
+- Next: E01.9 allocator, E01.11 threads, E01.12 resources, E01.13 clocks, E01.6
+  compressed files; then E03.
