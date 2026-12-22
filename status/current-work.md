@@ -382,9 +382,22 @@
   build, whose fixed seed makes its random file names repeat.
 - The recording comes from `loup run tools/record-reference.loup -- outcomes default` (about 40 minutes).
 
+## 2026-12-22: E00.4, E00.21, E00.30: one command, requirements, the first scoreboard (cloud session)
+
+- `loup run tools/ci.loup --` (E00.4): build, generated modules, unit tests, and the suite with this project's engine
+  against the last scoreboard; about 4 minutes, exit status 1 on any regression. CI proper has to call it.
+- `tests/harness/backend/engine.loup`: the runner's engine is our own code. So far the parser: a query that does not
+  parse gives its error as upstream does, and everything else stops the file with "not implemented: SELECT". The
+  binder and what follows plug in there (E24).
+- `sqllogictest/require.loup` (E00.21): the answers agree with the reference for all 4,120 files, reasons included.
+- `loup run tests/compat/scoreboard.loup --` (E00.30) writes `tests/compat/results.tsv` and a dated board. The first:
+  30 of 4,066 files pass (0.7 %), 24 of which run nothing on the reference either. Not done: posting the summary
+  to the coordination channel (the lead's).
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
-2. E00: the scoreboard (E00.30), one command for build and tests (E00.4), runner self-tests (E00.29).
+2. E00: runner self-tests with the original sqlite files (E00.29), the scoreboard over the configurations (E00.31),
+   the differential harness (E00.9).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: what is
    left of it (E05.51, E05.55 to E05.57) needs the runner, functions, settings and the shell.
