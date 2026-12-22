@@ -1,0 +1,501 @@
+# Usage: loup run tests/harness/run.loup -- [options] [runner options] [SPEC]
+# (from the repository root, after `. tools/env.sh`)
+#
+# The sqllogictest suite in one command (E00.27): every test file in a process of its own (run_child.loup), several at
+# a time, with a time limit and a memory cap; a file that crashes or hangs is reported and the others go on.
+# Upstream: scripts/run_tests_one_by_one.py. Nothing is tried twice: a file that fails once has failed.
+#
+#   SPEC               the files, as unittest takes it (default: all that are not hidden; '*' takes the hidden ones too)
+#   --engine NAME      reference (default): the recorded outcomes of upstream's own runner (tools/record-reference.loup)
+#   --jobs N           files at a time (default 4)
+#   --timeout SECONDS  for each file (default 600)
+#   --memory MB        for each file (default 4096)
+#   --shard K/N        every N-th file, from the K-th on (1/4 .. 4/4)
+#   --resume           keep the results of the last run in the same place and run what is missing
+#   --out DIR          where the results go (default $LOUP_DUCKDB_SCRATCH/run-<engine>[-<config>])
+#   --no-build         use the child program as it is
+#   --check            check the runner itself (E00.28): compare each verdict with that of upstream's runner, and each
+#                      failure report with the one it wrote. Differences are listed instead of failures.
+# The runner options are upstream's (sqllogictest/config.loup): --test-config FILE, --select-tag TAG, --force-storage, ...
+#
+# DIR/results.jsonl gets a record per file as it ends (logger.loup, with the time), DIR/report.jsonl the same in the order
+# of the file names, and DIR/files/<file>.err what a failing file wrote. The exit status is 1 when a file failed (with
+# --check, when one differs).
+#
+# --check compares with the baseline (E00.8), and with the recorded run itself where that failed or has a verdict of its
+# own: the deterministic build's fixed seeds change the outcome of a few files. Not compared: concurrent loops, whose
+# threads print their outcomes interleaved, so that a recording cannot say which belongs to which command; values that
+# cannot be read back (UNREADABLE of backend/reference.loup); and files whose recorded run was killed.
+
+import io.fs as fs;
+import system.json as json;
+import system.text as text;
+from core.time import (Instant);
+from system.time import (sleepNs);
+from io.proc import (start, run, Process, ProcOptions, Stdio);
+from sqllogictest.config import (TestConfig, TestConfigError);
+from sqllogictest.discover import (discover, select, TestFile);
+from sqllogictest.logger import (fileRecord);
+from backend.reference import (UNREADABLE);
+
+const UPSTREAM: string = "third_party/duckdb-1.5.6";
+
+func stop(message: string): void {
+    println("run: " + message);
+    exit(2);
+}
+
+func scratch(): string {
+    match (env("LOUP_DUCKDB_SCRATCH")) {
+        Some(s) => { return s; }
+        None => { stop("LOUP_DUCKDB_SCRATCH is not set; run `. tools/env.sh` first"); }
+    }
+    return "";
+}
+
+func flat(path: string): string {
+    return path.replace("/", "_");
+}
+
+func removeTree(path: string): void {
+    if (fs.isDir(path)) {
+        for (name in fs.listDir(path)) {
+            removeTree(path + "/" + name);
+        }
+        fs.removeDir(path);
+    } else if (fs.exists(path)) {
+        fs.remove(path);
+    }
+}
+
+func numberOf(value: string, what: string): int {
+    match (text.parseInt(value)) {
+        Ok(n) => {
+            if (n > 0) {
+                return n;
+            }
+        }
+        Err(e) => { }
+    }
+    stop(what + " needs a number above 0, not " + value);
+    return 0;
+}
+
+func stringOf(v: Any, key: string): string {
+    match (json.getString(v, key)) {
+        Ok(s) => { return s; }
+        Err(e) => { return ""; }
+    }
+    return "";
+}
+
+func intOf(v: Any, key: string): int {
+    match (json.getInt(v, key)) {
+        Ok(n) => { return n; }
+        Err(e) => { return 0; }
+    }
+    return 0;
+}
+
+## The records of a file of JSON lines. A last line cut off by an interrupted run is left out.
+func records(path: string): list[Any] {
+    var out: list[Any] = [];
+    if (fs.isFile(path)) {
+        for (l in fs.readText(path).split("\n")) {
+            if (l != "") {
+                match (json.parse(l)) {
+                    Ok(v) => { out.push(v); }
+                    Err(e) => { }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+## A file being run.
+class Running {
+    pub let path: string;
+    pub let process: Process;
+    pub let started: Instant;
+
+    pub func constructor(path: string, process: Process) {
+        this.path = path;
+        this.process = process;
+        this.started = Instant.now();
+    }
+}
+
+# ---- the command line ----
+
+let argv = args();
+var engine = "reference";
+var jobs = 4;
+var timeoutSeconds = 600;
+var memoryMb = 4096;
+var shard = 1;
+var shards = 1;
+var resume = false;
+var build = true;
+var checking = false;
+var out = "";
+var spec = "";
+var passedOn: list[string] = [];
+var configName = "";
+let config = TestConfig(UPSTREAM);
+var i = 0;
+while (i < argv.length()) {
+    let a = argv[i];
+    var value = "";
+    if (["--engine", "--jobs", "--timeout", "--memory", "--shard", "--out"].indexOf(a) >= 0) {
+        if (i + 1 >= argv.length()) {
+            stop(a + " needs a value");
+        }
+        value = argv[i + 1];
+        i = i + 1;
+    }
+    if (a == "--engine") {
+        engine = value;
+    } else if (a == "--jobs") {
+        jobs = numberOf(value, a);
+    } else if (a == "--timeout") {
+        timeoutSeconds = numberOf(value, a);
+    } else if (a == "--memory") {
+        memoryMb = numberOf(value, a);
+    } else if (a == "--shard") {
+        let parts = value.split("/");
+        if (parts.length() != 2) {
+            stop("--shard needs K/N");
+        }
+        shard = numberOf(parts[0], a);
+        shards = numberOf(parts[1], a);
+        if (shard > shards) {
+            stop("--shard " + value + ": there is no such part");
+        }
+    } else if (a == "--out") {
+        out = value;
+    } else if (a == "--resume") {
+        resume = true;
+    } else if (a == "--check") {
+        checking = true;
+    } else if (a == "--no-build") {
+        build = false;
+    } else {
+        var used = 0;
+        try {
+            safe {
+                used = config.parseArgument(argv, i);
+            }
+        } catch (TestConfigError as e) {
+            stop(e.message);
+        }
+        if (used == 0) {
+            if (a.startsWith("--")) {
+                stop("unknown option " + a);
+            }
+            spec = a;
+        } else {
+            for (var k = i; k < i + used; k = k + 1) {
+                passedOn.push(argv[k]);
+            }
+            if (a == "--test-config") {
+                let file = argv[i + 1];
+                configName = "-" + file.substring(file.lastIndexOf("/") + 1, file.length()).replace(".json", "");
+            }
+            i = i + used - 1;
+        }
+    }
+    i = i + 1;
+}
+if (engine != "reference") {
+    stop("there is no engine " + engine + " yet");
+}
+if (out == "") {
+    out = scratch() + "/run-" + engine + configName;
+}
+
+# ---- what runs ----
+
+let recording = scratch() + "/outcomes" + configName;
+var shifts: dict[string, int] = {};
+var reasons: dict[string, string] = {};
+## What upstream's runner said: pass, skip, fail, or "stopped" for a recording that ends in the middle.
+var upstream: dict[string, string] = {};
+if (configName == "") {
+    for (v in records(scratch() + "/baseline/results.jsonl")) {
+        let status = stringOf(v, "status");
+        upstream[stringOf(v, "path")] = status;
+        if (status == "skip") {
+            reasons[stringOf(v, "path")] = stringOf(v, "detail");
+        }
+    }
+}
+for (v in records(recording + "/index.jsonl")) {
+    let path = stringOf(v, "path");
+    shifts[path] = intOf(v, "shift");
+    let status = stringOf(v, "status");
+    let code = intOf(v, "exit");
+    if (status == "skip") {
+        reasons[path] = stringOf(v, "detail");
+    }
+    if (code < 0 or code > 128) {
+        upstream[path] = "stopped";
+    } else if (code > 0) {
+        upstream[path] = "fail";
+    } else if (status != "") {
+        upstream[path] = status;
+    }
+}
+var files: list[string] = [];
+var missing = 0;
+var at = 0;
+for (f in select(discover(UPSTREAM), spec)) {
+    at = at + 1;
+    if ((at - 1) % shards != shard - 1) {
+        continue;
+    }
+    if (shifts.containsKey(f.path)) {
+        files.push(f.path);
+    } else {
+        missing = missing + 1;
+    }
+}
+if (missing > 0) {
+    println("run: " + missing.to_string() + " files have no recording and are left out");
+}
+
+for (d in [out, out + "/files", out + "/tmp"]) {
+    if (not fs.isDir(d)) {
+        fs.createDir(d);
+    }
+}
+let results = out + "/results.jsonl";
+var done: dict[string, string] = {};
+if (resume) {
+    for (v in records(results)) {
+        let path = stringOf(v, "path");
+        done[path] = fileRecord(path, stringOf(v, "status"), intOf(v, "line"), stringOf(v, "detail"), intOf(v, "ms"));
+    }
+}
+# written anew, so that a line cut off by an interrupted run is gone
+var kept = "";
+for (path in done.keys()) {
+    kept = kept + done.get(path)! + "\n";
+}
+fs.writeText(results, kept);
+
+let child = scratch() + "/bin/run_child";
+if (build) {
+    if (not fs.isDir(scratch() + "/bin")) {
+        fs.createDir(scratch() + "/bin");
+    }
+    # the build's stamp does not see changes of the modules LOUPPATH finds, so it goes first
+    if (fs.exists(child + ".loupbuild.fp")) {
+        fs.remove(child + ".loupbuild.fp");
+    }
+    var o = ProcOptions();
+    o.cwd = "tests/harness/child";
+    let built = run(["loup", "build", "--runtime", "libos", "-o", child], o);
+    if (built.exit_code != 0) {
+        println(built.stdout.to_string() + built.stderr.to_string());
+        stop("the child program does not build");
+    }
+}
+
+# ---- running ----
+
+func startFile(path: string): Running {
+    let base = out + "/files/" + flat(path);
+    let testDir = recording + "/tmp/" + flat(path);
+    var shift = 0;
+    match (shifts.get(path)) {
+        Some(n) => { shift = n; }
+        None => { }
+    }
+    var reason = "";
+    match (reasons.get(path)) {
+        Some(r) => { reason = r; }
+        None => { }
+    }
+    # a recording holds the paths of the tree it was made in
+    let tree = scratch() + "/reference/src-deterministic";
+    let command = [child, "--engine", engine, "--source", UPSTREAM, "--working-dir", tree, "--build-dir",
+        scratch() + "/reference/deterministic",
+        "--test-dir", testDir, "--recording", recording + "/raw", "--shift", shift.to_string(), "--reason", reason]
+        + passedOn + [path];
+    var o = ProcOptions();
+    o.stdin = Stdio.Null;
+    o.stdout = Stdio.File(base + ".out");
+    o.stderr = Stdio.File(base + ".err");
+    o.memoryLimit = memoryMb * 1024 * 1024;
+    o.newProcessGroup = true;
+    return Running(path, start(command, o));
+}
+
+## The record of a file whose process ended with `code`, or None: it ran out of time.
+func finish(r: Running, code: Option[int]): string {
+    let base = out + "/files/" + flat(r.path);
+    let millis = Instant.now().elapsed(r.started).toMillis();
+    var record = "";
+    match (code) {
+        None => {
+            record = fileRecord(r.path, "timeout", 0, "after " + timeoutSeconds.to_string() + " seconds", millis);
+        }
+        Some(c) => {
+            # the last line of the output; a program that died has none
+            let ls = fs.readText(base + ".out").trim().split("\n");
+            match (json.parse(ls[ls.length() - 1])) {
+                Ok(v) => {
+                    if (stringOf(v, "path") == r.path and c < 2) {
+                        record = fileRecord(r.path, stringOf(v, "status"), intOf(v, "line"), stringOf(v, "detail"),
+                            millis);
+                    }
+                }
+                Err(e) => { }
+            }
+            if (record == "") {
+                var why = "exit status " + c.to_string();
+                if (c > 128) {
+                    why = "signal " + (c - 128).to_string();
+                }
+                let said = fs.readText(base + ".err").trim().split("\n");
+                record = fileRecord(r.path, "crash", 0, why + ": " + said[0], millis);
+            }
+        }
+    }
+    fs.remove(base + ".out");
+    if (fs.readText(base + ".err") == "") {
+        fs.remove(base + ".err");
+    }
+    return record;
+}
+
+let begun = Instant.now();
+var waiting: list[string] = [];
+for (path in files) {
+    if (not done.containsKey(path)) {
+        waiting.push(path);
+    }
+}
+var next = 0;
+var running: list[Running] = [];
+var ended = 0;
+while (next < waiting.length() or running.length() > 0) {
+    while (running.length() < jobs and next < waiting.length()) {
+        running.push(startFile(waiting[next]));
+        next = next + 1;
+    }
+    var still: list[Running] = [];
+    for (r in running) {
+        var over = false;
+        var code: Option[int] = r.process.poll();
+        match (code) {
+            Some(c) => { over = true; }
+            None => {
+                if (Instant.now().elapsed(r.started).toMillis() > timeoutSeconds * 1000) {
+                    r.process.kill();
+                    over = true;
+                }
+            }
+        }
+        if (not over) {
+            still.push(r);
+            continue;
+        }
+        let record = finish(r, code);
+        fs.appendText(results, record + "\n");
+        done[r.path] = record;
+        ended = ended + 1;
+        if (ended % 500 == 0) {
+            println("run: " + ended.to_string() + " of " + waiting.length().to_string());
+        }
+    }
+    if (still.length() == running.length()) {
+        sleepNs(2000000);
+    }
+    running = still;
+}
+
+# ---- the report ----
+
+## --check: how our verdict on a file compares with upstream's.
+func compared(path: string, status: string, detail: string): string {
+    var theirs = "";
+    match (upstream.get(path)) {
+        Some(s) => { theirs = s; }
+        None => { }
+    }
+    if (theirs == "" or theirs == "stopped") {
+        return "not compared: no whole recording";
+    }
+    if (status == "unsupported" or detail == "crash: " + UNREADABLE) {
+        return "not compared: " + detail;
+    }
+    if (theirs != status) {
+        return theirs + " is " + status + " here: " + detail.split("\n")[0];
+    }
+    let ours = out + "/files/" + flat(path) + ".err";
+    if (status == "fail" and fs.isFile(ours)) {
+        let recorded = fs.readText(recording + "/raw/" + flat(path) + ".err").trim();
+        if (not recorded.endsWith(fs.readText(ours).trim())) {
+            return "another report than upstream's";
+        }
+    }
+    return "same";
+}
+
+var same = 0;
+var notCompared = 0;
+
+var counts: dict[string, int] = {};
+var lines: list[string] = [];
+var bad: list[string] = [];
+for (path in files) {
+    let record = done.get(path)!;
+    lines.push(record);
+    match (json.parse(record)) {
+        Ok(v) => {
+            let status = stringOf(v, "status");
+            var n = 0;
+            match (counts.get(status)) {
+                Some(c) => { n = c; }
+                None => { }
+            }
+            counts[status] = n + 1;
+            if (checking) {
+                let difference = compared(path, status, stringOf(v, "detail"));
+                if (difference == "same") {
+                    same = same + 1;
+                } else if (difference.startsWith("not compared")) {
+                    notCompared = notCompared + 1;
+                } else {
+                    bad.push(path + ":" + intOf(v, "line").to_string() + "  " + difference);
+                }
+            } else if (status != "pass" and status != "skip") {
+                let first = stringOf(v, "detail").split("\n");
+                bad.push(status + "  " + path + ":" + intOf(v, "line").to_string() + "  " + first[0]);
+            }
+        }
+        Err(e) => { }
+    }
+}
+fs.writeText(out + "/report.jsonl", lines.join("\n") + "\n");
+for (b in bad) {
+    println(b);
+}
+var parts: list[string] = [];
+for (status in ["pass", "skip", "fail", "unsupported", "timeout", "crash"]) {
+    match (counts.get(status)) {
+        Some(n) => { parts.push(n.to_string() + " " + status); }
+        None => { }
+    }
+}
+if (checking) {
+    println("run: " + same.to_string() + " as upstream, " + bad.length().to_string() + " different, "
+        + notCompared.to_string() + " not compared");
+}
+println("run: " + files.length().to_string() + " files in " + (Instant.now().elapsed(begun).toMillis() / 1000).to_string()
+    + " s: " + parts.join(", ") + "; " + out + "/report.jsonl");
+if (bad.length() > 0) {
+    exit(1);
+}

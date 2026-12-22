@@ -368,10 +368,23 @@
   parameter; control characters are no names. All of them now read as in the reference.
 - The ten test files of `tests/unit/parser` pass interpreted and as native programs.
 
+## 2026-12-22: E00.23 to E00.28: the runner is complete and agrees with upstream's (cloud session)
+
+- Test configurations, tags, `sleep`, `unzip`, gzip test files and `<FILE>:` results (E00.23 to E00.25).
+- `sqllogictest/logger.loup` (E00.26): the failure reports of `sqllogic_test_logger.cpp`, byte for byte, checked with
+  17 files that each fail in one way against what the reference printed (`tests/unit/harness/reports/`), a summary, and
+  a JSON record per file. Not done: results of 100 rows or more, which upstream draws as a box (E25).
+- `loup run tests/harness/run.loup -- [options] [SPEC]` (E00.27): one native process per file, several at a time, with
+  a time limit, a memory cap, shards and `--resume`. The 4,120 files of the default set replay in about 30 s.
+- `run.loup --check` (E00.28) compares verdicts and failure reports with upstream's runner: 4,097 files agree, none
+  differs, 23 cannot be compared: 21 have concurrent loops, whose recorded outcomes are interleaved (E00.20 needs the
+  threads of E01 anyway), one holds values with tabs, and `hive_partition_append.test` never ends in the deterministic
+  build, whose fixed seed makes its random file names repeat.
+- The recording comes from `loup run tools/record-reference.loup -- outcomes default` (about 40 minutes).
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
-2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
-   statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
+2. E00: the scoreboard (E00.30), one command for build and tests (E00.4), runner self-tests (E00.29).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: what is
    left of it (E05.51, E05.55 to E05.57) needs the runner, functions, settings and the shell.

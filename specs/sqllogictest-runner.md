@@ -113,9 +113,9 @@ Concurrent loops (E00.20) run inside the child, on threads with fresh connection
 | `sqllogictest/statement.loup`, `query.loup`, `compare.loup` | E00.14-E00.17 | `sqllogic_command.cpp`, `result_helper.cpp` |
 | `sqllogictest/expand.loup` | E00.18, E00.19, E00.21 | `sqllogic_test_runner.cpp` (ExecuteFile) |
 | `sqllogictest/concurrent.loup`, `lifecycle.loup` | E00.20, E00.22 | `sqllogic_command.cpp` |
-| `sqllogictest/report.loup` | E00.26 | `sqllogic_test_logger.cpp` |
+| `sqllogictest/logger.loup` | E00.26 | `sqllogic_test_logger.cpp` |
 | `backend/engine.loup`, `backend/reference.loup` | E24, E00.28 | |
-| `run.loup` | E00.27 | `scripts/run_tests_one_by_one.py` |
+| `run.loup`, `run_child.loup`, `child/` | E00.27; `--check` is E00.28 | `scripts/run_tests_one_by_one.py` |
 
 ## 6. Open points for review
 
