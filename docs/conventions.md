@@ -72,8 +72,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - `int` arithmetic is checked: overflow throws. Decide SQL overflow first (`TryAddOperator` and friends) and never
   rely on wrap-around; `bnot INT64_MIN` throws under `loup run` (write `-1 - x`).
 - Lists are values: `var xs = o.items;` is a copy, so store changes back (`o.items = xs;`).
-- `from`, `func`, `borrow`, `safe`, `unique`, `gen`, `del`, `portal` and `final` are keywords; `for (x in xs)` needs
-  the parentheses; lists use `.length()`.
+- `from`, `func`, `operator`, `macro`, `borrow`, `safe`, `unique`, `gen`, `del`, `portal` and `final`
+  are keywords; `for (x in xs)` needs the parentheses; lists use `.length()`.
 - Natively a value taken with `x!` that is stored anywhere must be bound to a `let` with its type written
   (`let c: T = x!;`); never assign a cast to an existing variable.
 - A method that writes a `var` field is a `modifier`; calling one on anything but `self` needs `safe { }`.
@@ -129,3 +129,12 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
   statement on the reference `duckdb` and paste its output.
 - Upstream's sqllogictest files run in place against `build/duckdb` (E00.s4); a failing upstream test is fixed in
   the engine, never in the test.
+
+## Reading the parse tree
+
+- `choiceAt(node, i)` is the first child of child `i`. A group in brackets, `(A / B)`, is a list that holds the choice.
+- A choice between variants of one rule (`X1 / X2`) leaves no node. `X / X` forces one where the code needs it.
+- `childCount` of a choice is the number of the alternative it took, no count of children: walk with `firstChild` and
+  the next sibling.
+- `leafOf` and `nameText` of a node that starts with an empty optional never return: ask `hasAt` first.
+- A child that does not exist reads as whatever stands there, and natively it can end the program.

@@ -276,10 +276,29 @@
 - Checks against the reference: 38,163 statements of the suite changed at random, all with the same error and place
   (1,631 differed before); 36,060 SELECT texts, all trees and locations equal; CREATE and ALTER 6,331 of 6,333.
 
+## 2026-12-22: E05.49: the errors of the transformer and the grammar's actions (cloud session)
+
+- `tests/unit/parser/upstream_errors.tsv`: 411 statements for the errors that `src/parser/transform` and the actions
+  of the default parser's grammar raise, with the place in upstream that raises each, and the reference's message and
+  position. All agree. Four more differ only because `json_serialize_sql` cannot write their tree (`int[0]`,
+  `map(int)`, `map(int, int, int)`, PIVOT `IN (*)`); they are left out.
+- The checks that the default parser makes in its grammar's actions, before it reads the rest of the text, are in
+  `source/parser/peg/grammar_actions.loup`; the others are in the transformers.
+- A second corpus: 4,422 statements generated from the default grammar itself, so that each rule and alternative
+  occurs, also those that no test of the suite uses. 440 differed at first, now 2 (again the serializer: PIVOT
+  `IN (DEFAULT, ..)`). Most were gaps of the patched grammar, so this belongs to E05.50 too.
+- Again: 38,163 changed statements with equal errors; 36,060 SELECT trees with equal locations; CREATE and ALTER
+  6,331 of 6,333; `check_transformer.loup` 782 rules, 0 problems.
+- Known limit: an error of a grammar action gives way to a syntax error later in the same statement (except those
+  that the grammar raises itself). The default parser reports whichever it reaches first. No statement of the corpora
+  shows it.
+- Memory: the leaks of minus signs, ATTACH options and PIVOT columns are gone. Left for E05.59: one object per PIVOT
+  column without values, and 2 to 18 objects for each statement that ends in an error.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   syntax errors (E05.48, E05.49) and the grammar gaps (E05.50).
+   autocomplete (E05.51), extension hooks (E05.52) and what is left of E05.50.
