@@ -500,4 +500,8 @@
   `temporal_arithmetic.loup` (dates, times, INTERVALs), `interpolate.loup` for the quantiles. The loops of INTEGER,
   BIGINT and DOUBLE are in `os.loops`, natively with `Volatile` accesses and one check at the end; a vector with an
   overflow goes row by row for the message. `integer_access.loup` has the loads by size that several kernels share.
-- Next: E04.16 (rows).
+- E04.16, and the layout of E04.17: `common/types/row/tuple_data_layout.loup`, whose header says how rows are kept
+  (bytes in pinned blocks, plain addresses, moved when a heap block comes back elsewhere), `common/sorting/sort_key.loup`
+  (the shapes), `execution/operator/aggregate/aggregate_object.loup` (sizes only).
+- Next: the blocks that rows live in: E13.1, E13.6 to E13.8 (block handles, buffer pool, buffer manager), then the
+  states, segments and iterator of E04.17, and E04.18 on.
