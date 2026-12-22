@@ -427,3 +427,24 @@
   `common/opener_file_system.loup`. The thread test ran 60 times and the allocator test 20 times natively without a
   wrong count or a leak. These items stay open: their "done when" needs SQL (settings, extensions, compressed files).
 - Next: E02 as far as E03 needs it, then E03 types and vectors.
+
+## 2026-12-22: E02 foundations and E03 types, values and vectors (cloud session)
+
+- E02 so far: E02.6, E02.7, E02.10, E02.12 without the JSON maps, E02.24 to E02.26, most of E02.9; the designs of E02.1,
+  E02.2 and E02.8 (`docs/design/errors.md`, `ownership.md`, `templates.md`).
+- E03.6 to E03.8: `common/types/logical_type.loup`, `max_logical_type.loup`, `function/cast_rules.loup`. All pairs of 61
+  types give the reference's common type and implicit cast cost (`tests/unit/types/type_pairs.tsv`).
+- E03.10, E03.11: `common/types/value.loup`, checked with 55 values of the reference: type, text, SQL text, hash. Not
+  there yet: VARIANT, aggregate states, the text of GEOMETRY, and casts between types other than widening numbers (E18).
+- E03.12 to E03.19: 128-bit integers, dates and times, intervals, strings, BIT and BIGNUM on raw memory.
+- E03.22 to E03.26, E03.29, E03.30: `vector_buffer.loup`, `vector.loup`, `nested_vector.loup`, `vector_cache.loup`,
+  `data_chunk.loup`, `list_segment.loup`, `common/vector_operations/vector_hash.loup`. Every sample value goes through
+  every form of a vector, and the hashes of the vectors are the reference's. Open: FSST (E14), serialization (E03.27),
+  verification (E03.28), VARIANT (E03.35), TYPE in a vector.
+- `tests/unit/native.loup` finds modules next to a test, and its default files include the types, the vectors and the
+  grammar. That showed two leaks in the parser (a number literal; an unknown window name), both fixed.
+- The interpreter of Loup 1.36.1 loses live objects in one long test: `status/loup-asks/A12-interpreter-loses-objects.md`
+  is a draft for the lead. `grammar_test.lpscr` is two files because of it.
+- `run.loup --check` with the strict PEG parser configuration: 4,096 files as upstream, 1 different (not looked into
+  yet), 23 not compared; with forced storage 4,097 as upstream, none different.
+- Next: the binary serializer (E02.19, E02.20), then vectors and chunks as the WAL has them (E03.27).

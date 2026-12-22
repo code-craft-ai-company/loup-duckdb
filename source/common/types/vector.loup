@@ -1,0 +1,1538 @@
+@mode(host.dual)
+
+# The values of a column for up to a chunk of rows, in one of upstream's forms (docs/design/vectors.md): flat, constant,
+# dictionary, sequence. The values are raw memory in upstream's layout; who works on them takes the addresses.
+# Upstream: src/common/types/vector.cpp, src/common/types/vector_buffer.cpp (the buffers that hold vectors),
+# src/include/duckdb/common/types/vector.hpp, src/common/vector_operations/vector_copy.cpp,
+# src/common/vector_operations/generators.cpp, src/include/duckdb/common/types/sel_cache.hpp.
+# FlatVector::X and the like are functions whose names begin with what they are about (flatSetNull, listSize). Lists,
+# maps and unions have more of them in nested_vector.loup, hashes are in vector_operations/vector_hash.loup.
+# Not ported here yet: FSST vectors (E14), Serialize and Deserialize (E03.27), Verify and the debug transforms (E03.28),
+# values of the types TYPE (E02.19) and VARIANT (E03.35).
+
+from common.allocator import (defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGNUM, LOGICAL_TYPE_ID_BIT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_TYPE, LOGICAL_TYPE_ID_UNION,
+    LOGICAL_TYPE_ID_VARIANT);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_DICTIONARY_VECTOR,
+    VECTOR_TYPE_FLAT_VECTOR, VECTOR_TYPE_SEQUENCE_VECTOR, vectorTypeToString);
+from common.exception import (InternalException, InvalidTypeException, NotImplementedException, OutOfRangeException);
+from common.numeric import (addWrap, floatBits, floatOfBits, INT64_MAX, mulWrap, nextPowerOfTwo);
+from common.string_util import (bytesToHumanReadable);
+from common.types.logical_type import (arraySize, containsType, LogicalType, nestedChildType, PHYSICAL_TYPE_ARRAY,
+    PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_INTERVAL, PHYSICAL_TYPE_LIST,
+    PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_UINT128, PHYSICAL_TYPE_UINT16, PHYSICAL_TYPE_UINT32, PHYSICAL_TYPE_UINT64,
+    PHYSICAL_TYPE_UINT8, PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.string_type import (isInlined, setString, stringAt, stringData, stringSize);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.value import (bytesValue, dataOf, integerValue, intervalValue, nestedValue, nullValue, realValue,
+    textValue, Value, ValueBytes);
+from common.types.vector_buffer import (DictionaryBuffer, standardBuffer, VECTOR_BUFFER_TYPE_ARRAY_BUFFER,
+    VECTOR_BUFFER_TYPE_LIST_BUFFER, VECTOR_BUFFER_TYPE_STRUCT_BUFFER, VECTOR_BUFFER_TYPE_VECTOR_CHILD_BUFFER,
+    VectorBuffer, VectorStringBuffer);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory, fillMemory, load16, load32, load64, load8, loadDouble, loadSigned16, loadSigned32,
+    loadSigned8, store16, store32, store64, store8, storeDouble);
+from platform.allocator import (allocateBytes);
+
+## DConstants::MAX_VECTOR_SIZE
+const MAX_VECTOR_SIZE: int = 137438953472;
+
+# ---- the buffers that hold vectors
+
+## VectorChildBuffer: the values that a dictionary vector selects from.
+pub class VectorChildBuffer : VectorBuffer {
+    pub let child: Vector;
+    ## Of a reusable dictionary: its size, or -1, and its name.
+    pub let size: int;
+    pub let id: string;
+    ## The hashes of the values, once someone asked for them (vector_hash.loup).
+    pub var cachedHashes: Option[Vector] = None;
+
+    pub func constructor(child: Vector, size: int = -1, id: string = "") {
+        super(VECTOR_BUFFER_TYPE_VECTOR_CHILD_BUFFER);
+        this.child = child;
+        this.size = size;
+        this.id = id;
+    }
+
+    pub safe func setCachedHashes(hashes: Vector) {
+        let me = this;
+        me.cachedHashes = Some(hashes);
+    }
+}
+
+pub class VectorStructBuffer : VectorBuffer {
+    pub let children: list[Vector];
+
+    pub func constructor(children: list[Vector]) {
+        super(VECTOR_BUFFER_TYPE_STRUCT_BUFFER);
+        this.children = children;
+    }
+}
+
+func newStructBuffer(t: LogicalType, capacity: int): VectorStructBuffer {
+    let info = structInfo(t);
+    var children: list[Vector] = [];
+    for (childType in info.childTypes) {
+        children.push(Vector(childType, true, false, capacity));
+    }
+    return VectorStructBuffer(children);
+}
+
+## VectorStructBuffer(other, sel, count)
+func slicedStructBuffer(other: Vector, sel: SelectionVector, count: int): VectorStructBuffer {
+    let source = structBuffer(other);
+    var children: list[Vector] = [];
+    for (c in source.children) {
+        let child = vectorReferring(c);
+        child.slice(sel, count);
+        children.push(child);
+    }
+    return VectorStructBuffer(children);
+}
+
+## The elements of all lists of a vector, one after the other.
+pub class VectorListBuffer : VectorBuffer {
+    pub let child: Vector;
+    pub var capacity: int;
+    pub var size: int = 0;
+
+    pub func constructor(child: Vector, capacity: int = STANDARD_VECTOR_SIZE) {
+        super(VECTOR_BUFFER_TYPE_LIST_BUFFER);
+        this.child = child;
+        this.capacity = capacity;
+    }
+
+    pub safe func setCapacity(capacity: int) { let me = this; me.capacity = capacity; }
+    pub safe func setSize(size: int) { let me = this; me.size = size; }
+
+    pub func reserve(count: int) {
+        if (count <= this.capacity) {
+            return;
+        }
+        if (count > MAX_VECTOR_SIZE) {
+            throw OutOfRangeException("Cannot resize vector to " + count.to_string() +
+                " rows: maximum allowed vector size is " + bytesToHumanReadable(MAX_VECTOR_SIZE));
+        }
+        let capacity = nextPowerOfTwo(count);
+        this.child.resize(this.capacity, capacity);
+        this.setCapacity(capacity);
+    }
+
+    ## Append: the rows `offset` to `size` of a selection of the other vector.
+    pub func append(source: Vector, sel: SelectionVector, size: int, offset: int) {
+        let count = size - offset;
+        this.reserve(this.size + count);
+        copyVector(source, this.child, sel, size, offset, this.size, count);
+        this.setSize(this.size + count);
+    }
+
+    pub func pushBack(value: Value) {
+        while (this.size + 1 > this.capacity) {
+            this.child.resize(this.capacity, this.capacity * 2);
+            this.setCapacity(this.capacity * 2);
+        }
+        this.child.setValue(this.size, value);
+        this.setSize(this.size + 1);
+    }
+}
+
+pub class VectorArrayBuffer : VectorBuffer {
+    pub let child: Vector;
+    pub let arraySize: int;
+    ## Of the arrays, not of their elements.
+    pub let size: int;
+
+    pub func constructor(child: Vector, arraySize: int, size: int) {
+        super(VECTOR_BUFFER_TYPE_ARRAY_BUFFER);
+        this.child = child;
+        this.arraySize = arraySize;
+        this.size = size;
+    }
+}
+
+func newArrayBuffer(t: LogicalType, capacity: int): VectorArrayBuffer {
+    let n = arraySize(t);
+    let childType = nestedChildType(t, 0);
+    let child = Vector(childType, true, false, n * capacity);
+    return VectorArrayBuffer(child, n, capacity);
+}
+
+# ---- views
+
+## UnifiedVectorFormat: any vector as flat values, a selection of them and their validity.
+pub class UnifiedVectorFormat {
+    ## The address of the row numbers, or 0 for every row in its place.
+    pub let rows: int;
+    pub let data: int;
+    pub let validity: ValidityMask;
+    pub let physicalType: int;
+    let owner: SelectionVector;
+
+    pub func constructor(selection: SelectionVector, data: int, validity: ValidityMask, physicalType: int) {
+        this.rows = selection.rows;
+        this.owner = selection;
+        this.data = data;
+        let kept = ValidityMask();
+        safe {
+            kept.initializeFrom(validity);
+        }
+        this.validity = kept;
+        this.physicalType = physicalType;
+    }
+
+    ## Where the value of a row is.
+    pub func index(row: int): int { return selectedRow(this.rows, row); }
+    ## Whether the row is not NULL.
+    pub func isValid(row: int): bool { return rowIsValid(this.validity.words, selectedRow(this.rows, row)); }
+}
+
+## RecursiveUnifiedVectorFormat
+pub class RecursiveUnifiedVectorFormat {
+    pub let unified: UnifiedVectorFormat;
+    pub let logicalType: LogicalType;
+    pub let children: list[RecursiveUnifiedVectorFormat];
+
+    pub func constructor(unified: UnifiedVectorFormat, logicalType: LogicalType,
+        children: list[RecursiveUnifiedVectorFormat]) {
+        this.unified = unified;
+        this.logicalType = logicalType;
+        this.children = children;
+    }
+}
+
+## The selections that slicing the columns of a chunk has made already, by the address of the one they were made from.
+pub class SelCache {
+    var places: dict[int, int] = {};
+    var selections: list[SelectionVector] = [];
+
+    pub func constructor() {}
+
+    pub func find(rows: int): Option[SelectionVector] {
+        if (not this.places.containsKey(rows)) {
+            return None;
+        }
+        return Some(this.selections[this.places[rows]]);
+    }
+
+    pub modifier func add(rows: int, selection: SelectionVector) {
+        this.places[rows] = this.selections.length();
+        this.selections.push(selection);
+    }
+}
+
+# ---- the vector
+
+pub class Vector {
+    pub var vectorType: int = VECTOR_TYPE_FLAT_VECTOR;
+    pub var valueType: LogicalType;
+    ## The address of the values, or 0 for a STRUCT or an ARRAY.
+    pub var data: int = 0;
+    pub let validity: ValidityMask;
+    ## What keeps the values; of a dictionary vector the selection.
+    pub var buffer: Option[VectorBuffer] = None;
+    ## Text of strings, children, or the values of a dictionary.
+    pub var auxiliary: Option[VectorBuffer] = None;
+
+    pub func constructor(valueType: LogicalType, createData: bool = true, zeroData: bool = false,
+        capacity: int = STANDARD_VECTOR_SIZE) {
+        this.valueType = valueType;
+        this.validity = ValidityMask(capacity);
+        if (createData) {
+            this.initialize(zeroData, capacity);
+        }
+    }
+
+    ## Initialize: a flat vector with room for `capacity` values.
+    pub safe func initialize(zeroData: bool, capacity: int) {
+        let me = this;
+        me.auxiliary = None;
+        me.validity.reset(capacity);
+        let t = me.valueType;
+        let physical = t.internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let children: VectorBuffer = newStructBuffer(t, capacity);
+            me.auxiliary = Some(children);
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            let childType = nestedChildType(t, 0);
+            let child = Vector(childType, true, false, capacity);
+            let elements: VectorBuffer = VectorListBuffer(child, capacity);
+            me.auxiliary = Some(elements);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let elements: VectorBuffer = newArrayBuffer(t, capacity);
+            me.auxiliary = Some(elements);
+        }
+        let size = physicalTypeSize(physical);
+        if (size > 0) {
+            let buffer = standardBuffer(size * capacity);
+            me.buffer = Some(buffer);
+            me.data = buffer.address;
+            if (zeroData) {
+                fillMemory(me.data, 0, capacity * size);
+            }
+        }
+    }
+
+    pub safe func setVectorType(vectorType: int) {
+        let me = this;
+        me.vectorType = vectorType;
+    }
+
+    pub safe func setData(data: int) {
+        let me = this;
+        me.data = data;
+    }
+
+    pub safe func setAuxiliary(auxiliary: VectorBuffer) {
+        let me = this;
+        me.auxiliary = Some(auxiliary);
+    }
+
+    ## What a cache of vectors (vector_cache.loup) gives back: a flat vector with these buffers, everything valid.
+    pub safe func useBuffers(data: int, buffer: VectorBuffer, auxiliary: Option[VectorBuffer], capacity: int) {
+        let me = this;
+        me.vectorType = VECTOR_TYPE_FLAT_VECTOR;
+        me.data = data;
+        me.buffer = Some(buffer);
+        me.auxiliary = auxiliary;
+        me.validity.reset(capacity);
+    }
+
+    pub func isFlat(): bool { return this.vectorType == VECTOR_TYPE_FLAT_VECTOR; }
+    pub func isConstant(): bool { return this.vectorType == VECTOR_TYPE_CONSTANT_VECTOR; }
+    pub func isDictionary(): bool { return this.vectorType == VECTOR_TYPE_DICTIONARY_VECTOR; }
+
+    # ---- sharing
+
+    ## Reference(other): the same values as the other vector, without a copy.
+    pub func reference(other: Vector) {
+        if (other.valueType.id != this.valueType.id) {
+            let source = other.valueType.toString();
+            let own = this.valueType.toString();
+            throw InternalException("Vector::Reference used on vector of different type (source " + own +
+                " referenced " + source + ")");
+        }
+        this.reinterpret(other);
+    }
+
+    ## ReferenceAndSetType
+    pub safe func referenceAndSetType(other: Vector) {
+        let me = this;
+        me.valueType = other.valueType;
+        me.reinterpret(other);
+    }
+
+    ## Reinterpret: the same bytes as values of this vector's type.
+    pub safe func reinterpret(other: Vector) {
+        let me = this;
+        me.vectorType = other.vectorType;
+        me.buffer = other.buffer;
+        if (other.isDictionary() and not other.valueType.equals(me.valueType)) {
+            let child = emptyVector(me.valueType);
+            child.reinterpret(dictionaryChild(other));
+            let holder: VectorBuffer = VectorChildBuffer(child);
+            me.auxiliary = Some(holder);
+        } else {
+            me.auxiliary = other.auxiliary;
+        }
+        me.data = other.data;
+        me.validity.initializeFrom(other.validity);
+    }
+
+    ## Reference(value): that value for every row.
+    pub safe func referenceValue(value: Value) {
+        let me = this;
+        let t = value.valueType;
+        let physical = t.internalType();
+        me.vectorType = VECTOR_TYPE_CONSTANT_VECTOR;
+        me.validity.reset();
+        let buffer = standardBuffer(physicalTypeSize(physical));
+        me.buffer = Some(buffer);
+        me.auxiliary = None;
+        me.data = buffer.address;
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let info = structInfo(t);
+            var children: list[Vector] = [];
+            for ((i, childType) in info.childTypes.enumerate()) {
+                let child = emptyVector(childType);
+                if (value.isNull) {
+                    child.referenceValue(nullValue(childType));
+                } else {
+                    child.referenceValue(value.children[i]);
+                }
+                children.push(child);
+            }
+            let holder: VectorBuffer = VectorStructBuffer(children);
+            me.auxiliary = Some(holder);
+            if (not value.isNull) {
+                return;
+            }
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            let childType = nestedChildType(t, 0);
+            let child = Vector(childType);
+            let elements: VectorBuffer = VectorListBuffer(child);
+            me.auxiliary = Some(elements);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let elements: VectorBuffer = newArrayBuffer(t, STANDARD_VECTOR_SIZE);
+            me.auxiliary = Some(elements);
+        }
+        me.setValue(0, value);
+    }
+
+    # ---- slicing
+
+    ## Slice(other, offset, end): rows of a flat vector, still without a copy.
+    pub func sliceRange(other: Vector, offset: int, end: int) {
+        if (other.isConstant()) {
+            this.reference(other);
+            return;
+        }
+        let count = end - offset;
+        if (not other.isFlat()) {
+            let sel = selectionWithRoom(count);
+            for (i in 0..count) {
+                sel.set(i, offset + i);
+            }
+            this.reference(other);
+            this.slice(sel, count);
+            return;
+        }
+        let physical = this.valueType.internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_ARRAY) {
+            this.sliceNested(other, offset, end, physical);
+            return;
+        }
+        this.reference(other);
+        if (offset > 0) {
+            this.setData(this.data + physicalTypeSize(physical) * offset);
+            safe {
+                this.validity.slice(other.validity, offset, count);
+            }
+        }
+    }
+
+    func sliceNested(other: Vector, offset: int, end: int, physical: int) {
+        let out = emptyVector(this.valueType);
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let source = structBuffer(other);
+            var children: list[Vector] = [];
+            for (c in source.children) {
+                let child = emptyVector(c.valueType);
+                child.sliceRange(c, offset, end);
+                children.push(child);
+            }
+            let holder: VectorBuffer = VectorStructBuffer(children);
+            out.setAuxiliary(holder);
+        } else {
+            let source = arrayBuffer(other);
+            let n = source.arraySize;
+            let child = emptyVector(source.child.valueType);
+            child.sliceRange(source.child, offset * n, end * n);
+            let holder: VectorBuffer = VectorArrayBuffer(child, n, end - offset);
+            out.setAuxiliary(holder);
+        }
+        safe {
+            out.validity.slice(other.validity, offset, end - offset);
+        }
+        this.reference(out);
+    }
+
+    ## Slice(sel, count): these rows of this vector, which makes it a dictionary vector.
+    pub safe func slice(sel: SelectionVector, count: int) {
+        let me = this;
+        if (not sel.isSet() or count == 0 or me.isConstant()) {
+            return;
+        }
+        let isStruct = me.valueType.internalType() == PHYSICAL_TYPE_STRUCT;
+        if (me.isDictionary()) {
+            let old = dictionaryBuffer(me);
+            let rows = SelectionVector();
+            rows.initializeData(old.selection.slice(sel, count));
+            let made = DictionaryBuffer(rows);
+            if (old.dictionarySize >= 0) {
+                made.setDictionary(old.dictionarySize, old.dictionaryId);
+            }
+            let buffer: VectorBuffer = made;
+            me.buffer = Some(buffer);
+            if (isStruct) {
+                let child = vectorReferring(dictionaryChild(me));
+                let children: VectorBuffer = slicedStructBuffer(child, sel, count);
+                child.setAuxiliary(children);
+                let holder: VectorBuffer = VectorChildBuffer(child);
+                me.auxiliary = Some(holder);
+            }
+            return;
+        }
+        let child = vectorReferring(me);
+        if (isStruct) {
+            let children: VectorBuffer = slicedStructBuffer(me, sel, count);
+            child.setAuxiliary(children);
+        }
+        let holder: VectorBuffer = VectorChildBuffer(child);
+        let rows = SelectionVector();
+        rows.initializeFrom(sel);
+        let buffer: VectorBuffer = DictionaryBuffer(rows);
+        me.vectorType = VECTOR_TYPE_DICTIONARY_VECTOR;
+        me.buffer = Some(buffer);
+        me.auxiliary = Some(holder);
+    }
+
+    ## Slice(sel, count, cache): dictionary vectors with the same selection share the new one, too.
+    pub safe func sliceWithCache(sel: SelectionVector, count: int, cache: SelCache) {
+        let me = this;
+        if (not me.isDictionary() or me.valueType.internalType() == PHYSICAL_TYPE_STRUCT) {
+            me.slice(sel, count);
+            return;
+        }
+        let old = dictionaryBuffer(me);
+        let key = old.selection.rows;
+        match (cache.find(key)) {
+            Some(rows) => {
+                let made = DictionaryBuffer(rows);
+                if (old.dictionarySize >= 0) {
+                    made.setDictionary(old.dictionarySize, old.dictionaryId);
+                }
+                let buffer: VectorBuffer = made;
+                me.buffer = Some(buffer);
+            }
+            None => {
+                me.slice(sel, count);
+                let made = dictionaryBuffer(me);
+                let known = cache;
+                known.add(key, made.selection);
+            }
+        }
+    }
+
+    ## Dictionary(size, sel, count)
+    pub func dictionary(size: int, sel: SelectionVector, count: int) {
+        this.slice(sel, count);
+        if (this.isDictionary()) {
+            let made = dictionaryBuffer(this);
+            made.setDictionary(size, made.dictionaryId);
+        }
+    }
+
+    ## Dictionary(reusable_dict, sel)
+    pub safe func useDictionary(values: VectorChildBuffer, sel: SelectionVector) {
+        let me = this;
+        me.vectorType = VECTOR_TYPE_DICTIONARY_VECTOR;
+        me.data = values.child.data;
+        me.validity.reset();
+        let rows = SelectionVector();
+        rows.initializeFrom(sel);
+        let made = DictionaryBuffer(rows);
+        made.setDictionary(values.size, values.id);
+        let buffer: VectorBuffer = made;
+        me.buffer = Some(buffer);
+        let holder: VectorBuffer = values;
+        me.auxiliary = Some(holder);
+    }
+
+    # ---- growing
+
+    ## Resize: room for `newSize` rows, of which there are `currentSize` now.
+    pub func resize(currentSize: int, newSize: int) { this.resizeTimes(currentSize, newSize, 1); }
+
+    ## FindResizeInfos and the loop over them. `times`: how many elements of this vector belong to a row.
+    safe func resizeTimes(currentSize: int, newSize: int, times: int) {
+        let me = this;
+        me.validity.resize(newSize * times);
+        let physical = me.valueType.internalType();
+        if (me.data != 0) {
+            let size = physicalTypeSize(physical) * times;
+            let target = newSize * size;
+            if (target > MAX_VECTOR_SIZE) {
+                throw OutOfRangeException("Cannot resize vector to " + bytesToHumanReadable(target) +
+                    ": maximum allowed vector size is " + bytesToHumanReadable(MAX_VECTOR_SIZE));
+            }
+            let data = defaultAllocator().newData(target);
+            copyMemory(data.address, me.data, currentSize * size);
+            match (me.buffer) {
+                Some(buffer) => { buffer.setData(data); }
+                None => {
+                    let buffer = standardBuffer(0);
+                    buffer.setData(data);
+                    me.buffer = Some(buffer);
+                }
+            }
+            me.data = data.address;
+            return;
+        }
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(me);
+            for (child in holder.children) {
+                child.resizeTimes(currentSize, newSize, times);
+            }
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(me);
+            holder.child.resizeTimes(currentSize, newSize, times * holder.arraySize);
+        }
+    }
+
+    # ---- other forms
+
+    ## Sequence: start, start + increment, ...
+    pub safe func sequence(start: int, increment: int, count: int) {
+        let me = this;
+        me.vectorType = VECTOR_TYPE_SEQUENCE_VECTOR;
+        let buffer = standardBuffer(24);
+        store64(buffer.address, start);
+        store64(buffer.address + 8, increment);
+        store64(buffer.address + 16, count);
+        me.buffer = Some(buffer);
+        me.data = buffer.address;
+        me.validity.reset();
+        me.auxiliary = None;
+    }
+
+    ## Flatten: the first `count` rows as a flat vector.
+    pub func flatten(count: int) {
+        if (this.isFlat()) {
+            this.flattenChildren(count);
+        } else if (this.isConstant()) {
+            this.flattenConstant(count);
+        } else if (this.isDictionary()) {
+            let all = SelectionVector();
+            let out = Vector(this.valueType, true, false, if (count < 1) { 1 } else { count });
+            copyVector(this, out, all, count, 0, 0, count);
+            this.reference(out);
+        } else if (this.vectorType == VECTOR_TYPE_SEQUENCE_VECTOR) {
+            this.flattenSequence();
+        } else {
+            throw InternalException("Unimplemented type for normalify");
+        }
+    }
+
+    func flattenChildren(count: int) {
+        let physical = this.valueType.internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(this);
+            for (child in holder.children) {
+                child.flatten(count);
+            }
+        } else if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(this);
+            holder.child.flatten(holder.size);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(this);
+            holder.child.flatten(holder.size * holder.arraySize);
+        }
+    }
+
+    safe func flattenSequence() {
+        let me = this;
+        let start = load64(me.data);
+        let increment = load64(me.data + 8);
+        let count = load64(me.data + 16);
+        let physical = me.valueType.internalType();
+        let buffer = standardBuffer(physicalTypeSize(physical) * atLeastStandard(count));
+        generateSequence(me.valueType, buffer.address, count, start, increment);
+        me.data = buffer.address;
+        me.buffer = Some(buffer);
+        me.vectorType = VECTOR_TYPE_FLAT_VECTOR;
+    }
+
+    safe func flattenConstant(count: int) {
+        let me = this;
+        let isNull = not me.validity.rowIsValid(0);
+        let physical = me.valueType.internalType();
+        let size = physicalTypeSize(physical);
+        # keeps the old value until it is copied
+        let old = me.buffer;
+        let source = me.data;
+        me.vectorType = VECTOR_TYPE_FLAT_VECTOR;
+        if (size > 0) {
+            let buffer = standardBuffer(size * atLeastStandard(count));
+            if (not isNull) {
+                repeatValue(buffer.address, source, size, count);
+            }
+            me.data = buffer.address;
+            me.buffer = Some(buffer);
+        }
+        match (old) {
+            Some(kept) => { kept.isSet(); }
+            None => {}
+        }
+        if (isNull) {
+            me.validity.resize(count);
+            me.validity.ensureWritable();
+            me.validity.setAllInvalid(count);
+        } else if (count > me.validity.capacity) {
+            me.validity.resize(count);
+        }
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(me);
+            var children: list[Vector] = [];
+            for (c in holder.children) {
+                let child = vectorReferring(c);
+                child.flatten(count);
+                children.push(child);
+            }
+            let made: VectorBuffer = VectorStructBuffer(children);
+            me.auxiliary = Some(made);
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            me.flattenConstantArray(count);
+        }
+    }
+
+    safe func flattenConstantArray(count: int) {
+        let me = this;
+        let old = arrayBuffer(me);
+        let n = old.arraySize;
+        let elements = vectorReferring(old.child);
+        elements.flatten(n);
+        let made = newArrayBuffer(me.valueType, count);
+        let sel = selectionWithRoom(count * n);
+        for (i in 0..count) {
+            for (k in 0..n) {
+                sel.set(i * n + k, k);
+            }
+        }
+        copyVector(elements, made.child, sel, count * n, 0, 0, count * n);
+        let holder: VectorBuffer = made;
+        me.auxiliary = Some(holder);
+    }
+
+    ## ToUnifiedFormat
+    pub safe func toUnifiedFormat(count: int): UnifiedVectorFormat {
+        let me = this;
+        let physical = me.valueType.internalType();
+        if (me.isDictionary()) {
+            let own = dictionaryBuffer(me);
+            let child = dictionaryChild(me);
+            if (child.isFlat()) {
+                return UnifiedVectorFormat(own.selection, child.data, child.validity, physical);
+            }
+            # the rows that are asked for have to be flat below the selection
+            let flat = vectorReferring(child);
+            flat.flatten(greatestRow(own.selection, count) + 1);
+            let holder: VectorBuffer = VectorChildBuffer(flat);
+            me.auxiliary = Some(holder);
+            return UnifiedVectorFormat(own.selection, flat.data, flat.validity, physical);
+        }
+        if (me.isConstant()) {
+            let zeros = zeroSelection(count);
+            return UnifiedVectorFormat(zeros, me.data, me.validity, physical);
+        }
+        me.flatten(count);
+        let all = SelectionVector();
+        return UnifiedVectorFormat(all, me.data, me.validity, physical);
+    }
+
+    ## RecursiveToUnifiedFormat
+    pub func toRecursiveFormat(count: int): RecursiveUnifiedVectorFormat {
+        let unified = this.toUnifiedFormat(count);
+        let physical = this.valueType.internalType();
+        var children: list[RecursiveUnifiedVectorFormat] = [];
+        if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(this);
+            children.push(holder.child.toRecursiveFormat(holder.size));
+        } else if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(this);
+            children.push(holder.child.toRecursiveFormat(count * holder.arraySize));
+        } else if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(this);
+            for (child in holder.children) {
+                children.push(child.toRecursiveFormat(count));
+            }
+        }
+        return RecursiveUnifiedVectorFormat(unified, this.valueType, children);
+    }
+
+    # ---- values
+
+    pub safe func setValue(index: int, value: Value) {
+        let me = this;
+        if (me.isDictionary()) {
+            let own = dictionaryBuffer(me);
+            dictionaryChild(me).setValue(own.selection.get(index), value);
+            return;
+        }
+        if (not value.isNull and not value.valueType.equals(me.valueType)) {
+            me.setValue(index, value.defaultCastAs(me.valueType));
+            return;
+        }
+        me.validity.set(index, not value.isNull);
+        let physical = me.valueType.internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(me);
+            for ((i, child) in holder.children.enumerate()) {
+                if (value.isNull) {
+                    child.setValue(index, nullValue(child.valueType));
+                } else {
+                    child.setValue(index, value.children[i]);
+                }
+            }
+            return;
+        }
+        if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(me);
+            let child = holder.child;
+            for (i in 0..holder.arraySize) {
+                if (value.isNull) {
+                    child.setValue(index * holder.arraySize + i, nullValue(child.valueType));
+                } else {
+                    child.setValue(index * holder.arraySize + i, value.children[i]);
+                }
+            }
+            return;
+        }
+        if (physical == PHYSICAL_TYPE_LIST) {
+            setListValue(me, index, value);
+            return;
+        }
+        if (not value.isNull) {
+            storeValue(me, physical, me.data + index * physicalTypeSize(physical), value);
+        }
+    }
+
+    pub func getValue(index: int): Value {
+        let t = this.valueType;
+        if (this.isDictionary()) {
+            let own = dictionaryBuffer(this);
+            let child = dictionaryChild(this);
+            let row = own.selection.get(index);
+            if (t.internalType() == PHYSICAL_TYPE_STRUCT) {
+                # the children have the selection already
+                if (not child.validity.rowIsValid(row)) {
+                    return nullValue(t);
+                }
+                return structValueAt(child, index);
+            }
+            return child.getValue(row);
+        }
+        if (this.vectorType == VECTOR_TYPE_SEQUENCE_VECTOR) {
+            return integerValue(t, addWrap(load64(this.data), mulWrap(load64(this.data + 8), index)));
+        }
+        let row = if (this.isConstant()) { 0 } else { index };
+        if (not this.validity.rowIsValid(row)) {
+            return nullValue(t);
+        }
+        let physical = t.internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            return structValueAt(this, index);
+        }
+        if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(this);
+            let entry = this.data + row * 16;
+            return nestedValueOf(t, holder.child, load64(entry), load64(entry + 8));
+        }
+        if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(this);
+            return nestedValueOf(t, holder.child, row * holder.arraySize, holder.arraySize);
+        }
+        return loadValue(t, physical, this.data + row * physicalTypeSize(physical));
+    }
+
+    ## ToString(count)
+    pub func toText(count: int): string {
+        let name = this.valueType.toString();
+        var parts: list[string] = [];
+        for (i in 0..(if (this.isConstant()) { 1 } else { count })) {
+            let text = this.getValue(i).toString();
+            parts.push(text);
+        }
+        let all = parts.join(", ");
+        return vectorTypeToString(this.vectorType) + " " + name + ": " + count.to_string() + " = [ " + all + "]";
+    }
+
+    pub func toString(): string {
+        let name = this.valueType.toString();
+        var first = "";
+        if (this.isConstant()) {
+            first = this.getValue(0).toString();
+        }
+        return vectorTypeToString(this.vectorType) + " " + name + ": (UNKNOWN COUNT) [ " + first + "]";
+    }
+
+    ## GetAllocationSize, without strings and validity.
+    pub func getAllocationSize(count: int): int {
+        let physical = this.valueType.internalType();
+        if (physical == PHYSICAL_TYPE_LIST) {
+            let holder = listBuffer(this);
+            return 16 * count + holder.child.getAllocationSize(holder.capacity);
+        }
+        if (physical == PHYSICAL_TYPE_ARRAY) {
+            let holder = arrayBuffer(this);
+            return holder.child.getAllocationSize(holder.size * holder.arraySize);
+        }
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let holder = structBuffer(this);
+            var total = 0;
+            for (child in holder.children) {
+                total = total + child.getAllocationSize(count);
+            }
+            return total;
+        }
+        return count * physicalTypeSize(physical);
+    }
+}
+
+## Vector(type, nullptr): without memory, for a vector that will refer to another one.
+pub func emptyVector(t: LogicalType): Vector { return Vector(t, false); }
+
+## Vector(other): refers to another one.
+pub func vectorReferring(other: Vector): Vector {
+    let out = emptyVector(other.valueType);
+    out.reinterpret(other);
+    return out;
+}
+
+## Vector(value)
+pub func vectorOfValue(value: Value): Vector {
+    let out = emptyVector(value.valueType);
+    out.referenceValue(value);
+    return out;
+}
+
+func atLeastStandard(count: int): int {
+    return if (count < STANDARD_VECTOR_SIZE) { STANDARD_VECTOR_SIZE } else { count };
+}
+
+func greatestRow(sel: SelectionVector, count: int): int {
+    var greatest = 0;
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (row > greatest) {
+            greatest = row;
+        }
+    }
+    return greatest;
+}
+
+## The same `size` bytes, `count` times.
+func repeatValue(target: int, source: int, size: int, count: int) {
+    if (count == 0) {
+        return;
+    }
+    copyMemory(target, source, size);
+    var done = 1;
+    while (done < count) {
+        let more = if (done * 2 <= count) { done } else { count - done };
+        copyMemory(target + done * size, target, more * size);
+        done = done + more;
+    }
+}
+
+# ---- access to the parts of a vector
+
+## The other buffer of a vector, of the kind that is expected there.
+func auxiliaryOf(v: Vector, kind: int, what: string): VectorBuffer {
+    match (v.auxiliary) {
+        Some(buffer) => {
+            if (buffer.bufferType == kind) {
+                return buffer;
+            }
+        }
+        None => {}
+    }
+    let name = v.valueType.toString();
+    throw InternalException("A vector of type " + name + " has no " + what);
+}
+
+## GetBufferType() == STRUCT_BUFFER: the children of a STRUCT, UNION or VARIANT, also through a dictionary.
+pub func structBuffer(v: Vector): VectorStructBuffer {
+    if (v.isDictionary()) {
+        return structBuffer(dictionaryChild(v));
+    }
+    let buffer = auxiliaryOf(v, VECTOR_BUFFER_TYPE_STRUCT_BUFFER, "children");
+    let out: VectorStructBuffer = buffer as VectorStructBuffer;
+    return out;
+}
+
+## The elements of a LIST or MAP.
+pub func listBuffer(v: Vector): VectorListBuffer {
+    if (v.isDictionary()) {
+        return listBuffer(dictionaryChild(v));
+    }
+    let buffer = auxiliaryOf(v, VECTOR_BUFFER_TYPE_LIST_BUFFER, "list elements");
+    let out: VectorListBuffer = buffer as VectorListBuffer;
+    return out;
+}
+
+pub func arrayBuffer(v: Vector): VectorArrayBuffer {
+    if (v.isDictionary()) {
+        return arrayBuffer(dictionaryChild(v));
+    }
+    let buffer = auxiliaryOf(v, VECTOR_BUFFER_TYPE_ARRAY_BUFFER, "array elements");
+    let out: VectorArrayBuffer = buffer as VectorArrayBuffer;
+    return out;
+}
+
+## StructVector::GetEntries
+pub func structChildCount(v: Vector): int { return structBuffer(v).children.length(); }
+pub func structChild(v: Vector, i: int): Vector {
+    let holder = structBuffer(v);
+    return holder.children[i];
+}
+## ListVector::GetEntry and ArrayVector::GetEntry
+pub func listChild(v: Vector): Vector {
+    let holder = listBuffer(v);
+    return holder.child;
+}
+pub func arrayChild(v: Vector): Vector {
+    let holder = arrayBuffer(v);
+    return holder.child;
+}
+
+## What a dictionary vector selects with: DictionaryVector::SelVector, DictionarySize and DictionaryId.
+pub func dictionaryBuffer(v: Vector): DictionaryBuffer {
+    if (v.isDictionary()) {
+        match (v.buffer) {
+            Some(buffer) => {
+                let out: DictionaryBuffer = buffer as DictionaryBuffer;
+                return out;
+            }
+            None => {}
+        }
+    }
+    throw InternalException("Operation requires a dictionary vector but a non-dictionary vector was encountered");
+}
+
+pub func dictionaryChildBuffer(v: Vector): VectorChildBuffer {
+    let buffer = auxiliaryOf(v, VECTOR_BUFFER_TYPE_VECTOR_CHILD_BUFFER, "dictionary");
+    let out: VectorChildBuffer = buffer as VectorChildBuffer;
+    return out;
+}
+
+## DictionaryVector::Child
+pub func dictionaryChild(v: Vector): Vector {
+    let holder = dictionaryChildBuffer(v);
+    return holder.child;
+}
+
+## DictionaryVector::CreateReusableDictionary. The caller names it: upstream takes a random UUID.
+pub func createReusableDictionary(t: LogicalType, size: int, id: string): VectorChildBuffer {
+    let child = Vector(t, true, false, size);
+    return VectorChildBuffer(child, size, id);
+}
+
+# ---- strings
+
+## StringVector::GetStringBuffer
+pub func stringBuffer(v: Vector): VectorStringBuffer {
+    match (v.auxiliary) {
+        Some(buffer) => {
+            let out: VectorStringBuffer = buffer as VectorStringBuffer;
+            return out;
+        }
+        None => {}
+    }
+    if (v.valueType.internalType() != PHYSICAL_TYPE_VARCHAR) {
+        let name = v.valueType.toString();
+        throw InternalException("StringVector::GetStringBuffer - vector is not of internal type VARCHAR but of type " +
+            name);
+    }
+    let made = VectorStringBuffer(defaultAllocator());
+    v.setAuxiliary(made);
+    return made;
+}
+
+## StringVector::AddStringOrBlob: the string_t at `a` becomes a copy of the `n` bytes at `data`.
+pub func addString(v: Vector, a: int, data: int, n: int) {
+    if (n <= 12) {
+        setString(a, data, n);
+        return;
+    }
+    stringBuffer(v).heap.addBlob(a, data, n);
+}
+
+## A copy of another string_t.
+pub func addStringT(v: Vector, a: int, source: int) {
+    if (isInlined(source)) {
+        store64(a, load64(source));
+        store64(a + 8, load64(source + 8));
+        return;
+    }
+    stringBuffer(v).heap.addBlob(a, stringData(source), stringSize(source));
+}
+
+## StringVector::EmptyString: room for a text of `n` bytes at the returned address; then finalizeString(a).
+pub func emptyString(v: Vector, a: int, n: int): int { return stringBuffer(v).heap.emptyString(a, n); }
+
+## StringVector::AddBuffer
+pub func addStringBuffer(v: Vector, buffer: VectorBuffer) { stringBuffer(v).addHeapReference(buffer); }
+
+## StringVector::AddHeapReference: the strings of `v` may point into the text of the other vector.
+pub func addHeapReference(v: Vector, other: Vector) {
+    if (other.isDictionary()) {
+        addHeapReference(v, dictionaryChild(other));
+        return;
+    }
+    match (other.auxiliary) {
+        Some(buffer) => { addStringBuffer(v, buffer); }
+        None => {}
+    }
+}
+
+# ---- NULL
+
+## FlatVector::IsNull and ConstantVector::IsNull
+pub func flatIsNull(v: Vector, row: int): bool { return not v.validity.rowIsValid(row); }
+pub func constantIsNull(v: Vector): bool { return not v.validity.rowIsValid(0); }
+
+## FlatVector::SetNull: a NULL of a STRUCT or an ARRAY makes its children NULL, too.
+pub func flatSetNull(v: Vector, row: int, isNull: bool = true) {
+    safe {
+        v.validity.set(row, not isNull);
+    }
+    if (not isNull) {
+        return;
+    }
+    let physical = v.valueType.internalType();
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let holder = structBuffer(v);
+        for (child in holder.children) {
+            flatSetNull(child, row);
+        }
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        let holder = arrayBuffer(v);
+        for (i in 0..holder.arraySize) {
+            flatSetNull(holder.child, row * holder.arraySize + i);
+        }
+    }
+}
+
+## ConstantVector::SetNull
+pub func constantSetNull(v: Vector, isNull: bool = true) {
+    safe {
+        v.validity.set(0, not isNull);
+    }
+    if (not isNull) {
+        return;
+    }
+    let physical = v.valueType.internalType();
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let holder = structBuffer(v);
+        for (child in holder.children) {
+            child.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(child);
+        }
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        let holder = arrayBuffer(v);
+        if (holder.child.isConstant()) {
+            constantSetNull(holder.child);
+        } else {
+            for (i in 0..holder.arraySize) {
+                flatSetNull(holder.child, i);
+            }
+        }
+    }
+}
+
+# ---- selections
+
+var zeroRows: int = 0;
+
+## ConstantVector::ZeroSelectionVector: `count` times row 0.
+pub func zeroSelection(count: int): SelectionVector {
+    if (count > STANDARD_VECTOR_SIZE) {
+        let out = selectionWithRoom(count);
+        fillMemory(out.rows, 0, count * 4);
+        return out;
+    }
+    if (zeroRows == 0) {
+        # two threads that both come here first make two blocks of the same zeros
+        let made = allocateBytes(STANDARD_VECTOR_SIZE * 4);
+        fillMemory(made, 0, STANDARD_VECTOR_SIZE * 4);
+        zeroRows = made;
+    }
+    let out = SelectionVector();
+    safe {
+        out.useRows(zeroRows);
+    }
+    return out;
+}
+
+## ConstantVector::Reference: the row `position` of the first `count` ones of the source for every row of `v`.
+pub func constantReference(v: Vector, source: Vector, position: int, count: int) {
+    let t = source.valueType;
+    let physical = t.internalType();
+    if (physical != PHYSICAL_TYPE_LIST and physical != PHYSICAL_TYPE_ARRAY and physical != PHYSICAL_TYPE_STRUCT) {
+        v.referenceValue(source.getValue(position));
+        return;
+    }
+    let view = source.toUnifiedFormat(count);
+    if (not view.isValid(position)) {
+        v.referenceValue(nullValue(t));
+        return;
+    }
+    let row = view.index(position);
+    if (physical == PHYSICAL_TYPE_LIST) {
+        store64(v.data, load64(view.data + row * 16));
+        store64(v.data + 8, load64(view.data + row * 16 + 8));
+        let holder = listBuffer(v);
+        let elements = listBuffer(source);
+        holder.child.reference(elements.child);
+        holder.setSize(elements.size);
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        let n = arraySize(t);
+        let child = arrayChild(v);
+        child.reference(arrayChild(source));
+        let sel = selectionWithRoom(n);
+        for (i in 0..n) {
+            sel.set(i, n * row + i);
+        }
+        child.slice(sel, n);
+        child.flatten(n);
+    } else {
+        let holder = structBuffer(v);
+        let elements = structBuffer(source);
+        for ((i, child) in holder.children.enumerate()) {
+            constantReference(child, elements.children[i], position, count);
+        }
+    }
+    v.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    safe {
+        v.validity.set(0, true);
+    }
+}
+
+# ---- single values in memory
+
+func storeValue(v: Vector, physical: int, a: int, value: Value) {
+    let size = physicalTypeSize(physical);
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        if (value.valueType.id == LOGICAL_TYPE_ID_TYPE) {
+            throw NotImplementedException("A TYPE in a vector is not ported yet");
+        }
+        let bytes = dataOf(value);
+        addString(v, a, bytes.address, bytes.size);
+    } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+        storeDouble(a, value.real);
+    } else if (physical == PHYSICAL_TYPE_FLOAT) {
+        store32(a, floatBits(value.real));
+    } else if (physical == PHYSICAL_TYPE_INTERVAL) {
+        let parts = value.interval();
+        store32(a, parts.months);
+        store32(a + 4, parts.days);
+        store64(a + 8, parts.micros);
+    } else if (size == 1) {
+        store8(a, value.number);
+    } else if (size == 2) {
+        store16(a, value.number);
+    } else if (size == 4) {
+        store32(a, value.number);
+    } else if (size == 8) {
+        store64(a, value.number);
+    } else if (size == 16) {
+        store64(a, value.number);
+        store64(a + 8, value.upper);
+    } else {
+        throw InternalException("Unimplemented type for Vector::SetValue");
+    }
+}
+
+## An integer of up to 64 bits, as Value has it.
+func loadNumber(physical: int, a: int): int {
+    if (physical == PHYSICAL_TYPE_INT64 or physical == PHYSICAL_TYPE_UINT64) {
+        return load64(a);
+    }
+    if (physical == PHYSICAL_TYPE_INT32) {
+        return loadSigned32(a);
+    }
+    if (physical == PHYSICAL_TYPE_INT16) {
+        return loadSigned16(a);
+    }
+    if (physical == PHYSICAL_TYPE_INT8) {
+        return loadSigned8(a);
+    }
+    if (physical == PHYSICAL_TYPE_UINT32) {
+        return load32(a);
+    }
+    if (physical == PHYSICAL_TYPE_UINT16) {
+        return load16(a);
+    }
+    if (physical == PHYSICAL_TYPE_UINT8 or physical == PHYSICAL_TYPE_BOOL) {
+        return load8(a);
+    }
+    throw InternalException("Unimplemented type for value access");
+}
+
+func loadValue(t: LogicalType, physical: int, a: int): Value {
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        return loadStringValue(t, a);
+    }
+    if (physical == PHYSICAL_TYPE_DOUBLE) {
+        return realValue(t, loadDouble(a));
+    }
+    if (physical == PHYSICAL_TYPE_FLOAT) {
+        return realValue(t, floatOfBits(load32(a)));
+    }
+    if (physical == PHYSICAL_TYPE_INTERVAL) {
+        return intervalValue(loadSigned32(a), loadSigned32(a + 4), load64(a + 8));
+    }
+    if (physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128) {
+        return integerValue(t, load64(a), load64(a + 8));
+    }
+    if (t.id == LOGICAL_TYPE_ID_SQLNULL) {
+        return nullValue(t);
+    }
+    return integerValue(t, loadNumber(physical, a));
+}
+
+func loadStringValue(t: LogicalType, a: int): Value {
+    let id = t.id;
+    if (id == LOGICAL_TYPE_ID_TYPE) {
+        throw NotImplementedException("A TYPE in a vector is not ported yet");
+    }
+    if (id == LOGICAL_TYPE_ID_BLOB or id == LOGICAL_TYPE_ID_BIT or id == LOGICAL_TYPE_ID_BIGNUM
+        or id == LOGICAL_TYPE_ID_GEOMETRY) {
+        let n = stringSize(a);
+        let bytes = ValueBytes(n);
+        copyMemory(bytes.address, stringData(a), n);
+        return bytesValue(t, bytes);
+    }
+    let text = stringAt(a);
+    return textValue(t, text);
+}
+
+func setListValue(v: Vector, index: int, value: Value) {
+    if (value.isNull and not containsType(v.valueType, isStructOrArray)) {
+        return;
+    }
+    let holder = listBuffer(v);
+    let offset = holder.size;
+    if (value.isNull) {
+        holder.pushBack(nullValue(holder.child.valueType));
+    }
+    for (c in value.children) {
+        holder.pushBack(c);
+    }
+    store64(v.data + index * 16, offset);
+    store64(v.data + index * 16 + 8, holder.size - offset);
+}
+
+func isStructOrArray(t: LogicalType): bool {
+    let physical = t.internalType();
+    return physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_ARRAY;
+}
+
+func nestedValueOf(t: LogicalType, child: Vector, offset: int, count: int): Value {
+    var children: list[Value] = [];
+    for (i in offset..offset + count) {
+        children.push(child.getValue(i));
+    }
+    return nestedValue(t, children);
+}
+
+## A STRUCT or UNION: every child has the row in its own form.
+func structValueAt(v: Vector, index: int): Value {
+    let t = v.valueType;
+    if (t.id == LOGICAL_TYPE_ID_VARIANT) {
+        throw NotImplementedException("Values of type VARIANT are not ported yet");
+    }
+    let holder = structBuffer(v);
+    var children: list[Value] = [];
+    for (child in holder.children) {
+        children.push(child.getValue(index));
+    }
+    if (t.id == LOGICAL_TYPE_ID_UNION and children[0].isNull) {
+        return nullValue(t);
+    }
+    return nestedValue(t, children);
+}
+
+# ---- sequences
+
+## The greatest value of a signed integer type of up to 64 bits.
+func greatestOf(size: int): int { return INT64_MAX >> (64 - size * 8); }
+
+## VectorOperations::GenerateSequence, into the memory at `out`.
+pub func generateSequence(t: LogicalType, out: int, count: int, start: int, increment: int) {
+    if (not t.isNumeric()) {
+        let name = t.toString();
+        throw InvalidTypeException(name, "Can only generate sequences for numeric values!");
+    }
+    let physical = t.internalType();
+    if (physical != PHYSICAL_TYPE_INT8 and physical != PHYSICAL_TYPE_INT16 and physical != PHYSICAL_TYPE_INT32
+        and physical != PHYSICAL_TYPE_INT64) {
+        throw NotImplementedException("Unimplemented type for generate sequence");
+    }
+    let size = physicalTypeSize(physical);
+    if (start > greatestOf(size) or increment > greatestOf(size)) {
+        throw InternalException("Sequence start or increment out of type range");
+    }
+    var value = start;
+    for (i in 0..count) {
+        if (size == 8) {
+            store64(out + i * 8, value);
+        } else if (size == 4) {
+            store32(out + i * 4, value);
+        } else if (size == 2) {
+            store16(out + i * 2, value);
+        } else {
+            store8(out + i, value);
+        }
+        value = addWrap(value, increment);
+    }
+}
+
+# ---- copying
+
+func copyFixed(source: int, rows: int, target: int, size: int, count: int) {
+    if (rows == 0) {
+        copyMemory(target, source, size * count);
+    } else if (size == 1) {
+        for (i in 0..count) {
+            store8(target + i, load8(source + load32(rows + i * 4)));
+        }
+    } else if (size == 2) {
+        for (i in 0..count) {
+            store16(target + i * 2, load16(source + load32(rows + i * 4) * 2));
+        }
+    } else if (size == 4) {
+        for (i in 0..count) {
+            store32(target + i * 4, load32(source + load32(rows + i * 4) * 4));
+        }
+    } else if (size == 8) {
+        for (i in 0..count) {
+            store64(target + i * 8, load64(source + load32(rows + i * 4) * 8));
+        }
+    } else {
+        for (i in 0..count) {
+            let a = source + load32(rows + i * 4) * 16;
+            store64(target + i * 16, load64(a));
+            store64(target + i * 16 + 8, load64(a + 8));
+        }
+    }
+}
+
+## VectorOperations::Copy: `count` rows, from the row `sourceOffset` of the selection on, to `targetOffset` and after.
+## `sourceCount` is where the selection ends.
+pub func copyVector(source: Vector, target: Vector, sel: SelectionVector, sourceCount: int, sourceOffset: int,
+    targetOffset: int, count: int) {
+    if (source.isDictionary()) {
+        let own = dictionaryBuffer(source);
+        let rows = SelectionVector();
+        safe {
+            rows.initializeData(own.selection.slice(sel, sourceCount));
+        }
+        let child = dictionaryChild(source);
+        if (child.isFlat()) {
+            # the children of a sliced STRUCT have the selection already
+            copyRows(child, target, rows, sel, sourceCount, sourceOffset, targetOffset, count);
+        } else {
+            copyVector(child, target, rows, sourceCount, sourceOffset, targetOffset, count);
+        }
+        return;
+    }
+    if (source.vectorType == VECTOR_TYPE_SEQUENCE_VECTOR) {
+        let flat = vectorReferring(source);
+        flat.flatten(sourceCount);
+        copyRows(flat, target, sel, sel, sourceCount, sourceOffset, targetOffset, count);
+        return;
+    }
+    if (source.isConstant()) {
+        # row 0, whatever is asked for
+        let zeros = zeroSelection(sourceOffset + count);
+        copyRows(source, target, zeros, sel, sourceCount, sourceOffset, targetOffset, count);
+        return;
+    }
+    copyRows(source, target, sel, sel, sourceCount, sourceOffset, targetOffset, count);
+}
+
+## `asked`: the selection as the caller had it, for the children of a STRUCT.
+func copyRows(source: Vector, target: Vector, sel: SelectionVector, asked: SelectionVector, sourceCount: int,
+    sourceOffset: int, targetOffset: int, count: int) {
+    if (count == 0) {
+        return;
+    }
+    let intoConstant = target.isConstant();
+    let to = if (intoConstant) { 0 } else { targetOffset };
+    let mask = target.validity;
+    safe {
+        mask.copySelected(source.validity, sel, sourceOffset, to, count);
+    }
+    let physical = source.valueType.internalType();
+    let size = physicalTypeSize(physical);
+    let rows = if (sel.isSet()) { sel.rows + sourceOffset * 4 } else { 0 };
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let given = structBuffer(source);
+        let into = structBuffer(target);
+        for ((i, child) in given.children.enumerate()) {
+            copyVector(child, into.children[i], asked, sourceCount, sourceOffset, to, count);
+        }
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        copyArrays(source, target, sel, sourceOffset, to, count);
+    } else if (physical == PHYSICAL_TYPE_LIST) {
+        copyLists(source, target, sel, sourceOffset, to, count, intoConstant);
+    } else if (physical == PHYSICAL_TYPE_VARCHAR) {
+        for (i in 0..count) {
+            if (mask.rowIsValid(to + i)) {
+                addStringT(target, target.data + (to + i) * 16, source.data + sel.get(sourceOffset + i) * 16);
+            }
+        }
+    } else {
+        let start = if (rows == 0) { source.data + sourceOffset * size } else { source.data };
+        copyFixed(start, rows, target.data + to * size, size, count);
+    }
+}
+
+func copyArrays(source: Vector, target: Vector, sel: SelectionVector, sourceOffset: int, to: int, count: int) {
+    let given = arrayBuffer(source);
+    let into = arrayBuffer(target);
+    let n = given.arraySize;
+    let rows = selectionWithRoom(count * n);
+    for (i in 0..count) {
+        let row = sel.get(sourceOffset + i);
+        for (k in 0..n) {
+            rows.set(i * n + k, row * n + k);
+        }
+    }
+    copyVector(given.child, into.child, rows, count * n, 0, to * n, count * n);
+}
+
+func copyLists(source: Vector, target: Vector, sel: SelectionVector, sourceOffset: int, to: int, count: int,
+    intoConstant: bool) {
+    let given = listBuffer(source);
+    let into = listBuffer(target);
+    if (intoConstant) {
+        if (not target.validity.rowIsValid(to)) {
+            return;
+        }
+        let entry = source.data + sel.get(sourceOffset) * 16;
+        let all = SelectionVector();
+        into.setSize(0);
+        into.append(given.child, all, load64(entry) + load64(entry + 8), load64(entry));
+        store64(target.data + to * 16, 0);
+        store64(target.data + to * 16 + 8, load64(entry + 8));
+        return;
+    }
+    var total = 0;
+    for (i in 0..count) {
+        if (target.validity.rowIsValid(to + i)) {
+            total = total + load64(source.data + sel.get(sourceOffset + i) * 16 + 8);
+        }
+    }
+    var offset = into.size;
+    let rows = selectionWithRoom(total);
+    var made = 0;
+    for (i in 0..count) {
+        let entry = source.data + sel.get(sourceOffset + i) * 16;
+        let first = load64(entry);
+        let length = load64(entry + 8);
+        store64(target.data + (to + i) * 16, offset);
+        store64(target.data + (to + i) * 16 + 8, length);
+        if (target.validity.rowIsValid(to + i)) {
+            for (k in 0..length) {
+                rows.set(made + k, first + k);
+            }
+            made = made + length;
+            offset = offset + length;
+        }
+    }
+    if (total > 0) {
+        into.append(given.child, rows, total, 0);
+    }
+}
+
+## VectorOperations::Copy(source, target, source_count, source_offset, target_offset)
+pub func copyAll(source: Vector, target: Vector, sourceCount: int, sourceOffset: int, targetOffset: int) {
+    let all = SelectionVector();
+    copyVector(source, target, all, sourceCount, sourceOffset, targetOffset, sourceCount - sourceOffset);
+}

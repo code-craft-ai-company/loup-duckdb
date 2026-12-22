@@ -130,8 +130,18 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - A struct (`struct`) lives on the heap natively: making one costs some 50 ns, so a loop over rows makes none. A
   function that returns `if (b) { makeStruct(...) } else { existing }` leaks the new one: write two `return`s. Nothing
   in the live count of objects shows it, only `vobj`.
+- A struct bound by a `match` on an `Option` and passed on to a function from there leaks natively once per match,
+  whether or not that branch runs: copy its fields to `let`s first and pass those.
 - An object built inside the argument list of a call leaks natively when the callee throws: `f(path, Flags(1))`. Bind it
   first (`let flags = Flags(1); f(path, flags)`). Strings built there are freed. `tests/unit/native.loup` finds these.
+- A list of objects made inside the argument list of a call, by a literal or by another call, leaks one reference for
+  each object natively: `structType(names, [a, b])`, `f(allCastAs(values, t))`. Bind the list first. Lists of strings
+  and numbers are fine.
+- A field read off the result of a call (`parseJson(cell).text`) leaks the object natively: bind the object first.
+- A call that throws inside the arguments of a call inside the arguments of a third one, `f(g(h(x), 2), y)`, leaks
+  what the callers hold: bind the inner result first.
+- A list field read off the result of a call leaks natively as soon as it is bound or looped over:
+  `for (t in structInfo(x).childTypes)`. Bind the object first (`let info = structInfo(x);`).
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold

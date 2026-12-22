@@ -1,0 +1,294 @@
+@mode(host.dual)
+
+# Values that arrive one by one in many lists, as LIST() and its like collect them: each list is a chain of segments
+# that grow, in the memory of an arena, and becomes a vector at the end.
+# Upstream: src/common/types/list_segment.cpp, src/include/duckdb/common/types/list_segment.hpp.
+#
+# A segment: how many values it has and how many it can have (16 bits each), the address of the next one at 8, and at
+# 16 a byte for each value that is 1 for NULL. After that come
+#   - for a type of fixed size the values;
+#   - for LIST and VARCHAR the lengths (64 bits each), then the chain of the elements or of the bytes;
+#   - for ARRAY the chain of the elements;
+#   - for STRUCT the address of a segment for each child.
+# A segment of the bytes of strings has them right after the header. A chain (LinkedList) is a count and the addresses
+# of the first and the last segment.
+
+from common.enum_util import (LOGICAL_TYPE_ID_UNKNOWN);
+from common.exception import (InternalException, ParameterNotResolvedException);
+from common.types.logical_type import (arraySize, LogicalType, nestedChildType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST,
+    PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.string_type import (finalizeString, stringData, stringSize);
+from common.types.vector import (arrayBuffer, emptyString, listBuffer, RecursiveUnifiedVectorFormat, structBuffer,
+    Vector);
+from os.memory import (copyMemory, fillMemory, load16, load64, load8, store16, store64, store8);
+from storage.arena_allocator import (ArenaAllocator);
+
+## sizeof(LinkedList)
+pub const LINKED_LIST_SIZE: int = 24;
+const HEADER_SIZE: int = 16;
+const GREATEST_CAPACITY: int = 65535;
+
+const SEGMENT_FIXED: int = 0;
+const SEGMENT_VARCHAR: int = 1;
+const SEGMENT_LIST: int = 2;
+const SEGMENT_STRUCT: int = 3;
+const SEGMENT_ARRAY: int = 4;
+const SEGMENT_BYTES: int = 5;
+
+## How to keep and read the values of a type.
+pub class ListSegmentFunctions {
+    let kind: int;
+    ## Of a value of a type of fixed size; the number of elements of an ARRAY.
+    let size: int;
+    pub let initialCapacity: int;
+    pub let children: list[ListSegmentFunctions];
+
+    pub func constructor(kind: int, size: int, initialCapacity: int, children: list[ListSegmentFunctions]) {
+        this.kind = kind;
+        this.size = size;
+        this.initialCapacity = initialCapacity;
+        this.children = children;
+    }
+
+    ## Bytes of a segment, before rounding.
+    func segmentSize(capacity: int): int {
+        if (this.kind == SEGMENT_FIXED) {
+            return HEADER_SIZE + capacity * (1 + this.size);
+        }
+        if (this.kind == SEGMENT_BYTES) {
+            return HEADER_SIZE + capacity;
+        }
+        if (this.kind == SEGMENT_STRUCT) {
+            return HEADER_SIZE + capacity + this.children.length() * 8;
+        }
+        if (this.kind == SEGMENT_ARRAY) {
+            return HEADER_SIZE + capacity + LINKED_LIST_SIZE;
+        }
+        return HEADER_SIZE + capacity * 9 + LINKED_LIST_SIZE;
+    }
+
+    ## create_segment
+    func createSegment(arena: ArenaAllocator, capacity: int): int {
+        let memory = arena;
+        var segment = 0;
+        safe {
+            segment = memory.allocate((this.segmentSize(capacity) + 7) & -8);
+        }
+        store16(segment, 0);
+        store16(segment + 2, capacity);
+        store64(segment + 8, 0);
+        if (this.kind == SEGMENT_STRUCT) {
+            for ((i, child) in this.children.enumerate()) {
+                store64(segment + HEADER_SIZE + capacity + i * 8, child.createSegment(arena, capacity));
+            }
+        } else if (this.kind == SEGMENT_ARRAY) {
+            fillMemory(segment + HEADER_SIZE + capacity, 0, LINKED_LIST_SIZE);
+        } else if (this.kind == SEGMENT_LIST or this.kind == SEGMENT_VARCHAR) {
+            fillMemory(segment + HEADER_SIZE + capacity * 9, 0, LINKED_LIST_SIZE);
+        }
+        return segment;
+    }
+
+    ## GetSegment: the last segment of the chain at `chain`, a new one where there is no room.
+    func segmentWithRoom(arena: ArenaAllocator, chain: int): int {
+        let last = load64(chain + 16);
+        if (last == 0) {
+            let first = this.createSegment(arena, this.initialCapacity);
+            store64(chain + 8, first);
+            store64(chain + 16, first);
+            return first;
+        }
+        let capacity = load16(last + 2);
+        if (capacity != load16(last)) {
+            return last;
+        }
+        let next = this.createSegment(arena, if (capacity * 2 >= GREATEST_CAPACITY) { capacity } else { capacity * 2 });
+        store64(last + 8, next);
+        store64(chain + 16, next);
+        return next;
+    }
+
+    ## AppendRow: a row of a vector becomes the last value of the chain at `chain`.
+    pub func appendRow(arena: ArenaAllocator, chain: int, input: RecursiveUnifiedVectorFormat, row: int) {
+        let segment = this.segmentWithRoom(arena, chain);
+        this.write(arena, segment, input, row);
+        store64(chain, load64(chain) + 1);
+        store16(segment, load16(segment) + 1);
+    }
+
+    ## write_data
+    func write(arena: ArenaAllocator, segment: int, input: RecursiveUnifiedVectorFormat, row: int) {
+        let count = load16(segment);
+        let capacity = load16(segment + 2);
+        let view = input.unified;
+        let place = view.index(row);
+        let valid = view.isValid(row);
+        store8(segment + HEADER_SIZE + count, if (valid) { 0 } else { 1 });
+        let after = segment + HEADER_SIZE + capacity;
+        if (this.kind == SEGMENT_FIXED) {
+            if (valid) {
+                copyMemory(after + count * this.size, view.data + place * this.size, this.size);
+            }
+        } else if (this.kind == SEGMENT_VARCHAR) {
+            let source = view.data + place * 16;
+            let size = if (valid) { stringSize(source) } else { 0 };
+            store64(after + count * 8, size);
+            if (size > 0) {
+                this.writeBytes(arena, after + capacity * 8, stringData(source), size);
+            }
+        } else if (this.kind == SEGMENT_LIST) {
+            let entry = view.data + place * 16;
+            let length = if (valid) { load64(entry + 8) } else { 0 };
+            for (k in 0..length) {
+                this.children[0].appendRow(arena, after + capacity * 8, input.children[0], load64(entry) + k);
+            }
+            store64(after + count * 8, length);
+        } else if (this.kind == SEGMENT_STRUCT) {
+            for ((i, child) in this.children.enumerate()) {
+                let part = load64(after + i * 8);
+                child.write(arena, part, input.children[i], row);
+                store16(part, load16(part) + 1);
+            }
+        } else {
+            let n = this.size;
+            for (k in 0..n) {
+                this.children[0].appendRow(arena, after, input.children[0], place * n + k);
+            }
+        }
+    }
+
+    func writeBytes(arena: ArenaAllocator, chain: int, data: int, size: int) {
+        var done = 0;
+        while (done < size) {
+            let segment = this.children[0].segmentWithRoom(arena, chain);
+            let count = load16(segment);
+            let room = load16(segment + 2) - count;
+            let n = if (size - done < room) { size - done } else { room };
+            copyMemory(segment + HEADER_SIZE + count, data + done, n);
+            store16(segment, count + n);
+            done = done + n;
+        }
+        store64(chain, load64(chain) + size);
+    }
+
+    ## BuildListVector: the values of the chain, in the rows from `start` on. The vector has the room.
+    pub func buildListVector(chain: int, result: Vector, start: int) {
+        var total = start;
+        var segment = load64(chain + 8);
+        while (segment != 0) {
+            this.read(segment, result, total);
+            total = total + load16(segment);
+            segment = load64(segment + 8);
+        }
+    }
+
+    ## read_data
+    func read(segment: int, result: Vector, start: int) {
+        let count = load16(segment);
+        let capacity = load16(segment + 2);
+        let after = segment + HEADER_SIZE + capacity;
+        safe {
+            for (i in 0..count) {
+                if (load8(segment + HEADER_SIZE + i) != 0) {
+                    result.validity.setInvalid(start + i);
+                }
+            }
+        }
+        if (this.kind == SEGMENT_FIXED) {
+            # what stands in the place of a NULL is of no interest
+            copyMemory(result.data + start * this.size, after, count * this.size);
+        } else if (this.kind == SEGMENT_VARCHAR) {
+            readStrings(segment, result, start);
+        } else if (this.kind == SEGMENT_LIST) {
+            var offset = 0;
+            if (start != 0) {
+                let before = result.data + (start - 1) * 16;
+                offset = load64(before) + load64(before + 8);
+            }
+            let first = offset;
+            for (i in 0..count) {
+                let length = load64(after + i * 8);
+                store64(result.data + (start + i) * 16, offset);
+                store64(result.data + (start + i) * 16 + 8, length);
+                offset = offset + length;
+            }
+            let holder = listBuffer(result);
+            holder.reserve(offset);
+            this.children[0].buildListVector(after + capacity * 8, holder.child, first);
+            holder.setSize(offset);
+        } else if (this.kind == SEGMENT_STRUCT) {
+            let holder = structBuffer(result);
+            for ((i, child) in this.children.enumerate()) {
+                child.read(load64(after + i * 8), holder.children[i], start);
+            }
+        } else {
+            let holder = arrayBuffer(result);
+            this.children[0].buildListVector(after, holder.child, holder.arraySize * start);
+        }
+    }
+}
+
+func readStrings(segment: int, result: Vector, start: int) {
+    let capacity = load16(segment + 2);
+    let lengths = segment + HEADER_SIZE + capacity;
+    var current = load64(lengths + capacity * 8 + 8);
+    var offset = 0;
+    for (i in 0..load16(segment)) {
+        if (load8(segment + HEADER_SIZE + i) == 0) {
+            let size = load64(lengths + i * 8);
+            let a = result.data + (start + i) * 16;
+            let target = emptyString(result, a, size);
+            var done = 0;
+            while (done < size) {
+                if (current == 0) {
+                    throw InternalException("Insufficient data to read string");
+                }
+                let room = load16(current + 2) - offset;
+                let n = if (size - done < room) { size - done } else { room };
+                copyMemory(target + done, current + HEADER_SIZE + offset, n);
+                done = done + n;
+                offset = offset + n;
+                if (offset >= load16(current + 2)) {
+                    current = load64(current + 8);
+                    offset = 0;
+                }
+            }
+            finalizeString(a);
+        }
+    }
+}
+
+## GetSegmentDataFunctions
+pub func segmentDataFunctions(t: LogicalType): ListSegmentFunctions {
+    if (t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+        throw ParameterNotResolvedException();
+    }
+    let physical = t.internalType();
+    var children: list[ListSegmentFunctions] = [];
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        let none: list[ListSegmentFunctions] = [];
+        children.push(ListSegmentFunctions(SEGMENT_BYTES, 1, 16, none));
+        return ListSegmentFunctions(SEGMENT_VARCHAR, 0, 4, children);
+    }
+    if (physical == PHYSICAL_TYPE_LIST) {
+        children.push(segmentDataFunctions(nestedChildType(t, 0)));
+        return ListSegmentFunctions(SEGMENT_LIST, 0, 4, children);
+    }
+    if (physical == PHYSICAL_TYPE_ARRAY) {
+        children.push(segmentDataFunctions(nestedChildType(t, 0)));
+        return ListSegmentFunctions(SEGMENT_ARRAY, arraySize(t), 4, children);
+    }
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let info = structInfo(t);
+        for (childType in info.childTypes) {
+            children.push(segmentDataFunctions(childType));
+        }
+        return ListSegmentFunctions(SEGMENT_STRUCT, 0, 4, children);
+    }
+    let size = physicalTypeSize(physical);
+    if (size == 0) {
+        let name = t.toString();
+        throw InternalException("LIST aggregate not yet implemented for " + name);
+    }
+    return ListSegmentFunctions(SEGMENT_FIXED, size, if (size == 1) { 8 } else { 4 }, children);
+}
