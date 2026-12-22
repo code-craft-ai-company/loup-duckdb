@@ -488,4 +488,6 @@
 - E04.11: `common/operator/text_cast.loup`, with `integer_cast_operator.loup` and `lib/fast_float`: texts to booleans and
   numbers, strict or not (`text_casts.tsv`; 40,000 random texts were compared once more). Upstream's oddities with
   underscores and with 19 decimals are the same.
-- Next: E04.12 (decimals), then E04.13 to E04.15.
+- E04.12: `common/operator/decimal_cast.loup`: to, from and between DECIMALs, and from texts (`decimal_casts.tsv`;
+  176,000 random casts were compared once more). `fixedText` of `double_text.loup` is fmt's "%f".
+- Next: E04.13 (dates, times, UUID, BLOB, BIT, geometry), then E04.14 and E04.15.

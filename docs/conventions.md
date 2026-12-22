@@ -137,6 +137,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - A list of objects made inside the argument list of a call, by a literal or by another call, leaks one reference for
   each object natively: `structType(names, [a, b])`, `f(allCastAs(values, t))`. Bind the list first. Lists of strings
   and numbers are fine.
+- A field of a struct that a call returns leaks the struct natively when it is itself an argument:
+  `store(divMod(a, b).quotient, out)`. Bind the field first (`let q = divMod(a, b).quotient;`).
 - A struct that an `abstract func` returns leaks natively, as a string or list does: give the method a body instead.
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.
