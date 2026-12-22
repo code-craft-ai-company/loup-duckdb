@@ -451,8 +451,7 @@
 - E02.19 to E02.21, E02.23: the binary format (`common/serializer/`), blobs, FLOAT and all types' information in
   `storage/serialization/`, memory streams, files through a buffer, `common/file_buffer.loup`; design in
   `docs/design/serialization.md`. E03.27: `storage/serialization/serialize_vector.loup`. Entries of the reference's WAL
-  are read and written again with the same bytes (`tests/unit/types/wal_chunks.tsv`). Open: coordinate systems
-  of GEOMETRY (E03.34).
+  are read and written again with the same bytes (`tests/unit/types/wal_chunks.tsv`).
 - E03.28: `common/types/verify_vector.loup`; the table function `test_vector_types` waits for E19.
 - E03.20: `common/types/cast_helpers.loup` writes numbers, dates and times to memory; checked with 92 values of the
   reference. E03.9: `common/types/type_map.loup`; `ConflictInfo` waits for the indexes (E16).
@@ -460,3 +459,8 @@
   `geometry_vector.loup` (shredding), numbers of texts through `lib/fast_float/from_chars.loup`. Checked with the texts
   of upstream's geometry tests: `tests/unit/types/geometry_text.tsv`, `geometry_wkb.tsv`. The reference cuts a character
   outside ASCII in the message "Expected '(' but got '...'"; ours shows all of it, because a Loup string is UTF-8.
+- E03.34: `common/types/geometry_crs.loup` reads coordinate systems (PROJJSON, AUTH:CODE, WKT2:2019), checked with
+  `geometry_crs.tsv` from the reference. Open: finding them in the catalog (`TryIdentify`, `TryConvert`: E06).
+- E03.35: VARIANT in `common/types/variant/` (rows, vectors, trees of values), its values in `common/types/value.loup`,
+  VARIANT to JSON in `function/cast/variant/to_json.loup`. A column of 46 rows from the reference's WAL reads, shows
+  and writes as there (`variant.tsv`). Open: the casts of vectors (E18).
