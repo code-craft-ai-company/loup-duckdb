@@ -86,9 +86,12 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   or the build refuses method calls on it (`status/loup-asks/repro-if-expression-type.loup`).
 - `toLowerCase()` changes letters outside ASCII, upstream's `StringUtil::Lower` does not: use `lower` of
   `source/common/string_util.loup`.
-- Natively a string or list returned by a call through an `abstract func` leaks. Give the base class a method with a
-  body (`return "";`, `return [];`) that subclasses override; abstract methods that return objects, `int`, `bool` or
-  nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like `xs.slice(1, n).join(", ")` leak too:
+- Natively the string (or list) that a method returns is freed by its caller only if **every** method of that name, in
+  every class of the program, returns one: the compiler decides it by the bare name (`user_str_methods_g` in
+  `codegen_llvm.loup` of the loup repository). Five `toString` methods that only threw made the texts of others leak
+  (measured in the parser, not reproduced in a small program), as does an `abstract func`. So a `toString` that is not supported ends with `return` (`noText` of `source/common/exception.loup`),
+  a base class gets a body (`return "";`, `return [];`), and no name returns a string in one class and something else in
+  another. Abstract methods that return objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like `xs.slice(1, n).join(", ")` leak too:
   bind the result first (`status/loup-asks/repro-native-leaks.loup`).
 - `LOUP_ARC_LIVE=1` before a native program prints how many objects (`total`) and struct values (`vobj`) are still alive
   at its end: run the code 10 and 20 times and compare. It does not see lists and strings; for those compare the
@@ -103,7 +106,18 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - `state.list.push(x);` through a `let state = this.state;`: again, give the object a `modifier` method that pushes;
   - `"text" + f()` with a string from another function: bind the call first;
   - a struct returned by a method (`QualifiedName` is a class for that reason).
-  Small tests of single patterns often do not leak, so measure the real code.
+  - a string or list argument of a method that subclasses share: make the method a function that takes the object
+    (`copyWindow(this, …)`); the same for a method that returns a list of strings (`dottedNames(tree, …)`);
+  - a list pushed into and then returned by a function that can also throw: `let made: list[X] = out; return made;`,
+    also before the list goes into a field or a constructor;
+  - `let xs = [one]` before a check that throws: check first. A cast (`as`) after the object was made and before a
+    throw: cast in a function of its own;
+  - `var out = a;` for a list, then `out = …` in a loop: the first copy stays. `return other;` while a local list
+    exists: that list stays. Handle such a case before the list is made, or in a function of its own;
+  - a `toString` that an abstract class only inherits from two levels up (`AlterInfo`): give it one of its own;
+  - a field's list or string as a direct argument (`f(tree, self.g.actions)`) of a call that throws: bind it first.
+  Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
+  toolchain whose exit report also counts strings, lists and tuples.
 - Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its
   field was called `sql`; under another name (`sourceText`) the build leaves that out. Not reduced: a small test with a
   field of the same name in two classes does not show it. Look for `value_hold` in the LLVM text of hot code.

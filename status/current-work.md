@@ -340,10 +340,23 @@
   allocation, reference counts and list growth in the Loup runtime, spread over many places. Next gains are fewer
   objects for each constant (`Value`, its type, the lists they hold) or a faster allocator.
 
+## 2026-12-22: E05.59: the parser leaves nothing behind (cloud session)
+
+- Reading each of 89,881 statements (the suite's, changed ones that fail, those generated from the grammar) leaves no
+  object, string, list or tuple; before, half of them did. Peak memory is the same after 10 and after 100 passes over
+  998 of them, picked evenly (7.7 MB), and after 1, 10 and 50 passes over 2,000 (35 MB; before 35, 38 and 70 at 100).
+- Counted with a private copy of the toolchain whose exit report also counts strings, lists and tuples;
+  `tools/leakcheck` (E35.22) does not exist yet, so nothing in the repository repeats this measurement.
+- The compiler decides by the bare name of a method whether the string that it returns is freed: five `toString`
+  methods that only threw spoiled others. That rule and the other patterns are in `docs/conventions.md`. For ask A5's
+  follow-up: worth reporting to Loup, not filed, no small repro.
+- The comparisons with the reference are as before. They found one error of the rewrite (sets of GROUPING SETS not
+  sorted) that no unit test did; `parser_test.lpscr` has it now.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
 3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   the parser's leaks (E05.59), then its remaining tests (E05.54).
+   the parser's remaining tests (E05.54).
