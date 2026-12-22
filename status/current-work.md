@@ -479,4 +479,6 @@
 - E04.8: `vector_hash.loup` chooses its loop once a vector; 10,000 hashes of each of 21 types are those of the reference
   (`hashes.tsv`, `all_hashes.lpscr`), also through dictionaries, constants and selections.
 - Of upstream's statement classes only `relation_statement` is left; it goes with the Relation API.
-- Next: E04.9, then casts and arithmetic (E04.10 to E04.15).
+- E04.9: copies of every type, form and offset (`tests/unit/types/all_copies.lpscr`), sequences with a selection. The
+  entry points for casts come with the cast functions (E18).
+- Next: casts and arithmetic (E04.10 to E04.15).
