@@ -59,5 +59,8 @@ INSERT INTO s VALUES
 (51,'FROM (DESCRIBE t) d'),
 (52,'SELECT 1; SELECT 2 /* c */ -- d'),
 (53,'SELECT $$a''b$$, $x$c$x$, e''\n\x41'', ''a'' AS "b""c", ''über'', ''ü'' = a, b'),
-(54,'((SELECT 1)) UNION ((SELECT 2) LIMIT 1)');
+(54,'((SELECT 1)) UNION ((SELECT 2) LIMIT 1)'),
+(55,'SELECT 1 IN ARRAY (SELECT 2), a NOT IN ARRAY (SELECT 1), a IN b, a IN [1, 2]'),
+(56,'PIVOT t ON a + 1 IN (1, 2), - b IN (3), c || d IN (''x'') USING sum(b)'),
+(57,'FROM t PIVOT (sum(a) FOR (b, c) IN ((1, 2)) (d) IN (3))');
 SELECT n, to_json(q), json_serialize_sql(q) FROM s ORDER BY n;

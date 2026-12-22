@@ -314,6 +314,27 @@
   `enable_peg_parser()` and `disable_peg_parser()` will do nothing: we have one parser.
 - `tests/harness/autocomplete_corpus.loup` compares a file of the reference's answers.
 
+## 2026-12-22: E05.58: the parser's speed, first part (cloud session)
+
+- Time to read a text to statements, as a multiple of the reference's (`extract_statements`), start-up not counted; the
+  range of several runs on a shared machine:
+
+  | texts | before | now |
+  |---|---|---|
+  | 22 TPC-H queries | 123x | 8-14x |
+  | 99 TPC-DS queries | 97x | 8-11x |
+  | the giant query | 167x | 13-18x |
+  | VALUES, 10,000 rows | 86x | 7-12x |
+  | `SELECT 1` | 162x | 10-13x |
+
+- What did it: a token is a number for its kind, and a table says which matchers can start with it; the levels of an
+  expression are passed over at once and leave the tree when they hold no operator; tree nodes are two numbers; the
+  matcher reads the scanner's tokens in place. The results are the same: all corpora agree as before.
+- The statements generated from the grammar (E05.49) found two readers of the tree that the change broke, `IN ARRAY
+  (SELECT ..)` and the header of PIVOT, which no unit test did; `transformer_test.lpscr` has them now.
+- Left: the target of 2x; most of the time is in `matchNode` and in making the tree's objects. A program needs 45 ms to
+  load the grammar before its first statement.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).

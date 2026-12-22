@@ -32,5 +32,8 @@ INSERT INTO s VALUES
 (25,'SELECT rank() OVER (ORDER BY a ROWS 1 FOLLOWING)'),
 (26,'SELECT rank() OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW)'),
 (27,'SELECT rank() OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED PRECEDING)'),
-(28,'SELECT $$a$$, a b c');
+(28,'SELECT $$a$$, a b c'),
+(29,'PIVOT t ON 2 / 3 IN (1)'),
+(30,'PIVOT t ON + 2 / 3 IN (1)'),
+(31,'PIVOT t ON - ? IN (1)');
 SELECT n, to_json(q), j->'error_message', coalesce(j->>'position', '-1') FROM (SELECT n, q, json_serialize_sql(q) j FROM s) ORDER BY n;

@@ -104,6 +104,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - `"text" + f()` with a string from another function: bind the call first;
   - a struct returned by a method (`QualifiedName` is a class for that reason).
   Small tests of single patterns often do not leak, so measure the real code.
+- Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its
+  field was called `sql`; under another name (`sourceText`) the build leaves that out. Not reduced: a small test with a
+  field of the same name in two classes does not show it. Look for `value_hold` in the LLVM text of hot code.
 - `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
 - Natively a list literal of objects of different subclasses, and a `let` of the base type bound to an `if` of two
@@ -134,7 +137,9 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
 
 - `choiceAt(node, i)` is the first child of child `i`. A group in brackets, `(A / B)`, is a list that holds the choice.
 - A choice between variants of one rule (`X1 / X2`) leaves no node. `X / X` forces one where the code needs it.
-- `childCount` of a choice is the number of the alternative it took, no count of children: walk with `firstChild` and
-  the next sibling.
+- `childCount` counts the children, `selectedIndex` is the alternative a choice took.
+- An expression level without an operator of its own is not in the tree (`isOperatorLevel` in `matcher.loup`): where
+  the grammar says `BaseExpression` or `AdditiveExpression`, the node can be the `SingleExpression` inside. Ask for
+  the rule before going down; a child too far gives a wrong answer, or no end. `Expression` itself always stays.
 - `leafOf` and `nameText` of a node that starts with an empty optional never return: ask `hasAt` first.
 - A child that does not exist reads as whatever stands there, and natively it can end the program.
