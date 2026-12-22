@@ -485,4 +485,7 @@
   texts); `general_cast.loup` and `function/cast/default_casts.loup` have what a cast reports.
 - The text of FLOAT and DOUBLE is fmt's own algorithm now (`lib/fmt/grisu.loup`): it prints 50331648 where the shortest
   FLOAT is 50331650. 400,000 texts agree with the reference (`all_real_texts.lpscr`).
-- Next: E04.11 (text to numbers), then E04.12 to E04.15.
+- E04.11: `common/operator/text_cast.loup`, with `integer_cast_operator.loup` and `lib/fast_float`: texts to booleans and
+  numbers, strict or not (`text_casts.tsv`; 40,000 random texts were compared once more). Upstream's oddities with
+  underscores and with 19 decimals are the same.
+- Next: E04.12 (decimals), then E04.13 to E04.15.
