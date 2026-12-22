@@ -62,5 +62,10 @@ INSERT INTO s VALUES
 (54,'((SELECT 1)) UNION ((SELECT 2) LIMIT 1)'),
 (55,'SELECT 1 IN ARRAY (SELECT 2), a NOT IN ARRAY (SELECT 1), a IN b, a IN [1, 2]'),
 (56,'PIVOT t ON a + 1 IN (1, 2), - b IN (3), c || d IN (''x'') USING sum(b)'),
-(57,'FROM t PIVOT (sum(a) FOR (b, c) IN ((1, 2)) (d) IN (3))');
+(57,'FROM t PIVOT (sum(a) FOR (b, c) IN ((1, 2)) (d) IN (3))'),
+(58,'SELECT 1 LIMIT ALL OFFSET 2'),
+(59,'SELECT * FROM f() AS t(a INT, b TEXT)'),
+(60,'SELECT * FROM ONLY t AS x'),
+(61,'TABLE ONLY (a.b)'),
+(62,'SELECT $1_0, ?99999999999, $4294967296');
 SELECT n, to_json(q), json_serialize_sql(q) FROM s ORDER BY n;

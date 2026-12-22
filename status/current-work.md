@@ -353,10 +353,25 @@
 - The comparisons with the reference are as before. They found one error of the rewrite (sets of GROUPING SETS not
   sorted) that no unit test did; `parser_test.lpscr` has it now.
 
+## 2026-12-22: E05.54: a test for each rule of the grammar and the scanner (cloud session)
+
+- `tests/unit/parser/grammar_test.lpscr`: 490 statements with the reference's text of a copy, 368 refused ones with
+  message and position, both by `.gram` file, and 168 texts for the rules of `scan.l` with their tokens and errors. It
+  fails when a rule that a statement can reach stands in no tree of these rows; 29 rules never stand in one, and the
+  test lists them with the reason. `tests/harness/grammar_coverage.loup` finds the rules; `check_transformer.loup` now
+  uses it too. There is no CI yet (E00.4), so the unit tests are where this is checked.
+- The statements were picked from the suite and from those generated from the grammar, so that each alternative and each
+  optional part of a rule occurs as well, as far as the reference has a text or an error for it.
+- Comparing the generated statements by their text, not only by their errors, showed what the suite does not:
+  `LIMIT ALL` is a NULL constant; `SET TIME ZONE +1.5` has no plus sign; the typed columns of `f() AS t(a INT)` count
+  for nothing; `ONLY t` is located at `t`; `$1_0` is `$1`, a parameter number keeps its low 32 bits, and `$ 1` is no
+  parameter; control characters are no names. All of them now read as in the reference.
+- The ten test files of `tests/unit/parser` pass interpreted and as native programs.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
-3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
-   the parser's remaining tests (E05.54).
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: what is
+   left of it (E05.51, E05.55 to E05.57) needs the runner, functions, settings and the shell.
