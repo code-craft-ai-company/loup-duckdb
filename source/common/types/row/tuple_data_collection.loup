@@ -1,0 +1,539 @@
+@mode(host.dual)
+
+# Rows in blocks of the buffer manager: chunks are appended, the rows are scanned, or found again by their addresses.
+# Hash tables, sorts and joins keep their data in this.
+# Upstream: src/common/types/row/tuple_data_collection.cpp,
+# src/include/duckdb/common/types/row/tuple_data_collection.hpp. Its second file is tuple_data_scatter_gather.loup.
+# Not ported here yet: large collections are destroyed by several threads (ParallelDestroyTask, E09).
+#
+# SizeInBytes also has the memory of the lists of chunks and parts upstream, which are ordinary objects here.
+
+from common.exception import (InternalException, NotImplementedException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.tuple_data_allocator import (findHeapPointers, moveHeapPointers, TupleDataAllocator,
+    TupleDataSegment);
+from common.types.row.tuple_data_layout import (TupleDataLayout);
+from common.types.row.tuple_data_scatter_gather import (castTypeOf, checkRowType, checkSortKeyType, computeHeapSizes,
+    computeSortKeyHeapSizes, gatherColumn, rowFormatOf, scatterColumns);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_UNPIN_AFTER_DONE, SortKeyPayloadState,
+    TupleDataAppendState, TupleDataChunkState, TupleDataParallelScanState, TupleDataPinState, TupleDataScanState);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.vector import (Vector);
+from common.types.vector_cache import (VectorCache, vectorOfCache);
+from os.memory import (copyMemory, load64, store32, store64);
+from storage.buffer.block_handle import (BufferManager);
+
+func allColumns(count: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(i);
+    }
+    return out;
+}
+
+## InitializeChunkState, for appends of these types; `columnIds` empty for all of them.
+pub func initializeChunkState(state: TupleDataChunkState, types: list[LogicalType], columnIds: list[int]) {
+    var columns: list[int] = columnIds;
+    if (columnIds.length() == 0) {
+        columns = allColumns(types.length());
+    }
+    state.setColumns(columns, types.length());
+    state.clearCastVectors();
+    addCastVectors(state, types, columns);
+}
+
+func addCastVectors(state: TupleDataChunkState, types: list[LogicalType], columnIds: list[int]) {
+    for (column in columnIds) {
+        match (castTypeOf(types[column])) {
+            Some(castType) => {
+                let cache = VectorCache(castType);
+                let v = vectorOfCache(cache);
+                state.addCastVector(Some(v), Some(cache));
+            }
+            None => { state.addCastVector(None, None); }
+        }
+    }
+}
+
+## ToUnifiedFormat: the views of the columns that `state` appends.
+pub func rowFormatsOf(state: TupleDataChunkState, chunk: DataChunk) {
+    for (column in state.columnIds) {
+        let format = rowFormatOf(chunk.data[column], chunk.count);
+        state.setFormat(column, format);
+    }
+}
+
+pub class TupleDataCollection {
+    pub let bufferManager: BufferManager;
+    pub let layout: TupleDataLayout;
+    pub let tag: int;
+    pub var allocator: TupleDataAllocator;
+    pub var count: int = 0;
+    pub var dataSize: int = 0;
+    pub var segments: list[TupleDataSegment] = [];
+    pub var partitionIndex: int = -1;
+
+    pub func constructor(bufferManager: BufferManager, layout: TupleDataLayout, tag: int) {
+        this.bufferManager = bufferManager;
+        this.layout = layout;
+        this.tag = tag;
+        this.allocator = TupleDataAllocator(bufferManager, layout, tag);
+        let blockSize = bufferManager.usualBlockSize();
+        if (blockSize / layout.rowWidth == 0) {
+            throw NotImplementedException("Too many columns: tuple width exceeds block size of "
+                + blockSize.to_string());
+        }
+        if (layout.isSortKeyLayout()) {
+            checkSortKeyType(layout.types[0]);
+        } else {
+            for (t in layout.types) {
+                checkRowType(t);
+            }
+        }
+    }
+
+    ## CreateUnique: an empty one for the same rows.
+    pub func createEmpty(): TupleDataCollection {
+        return TupleDataCollection(this.bufferManager, this.layout, this.tag);
+    }
+
+    pub func tuplesPerBlock(): int { return this.bufferManager.usualBlockSize() / this.layout.rowWidth; }
+
+    pub func chunkCount(): int {
+        var out = 0;
+        for (segment in this.segments) {
+            out = out + segment.chunkCount();
+        }
+        return out;
+    }
+
+    pub func sizeInBytes(): int { return this.dataSize; }
+
+    pub func unpin() {
+        for (segment in this.segments) {
+            segment.unpin();
+        }
+    }
+
+    ## SetPartitionIndex, before anything is appended.
+    pub safe func setPartitionIndex(index: int) {
+        let me = this;
+        me.partitionIndex = index;
+        me.allocator.setPartitionIndex(index);
+    }
+
+    ## GetRowBlockPointers: where the blocks of the rows are, all of which are pinned.
+    pub func rowBlockPointers(): list[int] {
+        let segment = this.segments[0];
+        var out: list[int] = [];
+        for (i in 0..segment.pinnedRowHandles.length()) {
+            match (segment.pinnedRowHandles[i]) {
+                Some(pin) => { out.push(pin.ptr()); }
+                None => { throw InternalException("GetRowBlockPointers of a block that is not pinned"); }
+            }
+        }
+        return out;
+    }
+
+    ## DestroyChunks: the blocks of these chunks, which are not needed any more, up to where the next chunk begins.
+    ## There is one segment.
+    pub func destroyChunks(begin: int, end: int) {
+        let segment = this.segments[0];
+        let allocator = segment.allocator;
+        let first = segment.chunks[begin];
+        let isLast = end == this.chunkCount();
+        var rowEnd = allocator.rowBlockCount();
+        if (not isLast) {
+            rowEnd = segment.chunks[end].rowBlockIds.start();
+        }
+        allocator.destroyRowBlocks(first.rowBlockIds.start(), rowEnd);
+        if (this.layout.allConstant or first.heapBlockIds.isEmpty()) {
+            return;
+        }
+        var heapEnd = allocator.heapBlockCount();
+        if (not isLast) {
+            let next = segment.chunks[end].heapBlockIds;
+            if (next.isEmpty()) {
+                return;
+            }
+            heapEnd = next.start();
+        }
+        allocator.destroyHeapBlocks(first.heapBlockIds.start(), heapEnd);
+    }
+
+    # ---- append
+
+    ## InitializeAppend. `columnIds`, empty for all, are those that are appended; the others have to be of fixed size,
+    ## since the heap of the rows gets no room later.
+    pub func initializeAppend(state: TupleDataAppendState, properties: int = PIN_PROPERTIES_UNPIN_AFTER_DONE,
+        columnIds: list[int] = []) {
+        this.initializePins(state.pinState, properties);
+        initializeChunkState(state.chunkState, this.layout.types, columnIds);
+    }
+
+    ## InitializeAppend, of the pins only.
+    pub safe func initializePins(pins: TupleDataPinState, properties: int = PIN_PROPERTIES_UNPIN_AFTER_DONE) {
+        let me = this;
+        pins.setProperties(properties);
+        if (me.segments.length() == 0) {
+            let segment = TupleDataSegment(me.allocator);
+            me.segments.push(segment);
+        }
+    }
+
+    ## Append with states of its own: `count` rows of a selection (all of the chunk for -1).
+    pub func append(chunk: DataChunk, selected: int = 0, count: int = -1) {
+        let state = TupleDataAppendState();
+        this.initializeAppend(state);
+        this.appendWith(state.pinState, state.chunkState, chunk, selected, count);
+    }
+
+    pub func appendTo(state: TupleDataAppendState, chunk: DataChunk, selected: int = 0, count: int = -1) {
+        this.appendWith(state.pinState, state.chunkState, chunk, selected, count);
+    }
+
+    pub func appendWith(pins: TupleDataPinState, state: TupleDataChunkState, chunk: DataChunk, selected: int = 0,
+        count: int = -1) {
+        rowFormatsOf(state, chunk);
+        this.appendUnified(pins, state, chunk, selected, count);
+    }
+
+    ## AppendUnified: after `rowFormatsOf`.
+    pub func appendUnified(pins: TupleDataPinState, state: TupleDataChunkState, chunk: DataChunk, selected: int = 0,
+        count: int = -1) {
+        let rows = if (count < 0) { chunk.count } else { count };
+        if (rows == 0) {
+            return;
+        }
+        let layout = this.layout;
+        if (not layout.allConstant) {
+            if (layout.isSortKeyLayout()) {
+                computeSortKeyHeapSizes(state, chunk.data[0], selected, rows, layout.sortKeyType);
+            } else {
+                computeHeapSizes(state, chunk.data, selected, rows);
+            }
+        }
+        this.build(pins, state, 0, rows);
+        scatterColumns(state, chunk.data, layout, selected, rows);
+    }
+
+    ## Build: room for rows, whose addresses go to the row `offset` of `state` and after.
+    pub safe func build(pins: TupleDataPinState, state: TupleDataChunkState, offset: int, count: int) {
+        let me = this;
+        let segment = me.segments[me.segments.length() - 1];
+        let before = segment.dataSize;
+        let allocator = segment.allocator;
+        allocator.build(segment, pins, state, offset, count);
+        me.dataSize = me.dataSize + segment.dataSize - before;
+        me.count = me.count + count;
+    }
+
+    ## CopyRows: rows that another scan is at, a selection of them, go to the rows that `state` has room for. Their
+    ## heaps go along.
+    pub func copyRows(state: TupleDataChunkState, input: TupleDataChunkState, selected: int, count: int) {
+        let sources = input.rowLocations.data;
+        let targets = state.rowLocations.data;
+        let width = this.layout.rowWidth;
+        for (i in 0..count) {
+            copyMemory(load64(targets + i * 8), load64(sources + selectedRow(selected, i) * 8), width);
+        }
+        if (this.layout.allConstant) {
+            return;
+        }
+        let sizes = input.heapSizes.data;
+        let sourceHeaps = input.heapLocations.data;
+        let targetHeaps = state.heapLocations.data;
+        var total = 0;
+        for (i in 0..count) {
+            let row = selectedRow(selected, i);
+            let size = load64(sizes + row * 8);
+            if (size > 0) {
+                copyMemory(load64(targetHeaps + i * 8), load64(sourceHeaps + row * 8), size);
+                total = total + size;
+            }
+        }
+        if (total > 0) {
+            moveHeapPointers(sourceHeaps, selected, targets, targetHeaps, 0, 0, count, this.layout, 0);
+        }
+    }
+
+    ## FindHeapPointers: the sizes of the heaps of the rows in `state`, and where the heaps are.
+    pub func findHeaps(state: TupleDataChunkState, count: int) {
+        let rows = state.rowLocations.data;
+        let sizes = state.heapSizes.data;
+        let notFound = state.utility.rows;
+        var left = 0;
+        for (i in 0..count) {
+            let size = load64(load64(rows + i * 8) + this.layout.heapSizeOffset);
+            store64(sizes + i * 8, size);
+            if (size != 0) {
+                store32(notFound + left * 4, i);
+                left = left + 1;
+            }
+        }
+        findHeapPointers(rows, state.heapLocations.data, notFound, left, this.layout, 0);
+    }
+
+    ## Combine: the rows of the other one become part of this one, without a copy; the other one is empty then.
+    pub safe func combine(other: TupleDataCollection) {
+        let me = this;
+        if (other.count == 0) {
+            return;
+        }
+        let mine = me.layout.types;
+        let theirs = other.layout.types;
+        var isSame = mine.length() == theirs.length();
+        for (i in 0..mine.length()) {
+            isSame = isSame and mine[i].equals(theirs[i]);
+        }
+        if (not isSame) {
+            throw InternalException("Attempting to combine TupleDataCollection with mismatching types");
+        }
+        for (i in 0..other.segments.length()) {
+            let segment = other.segments[i];
+            me.count = me.count + segment.count;
+            me.dataSize = me.dataSize + segment.dataSize;
+            me.segments.push(segment);
+        }
+        other.reset();
+    }
+
+    pub safe func reset() {
+        let me = this;
+        me.count = 0;
+        me.dataSize = 0;
+        me.segments = [];
+        let fresh = TupleDataAllocator(me.bufferManager, me.layout, me.tag);
+        me.allocator = fresh;
+    }
+
+    # ---- scan
+
+    ## InitializeChunk: columns for these of the collection, all for an empty list.
+    pub func initializeChunk(chunk: DataChunk, columnIds: list[int] = []) {
+        if (columnIds.length() == 0) {
+            chunk.initialize(this.layout.types);
+            return;
+        }
+        var types: list[LogicalType] = [];
+        for (column in columnIds) {
+            types.push(this.layout.types[column]);
+        }
+        chunk.initialize(types);
+    }
+
+    ## InitializeScanChunk
+    pub func initializeScanChunk(state: TupleDataScanState, chunk: DataChunk) {
+        let columns: list[int] = state.chunkState.columnIds;
+        this.initializeChunk(chunk, columns);
+    }
+
+    ## InitializeScan, of these columns, all for an empty list.
+    pub func initializeScan(state: TupleDataScanState, properties: int = PIN_PROPERTIES_UNPIN_AFTER_DONE,
+        columnIds: list[int] = []) {
+        var columns: list[int] = columnIds;
+        if (columnIds.length() == 0) {
+            columns = allColumns(this.layout.columnCount());
+        }
+        state.pinState.clear();
+        state.pinState.setProperties(properties);
+        state.moveTo(0, 0);
+        state.chunkState.setColumns(columns, 0);
+        state.chunkState.clearCastVectors();
+        addCastVectors(state.chunkState, this.layout.types, columns);
+    }
+
+    ## A state for one of the threads of a parallel scan, of the same columns.
+    pub func initializeLocalScan(all: TupleDataParallelScanState, state: TupleDataScanState) {
+        let columns: list[int] = all.scanState.chunkState.columnIds;
+        this.initializeScan(state, all.scanState.pinState.properties, columns);
+        state.moveTo(-1, -1);
+    }
+
+    ## FetchChunk: pins the chunk and sets the addresses of its rows; returns how many there are. The state must not have
+    ## pins of another segment: they go by the number of the block, which is the segment's own.
+    pub func fetchChunk(state: TupleDataScanState, index: int, withHeap: bool,
+        sortKeys: SortKeyPayloadState? = None): int {
+        var left = index;
+        for (i in 0..this.segments.length()) {
+            let segment = this.segments[i];
+            let known = segment.chunkCount();
+            if (left < known) {
+                let allocator = segment.allocator;
+                allocator.initializeChunkState(segment, state.pinState, state.chunkState, left, withHeap, sortKeys);
+                return segment.chunks[left].count;
+            }
+            left = left - known;
+        }
+        throw InternalException("Chunk index out of in TupleDataCollection::FetchChunk");
+    }
+
+    ## Scan: the next chunk, or false when there is none.
+    pub func scan(state: TupleDataScanState, result: DataChunk): bool {
+        let before = state.segmentIndex;
+        if (not this.nextScanIndex(state)) {
+            this.finalizeSegmentPins(state.pinState, before);
+            result.setCardinality(0);
+            return false;
+        }
+        let segment = state.segmentIndex;
+        if (before >= 0 and segment != before) {
+            this.finalizeSegmentPins(state.pinState, before);
+        }
+        this.scanAtIndex(state.pinState, state.chunkState, segment, state.chunkIndex - 1, result);
+        return true;
+    }
+
+    ## Scan, by one of several threads: `local` is a state of its own from `initializeLocalScan`.
+    pub func scanParallel(all: TupleDataParallelScanState, local: TupleDataScanState, result: DataChunk): bool {
+        let before = local.segmentIndex;
+        all.lock.acquire();
+        let found = this.nextScanIndex(all.scanState);
+        let segment = all.scanState.segmentIndex;
+        let chunk = all.scanState.chunkIndex - 1;
+        all.lock.release();
+        if (not found) {
+            this.finalizeSegmentPins(local.pinState, before);
+            result.setCardinality(0);
+            return false;
+        }
+        if (before >= 0 and before != segment) {
+            # upstream gives the pins to the new segment, whose blocks they are not
+            this.finalizeSegmentPins(local.pinState, before);
+        }
+        local.moveTo(segment, chunk);
+        this.scanAtIndex(local.pinState, local.chunkState, segment, chunk, result);
+        return true;
+    }
+
+    ## Seek: the scan goes on at this chunk; returns how many rows are before it.
+    pub func seek(state: TupleDataScanState, targetChunk: int): int {
+        state.pinState.clear();
+        var chunksBefore = 0;
+        var rows = 0;
+        for (i in 0..this.segments.length()) {
+            let segment = this.segments[i];
+            let known = segment.chunkCount();
+            if (chunksBefore + known <= targetChunk) {
+                rows = rows + segment.count;
+                chunksBefore = chunksBefore + known;
+                continue;
+            }
+            let index = targetChunk - chunksBefore;
+            for (c in 0..index) {
+                rows = rows + segment.chunks[c].count;
+            }
+            state.moveTo(i, index);
+            break;
+        }
+        return rows;
+    }
+
+    pub func scanComplete(state: TupleDataScanState): bool {
+        if (this.count == 0) {
+            return true;
+        }
+        let last = this.segments.length() - 1;
+        return state.segmentIndex == last and state.chunkIndex == this.segments[last].chunkCount();
+    }
+
+    ## FinalizePinState: lets go of the pins of an append to the last segment, or stores them.
+    pub func finalizePinState(pins: TupleDataPinState) {
+        this.finalizeSegmentPins(pins, this.segments.length() - 1);
+    }
+
+    ## FinalizePinState, of a segment by its number. Nothing for the state of a scan that is at no segment.
+    pub func finalizeSegmentPins(pins: TupleDataPinState, index: int) {
+        if (index < 0 or index >= this.segments.length()) {
+            return;
+        }
+        let segment = this.segments[index];
+        let allocator = segment.allocator;
+        allocator.releaseOrStoreAll(pins, segment);
+    }
+
+    ## NextScanIndex: the chunk to read is the one before where the state is after this.
+    pub func nextScanIndex(state: TupleDataScanState): bool {
+        var segment = state.segmentIndex;
+        var chunk = state.chunkIndex;
+        let segmentCount = this.segments.length();
+        while (segment < segmentCount and chunk >= this.segments[segment].chunkCount()) {
+            segment = segment + 1;
+            chunk = 0;
+        }
+        if (segment >= segmentCount) {
+            state.moveTo(segment, chunk);
+            return false;
+        }
+        state.moveTo(segment, chunk + 1);
+        return true;
+    }
+
+    func scanAtIndex(pins: TupleDataPinState, state: TupleDataChunkState, segmentIndex: int, chunkIndex: int,
+        result: DataChunk) {
+        let segment = this.segments[segmentIndex];
+        let allocator = segment.allocator;
+        allocator.initializeChunkState(segment, pins, state, chunkIndex, false);
+        result.reset();
+        let count = segment.chunks[chunkIndex].count;
+        state.resetCastVectors();
+        this.gatherColumns(state, 0, count, result, 0);
+        result.setCardinality(count);
+    }
+
+    ## Gather, of the columns and with the cast vectors of `state`: the rows `scanned` of its addresses go to the rows
+    ## `targets` of the result.
+    pub func gatherColumns(state: TupleDataChunkState, scanned: int, count: int, result: DataChunk, targets: int) {
+        for ((i, column) in state.columnIds.enumerate()) {
+            gatherColumn(this.layout, state.rowLocations.data, column, scanned, count, result.data[i], targets,
+                state.castVectors[i]);
+        }
+    }
+
+    ## Gather, of one column of the rows at the addresses in a vector.
+    pub func gather(rowLocations: Vector, selection: SelectionVector, count: int, column: int, result: Vector,
+        target: SelectionVector, castVector: Vector? = None) {
+        gatherColumn(this.layout, rowLocations.data, column, selection.rows, count, result, target.rows, castVector);
+    }
+
+    pub func toString(): string {
+        let chunk = DataChunk();
+        this.initializeChunk(chunk);
+        let state = TupleDataScanState();
+        this.initializeScan(state);
+        var parts: list[string] = ["TupleDataCollection - [" + this.chunkCount().to_string() + " Chunks, "
+            + this.count.to_string() + " Rows]\n"];
+        var index = 0;
+        var rows = 0;
+        while (this.scan(state, chunk)) {
+            let text = chunk.toString();
+            parts.push("Chunk " + index.to_string() + " - [Rows " + rows.to_string() + " - "
+                + (rows + chunk.count).to_string() + "]\n");
+            parts.push(text);
+            index = index + 1;
+            rows = rows + chunk.count;
+        }
+        return parts.join("");
+    }
+
+    ## Verify, which upstream does in debug builds.
+    pub func verify() {
+        var rows = 0;
+        var bytes = 0;
+        for (segment in this.segments) {
+            segment.verify();
+            rows = rows + segment.count;
+            bytes = bytes + segment.dataSize;
+        }
+        if (rows != this.count or bytes != this.dataSize) {
+            throw InternalException("a TupleDataCollection does not have the rows or the bytes of its segments");
+        }
+    }
+
+    pub func verifyEverythingPinned() {
+        for (segment in this.segments) {
+            segment.verifyEverythingPinned();
+        }
+    }
+}

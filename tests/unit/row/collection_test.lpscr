@@ -1,0 +1,568 @@
+@mode(host.scripted)
+
+# TupleDataCollection, its allocator and its iterator (E04.17 to E04.21): appends over many blocks, scans of every kind,
+# and rows whose heap comes back from a temporary file at another place.
+
+from debug.assert import (expect, expectEq);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.memory_tag import (MEMORY_TAG_EXTENSION);
+from common.exception import (DuckDBException);
+from common.sorting.sort_key import (deconstructSortKey, sortKeyLess, sortKeyPayloadOffset);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, structType);
+from common.types.row.tuple_data_collection import (TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_layout import (SortColumn, sortKeyLayout, tupleDataLayout);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_ALREADY_PINNED, PIN_PROPERTIES_DESTROY_AFTER_DONE,
+    PIN_PROPERTIES_KEEP_EVERYTHING_PINNED, PIN_PROPERTIES_UNPIN_AFTER_DONE, SortKeyPayloadState, TupleDataAppendState,
+    TupleDataParallelScanState, TupleDataScanState);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.string_type import (stringAt);
+from common.types.value import (nullValue);
+from common.types.vector import (addText, flatSetNull, listBuffer, listChild, structChild, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (load32, load64, store32, store64);
+from os.threads import (hasThreads);
+from platform.allocator import (allocateBytes, freeBytes);
+from platform.thread import (AtomicWord, RunningThread, startThread, ThreadBody);
+from row_samples import (makeManager, rowText);
+from sample_values import (sampleValues);
+from storage.buffer.block_handle import (BufferManager);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_SIZE);
+
+func plainType(id: int): LogicalType { return LogicalType(id); }
+
+## A number, a text that is long for most rows, a list of numbers, and a STRUCT with a text.
+func sampleTypes(): list[LogicalType] {
+    let members = [plainType(LOGICAL_TYPE_ID_INTEGER), plainType(LOGICAL_TYPE_ID_VARCHAR)];
+    let inner = structType(["a", "b"], members);
+    let number = plainType(LOGICAL_TYPE_ID_INTEGER);
+    let numbers = listType(number);
+    return [plainType(LOGICAL_TYPE_ID_BIGINT), plainType(LOGICAL_TYPE_ID_VARCHAR), numbers, inner];
+}
+
+func textOf(row: int): string { return "row " + row.to_string() + ":" + "x".repeat(row % 40); }
+
+## The rows `first` and after of the sample.
+func fillSample(chunk: DataChunk, first: int, count: int) {
+    chunk.reset();
+    let numbers = chunk.data[0];
+    let texts = chunk.data[1];
+    let lists = chunk.data[2];
+    let structs = chunk.data[3];
+    let elements = listBuffer(lists);
+    elements.reserve(count * 3);
+    let inner = elements.child;
+    let left = structChild(structs, 0);
+    let right = structChild(structs, 1);
+    var at = 0;
+    for (i in 0..count) {
+        let row = first + i;
+        store64(numbers.data + i * 8, row);
+        if (row % 7 == 0) {
+            flatSetNull(texts, i);
+        } else {
+            let text = textOf(row);
+            addText(texts, texts.data + i * 16, text);
+        }
+        store64(lists.data + i * 16, at);
+        store64(lists.data + i * 16 + 8, row % 4);
+        for (k in 0..row % 4) {
+            store32(inner.data + at * 4, row + k);
+            at = at + 1;
+        }
+        if (row % 5 == 0) {
+            flatSetNull(structs, i);
+        } else {
+            store32(left.data + i * 4, row % 1000);
+            let text = textOf(row + 1);
+            addText(right, right.data + i * 16, text);
+        }
+    }
+    elements.setSize(at);
+    chunk.setCardinality(count);
+}
+
+## Whether the row `i` of a chunk is the row `row` of the sample.
+func isSampleRow(chunk: DataChunk, i: int, row: int): bool {
+    if (load64(chunk.data[0].data + i * 8) != row) {
+        return false;
+    }
+    let texts = chunk.data[1];
+    if (texts.validity.rowIsValid(i) == (row % 7 == 0)) {
+        return false;
+    }
+    if (row % 7 != 0) {
+        let found = stringAt(texts.data + i * 16);
+        if (found != textOf(row)) {
+            return false;
+        }
+    }
+    let lists = chunk.data[2];
+    let inner = listChild(lists);
+    let first = load64(lists.data + i * 16);
+    if (load64(lists.data + i * 16 + 8) != row % 4) {
+        return false;
+    }
+    for (k in 0..row % 4) {
+        if (load32(inner.data + (first + k) * 4) != row + k) {
+            return false;
+        }
+    }
+    let structs = chunk.data[3];
+    if (structs.validity.rowIsValid(i) == (row % 5 == 0)) {
+        return false;
+    }
+    if (row % 5 != 0) {
+        let left = structChild(structs, 0);
+        let right = structChild(structs, 1);
+        let found = stringAt(right.data + i * 16);
+        return load32(left.data + i * 4) == row % 1000 and found == textOf(row + 1);
+    }
+    return true;
+}
+
+## Appends the rows from `first` to before `end`, `step` at a time.
+func appendSample(collection: TupleDataCollection, first: int, end: int, step: int, properties: int) {
+    let chunk = DataChunk();
+    collection.initializeChunk(chunk);
+    let append = TupleDataAppendState();
+    collection.initializeAppend(append, properties);
+    var row = first;
+    while (row < end) {
+        let count = if (end - row < step) { end - row } else { step };
+        fillSample(chunk, row, count);
+        collection.appendTo(append, chunk);
+        row = row + count;
+    }
+    collection.finalizePinState(append.pinState);
+}
+
+func newSample(manager: BufferManager): TupleDataCollection {
+    let types = sampleTypes();
+    let layout = tupleDataLayout(types);
+    return TupleDataCollection(manager, layout, MEMORY_TAG_EXTENSION);
+}
+
+## Scans everything: the rows are those from `first` on, in order.
+func checkScan(collection: TupleDataCollection, first: int, properties: int, what: string) {
+    let result = DataChunk();
+    collection.initializeChunk(result);
+    let scan = TupleDataScanState();
+    collection.initializeScan(scan, properties);
+    var row = first;
+    while (collection.scan(scan, result)) {
+        for (i in 0..result.count) {
+            if (not isSampleRow(result, i, row)) {
+                expectEq(rowText(result, i), "row " + row.to_string(), what);
+            }
+            row = row + 1;
+        }
+    }
+    expectEq(row - first, collection.count, what + ": the rows");
+}
+
+@test
+func test_append_and_scan(): void {
+    let manager = makeManager(1000000000, "");
+    let end = if (hasThreads()) { 30000 } else { 30 };
+    let step = if (hasThreads()) { 777 } else { 25 };
+    let collection = newSample(manager);
+    expect(collection.scanComplete(TupleDataScanState()), "a scan of nothing");
+    appendSample(collection, 0, end, step, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    collection.verify();
+    expectEq(collection.count, end, "count");
+    expectEq(collection.chunkCount(), (end + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE, "chunks");
+    checkScan(collection, 0, PIN_PROPERTIES_UNPIN_AFTER_DONE, "scan");
+    # some of the columns, in another order
+    let scan = TupleDataScanState();
+    collection.initializeScan(scan, PIN_PROPERTIES_UNPIN_AFTER_DONE, [3, 0]);
+    let result = DataChunk();
+    collection.initializeScanChunk(scan, result);
+    expect(collection.scan(scan, result), "a chunk of two columns");
+    expectEq(result.columnCount(), 2, "two columns");
+    expectEq(load64(result.data[1].data + 8), 1, "the number is the second one");
+    expectEq(result.getValue(0, 5).toString(), "NULL", "the struct is the first one");
+    # its memory goes with it and the pins of the scan
+    collection.finalizeSegmentPins(scan.pinState, 0);
+    collection.reset();
+    expectEq(collection.count, 0, "nothing after a reset");
+    expectEq(manager.usedMemory(), 0, "no memory after a reset");
+}
+
+@test
+func test_spilled_heaps_move(): void {
+    let end = if (hasThreads()) { 200000 } else { 20 };
+    let blocks = if (hasThreads()) { 8 } else { 40 };
+    let manager = makeManager(DEFAULT_BLOCK_ALLOC_SIZE * blocks, "spill");
+    let collection = newSample(manager);
+    appendSample(collection, 0, end, STANDARD_VECTOR_SIZE, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    collection.verify();
+    if (hasThreads()) {
+        expect(collection.sizeInBytes() > manager.maxMemory() * 4, "more than there is memory for");
+        expect(manager.hasFilesInTemporaryDirectory(), "some of it went to files");
+    }
+    checkScan(collection, 0, PIN_PROPERTIES_UNPIN_AFTER_DONE, "the first time");
+    checkScan(collection, 0, PIN_PROPERTIES_UNPIN_AFTER_DONE, "the second time");
+    collection.verify();
+    checkScan(collection, 0, PIN_PROPERTIES_DESTROY_AFTER_DONE, "for the last time");
+    expectEq(manager.usedMemory(), 0, "every block is gone");
+    expect(not manager.hasFilesInTemporaryDirectory(), "and every file");
+}
+
+@test
+func test_pinned(): void {
+    let manager = makeManager(1000000000, "");
+    let end = if (hasThreads()) { 50000 } else { 10 };
+    let collection = newSample(manager);
+    appendSample(collection, 0, end, 10 + end / 100, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED);
+    collection.verifyEverythingPinned();
+    let places = collection.rowBlockPointers();
+    expectEq(places.length(), (end + collection.tuplesPerBlock() - 1) / collection.tuplesPerBlock(), "row blocks");
+    expectEq(load64(places[0] + collection.layout.offsets[0]), 0, "the first row");
+    checkScan(collection, 0, PIN_PROPERTIES_ALREADY_PINNED, "pinned");
+    # rows by their addresses
+    let every = TupleDataChunkIterator(collection, PIN_PROPERTIES_ALREADY_PINNED, true);
+    var rows = 0;
+    while (true) {
+        let addresses = every.rowLocations();
+        for (i in 0..every.count()) {
+            let row = load64(addresses + i * 8);
+            if (load64(row + collection.layout.offsets[0]) != rows) {
+                expectEq(load64(row + collection.layout.offsets[0]), rows, "a row of the iterator");
+            }
+            rows = rows + 1;
+        }
+        if (not every.next()) {
+            break;
+        }
+    }
+    expectEq(rows, end, "the rows of the iterator");
+    expect(every.done(), "the iterator is done");
+    # where the heaps are, from the rows alone
+    every.reset();
+    let state = every.chunkState();
+    let count = every.count();
+    let heaps = allocateBytes(count * 8);
+    let sizes = allocateBytes(count * 8);
+    for (i in 0..count) {
+        store64(heaps + i * 8, load64(every.heapLocations() + i * 8));
+        store64(sizes + i * 8, load64(every.heapSizes() + i * 8));
+        store64(every.heapLocations() + i * 8, 0);
+        store64(every.heapSizes() + i * 8, 0);
+    }
+    collection.findHeaps(state, count);
+    for (i in 0..count) {
+        expectEq(load64(every.heapSizes() + i * 8), load64(sizes + i * 8), "the size of a heap");
+        expectEq(load64(every.heapLocations() + i * 8), load64(heaps + i * 8), "where a heap is");
+    }
+    # a few rows gathered to other places
+    let source = selectionWithRoom(3);
+    let target = selectionWithRoom(3);
+    for ((i, row) in [8, 1, 3].enumerate()) {
+        source.set(i, row);
+        target.set(i, 2 - i);
+    }
+    let result = Vector(plainType(LOGICAL_TYPE_ID_VARCHAR), true, false, 4);
+    collection.gather(state.rowLocations, source, 3, 1, result, target);
+    expectEq(result.getValue(0).toString(), textOf(3), "the last one is the first");
+    expectEq(result.getValue(1).toString(), textOf(1), "the one in the middle");
+    expectEq(result.getValue(2).toString(), textOf(8), "the first one is the last");
+    # the same rows in another collection, with their heaps
+    let copy = newSample(manager);
+    let append = TupleDataAppendState();
+    copy.initializeAppend(append);
+    for (i in 0..3) {
+        store64(append.chunkState.heapSizes.data + i * 8, load64(sizes + source.get(i) * 8));
+    }
+    copy.build(append.pinState, append.chunkState, 0, 3);
+    copy.copyRows(append.chunkState, state, source.rows, 3);
+    copy.finalizePinState(append.pinState);
+    let scan = TupleDataScanState();
+    copy.initializeScan(scan);
+    let chunk = DataChunk();
+    copy.initializeChunk(chunk);
+    expect(copy.scan(scan, chunk) and chunk.count == 3, "three rows");
+    expect(isSampleRow(chunk, 0, 8) and isSampleRow(chunk, 1, 1) and isSampleRow(chunk, 2, 3), "the copied rows");
+    freeBytes(heaps, count * 8);
+    freeBytes(sizes, count * 8);
+    collection.unpin();
+}
+
+@test
+func test_combine_and_seek(): void {
+    let manager = makeManager(1000000000, "");
+    let part = if (hasThreads()) { 5000 } else { 6 };
+    let collection = newSample(manager);
+    appendSample(collection, 0, part, STANDARD_VECTOR_SIZE, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    for (i in 1..3) {
+        let other = newSample(manager);
+        appendSample(other, part * i, part * (i + 1), STANDARD_VECTOR_SIZE, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+        collection.combine(other);
+        expectEq(other.count, 0, "the other one is empty");
+        expectEq(other.segments.length(), 0, "it has no segments");
+    }
+    collection.combine(newSample(manager));
+    collection.verify();
+    expectEq(collection.segments.length(), 3, "three segments");
+    checkScan(collection, 0, PIN_PROPERTIES_UNPIN_AFTER_DONE, "combined");
+    let perPart = (part + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE;
+    let result = DataChunk();
+    collection.initializeChunk(result);
+    let scan = TupleDataScanState();
+    collection.initializeScan(scan);
+    expectEq(collection.seek(scan, perPart), part, "the rows before the second segment");
+    expect(collection.scan(scan, result) and isSampleRow(result, 0, part), "its first row");
+    expectEq(collection.seek(scan, 0), 0, "the rows before the first chunk");
+    expect(collection.scan(scan, result) and isSampleRow(result, 0, 0), "the first row");
+    let fetch = TupleDataScanState();
+    collection.initializeScan(fetch);
+    expectEq(collection.fetchChunk(fetch, perPart * 2, false), result.count, "the third segment");
+    expectEq(load64(load64(fetch.chunkState.rowLocations.data) + collection.layout.offsets[0]), part * 2, "its row");
+    expect(not collection.scanComplete(scan), "there is more");
+    while (collection.scan(scan, result)) {}
+    let middle = TupleDataChunkIterator(collection, PIN_PROPERTIES_UNPIN_AFTER_DONE, false, perPart, perPart * 2);
+    var rows = middle.count();
+    while (middle.next()) {
+        rows = rows + middle.count();
+    }
+    expectEq(rows, part, "the iterator over the second segment");
+    let numbers = [plainType(LOGICAL_TYPE_ID_BIGINT)];
+    let different = TupleDataCollection(manager, tupleDataLayout(numbers), MEMORY_TAG_EXTENSION);
+    let chunk = DataChunk();
+    different.initializeChunk(chunk);
+    chunk.setCardinality(1);
+    different.append(chunk);
+    var message = "";
+    try {
+        collection.combine(different);
+    } catch (DuckDBException as e) {
+        message = e.message;
+    }
+    expect(message.contains("Attempting to combine TupleDataCollection with mismatching types"), message);
+}
+
+## One of the threads of a parallel scan: adds up the numbers of the rows.
+class Scanner : ThreadBody {
+    let collection: TupleDataCollection;
+    let all: TupleDataParallelScanState;
+    let sum: AtomicWord;
+    let wrong: AtomicWord;
+
+    pub func constructor(collection: TupleDataCollection, all: TupleDataParallelScanState, sum: AtomicWord,
+        wrong: AtomicWord) {
+        super();
+        this.collection = collection;
+        this.all = all;
+        this.sum = sum;
+        this.wrong = wrong;
+    }
+
+    pub override func run() {
+        let local = TupleDataScanState();
+        this.collection.initializeLocalScan(this.all, local);
+        let result = DataChunk();
+        this.collection.initializeChunk(result);
+        while (this.collection.scanParallel(this.all, local, result)) {
+            for (i in 0..result.count) {
+                let row = load64(result.data[0].data + i * 8);
+                this.sum.add(row);
+                if (not isSampleRow(result, i, row)) {
+                    this.wrong.add(1);
+                }
+            }
+        }
+    }
+}
+
+@test
+func test_parallel_scan(): void {
+    let end = if (hasThreads()) { 100000 } else { 12 };
+    let blocks = if (hasThreads()) { 24 } else { 40 };
+    let manager = makeManager(DEFAULT_BLOCK_ALLOC_SIZE * blocks, "parallel");
+    let collection = newSample(manager);
+    appendSample(collection, 0, end / 2, STANDARD_VECTOR_SIZE, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    let other = newSample(manager);
+    appendSample(other, end / 2, end, STANDARD_VECTOR_SIZE, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    collection.combine(other);
+    for (properties in [PIN_PROPERTIES_UNPIN_AFTER_DONE, PIN_PROPERTIES_UNPIN_AFTER_DONE]) {
+        let all = TupleDataParallelScanState();
+        collection.initializeScan(all.scanState, properties);
+        let sum = AtomicWord();
+        let wrong = AtomicWord();
+        let threadCount = if (hasThreads()) { 4 } else { 1 };
+        var threads: list[RunningThread] = [];
+        for (i in 0..threadCount) {
+            let body = Scanner(collection, all, sum, wrong);
+            let running = startThread(body);
+            threads.push(running);
+        }
+        for (running in threads) {
+            running.waitForEnd();
+        }
+        expectEq(sum.load(), end * (end - 1) / 2, "every row once");
+        expectEq(wrong.load(), 0, "every row as it was");
+    }
+}
+
+@test
+func test_every_type(): void {
+    let manager = makeManager(1000000000, "");
+    var i = 0;
+    # the interpreter takes one value of ten
+    let step = if (hasThreads()) { 1 } else { 10 };
+    let samples = sampleValues();
+    while (i < samples.length()) {
+        let value = samples[i];
+        i = i + step;
+        let types = [value.valueType];
+        let collection = TupleDataCollection(manager, tupleDataLayout(types), MEMORY_TAG_EXTENSION);
+        let chunk = DataChunk();
+        collection.initializeChunk(chunk);
+        chunk.setValue(0, 0, value);
+        chunk.setValue(0, 1, nullValue(value.valueType));
+        chunk.setValue(0, 2, value);
+        chunk.setCardinality(3);
+        collection.append(chunk);
+        collection.append(chunk, 0, 1);
+        let scan = TupleDataScanState();
+        collection.initializeScan(scan);
+        let result = DataChunk();
+        collection.initializeChunk(result);
+        expect(collection.scan(scan, result), "a chunk");
+        expectEq(result.count, 4, "the rows");
+        let name = value.valueType.toString();
+        for (row in [0, 2, 3]) {
+            let found = result.getValue(0, row);
+            expect(found.notDistinctFrom(value), name + ": " + found.toString() + " for " + value.toString());
+        }
+        let none = result.getValue(0, 1);
+        expect(none.isNull, name + ": NULL");
+    }
+}
+
+@test
+func test_large_strings(): void {
+    if (not hasThreads()) {
+        # the interpreter copies them byte by byte
+        return;
+    }
+    # a heap that is larger than a block, and one that does not fit into what is left of a block
+    let manager = makeManager(1000000000, "");
+    let types = [plainType(LOGICAL_TYPE_ID_VARCHAR)];
+    let collection = TupleDataCollection(manager, tupleDataLayout(types), MEMORY_TAG_EXTENSION);
+    let chunk = DataChunk();
+    collection.initializeChunk(chunk);
+    let sizes = [200000, 100000, 300000, 5, 262136, 1000];
+    for ((i, size) in sizes.enumerate()) {
+        let text = "abcdefghij".repeat(size / 10) + "x".repeat(size % 10);
+        addText(chunk.data[0], chunk.data[0].data + i * 16, text);
+    }
+    chunk.setCardinality(sizes.length());
+    collection.append(chunk);
+    collection.verify();
+    expectEq(collection.allocator.heapBlockCount(), 5, "the blocks of the heap");
+    let scan = TupleDataScanState();
+    collection.initializeScan(scan);
+    let result = DataChunk();
+    collection.initializeChunk(result);
+    expect(collection.scan(scan, result), "one chunk");
+    for ((i, size) in sizes.enumerate()) {
+        expectEq(load32(result.data[0].data + i * 16), size, "the size of a string");
+    }
+    for (i in 0..sizes.length()) {
+        expect(rowText(result, i) == rowText(chunk, i), "a long string");
+    }
+}
+
+@test
+func test_sort_keys(): void {
+    # keys with the address of their row, which is written when the payload is read
+    let manager = makeManager(1000000000, "");
+    let column = SortColumn(plainType(LOGICAL_TYPE_ID_VARCHAR));
+    let columns = [column];
+    let layout = sortKeyLayout(columns, plainType(LOGICAL_TYPE_ID_BLOB), true);
+    let keys = TupleDataCollection(manager, layout, MEMORY_TAG_EXTENSION);
+    let numbers = [plainType(LOGICAL_TYPE_ID_BIGINT)];
+    let rows = TupleDataCollection(manager, tupleDataLayout(numbers), MEMORY_TAG_EXTENSION);
+    let texts = ["b", "abcdefgh", "abcdefghi", "abcdefghz and more", "abcdefghz and some", "", "zz"];
+    let sorted = [5, 1, 2, 3, 4, 0, 6];
+    let keyChunk = DataChunk();
+    keys.initializeChunk(keyChunk);
+    let rowChunk = DataChunk();
+    rows.initializeChunk(rowChunk);
+    for ((i, text) in texts.enumerate()) {
+        addText(keyChunk.data[0], keyChunk.data[0].data + i * 16, text);
+        store64(rowChunk.data[0].data + i * 8, i * 100);
+    }
+    keyChunk.setCardinality(texts.length());
+    rowChunk.setCardinality(texts.length());
+    keys.append(keyChunk);
+    rows.append(rowChunk);
+    let keyScan = TupleDataScanState();
+    keys.initializeScan(keyScan);
+    keys.fetchChunk(keyScan, 0, true);
+    let rowScan = TupleDataScanState();
+    rows.initializeScan(rowScan);
+    let link = SortKeyPayloadState(keyScan.chunkState, layout.sortKeyType);
+    rows.fetchChunk(rowScan, 0, false, Some(link));
+    let addresses = keyScan.chunkState.rowLocations.data;
+    for (i in 0..sorted.length()) {
+        let key = load64(addresses + sorted[i] * 8);
+        let row = load64(key + sortKeyPayloadOffset(layout.sortKeyType));
+        expectEq(load64(row + rows.layout.offsets[0]), sorted[i] * 100, "the row of a key");
+        for (k in 0..sorted.length()) {
+            let other = load64(addresses + sorted[k] * 8);
+            expectEq(sortKeyLess(key, other, layout.sortKeyType), i < k, "keys " + i.to_string() + ", "
+                + k.to_string());
+        }
+    }
+    let target = allocateBytes(16);
+    deconstructSortKey(load64(addresses + 24), layout.sortKeyType, target);
+    expectEq(stringAt(target), texts[3], "a long key");
+    deconstructSortKey(load64(addresses + 8), layout.sortKeyType, target);
+    expectEq(stringAt(target), texts[1], "a key of eight bytes");
+    freeBytes(target, 16);
+    # the key's collection is not for scans
+    var message = "";
+    try {
+        let result = DataChunk();
+        keys.initializeChunk(result);
+        let scan = TupleDataScanState();
+        keys.initializeScan(scan);
+        keys.scan(scan, result);
+    } catch (DuckDBException as e) {
+        message = e.message;
+    }
+    expect(message.contains("Unimplemented type for TupleDataSortKeyGather"), message);
+}
+
+@test
+func test_text_and_errors(): void {
+    let manager = makeManager(1000000000, "");
+    let numbers = [plainType(LOGICAL_TYPE_ID_BIGINT)];
+    let collection = TupleDataCollection(manager, tupleDataLayout(numbers), MEMORY_TAG_EXTENSION);
+    let chunk = DataChunk();
+    collection.initializeChunk(chunk);
+    store64(chunk.data[0].data, 7);
+    store64(chunk.data[0].data + 8, 8);
+    chunk.setCardinality(2);
+    collection.append(chunk);
+    let text = collection.toString();
+    expectEq(text, "TupleDataCollection - [1 Chunks, 2 Rows]\nChunk 0 - [Rows 0 - 2]\n" + chunk.toString(), "text");
+    if (hasThreads()) {
+        var many: list[LogicalType] = [];
+        for (i in 0..40000) {
+            many.push(plainType(LOGICAL_TYPE_ID_BIGINT));
+        }
+        var message = "";
+        try {
+            TupleDataCollection(manager, tupleDataLayout(many), MEMORY_TAG_EXTENSION);
+        } catch (DuckDBException as e) {
+            message = e.message;
+        }
+        expect(message.contains("Too many columns: tuple width exceeds block size of "
+            + DEFAULT_BLOCK_SIZE.to_string()), message);
+    }
+}

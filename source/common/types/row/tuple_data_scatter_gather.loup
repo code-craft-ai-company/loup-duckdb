@@ -1,0 +1,905 @@
+@mode(host.dual)
+
+# Writes vectors to rows and reads them back: how much of the heap each row needs, then scatter, and gather.
+# Upstream: src/common/types/row/tuple_data_scatter_gather.cpp, and of tuple_data_collection.cpp ToUnifiedFormat.
+#
+# What is on the heap, in the order of the columns:
+#   - a long string: its bytes. The row has a string_t that points to them.
+#   - a LIST or an ARRAY: 64 bits for the number of elements, and then the elements as below. The row has the address.
+#   - the elements of a list: a bit for each one that is not NULL, then
+#       - of fixed size: the values;
+#       - strings: 32 bits for the length of each one, then the bytes of them all;
+#       - LIST and ARRAY: 64 bits for the length of each one, then the elements of them all as one list;
+#       - STRUCT: each member as the elements of a list (with bits of its own).
+#     A list without elements has nothing after its length.
+#
+# Upstream makes a tree of functions for each type when a collection is made, and one version of each loop for every
+# mix of selections and NULLs. Here the type picks the loop for each vector, and the loop looks at the selections
+# (upstream's DUCKDB_SMALLER_BINARY). `selected` is always the address of the row numbers of a selection, or 0.
+
+from common.allocator import (defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException, NotImplementedException);
+from common.sorting.sort_key import (constructNumberSortKey, constructSortKey, sortKeyInlineLength);
+from common.types.logical_type import (arraysToLists, containsType, isConstantSizePhysicalType, LogicalType,
+    nestedChildType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_BIT, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_INVALID,
+    PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_UNKNOWN, PHYSICAL_TYPE_VARCHAR, physicalTypeSize,
+    structInfo);
+from common.types.row.tuple_data_allocator import (rowColumnIsValid);
+from common.types.row.tuple_data_layout import (TupleDataLayout);
+from common.types.row.tuple_data_states import (CombinedListData, TupleDataChunkState, TupleDataVectorFormat);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.string_type import (INLINE_LENGTH, setString, stringData, stringSize);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.vector import (arrayBuffer, arrayChild, copyVector, flatSetNull, listBuffer, listChild, structChild,
+    structChildCount, UnifiedVectorFormat, Vector);
+from common.vector_operations.vector_storage import (storeNullValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory, fillMemory, load16, load32, load64, load8, store16, store32, store64, store8);
+
+## A row number for a row that is not there: it is NULL (`listsToArrays`).
+const NO_ROW: int = 4294967295;
+
+func validityBytes(count: int): int { return (count + 7) >> 3; }
+
+func setInvalidBit(bits: int, i: int) {
+    let a = bits + (i >> 3);
+    let bit = 1 << (i & 7);
+    store8(a, (load8(a) | bit) ^ bit);
+}
+
+func bitIsSet(bits: int, i: int): bool { return ((load8(bits + (i >> 3)) >> (i & 7)) & 1) == 1; }
+
+func elementsOf(v: Vector): Vector {
+    if (v.valueType.internalType() == PHYSICAL_TYPE_LIST) {
+        return listChild(v);
+    }
+    return arrayChild(v);
+}
+
+## ListVector::GetListSize, ArrayVector::GetTotalSize
+func elementCount(v: Vector): int {
+    if (v.valueType.internalType() == PHYSICAL_TYPE_LIST) {
+        let lists = listBuffer(v);
+        return lists.size;
+    }
+    let arrays = arrayBuffer(v);
+    return arrays.size * arrays.arraySize;
+}
+
+func hasArray(t: LogicalType): bool { return containsType(t, isArrayType); }
+func isArrayType(t: LogicalType): bool { return t.id == LOGICAL_TYPE_ID_ARRAY; }
+
+## The type that a column is read as before it becomes its own (ArrayType::ConvertToList), or None if it is read as it
+## is.
+pub func castTypeOf(t: LogicalType): LogicalType? {
+    if (not hasArray(t)) {
+        return None;
+    }
+    return Some(arraysToLists(t));
+}
+
+## GetScatterFunction and GetGatherFunction, as far as they throw.
+pub func checkRowType(t: LogicalType) {
+    let physical = t.internalType();
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let info = structInfo(t);
+        for (i in 0..info.childTypes.length()) {
+            checkRowType(info.childTypes[i]);
+        }
+    } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+        checkRowType(nestedChildType(t, 0));
+    } else if (physical == PHYSICAL_TYPE_INVALID or physical == PHYSICAL_TYPE_UNKNOWN
+        or physical == PHYSICAL_TYPE_BIT) {
+        throw InternalException("Unsupported type for TupleDataCollection::GetScatterFunction");
+    }
+}
+
+# ---- views of what is written
+
+## ToUnifiedFormatInternal
+pub func rowFormatOf(v: Vector, count: int): TupleDataVectorFormat {
+    let unified = v.toUnifiedFormat(count);
+    let physical = v.valueType.internalType();
+    var children: list[TupleDataVectorFormat] = [];
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        for (i in 0..structChildCount(v)) {
+            children.push(rowFormatOf(structChild(v, i), count));
+        }
+    } else if (physical == PHYSICAL_TYPE_LIST) {
+        children.push(rowFormatOf(listChild(v), elementCount(v)));
+    } else if (physical == PHYSICAL_TYPE_ARRAY) {
+        # the offsets and lengths that the arrays would have if they were lists
+        let arrays = arrayBuffer(v);
+        let size = arrays.arraySize;
+        let total = elementCount(v);
+        let needed = (total + size) / size;
+        let entryCount = if (needed > unified.validity.capacity) { needed } else { unified.validity.capacity };
+        let entries = defaultAllocator().newData(entryCount * 16);
+        for (i in 0..entryCount) {
+            store64(entries.address + i * 16, i * size);
+            store64(entries.address + i * 16 + 8, size);
+        }
+        children.push(rowFormatOf(arrayChild(v), total));
+        let selection = SelectionVector();
+        selectLike(selection, unified, count);
+        let view = UnifiedVectorFormat(selection, entries.address, unified.validity, physical);
+        return TupleDataVectorFormat(view, children, Some(entries));
+    }
+    return TupleDataVectorFormat(unified, children, None);
+}
+
+## A selection of its own with the row numbers of a view.
+func selectLike(selection: SelectionVector, view: UnifiedVectorFormat, count: int) {
+    if (view.rows == 0) {
+        return;
+    }
+    let made = selectionWithRoom(count);
+    copyMemory(made.rows, view.rows, count * 4);
+    let target = selection;
+    safe {
+        target.initializeFrom(made);
+    }
+}
+
+# ---- how much of the heap the rows need
+
+## ComputeHeapSizes. `state` has the views of the columns that are appended.
+pub func computeHeapSizes(state: TupleDataChunkState, columns: list[Vector], selected: int, count: int) {
+    let sizes = state.heapSizes.data;
+    fillMemory(sizes, 0, count * 8);
+    for (i in 0..columns.length()) {
+        match (state.vectorData[i]) {
+            Some(format) => { addHeapSizes(sizes, columns[i], format, selected, count); }
+            None => {}
+        }
+    }
+}
+
+func addHeapSizes(sizes: int, source: Vector, format: TupleDataVectorFormat, selected: int, count: int) {
+    let physical = source.valueType.internalType();
+    let view = format.unified;
+    let rows = view.rows;
+    let valid = view.validity.words;
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        let data = view.data;
+        for (i in 0..count) {
+            let row = selectedRow(rows, selectedRow(selected, i));
+            if (rowIsValid(valid, row)) {
+                let size = load32(data + row * 16);
+                if (size > INLINE_LENGTH) {
+                    store64(sizes + i * 8, load64(sizes + i * 8) + size);
+                }
+            }
+        }
+    } else if (physical == PHYSICAL_TYPE_STRUCT) {
+        for (i in 0..structChildCount(source)) {
+            addHeapSizes(sizes, structChild(source, i), format.children[i], selected, count);
+        }
+    } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+        for (i in 0..count) {
+            if (rowIsValid(valid, selectedRow(rows, selectedRow(selected, i)))) {
+                store64(sizes + i * 8, load64(sizes + i * 8) + 8);
+            }
+        }
+        addElementSizes(sizes, elementsOf(source), format.children[0], selected, count, view);
+    }
+}
+
+## WithinCollectionComputeHeapSizes: `lists` says which of the elements each row has.
+func addElementSizes(sizes: int, source: Vector, format: TupleDataVectorFormat, selected: int, count: int,
+    lists: UnifiedVectorFormat) {
+    let physical = source.valueType.internalType();
+    let isFixed = isConstantSizePhysicalType(physical);
+    let isString = physical == PHYSICAL_TYPE_VARCHAR;
+    if (not isFixed and not isString and physical != PHYSICAL_TYPE_STRUCT) {
+        addNestedListSizes(sizes, source, format, selected, count, lists);
+        return;
+    }
+    let width = if (isFixed) { physicalTypeSize(physical) } else if (isString) { 4 } else { 0 };
+    let entries = lists.data;
+    let listValid = lists.validity.words;
+    let view = format.unified;
+    for (i in 0..count) {
+        let list = selectedRow(lists.rows, selectedRow(selected, i));
+        if (not rowIsValid(listValid, list)) {
+            continue;
+        }
+        let length = load64(entries + list * 16 + 8);
+        if (length == 0) {
+            continue;
+        }
+        var size = load64(sizes + i * 8) + validityBytes(length) + length * width;
+        if (isString) {
+            let first = load64(entries + list * 16);
+            for (k in first..first + length) {
+                let row = selectedRow(view.rows, k);
+                if (rowIsValid(view.validity.words, row)) {
+                    size = size + load32(view.data + row * 16);
+                }
+            }
+        }
+        store64(sizes + i * 8, size);
+    }
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        for (i in 0..structChildCount(source)) {
+            addElementSizes(sizes, structChild(source, i), format.children[i], selected, count, lists);
+        }
+    }
+}
+
+## CollectionWithinCollectionComputeHeapSizes: lists in lists. All elements of the inner lists of a row become one list;
+## `scatterNestedLists` uses the views that this makes of them.
+func addNestedListSizes(sizes: int, source: Vector, format: TupleDataVectorFormat, selected: int, count: int,
+    lists: UnifiedVectorFormat) {
+    let entries = lists.data;
+    let listValid = lists.validity.words;
+    let inner = format.unified;
+    let innerValid = inner.validity.words;
+    var total = 0;
+    for (i in 0..count) {
+        let list = selectedRow(lists.rows, selectedRow(selected, i));
+        if (rowIsValid(listValid, list)) {
+            let first = load64(entries + list * 16);
+            for (k in first..first + load64(entries + list * 16 + 8)) {
+                let row = selectedRow(inner.rows, k);
+                if (rowIsValid(innerValid, row)) {
+                    total = total + load64(inner.data + row * 16 + 8);
+                }
+            }
+        }
+    }
+    let known = elementCount(source);
+    if (known > total) {
+        total = known;
+    }
+    let elementRows = selectionWithRoom(total);
+    fillMemory(elementRows.rows, 0, total * 4);
+    let combined = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 16);
+    let combinedValid = ValidityMask(STANDARD_VECTOR_SIZE);
+    var offset = 0;
+    for (i in 0..count) {
+        let place = selectedRow(selected, i);
+        let list = selectedRow(lists.rows, place);
+        if (not rowIsValid(listValid, list)) {
+            safe {
+                combinedValid.setInvalid(place);
+            }
+            continue;
+        }
+        let first = load64(entries + list * 16);
+        let length = load64(entries + list * 16 + 8);
+        store64(sizes + i * 8, load64(sizes + i * 8) + validityBytes(length) + length * 8);
+        let begin = offset;
+        for (k in first..first + length) {
+            let row = selectedRow(inner.rows, k);
+            if (rowIsValid(innerValid, row)) {
+                let innerFirst = load64(inner.data + row * 16);
+                for (e in innerFirst..innerFirst + load64(inner.data + row * 16 + 8)) {
+                    store32(elementRows.rows + offset * 4, e);
+                    offset = offset + 1;
+                }
+            }
+        }
+        store64(combined.address + place * 16, begin);
+        store64(combined.address + place * 16 + 8, offset - begin);
+    }
+    let elements = elementsOf(source);
+    let elementFormat = format.children[0];
+    selectElements(elements, elementFormat, elementRows, total);
+    let everyRow = SelectionVector();
+    let view = UnifiedVectorFormat(everyRow, combined.address, combinedValid, PHYSICAL_TYPE_LIST);
+    let made = CombinedListData(view, combined);
+    elementFormat.setCombined(made);
+    addElementSizes(sizes, elements, elementFormat, selected, count, view);
+}
+
+## ApplySliceRecursive
+func selectElements(source: Vector, format: TupleDataVectorFormat, rows: SelectionVector, count: int) {
+    let chosen = selectionWithRoom(count);
+    let before = format.original.rows;
+    for (i in 0..count) {
+        store32(chosen.rows + i * 4, selectedRow(before, load32(rows.rows + i * 4)));
+    }
+    format.useSelection(chosen);
+    if (source.valueType.internalType() == PHYSICAL_TYPE_STRUCT) {
+        for (i in 0..structChildCount(source)) {
+            selectElements(structChild(source, i), format.children[i], chosen, count);
+        }
+    }
+}
+
+## SortKeyComputeHeapSizes
+pub func computeSortKeyHeapSizes(state: TupleDataChunkState, key: Vector, selected: int, count: int, kind: int) {
+    if (key.valueType.id != LOGICAL_TYPE_ID_BLOB) {
+        return;
+    }
+    let inlineLength = sortKeyInlineLength(kind);
+    let format = formatOf(state, 0);
+    let view = format.unified;
+    for (i in 0..count) {
+        let row = selectedRow(view.rows, selectedRow(selected, i));
+        let size = stringSize(view.data + row * 16);
+        let needed = rowIsValid(view.validity.words, row) and size > inlineLength;
+        store64(state.heapSizes.data + i * 8, if (needed) { size } else { 0 });
+    }
+}
+
+func formatOf(state: TupleDataChunkState, column: int): TupleDataVectorFormat {
+    match (state.vectorData[column]) {
+        Some(format) => { return format; }
+        None => {}
+    }
+    throw InternalException("a column is written to rows that ToUnifiedFormat was not called for");
+}
+
+# ---- scatter
+
+## Scatter: writes the columns of `state` to the rows that it has room for.
+pub func scatterColumns(state: TupleDataChunkState, columns: list[Vector], layout: TupleDataLayout, selected: int,
+    count: int) {
+    let rows = state.rowLocations.data;
+    if (layout.isSortKeyLayout()) {
+        scatterSortKeys(formatOf(state, 0), columns[0].valueType, selected, count, rows, state.heapLocations.data,
+            layout.sortKeyType);
+        return;
+    }
+    if (not layout.allValid) {
+        setAllValid(rows, 0, layout.columnCount(), count);
+    }
+    if (not layout.allConstant) {
+        let sizes = state.heapSizes.data;
+        for (i in 0..count) {
+            store64(load64(rows + i * 8) + layout.heapSizeOffset, load64(sizes + i * 8));
+        }
+    }
+    for (column in state.columnIds) {
+        scatterColumn(state, columns[column], column, layout, selected, count);
+    }
+}
+
+## Scatter, of one column.
+pub func scatterColumn(state: TupleDataChunkState, source: Vector, column: int, layout: TupleDataLayout, selected: int,
+    count: int) {
+    scatterValues(source, formatOf(state, column), selected, count, layout, state.rowLocations.data, 0,
+        state.heapLocations.data, column);
+}
+
+## InitializeValidityMask: at `base` in each row, bits for so many columns.
+func setAllValid(rows: int, base: int, columnCount: int, count: int) {
+    let width = validityBytes(columnCount);
+    if (width == 1) {
+        for (i in 0..count) {
+            store8(load64(rows + i * 8) + base, 255);
+        }
+        return;
+    }
+    for (i in 0..count) {
+        fillMemory(load64(rows + i * 8) + base, 255, width);
+    }
+}
+
+## ValidityBytes::SetAllValid, for the elements of a list. The bits after them stay as they are upstream; here they are
+## zeros.
+func setElementsValid(bits: int, count: int) {
+    fillMemory(bits, 255, count >> 3);
+    if ((count & 7) != 0) {
+        store8(bits + (count >> 3), (1 << (count & 7)) - 1);
+    }
+}
+
+## The function of a type that GetScatterFunction returns. `base` is where the STRUCT begins in the row that the layout
+## is of.
+func scatterValues(source: Vector, format: TupleDataVectorFormat, selected: int, count: int, layout: TupleDataLayout,
+    rows: int, base: int, heaps: int, column: int) {
+    let physical = source.valueType.internalType();
+    let view = format.unified;
+    let place = base + layout.offsets[column];
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        scatterStrings(view, selected, count, rows, base, place, column, heaps);
+    } else if (physical == PHYSICAL_TYPE_STRUCT) {
+        scatterInvalid(view, selected, count, rows, base, column);
+        let inner = layout.structLayout(column);
+        setAllValid(rows, place, inner.columnCount(), count);
+        for (i in 0..inner.columnCount()) {
+            scatterValues(structChild(source, i), format.children[i], selected, count, inner, rows, place, heaps, i);
+        }
+    } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+        for (i in 0..count) {
+            let row = load64(rows + i * 8);
+            let list = selectedRow(view.rows, selectedRow(selected, i));
+            if (rowIsValid(view.validity.words, list)) {
+                let heap = load64(heaps + i * 8);
+                store64(row + place, heap);
+                store64(heap, load64(view.data + list * 16 + 8));
+                store64(heaps + i * 8, heap + 8);
+            } else {
+                setInvalidBit(row + base, column);
+            }
+        }
+        scatterElements(elementsOf(source), format.children[0], selected, count, heaps, view);
+    } else {
+        scatterFixed(view, selected, count, rows, base, place, column, physical);
+    }
+}
+
+func scatterInvalid(view: UnifiedVectorFormat, selected: int, count: int, rows: int, base: int, column: int) {
+    let words = view.validity.words;
+    if (words == 0) {
+        return;
+    }
+    for (i in 0..count) {
+        if (not rowIsValid(words, selectedRow(view.rows, selectedRow(selected, i)))) {
+            setInvalidBit(load64(rows + i * 8) + base, column);
+        }
+    }
+}
+
+## TupleDataTemplatedScatter, for the types of fixed size.
+func scatterFixed(view: UnifiedVectorFormat, selected: int, count: int, rows: int, base: int, place: int, column: int,
+    physical: int) {
+    let width = physicalTypeSize(physical);
+    let own = view.rows;
+    let words = view.validity.words;
+    let data = view.data;
+    if (words != 0) {
+        # rows with a value are written below; so are the others, and then this takes the value away
+        for (i in 0..count) {
+            if (not rowIsValid(words, selectedRow(own, selectedRow(selected, i)))) {
+                setInvalidBit(load64(rows + i * 8) + base, column);
+            }
+        }
+    }
+    if (width == 8) {
+        for (i in 0..count) {
+            store64(load64(rows + i * 8) + place, load64(data + selectedRow(own, selectedRow(selected, i)) * 8));
+        }
+    } else if (width == 4) {
+        for (i in 0..count) {
+            store32(load64(rows + i * 8) + place, load32(data + selectedRow(own, selectedRow(selected, i)) * 4));
+        }
+    } else if (width == 16) {
+        for (i in 0..count) {
+            let a = data + selectedRow(own, selectedRow(selected, i)) * 16;
+            let target = load64(rows + i * 8) + place;
+            store64(target, load64(a));
+            store64(target + 8, load64(a + 8));
+        }
+    } else if (width == 2) {
+        for (i in 0..count) {
+            store16(load64(rows + i * 8) + place, load16(data + selectedRow(own, selectedRow(selected, i)) * 2));
+        }
+    } else {
+        for (i in 0..count) {
+            store8(load64(rows + i * 8) + place, load8(data + selectedRow(own, selectedRow(selected, i))));
+        }
+    }
+    if (words != 0) {
+        for (i in 0..count) {
+            if (not rowIsValid(words, selectedRow(own, selectedRow(selected, i)))) {
+                let target = load64(rows + i * 8) + place;
+                if (physical == PHYSICAL_TYPE_BOOL) {
+                    store8(target, 0);
+                } else {
+                    storeNullValue(target, physical);
+                }
+            }
+        }
+    }
+}
+
+func scatterStrings(view: UnifiedVectorFormat, selected: int, count: int, rows: int, base: int, place: int,
+    column: int, heaps: int) {
+    let words = view.validity.words;
+    for (i in 0..count) {
+        let row = load64(rows + i * 8);
+        let target = row + place;
+        let from_ = selectedRow(view.rows, selectedRow(selected, i));
+        if (not rowIsValid(words, from_)) {
+            # NullValue<string_t>: the byte 128
+            store64(target, 1 | (128 << 32));
+            store64(target + 8, 0);
+            setInvalidBit(row + base, column);
+            continue;
+        }
+        let a = view.data + from_ * 16;
+        store64(target, load64(a));
+        let size = load32(a);
+        if (size <= INLINE_LENGTH) {
+            store64(target + 8, load64(a + 8));
+        } else {
+            let heap = load64(heaps + i * 8);
+            copyMemory(heap, load64(a + 8), size);
+            store64(target + 8, heap);
+            store64(heaps + i * 8, heap + size);
+        }
+    }
+}
+
+## TupleDataSortKeyScatter
+func scatterSortKeys(format: TupleDataVectorFormat, t: LogicalType, selected: int, count: int, rows: int, heaps: int,
+    kind: int) {
+    let view = format.unified;
+    if (t.id == LOGICAL_TYPE_ID_BIGINT) {
+        for (i in 0..count) {
+            let row = selectedRow(view.rows, selectedRow(selected, i));
+            constructNumberSortKey(load64(rows + i * 8), kind, load64(view.data + row * 8));
+        }
+        return;
+    }
+    for (i in 0..count) {
+        let row = selectedRow(view.rows, selectedRow(selected, i));
+        let heap = load64(heaps + i * 8);
+        let next = constructSortKey(load64(rows + i * 8), kind, view.data + row * 16, heap);
+        store64(heaps + i * 8, next);
+    }
+}
+
+## GetSortKeyScatterFunction, as far as it throws.
+pub func checkSortKeyType(t: LogicalType) {
+    if (t.id != LOGICAL_TYPE_ID_BIGINT and t.id != LOGICAL_TYPE_ID_BLOB) {
+        let name = t.toString();
+        throw NotImplementedException("TupleDataCollection::GetSortKeyScatterFunction for " + name);
+    }
+}
+
+## TupleDataTemplatedWithinCollectionScatter and the like: the elements that `lists` says each row has go to its heap.
+func scatterElements(source: Vector, format: TupleDataVectorFormat, selected: int, count: int, heaps: int,
+    lists: UnifiedVectorFormat) {
+    let physical = source.valueType.internalType();
+    let isFixed = isConstantSizePhysicalType(physical);
+    let isString = physical == PHYSICAL_TYPE_VARCHAR;
+    let isStruct = physical == PHYSICAL_TYPE_STRUCT;
+    var width = if (isString) { 4 } else if (isStruct) { 0 } else { 8 };
+    if (isFixed) {
+        width = physicalTypeSize(physical);
+    }
+    let entries = lists.data;
+    let view = format.unified;
+    let words = view.validity.words;
+    let data = view.data;
+    for (i in 0..count) {
+        let list = selectedRow(lists.rows, selectedRow(selected, i));
+        if (not rowIsValid(lists.validity.words, list)) {
+            continue;
+        }
+        let first = load64(entries + list * 16);
+        let length = load64(entries + list * 16 + 8);
+        if (length == 0) {
+            continue;
+        }
+        let bits = load64(heaps + i * 8);
+        setElementsValid(bits, length);
+        let values = bits + validityBytes(length);
+        var heap = values + length * width;
+        for (k in 0..length) {
+            let row = selectedRow(view.rows, first + k);
+            if (not rowIsValid(words, row)) {
+                setInvalidBit(bits, k);
+            } else if (isFixed) {
+                copyFixed(values + k * width, data + row * width, width);
+            } else if (isString) {
+                let a = data + row * 16;
+                let size = stringSize(a);
+                store32(values + k * 4, size);
+                copyMemory(heap, stringData(a), size);
+                heap = heap + size;
+            } else if (not isStruct) {
+                store64(values + k * 8, load64(data + row * 16 + 8));
+            }
+        }
+        store64(heaps + i * 8, heap);
+    }
+    if (isStruct) {
+        for (i in 0..structChildCount(source)) {
+            scatterElements(structChild(source, i), format.children[i], selected, count, heaps, lists);
+        }
+    } else if (not isFixed and not isString) {
+        let inner = format.children[0];
+        match (inner.combined) {
+            Some(combined) => {
+                scatterElements(elementsOf(source), inner, selected, count, heaps, combined.view);
+            }
+            None => { throw InternalException("ComputeHeapSizes was not called for a list of lists"); }
+        }
+    }
+}
+
+func copyFixed(target: int, source: int, width: int) {
+    if (width == 8) {
+        store64(target, load64(source));
+    } else if (width == 4) {
+        store32(target, load32(source));
+    } else if (width == 16) {
+        store64(target, load64(source));
+        store64(target + 8, load64(source + 8));
+    } else if (width == 2) {
+        store16(target, load16(source));
+    } else {
+        store8(target, load8(source));
+    }
+}
+
+# ---- gather
+
+## Gather, of one column: the rows `scanned` of the addresses at `rows` go to the rows `targets` of the result. A
+## column with an ARRAY in it goes through `castVector`, which has the type of `castTypeOf` and is empty, or through a
+## vector of its own.
+pub func gatherColumn(layout: TupleDataLayout, rows: int, column: int, scanned: int, count: int, result: Vector,
+    targets: int, castVector: Vector?) {
+    if (layout.isSortKeyLayout()) {
+        throw NotImplementedException("Unimplemented type for TupleDataSortKeyGather");
+    }
+    match (castTypeOf(result.valueType)) {
+        Some(castType) => {
+            let lists = castVectorOr(castVector, castType);
+            gatherValues(layout, rows, 0, column, scanned, count, lists, targets);
+            # upstream casts the first `count` rows, whatever `targets` says
+            let every = selectionWithRoom(count);
+            for (i in 0..count) {
+                store32(every.rows + i * 4, i);
+            }
+            listsToArrays(lists, result, every, count);
+        }
+        None => { gatherValues(layout, rows, 0, column, scanned, count, result, targets); }
+    }
+}
+
+func castVectorOr(given: Vector?, t: LogicalType): Vector {
+    match (given) {
+        Some(v) => { return v; }
+        None => {}
+    }
+    return Vector(t);
+}
+
+## The function of a type that GetGatherFunction returns. `base` is where the STRUCT begins in the row that the layout
+## is of.
+func gatherValues(layout: TupleDataLayout, rows: int, base: int, column: int, scanned: int, count: int,
+    target: Vector, targets: int) {
+    let physical = target.valueType.internalType();
+    let place = base + layout.offsets[column];
+    let valid = target.validity;
+    if (not layout.allValid) {
+        for (i in 0..count) {
+            if (not rowColumnIsValid(load64(rows + selectedRow(scanned, i) * 8) + base, column)) {
+                safe {
+                    valid.setInvalid(selectedRow(targets, i));
+                }
+            }
+        }
+    }
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let inner = layout.structLayout(column);
+        for (i in 0..inner.columnCount()) {
+            gatherValues(inner, rows, place, i, scanned, count, structChild(target, i), targets);
+        }
+    } else if (physical == PHYSICAL_TYPE_LIST) {
+        gatherLists(layout, rows, base, column, scanned, count, target, targets);
+    } else {
+        gatherFixed(rows, place, scanned, count, target.data, targets, physicalTypeSize(physical));
+    }
+}
+
+func gatherFixed(rows: int, place: int, scanned: int, count: int, data: int, targets: int, width: int) {
+    if (width == 8) {
+        for (i in 0..count) {
+            store64(data + selectedRow(targets, i) * 8, load64(load64(rows + selectedRow(scanned, i) * 8) + place));
+        }
+    } else if (width == 4) {
+        for (i in 0..count) {
+            store32(data + selectedRow(targets, i) * 4, load32(load64(rows + selectedRow(scanned, i) * 8) + place));
+        }
+    } else if (width == 16) {
+        # also a string_t, which goes on pointing to the heap of the row
+        for (i in 0..count) {
+            let a = load64(rows + selectedRow(scanned, i) * 8) + place;
+            let out = data + selectedRow(targets, i) * 16;
+            store64(out, load64(a));
+            store64(out + 8, load64(a + 8));
+        }
+    } else if (width == 2) {
+        for (i in 0..count) {
+            store16(data + selectedRow(targets, i) * 2, load16(load64(rows + selectedRow(scanned, i) * 8) + place));
+        }
+    } else {
+        for (i in 0..count) {
+            store8(data + selectedRow(targets, i), load8(load64(rows + selectedRow(scanned, i) * 8) + place));
+        }
+    }
+}
+
+## TupleDataListGather. The lists go after those that the target has already.
+func gatherLists(layout: TupleDataLayout, rows: int, base: int, column: int, scanned: int, count: int, target: Vector,
+    targets: int) {
+    let place = base + layout.offsets[column];
+    let heaps = defaultAllocator().newData((if (count < 1) { 1 } else { count }) * 8);
+    let lists = listBuffer(target);
+    let before = lists.size;
+    var offset = before;
+    for (i in 0..count) {
+        let row = load64(rows + selectedRow(scanned, i) * 8);
+        if (layout.allValid or rowColumnIsValid(row + base, column)) {
+            let heap = load64(row + place);
+            let length = load64(heap);
+            let entry = target.data + selectedRow(targets, i) * 16;
+            store64(entry, offset);
+            store64(entry + 8, length);
+            store64(heaps.address + i * 8, heap + 8);
+            offset = offset + length;
+        }
+    }
+    lists.reserve(offset);
+    lists.setSize(offset);
+    gatherElements(heaps.address, before, count, lists.child, targets, target.data, target.validity.words);
+}
+
+## TupleDataTemplatedWithinCollectionGather and the like: `entries` and `listValid` say how many elements come from each
+## heap; they go to the rows of `target` from `before` on.
+func gatherElements(heaps: int, before: int, count: int, target: Vector, targets: int, entries: int, listValid: int) {
+    let physical = target.valueType.internalType();
+    if (physical == PHYSICAL_TYPE_LIST) {
+        gatherNestedLists(heaps, before, count, target, targets, entries, listValid);
+        return;
+    }
+    let isString = physical == PHYSICAL_TYPE_VARCHAR;
+    let isStruct = physical == PHYSICAL_TYPE_STRUCT;
+    let width = if (isString) { 4 } else if (isStruct) { 0 } else { physicalTypeSize(physical) };
+    let valid = target.validity;
+    let data = target.data;
+    var offset = before;
+    for (i in 0..count) {
+        let list = selectedRow(targets, i);
+        if (not rowIsValid(listValid, list)) {
+            continue;
+        }
+        let length = load64(entries + list * 16 + 8);
+        if (length == 0) {
+            continue;
+        }
+        let bits = load64(heaps + i * 8);
+        let values = bits + validityBytes(length);
+        var heap = values + length * width;
+        for (k in 0..length) {
+            if (not bitIsSet(bits, k)) {
+                safe {
+                    valid.setInvalid(offset + k);
+                }
+            } else if (isString) {
+                let size = load32(values + k * 4);
+                setString(data + (offset + k) * 16, heap, size);
+                heap = heap + size;
+            } else if (not isStruct) {
+                copyFixed(data + (offset + k) * width, values + k * width, width);
+            }
+        }
+        store64(heaps + i * 8, heap);
+        offset = offset + length;
+    }
+    if (isStruct) {
+        for (i in 0..structChildCount(target)) {
+            gatherElements(heaps, before, count, structChild(target, i), targets, entries, listValid);
+        }
+    }
+}
+
+## TupleDataCollectionWithinCollectionGather
+func gatherNestedLists(heaps: int, before: int, count: int, target: Vector, targets: int, entries: int,
+    listValid: int) {
+    let valid = target.validity;
+    let lists = listBuffer(target);
+    let innerBefore = lists.size;
+    # for each row one list of the elements of all its inner lists
+    let combined = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 16);
+    var offset = before;
+    var innerOffset = innerBefore;
+    for (i in 0..count) {
+        let list = selectedRow(targets, i);
+        if (not rowIsValid(listValid, list)) {
+            continue;
+        }
+        let begin = innerOffset;
+        let length = load64(entries + list * 16 + 8);
+        if (length > 0) {
+            let bits = load64(heaps + i * 8);
+            let values = bits + validityBytes(length);
+            store64(heaps + i * 8, values + length * 8);
+            for (k in 0..length) {
+                if (bitIsSet(bits, k)) {
+                    let size = load64(values + k * 8);
+                    let entry = target.data + (offset + k) * 16;
+                    store64(entry, innerOffset);
+                    store64(entry + 8, size);
+                    innerOffset = innerOffset + size;
+                } else {
+                    safe {
+                        valid.setInvalid(offset + k);
+                    }
+                }
+            }
+            offset = offset + length;
+        }
+        store64(combined.address + list * 16, begin);
+        store64(combined.address + list * 16 + 8, innerOffset - begin);
+    }
+    lists.reserve(innerOffset);
+    lists.setSize(innerOffset);
+    gatherElements(heaps, innerBefore, count, lists.child, targets, combined.address, listValid);
+}
+
+# ---- lists that are arrays
+
+## DefaultCast from the type of `castTypeOf` to a type with arrays: the row `i` of the result is the row `rows[i]` of a
+## flat vector, NULL for NO_ROW. Only lists become arrays, so the general cast (E18) is not needed.
+func listsToArrays(source: Vector, result: Vector, rows: SelectionVector, count: int) {
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    let t = result.valueType;
+    let physical = t.internalType();
+    if (not hasArray(t)) {
+        copyRuns(source, result, rows, count);
+        return;
+    }
+    let words = source.validity.words;
+    for (i in 0..count) {
+        let row = rows.get(i);
+        if (row == NO_ROW or not rowIsValid(words, row)) {
+            flatSetNull(result, i);
+        }
+    }
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        for (i in 0..structChildCount(result)) {
+            listsToArrays(structChild(source, i), structChild(result, i), rows, count);
+        }
+        return;
+    }
+    let from_ = listBuffer(source);
+    if (physical == PHYSICAL_TYPE_LIST) {
+        for (i in 0..count) {
+            let row = rows.get(i);
+            if (row != NO_ROW and rowIsValid(words, row)) {
+                store64(result.data + i * 16, load64(source.data + row * 16));
+                store64(result.data + i * 16 + 8, load64(source.data + row * 16 + 8));
+            }
+        }
+        let to = listBuffer(result);
+        to.reserve(from_.size);
+        to.setSize(from_.size);
+        let every = selectionWithRoom(from_.size);
+        for (i in 0..from_.size) {
+            store32(every.rows + i * 4, i);
+        }
+        listsToArrays(from_.child, to.child, every, from_.size);
+        return;
+    }
+    let to = arrayBuffer(result);
+    let size = to.arraySize;
+    let elements = selectionWithRoom(count * size);
+    for (i in 0..count) {
+        let row = rows.get(i);
+        let isRow = row != NO_ROW and rowIsValid(words, row);
+        let first = if (isRow) { load64(source.data + row * 16) } else { 0 };
+        for (k in 0..size) {
+            store32(elements.rows + (i * size + k) * 4, if (isRow) { first + k } else { NO_ROW });
+        }
+    }
+    listsToArrays(from_.child, to.child, elements, count * size);
+}
+
+## Copies the rows, those between NO_ROWs at a time.
+func copyRuns(source: Vector, result: Vector, rows: SelectionVector, count: int) {
+    var i = 0;
+    while (i < count) {
+        if (rows.get(i) == NO_ROW) {
+            flatSetNull(result, i);
+            i = i + 1;
+            continue;
+        }
+        var end = i + 1;
+        while (end < count and rows.get(end) != NO_ROW) {
+            end = end + 1;
+        }
+        copyVector(source, result, rows, end, i, i, end - i);
+        i = end;
+    }
+}

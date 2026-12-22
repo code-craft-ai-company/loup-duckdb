@@ -1,0 +1,264 @@
+@mode(host.dual)
+
+# What an append to a collection of rows or a scan of one keeps from chunk to chunk: the pins of the blocks it is at,
+# and where the rows are. Upstream: src/include/duckdb/common/types/row/tuple_data_states.hpp.
+
+from common.allocator import (AllocatedData);
+from common.enum_util import (LOGICAL_TYPE_ID_POINTER, LOGICAL_TYPE_ID_UBIGINT);
+from common.types.logical_type import (LogicalType);
+from common.types.row.tuple_data_segment import (TupleDataChunkPart);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from common.types.vector_cache import (VectorCache);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BufferHandle);
+
+# TupleDataPinProperties
+
+pub const PIN_PROPERTIES_INVALID: int = 0;
+## Every block stays pinned: its pin goes to the segment.
+pub const PIN_PROPERTIES_KEEP_EVERYTHING_PINNED: int = 1;
+pub const PIN_PROPERTIES_UNPIN_AFTER_DONE: int = 2;
+## Blocks are destroyed after they are read.
+pub const PIN_PROPERTIES_DESTROY_AFTER_DONE: int = 3;
+## Everything is pinned already, for reading only.
+pub const PIN_PROPERTIES_ALREADY_PINNED: int = 4;
+
+## buffer_handle_map_t: the pins of a few blocks, by their numbers.
+pub class BufferHandleMap {
+    pub var ids: list[int] = [];
+    pub var pins: list[BufferHandle] = [];
+
+    pub func constructor() {}
+
+    pub func size(): int { return this.ids.length(); }
+
+    ## The place of a block's pin, or -1.
+    pub func find(id: int): int {
+        for (i in 0..this.ids.length()) {
+            if (this.ids[i] == id) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    pub safe func add(id: int, pin: BufferHandle) {
+        let me = this;
+        me.ids.push(id);
+        me.pins.push(pin);
+    }
+
+    ## erase: the last one takes the place.
+    pub safe func removeAt(i: int) {
+        let me = this;
+        let last = me.ids.length() - 1;
+        if (i < last) {
+            me.ids[i] = me.ids[last];
+            me.pins[i] = me.pins[last];
+        }
+        me.ids.pop();
+        me.pins.pop();
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.ids = [];
+        me.pins = [];
+    }
+
+    ## acquire_handles: whoever wants the pins has them now.
+    pub safe func takePins(): list[BufferHandle] {
+        let me = this;
+        let out: list[BufferHandle] = me.pins;
+        me.ids = [];
+        me.pins = [];
+        return out;
+    }
+}
+
+pub class TupleDataPinState {
+    pub let rowHandles: BufferHandleMap;
+    pub let heapHandles: BufferHandleMap;
+    pub var properties: int = PIN_PROPERTIES_INVALID;
+
+    pub func constructor() {
+        this.rowHandles = BufferHandleMap();
+        this.heapHandles = BufferHandleMap();
+    }
+
+    pub safe func setProperties(properties: int) { let me = this; me.properties = properties; }
+
+    pub safe func clear() {
+        this.rowHandles.clear();
+        this.heapHandles.clear();
+    }
+}
+
+## CombinedListData: for the lists in the lists of each row, one list of all their elements. The elements of the inner
+## vector are selected in the order that this has.
+pub class CombinedListData {
+    ## `combined_data`, by the number of the row before it is selected.
+    pub let view: UnifiedVectorFormat;
+    ## Its offsets and lengths.
+    let entries: AllocatedData;
+
+    pub func constructor(view: UnifiedVectorFormat, entries: AllocatedData) {
+        this.view = view;
+        this.entries = entries;
+    }
+}
+
+## TupleDataVectorFormat: a vector that is to be written to rows, and its children.
+pub class TupleDataVectorFormat {
+    ## `original_sel` and `unified` before a list of lists selected something of it.
+    pub let original: UnifiedVectorFormat;
+    pub var unified: UnifiedVectorFormat;
+    pub let children: list[TupleDataVectorFormat];
+    pub var combined: CombinedListData? = None;
+    ## The elements of an ARRAY look like those of a list: these are the offsets and lengths.
+    let arrayEntries: AllocatedData?;
+
+    pub func constructor(unified: UnifiedVectorFormat, children: list[TupleDataVectorFormat],
+        arrayEntries: AllocatedData?) {
+        this.original = unified;
+        this.unified = unified;
+        this.children = children;
+        this.arrayEntries = arrayEntries;
+    }
+
+    ## The rows `selection` of it, which already are rows of the original one.
+    pub safe func useSelection(selection: SelectionVector) {
+        let me = this;
+        let before = this.original;
+        me.unified = UnifiedVectorFormat(selection, before.data, before.validity, before.physicalType);
+    }
+
+    pub safe func setCombined(combined: CombinedListData) {
+        let me = this;
+        me.combined = Some(combined);
+    }
+}
+
+pub class TupleDataChunkState {
+    ## For each column that is appended; None for the others.
+    pub var vectorData: list[TupleDataVectorFormat?] = [];
+    pub var columnIds: list[int] = [];
+    ## Addresses, and sizes in bytes.
+    pub let rowLocations: Vector;
+    pub let heapLocations: Vector;
+    pub let heapSizes: Vector;
+    ## Of the chunk that a scan is at.
+    pub var chunkLock: Lock? = None;
+    pub let utility: SelectionVector;
+    ## For each column with an ARRAY in it, a vector with a LIST there, which is read first.
+    pub var castVectors: list[Vector?] = [];
+    var castCaches: list[VectorCache?] = [];
+    ## The parts of the chunk it is at.
+    pub var chunkParts: list[TupleDataChunkPart] = [];
+
+    pub func constructor() {
+        this.rowLocations = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.heapLocations = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.heapSizes = Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        this.utility = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    pub safe func setColumns(columnIds: list[int], typeCount: int) {
+        let me = this;
+        me.columnIds = columnIds;
+        var none: list[TupleDataVectorFormat?] = [];
+        for (i in 0..typeCount) {
+            none.push(None);
+        }
+        me.vectorData = none;
+    }
+
+    pub safe func setFormat(column: int, format: TupleDataVectorFormat) {
+        let me = this;
+        me.vectorData[column] = Some(format);
+    }
+
+    pub safe func clearCastVectors() {
+        let me = this;
+        me.castVectors = [];
+        me.castCaches = [];
+    }
+
+    pub safe func addCastVector(v: Vector?, cache: VectorCache?) {
+        let me = this;
+        me.castVectors.push(v);
+        me.castCaches.push(cache);
+    }
+
+    ## ResetCachedCastVectors
+    pub func resetCastVectors() {
+        for (i in 0..this.castVectors.length()) {
+            match (this.castVectors[i]) {
+                Some(v) => {
+                    match (this.castCaches[i]) {
+                        Some(cache) => { cache.resetFromCache(v); }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub safe func setChunkLock(lock: Lock) { let me = this; me.chunkLock = Some(lock); }
+    pub safe func clearParts() { let me = this; me.chunkParts = []; }
+    pub safe func addPart(part: TupleDataChunkPart) { let me = this; me.chunkParts.push(part); }
+}
+
+## SortKeyPayloadState: the sort keys that have the addresses of the rows that a scan of the payload is at.
+pub class SortKeyPayloadState {
+    pub let sortKeyChunkState: TupleDataChunkState;
+    pub let sortKeyType: int;
+
+    pub func constructor(sortKeyChunkState: TupleDataChunkState, sortKeyType: int) {
+        this.sortKeyChunkState = sortKeyChunkState;
+        this.sortKeyType = sortKeyType;
+    }
+}
+
+pub class TupleDataAppendState {
+    pub let pinState: TupleDataPinState;
+    pub let chunkState: TupleDataChunkState;
+
+    pub func constructor() {
+        this.pinState = TupleDataPinState();
+        this.chunkState = TupleDataChunkState();
+    }
+}
+
+## TupleDataScanState, also of one thread of a parallel scan (TupleDataLocalScanState).
+pub class TupleDataScanState {
+    pub let pinState: TupleDataPinState;
+    pub let chunkState: TupleDataChunkState;
+    ## The chunk that comes next; -1 before the scan has begun.
+    pub var segmentIndex: int = -1;
+    pub var chunkIndex: int = -1;
+
+    pub func constructor() {
+        this.pinState = TupleDataPinState();
+        this.chunkState = TupleDataChunkState();
+    }
+
+    pub safe func moveTo(segmentIndex: int, chunkIndex: int) {
+        let me = this;
+        me.segmentIndex = segmentIndex;
+        me.chunkIndex = chunkIndex;
+    }
+}
+
+pub class TupleDataParallelScanState {
+    pub let scanState: TupleDataScanState;
+    pub let lock: Lock;
+
+    pub func constructor() {
+        this.scanState = TupleDataScanState();
+        this.lock = Lock();
+    }
+}

@@ -1,0 +1,657 @@
+@mode(host.dual)
+
+# The blocks that rows and their heaps are in: finds room for the rows of an append, pins the blocks of a chunk that is
+# read, and moves the addresses in the rows when a block of the heap has come back at another place.
+# Upstream: src/common/types/row/tuple_data_allocator.cpp, src/include/duckdb/common/types/row/tuple_data_allocator.hpp,
+# and TupleDataSegment of src/common/types/row/tuple_data_segment.cpp.
+#
+# What upstream takes from an ArenaAllocator for its own lists (`stl_allocator`) are ordinary objects here.
+
+from common.exception import (InternalException, NotImplementedException);
+from common.numeric import (leadingZeros);
+from common.sorting.sort_key import (SORT_KEY_TYPE_NO_PAYLOAD_VARIABLE_32, SORT_KEY_TYPE_PAYLOAD_VARIABLE_32,
+    sortKeyDataOffset, sortKeyHasPayload, sortKeyPayloadOffset, sortKeyTypeToString);
+from common.types.logical_type import (PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT,
+    PHYSICAL_TYPE_VARCHAR);
+from common.types.row.tuple_data_layout import (TupleDataLayout);
+from common.types.row.tuple_data_segment import (ContinuousIdSet, TupleDataChunk, TupleDataChunkPart);
+from common.types.row.tuple_data_states import (BufferHandleMap, PIN_PROPERTIES_ALREADY_PINNED,
+    PIN_PROPERTIES_DESTROY_AFTER_DONE, PIN_PROPERTIES_INVALID, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED,
+    SortKeyPayloadState, TupleDataChunkState, TupleDataPinState);
+from common.types.selection_vector import (selectedRow);
+from common.types.string_type import (INLINE_LENGTH);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (fillMemory, load32, load64, load8, store32, store64);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BlockHandle, BufferHandle, BufferManager, DESTROY_BUFFER_UPON_UNPIN);
+
+## ValidityBytes: whether a column of a row (or of a STRUCT in a row) is not NULL.
+pub func rowColumnIsValid(row: int, column: int): bool {
+    return ((load8(row + (column >> 3)) >> (column & 7)) & 1) == 1;
+}
+
+## TupleDataBlock
+class TupleDataBlock {
+    ## None once it is destroyed.
+    pub var handle: BlockHandle?;
+    pub let capacity: int;
+    ## Bytes in use.
+    pub var size: int = 0;
+
+    pub func constructor(handle: BlockHandle, capacity: int) {
+        this.handle = Some(handle);
+        this.capacity = capacity;
+    }
+
+    pub func remaining(): int { return this.capacity - this.size; }
+    pub safe func add(bytes: int) { let me = this; me.size = me.size + bytes; }
+    pub safe func drop() { let me = this; me.handle = None; }
+
+    ## The block does not go to disk or to the eviction queue any more: it goes away when nobody has it pinned.
+    pub func destroyUponUnpin() {
+        match (this.handle) {
+            Some(handle) => {
+                let memory = handle.memory;
+                safe {
+                    memory.setDestroyBufferUpon(DESTROY_BUFFER_UPON_UNPIN);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+## TupleDataSegment: the rows of one allocator.
+pub class TupleDataSegment implements Finalizable {
+    pub let allocator: TupleDataAllocator;
+    pub let layout: TupleDataLayout;
+    pub var chunks: list[TupleDataChunk] = [];
+    pub var chunkParts: list[TupleDataChunkPart] = [];
+    pub var count: int = 0;
+    pub var dataSize: int = 0;
+    let pinnedHandlesLock: Lock;
+    ## The pins of all blocks, by number, when everything stays pinned.
+    pub var pinnedRowHandles: list[BufferHandle?] = [];
+    pub var pinnedHeapHandles: list[BufferHandle?] = [];
+
+    pub func constructor(allocator: TupleDataAllocator) {
+        this.allocator = allocator;
+        this.layout = allocator.layout;
+        this.pinnedHandlesLock = Lock();
+    }
+
+    pub modifier func finalize() {
+        # so that the blocks do not get to the eviction queue
+        this.allocator.setDestroyBufferUponUnpin();
+        this.pinnedRowHandles = [];
+        this.pinnedHeapHandles = [];
+    }
+
+    pub func chunkCount(): int { return this.chunks.length(); }
+
+    ## Lets go of all pins.
+    pub safe func unpin() {
+        let me = this;
+        me.pinnedHandlesLock.acquire();
+        let rowPins: list[BufferHandle?] = me.pinnedRowHandles;
+        let heapPins: list[BufferHandle?] = me.pinnedHeapHandles;
+        me.pinnedRowHandles = [];
+        me.pinnedHeapHandles = [];
+        me.pinnedHandlesLock.release();
+    }
+
+    pub safe func addSize(count: int, bytes: int) {
+        let me = this;
+        me.count = me.count + count;
+        me.dataSize = me.dataSize + bytes;
+    }
+
+    pub safe func addChunk(chunk: TupleDataChunk) { let me = this; me.chunks.push(chunk); }
+
+    ## TupleDataChunk::AddPart
+    pub safe func addPart(chunk: TupleDataChunk, part: TupleDataChunkPart) {
+        let me = this;
+        let id = me.chunkParts.length();
+        me.chunkParts.push(part);
+        chunk.addPart(part, id);
+    }
+
+    ## TupleDataChunk::MergeLastChunkPart: makes one of the last two parts of a chunk if they are next to each other.
+    pub safe func mergeLastChunkPart(chunk: TupleDataChunk) {
+        let me = this;
+        let ids = chunk.partIds;
+        if (ids.size() < 2) {
+            return;
+        }
+        let end = ids.end();
+        let first = me.chunkParts[end - 2];
+        let last = me.chunkParts[end - 1];
+        if (last.rowBlockIndex != first.rowBlockIndex
+            or last.rowBlockOffset != first.rowBlockOffset + first.count * me.layout.rowWidth) {
+            return;
+        }
+        if (not me.layout.allConstant) {
+            # upstream has the index of the block where one would expect the offset, so it merges less than it could
+            if (last.heapBlockIndex != first.heapBlockIndex
+                or last.heapBlockOffset != first.heapBlockIndex + first.totalHeapSize
+                or last.baseHeap != first.baseHeap) {
+                return;
+            }
+        }
+        first.absorb(last);
+        ids.decrementMax();
+        if (me.chunkParts.length() == end) {
+            # another chunk may have parts after it: then it stays, and nobody refers to it
+            me.chunkParts.pop();
+        }
+    }
+
+    ## Stores a pin that has to stay, by the number of the block.
+    pub safe func keepPin(isHeap: bool, blockCount: int, id: int, pin: BufferHandle) {
+        let me = this;
+        me.pinnedHandlesLock.acquire();
+        if (isHeap) {
+            while (me.pinnedHeapHandles.length() < blockCount) {
+                me.pinnedHeapHandles.push(None);
+            }
+            me.pinnedHeapHandles[id] = Some(pin);
+        } else {
+            while (me.pinnedRowHandles.length() < blockCount) {
+                me.pinnedRowHandles.push(None);
+            }
+            me.pinnedRowHandles[id] = Some(pin);
+        }
+        me.pinnedHandlesLock.release();
+    }
+
+    ## Verify, of the segment and its chunks.
+    pub func verify() {
+        var totalCount = 0;
+        var totalSize = 0;
+        for (chunk in this.chunks) {
+            var chunkCount = 0;
+            let ids = chunk.partIds;
+            for (i in ids.start()..ids.end()) {
+                let part = this.chunkParts[i];
+                chunkCount = chunkCount + part.count;
+                totalSize = totalSize + part.totalHeapSize;
+            }
+            if (chunkCount != chunk.count or chunkCount > STANDARD_VECTOR_SIZE) {
+                throw InternalException("a chunk of a TupleDataSegment does not have as many rows as its parts");
+            }
+            totalCount = totalCount + chunkCount;
+            totalSize = totalSize + chunkCount * this.layout.rowWidth;
+        }
+        if (totalCount != this.count or totalSize != this.dataSize) {
+            throw InternalException("a TupleDataSegment does not have the rows or the bytes of its chunks");
+        }
+    }
+
+    ## VerifyEverythingPinned
+    pub func verifyEverythingPinned() {
+        if (this.pinnedRowHandles.length() != this.allocator.rowBlockCount()
+            or this.pinnedHeapHandles.length() != this.allocator.heapBlockCount()) {
+            throw InternalException("a TupleDataSegment has blocks that are not pinned");
+        }
+    }
+}
+
+pub class TupleDataAllocator implements Finalizable {
+    pub let bufferManager: BufferManager;
+    pub let layout: TupleDataLayout;
+    pub let tag: int;
+    let blockSize: int;
+    ## The eviction queue that a partition's blocks go to, or -1 for the usual one.
+    var evictionQueueIndex: int = -1;
+    var rowBlocks: list[TupleDataBlock] = [];
+    var heapBlocks: list[TupleDataBlock] = [];
+
+    pub func constructor(bufferManager: BufferManager, layout: TupleDataLayout, tag: int) {
+        this.bufferManager = bufferManager;
+        this.layout = layout;
+        this.tag = tag;
+        this.blockSize = bufferManager.usualBlockSize();
+    }
+
+    pub modifier func finalize() { this.setDestroyBufferUponUnpin(); }
+
+    pub func rowBlockCount(): int { return this.rowBlocks.length(); }
+    pub func heapBlockCount(): int { return this.heapBlocks.length(); }
+
+    pub func setDestroyBufferUponUnpin() {
+        this.destroyRowBlocks(0, this.rowBlocks.length());
+        this.destroyHeapBlocks(0, this.heapBlocks.length());
+    }
+
+    pub func destroyRowBlocks(begin: int, end: int) {
+        for (i in begin..end) {
+            let block = this.rowBlocks[i];
+            block.destroyUponUnpin();
+        }
+    }
+
+    pub func destroyHeapBlocks(begin: int, end: int) {
+        for (i in begin..end) {
+            let block = this.heapBlocks[i];
+            block.destroyUponUnpin();
+        }
+    }
+
+    ## SetPartitionIndex: the higher the partition, the later its blocks are evicted, in steps of powers of two
+    ## (RadixPartitioning::RadixBits).
+    pub safe func setPartitionIndex(index: int) { let me = this; me.evictionQueueIndex = 64 - leadingZeros(index); }
+
+    # ---- append
+
+    ## Build: room for `count` rows. Their addresses go to `state` from the row `offset` on; when they have a heap,
+    ## the sizes of it are there already, and its addresses go there too.
+    pub safe func build(segment: TupleDataSegment, pins: TupleDataPinState, state: TupleDataChunkState,
+        offset: int, count: int) {
+        let me = this;
+        let layout = me.layout;
+        let chunkCount = segment.chunks.length();
+        if (chunkCount > 0) {
+            let last = segment.chunks[chunkCount - 1];
+            me.releaseOrStoreHandles(pins, segment, last.rowBlockIds, last.heapBlockIds, true);
+        }
+        if (me.buildFastPath(segment, pins, state, offset, count)) {
+            return;
+        }
+        state.clearParts();
+        var firstChunk = -1;
+        var done = 0;
+        while (done != count) {
+            let known = segment.chunks.length();
+            if (known == 0 or segment.chunks[known - 1].count == STANDARD_VECTOR_SIZE) {
+                segment.addChunk(TupleDataChunk());
+            }
+            let at = segment.chunks.length() - 1;
+            if (firstChunk < 0) {
+                firstChunk = at;
+            }
+            let chunk = segment.chunks[at];
+            let room = STANDARD_VECTOR_SIZE - chunk.count;
+            let wanted = if (count - done < room) { count - done } else { room };
+            let part = me.buildChunkPart(pins, state, offset + done, wanted, chunk);
+            let next = part.count;
+            segment.addPart(chunk, part);
+            segment.addSize(next, next * layout.rowWidth + part.totalHeapSize);
+            state.addPart(part);
+            if (layout.hasDestructor()) {
+                # a state that is destroyed before it is initialized has to be zeros
+                let base = me.rowPointer(pins, part);
+                for (index in layout.destructorIndices) {
+                    let place = layout.offsets[layout.columnCount() + index];
+                    let size = layout.aggregates[index].payloadSize;
+                    for (i in 0..next) {
+                        fillMemory(base + i * layout.rowWidth + place, 0, size);
+                    }
+                }
+            }
+            done = done + next;
+        }
+        me.initializeParts(pins, state, offset, false, true, false, None);
+        # only the last part of the first chunk can be next to the one before it
+        let chunk = segment.chunks[firstChunk];
+        segment.mergeLastChunkPart(chunk);
+    }
+
+    ## BuildFastPath: the rows fit into the last part.
+    safe func buildFastPath(segment: TupleDataSegment, pins: TupleDataPinState, state: TupleDataChunkState,
+        offset: int, count: int): bool {
+        let me = this;
+        let layout = me.layout;
+        let chunkCount = segment.chunks.length();
+        if (not layout.allConstant or layout.hasDestructor() or chunkCount == 0) {
+            return false;
+        }
+        let chunk = segment.chunks[chunkCount - 1];
+        if (chunk.count + count > STANDARD_VECTOR_SIZE) {
+            return false;
+        }
+        let part = segment.chunkParts[chunk.partIds.end() - 1];
+        let block = me.rowBlocks[part.rowBlockIndex];
+        let width = layout.rowWidth;
+        if (block.size + count * width > block.capacity) {
+            return false;
+        }
+        let base = me.rowPointer(pins, part) + part.count * width;
+        let rows = state.rowLocations.data + offset * 8;
+        for (i in 0..count) {
+            store64(rows + i * 8, base + i * width);
+        }
+        chunk.addCount(count);
+        part.setCount(part.count + count);
+        segment.addSize(count, count * width);
+        block.add(count * width);
+        return true;
+    }
+
+    ## BuildChunkPart: a part for up to `count` rows, as many as have room in one block, and their heaps in one.
+    safe func buildChunkPart(pins: TupleDataPinState, state: TupleDataChunkState, offset: int, count: int,
+        chunk: TupleDataChunk): TupleDataChunkPart {
+        let me = this;
+        let width = me.layout.rowWidth;
+        let known = me.rowBlocks.length();
+        if (known == 0 or me.rowBlocks[known - 1].remaining() < width) {
+            me.rowBlocks.push(me.newBlock(me.blockSize));
+        }
+        let rowIndex = me.rowBlocks.length() - 1;
+        let rowBlock = me.rowBlocks[rowIndex];
+        let fitting = rowBlock.remaining() / width;
+        let part = TupleDataChunkPart(chunk.lock, rowIndex, rowBlock.size, if (fitting < count) { fitting } else {
+            count });
+        if (not me.layout.allConstant) {
+            me.findHeap(pins, part, state.heapSizes.data + offset * 8);
+        }
+        rowBlock.add(part.count * width);
+        return part;
+    }
+
+    ## The second half of BuildChunkPart: `sizes` are those of the part's rows. The part gets fewer rows if the heaps of
+    ## all do not fit.
+    safe func findHeap(pins: TupleDataPinState, part: TupleDataChunkPart, sizes: int) {
+        let me = this;
+        var total = 0;
+        for (i in 0..part.count) {
+            total = total + load64(sizes + i * 8);
+        }
+        if (total == 0) {
+            return;
+        }
+        let first = load64(sizes);
+        let known = me.heapBlocks.length();
+        let needsBlock = known == 0 or me.heapBlocks[known - 1].remaining() < first;
+        let newSize = if (first > me.blockSize) { first } else { me.blockSize };
+        let remaining = if (needsBlock) { newSize } else { me.heapBlocks[known - 1].remaining() };
+        if (total > remaining) {
+            total = 0;
+            var rows = 0;
+            while (total + load64(sizes + rows * 8) <= remaining) {
+                total = total + load64(sizes + rows * 8);
+                rows = rows + 1;
+            }
+            part.setCount(rows);
+            if (total == 0) {
+                return;
+            }
+        }
+        if (needsBlock) {
+            me.heapBlocks.push(me.newBlock(newSize));
+        }
+        let index = me.heapBlocks.length() - 1;
+        let block = me.heapBlocks[index];
+        part.setHeap(index, block.size, total);
+        block.add(total);
+        part.setBaseHeap(me.baseHeapPointer(pins, part));
+    }
+
+    ## CreateRowBlock, CreateHeapBlock
+    func newBlock(size: int): TupleDataBlock {
+        let pin = this.bufferManager.allocate(this.tag, size, false);
+        let handle = pin.blockHandle();
+        if (this.evictionQueueIndex >= 0) {
+            let memory = handle.memory;
+            safe {
+                memory.setEvictionQueueIndex(this.evictionQueueIndex);
+            }
+        }
+        return TupleDataBlock(handle, size);
+    }
+
+    # ---- read
+
+    ## InitializeChunkState: pins a chunk and sets the addresses of its rows; with `withHeap` those of their heaps too,
+    ## and the sizes.
+    pub safe func initializeChunkState(segment: TupleDataSegment, pins: TupleDataPinState,
+        state: TupleDataChunkState, chunkIndex: int, withHeap: bool, sortKeys: SortKeyPayloadState? = None) {
+        let me = this;
+        let chunk = segment.chunks[chunkIndex];
+        # When me chunk has nothing on the heap, the pins of the heap stay: with DESTROY_AFTER_DONE a block could be
+        # destroyed that a later chunk needs
+        me.releaseOrStoreHandles(pins, segment, chunk.rowBlockIds, chunk.heapBlockIds,
+            not chunk.heapBlockIds.isEmpty());
+        state.clearParts();
+        for (id in chunk.partIds.start()..chunk.partIds.end()) {
+            state.addPart(segment.chunkParts[id]);
+        }
+        me.initializeParts(pins, state, 0, true, withHeap, withHeap, sortKeys);
+        state.setChunkLock(chunk.lock);
+    }
+
+    ## InitializeChunkStateInternal, for the parts in `state`.
+    safe func initializeParts(pins: TupleDataPinState, state: TupleDataChunkState, firstRow: int, recompute: bool,
+        withHeapPointers: bool, withHeapSizes: bool, sortKeys: SortKeyPayloadState?) {
+        let me = this;
+        let layout = me.layout;
+        let width = layout.rowWidth;
+        let rows = state.rowLocations.data;
+        let sizes = state.heapSizes.data;
+        let heaps = state.heapLocations.data;
+        var offset = firstRow;
+        for (p in 0..state.chunkParts.length()) {
+            let part = state.chunkParts[p];
+            let count = part.count;
+            let base = me.rowPointer(pins, part);
+            for (i in 0..count) {
+                store64(rows + (offset + i) * 8, base + i * width);
+            }
+            match (sortKeys) {
+                Some(keys) => { sortKeySetPayload(keys, rows, offset, count); }
+                None => {}
+            }
+            if (layout.allConstant) {
+                offset = offset + count;
+                continue;
+            }
+            let hasHeap = part.totalHeapSize > 0;
+            if (hasHeap and recompute and pins.properties != PIN_PROPERTIES_ALREADY_PINNED) {
+                let newBase = me.baseHeapPointer(pins, part);
+                part.lock.acquire();
+                if (part.baseHeap != newBase) {
+                    # the block has come back at another place
+                    moveHeapPointers(0, 0, rows, 0, newBase - part.baseHeap, offset, count, layout, 0);
+                    part.setBaseHeap(newBase);
+                }
+                part.lock.release();
+            }
+            if (withHeapSizes) {
+                for (i in offset..offset + count) {
+                    store64(sizes + i * 8, load64(load64(rows + i * 8) + layout.heapSizeOffset));
+                }
+            }
+            if (hasHeap and withHeapPointers) {
+                var heap = part.baseHeap + part.heapBlockOffset;
+                for (i in offset..offset + count) {
+                    store64(heaps + i * 8, heap);
+                    heap = heap + load64(sizes + i * 8);
+                }
+            }
+            offset = offset + count;
+        }
+    }
+
+    # ---- pins
+
+    ## ReleaseOrStoreHandles: lets go of the pins of the blocks that are not in the sets, or gives them to the segment.
+    safe func releaseOrStoreHandles(pins: TupleDataPinState, segment: TupleDataSegment, rowIds: ContinuousIdSet,
+        heapIds: ContinuousIdSet, releasesHeap: bool) {
+        let me = this;
+        releaseOrStore(segment, pins.rowHandles, rowIds, me.rowBlocks, false, pins.properties);
+        if (not me.layout.allConstant and releasesHeap) {
+            releaseOrStore(segment, pins.heapHandles, heapIds, me.heapBlocks, true, pins.properties);
+        }
+    }
+
+    ## ReleaseOrStoreHandles, of all pins.
+    pub safe func releaseOrStoreAll(pins: TupleDataPinState, segment: TupleDataSegment) {
+        let me = this;
+        let none = ContinuousIdSet();
+        me.releaseOrStoreHandles(pins, segment, none, none, true);
+    }
+
+    ## GetRowPointer: where the rows of a part are; its block is pinned from now on.
+    func rowPointer(pins: TupleDataPinState, part: TupleDataChunkPart): int {
+        return this.pinned(pins.rowHandles, part.rowBlockIndex, this.rowBlocks[part.rowBlockIndex])
+            + part.rowBlockOffset;
+    }
+
+    ## GetBaseHeapPointer: where the block of a part's heap is.
+    func baseHeapPointer(pins: TupleDataPinState, part: TupleDataChunkPart): int {
+        return this.pinned(pins.heapHandles, part.heapBlockIndex, this.heapBlocks[part.heapBlockIndex]);
+    }
+
+    ## PinRowBlock, PinHeapBlock
+    func pinned(handles: BufferHandleMap, id: int, block: TupleDataBlock): int {
+        let at = handles.find(id);
+        if (at >= 0) {
+            return handles.pins[at].ptr();
+        }
+        match (block.handle) {
+            Some(handle) => {
+                match (this.bufferManager.pin(handle)) {
+                    Some(pin) => {
+                        handles.add(id, pin);
+                        return pin.ptr();
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        throw InternalException("A block of rows is needed that was destroyed");
+    }
+}
+
+## ReleaseOrStoreHandlesInternal
+func releaseOrStore(segment: TupleDataSegment, handles: BufferHandleMap, ids: ContinuousIdSet,
+    blocks: list[TupleDataBlock], isHeap: bool, properties: int) {
+    var i = 0;
+    while (i < handles.size()) {
+        let id = handles.ids[i];
+        if (ids.contains(id)) {
+            i = i + 1;
+            continue;
+        }
+        if (properties == PIN_PROPERTIES_KEEP_EVERYTHING_PINNED) {
+            segment.keepPin(isHeap, blocks.length(), id, handles.pins[i]);
+        } else if (properties == PIN_PROPERTIES_DESTROY_AFTER_DONE) {
+            let block = blocks[id];
+            block.destroyUponUnpin();
+            block.drop();
+        } else if (properties == PIN_PROPERTIES_INVALID) {
+            throw InternalException("Encountered TupleDataPinProperties::INVALID");
+        }
+        handles.removeAt(i);
+    }
+}
+
+## SortKeySetPayload: the sort keys get the addresses of the rows that belong to them.
+func sortKeySetPayload(keys: SortKeyPayloadState, rows: int, offset: int, count: int) {
+    if (not sortKeyHasPayload(keys.sortKeyType)) {
+        throw NotImplementedException("SortKeySetPayload for " + sortKeyTypeToString(keys.sortKeyType));
+    }
+    let place = sortKeyPayloadOffset(keys.sortKeyType);
+    let state = keys.sortKeyChunkState;
+    let sortKeys = state.rowLocations.data;
+    match (state.chunkLock) {
+        Some(lock) => {
+            lock.acquire();
+            if (load64(load64(sortKeys + offset * 8) + place) != load64(rows + offset * 8)) {
+                for (i in offset..offset + count) {
+                    store64(load64(sortKeys + i * 8) + place, load64(rows + i * 8));
+                }
+            }
+            lock.release();
+        }
+        None => { throw InternalException("the chunk of the sort keys is not pinned"); }
+    }
+}
+
+# How far the heap of a row has moved: `by` for all rows, or what two vectors of addresses say.
+func movedBy(oldHeaps: int, oldSelected: int, newHeaps: int, by: int, i: int): int {
+    return if (oldHeaps == 0) { by } else {
+        load64(newHeaps + i * 8) - load64(oldHeaps + selectedRow(oldSelected, i) * 8) };
+}
+
+## RecomputeHeapPointers: moves the addresses in the rows `offset` and after that point to the heap. How far is in `by`
+## if `oldHeaps` is 0, else the row's address in `newHeaps` minus that in `oldHeaps`, there by the selection
+## `oldSelected`. `base` is where the STRUCT begins in the row that the layout is of.
+pub func moveHeapPointers(oldHeaps: int, oldSelected: int, rows: int, newHeaps: int, by: int, offset: int, count: int,
+    layout: TupleDataLayout, base: int) {
+    let end = offset + count;
+    if (layout.isSortKeyLayout()) {
+        let kind = layout.sortKeyType;
+        if (kind != SORT_KEY_TYPE_NO_PAYLOAD_VARIABLE_32 and kind != SORT_KEY_TYPE_PAYLOAD_VARIABLE_32) {
+            throw NotImplementedException("SortKeyRecomputeHeapPointers for " + sortKeyTypeToString(kind));
+        }
+        let place = sortKeyDataOffset(kind);
+        for (i in offset..end) {
+            let a = load64(rows + i * 8) + place;
+            # one that fits into its words has no address, and what stands there is never read
+            if (load64(a - 8) != 0) {
+                store64(a, load64(a) + movedBy(oldHeaps, oldSelected, newHeaps, by, i));
+            }
+        }
+        return;
+    }
+    let allValid = layout.allValid;
+    for (column in layout.variableColumns) {
+        let place = base + layout.offsets[column];
+        let physical = layout.types[column].internalType();
+        if (physical == PHYSICAL_TYPE_VARCHAR) {
+            for (i in offset..end) {
+                let row = load64(rows + i * 8);
+                if ((allValid or rowColumnIsValid(row + base, column)) and load32(row + place) > INLINE_LENGTH) {
+                    let a = row + place + 8;
+                    store64(a, load64(a) + movedBy(oldHeaps, oldSelected, newHeaps, by, i));
+                }
+            }
+        } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+            for (i in offset..end) {
+                let row = load64(rows + i * 8);
+                if (allValid or rowColumnIsValid(row + base, column)) {
+                    let a = row + place;
+                    store64(a, load64(a) + movedBy(oldHeaps, oldSelected, newHeaps, by, i));
+                }
+            }
+        } else if (physical == PHYSICAL_TYPE_STRUCT) {
+            let inner = layout.structLayout(column);
+            moveHeapPointers(oldHeaps, oldSelected, rows, newHeaps, by, offset, count, inner, place);
+        }
+    }
+}
+
+## FindHeapPointers: reads from the rows where their heaps begin, which is where their first value on the heap is.
+## `notFound` are the `count` rows that have a heap; returns how many of them are left.
+pub func findHeapPointers(rows: int, heaps: int, notFound: int, count: int, layout: TupleDataLayout, base: int): int {
+    var left = count;
+    let allValid = layout.allValid;
+    for (column in layout.variableColumns) {
+        if (left == 0) {
+            return 0;
+        }
+        let place = base + layout.offsets[column];
+        let physical = layout.types[column].internalType();
+        if (physical == PHYSICAL_TYPE_STRUCT) {
+            let inner = layout.structLayout(column);
+            left = findHeapPointers(rows, heaps, notFound, left, inner, place);
+            continue;
+        }
+        let isString = physical == PHYSICAL_TYPE_VARCHAR;
+        var kept = 0;
+        for (i in 0..left) {
+            let index = load32(notFound + i * 4);
+            let row = load64(rows + index * 8);
+            let valid = allValid or rowColumnIsValid(row + base, column);
+            if (valid and (not isString or load32(row + place) > INLINE_LENGTH)) {
+                store64(heaps + index * 8, load64(row + place + (if (isString) { 8 } else { 0 })));
+            } else {
+                store32(notFound + kept * 4, index);
+                kept = kept + 1;
+            }
+        }
+        left = kept;
+    }
+    return left;
+}

@@ -509,4 +509,8 @@
   the object cache, and the readers of files (E13.3 on).
 - E13.10 and E13.12: `storage/temporary_file_manager.loup`: blocks of the usual size share files, others have one each;
   nothing is compressed until there is zstd (E29.16).
-- Next: the states, segments and iterator of E04.17, and E04.18 on.
+- E04.17 to E04.21: `common/types/row/tuple_data_*.loup`: the states, the allocator (row and heap blocks, pins, heap
+  pointers that move), scatter and gather of every type, the collection and its iterator. `tests/unit/row/rows.tsv` has
+  rows and heaps of the reference library, byte for byte (1,500 random chunks were compared once more). Where it writes
+  bits it never set, these are zeros here. Large collections are destroyed by one thread until there are tasks (E09).
+- Next: E04.22 (RowMatcher, aggregates in rows), and E04.23 on.
