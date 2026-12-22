@@ -153,6 +153,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   `for (t in structInfo(x).childTypes)`. Bind the object first (`let info = structInfo(x);`).
 - A loop over a list of objects, `for (entry in this.undo) { change(entry); }`, leaks the object natively when its body
   throws and the function catches that. Loop over the places and take the object in a function of its own.
+- Two forms that E06.4 met: a loop over the list of objects that a call returns, `for (x in objects(y))`, and a list of
+  objects, filled in a loop, whose function then throws. Bind the list; look for what can throw first.
+- In the interpreter a big file stays costly after it was read: with 600 KB in the emulated memory every step of a test
+  took about a second. Give the interpreter a small file of its own.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold
