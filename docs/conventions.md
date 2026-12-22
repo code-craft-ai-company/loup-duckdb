@@ -100,6 +100,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - a method inherited from another file that returns a list: use a function (`listItems`, `expressionsOf`), also as
     a wrapper around the method;
   - `safe { o.list.push(X(…)); }` on another object's list: give that object a `modifier` method that pushes;
+  - `state.list.push(x);` through a `let state = this.state;`: again, give the object a `modifier` method that pushes;
+  - `"text" + f()` with a string from another function: bind the call first;
   - a struct returned by a method (`QualifiedName` is a class for that reason).
   Small tests of single patterns often do not leak, so measure the real code.
 - `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
@@ -112,6 +114,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   each other share a module or a base class in a lower one.
 - `loup build` does not see changes in modules found through `LOUPPATH`, only in the package's own files: delete the
   output and its `.loupbuild.fp` before measuring anything again.
+
+- Interpreted (`loup run`, `loup test`), `out = out + x` in a method called through its base class can end the program
+  with `IndexError: list index -5010079 out of range`, which no `catch` sees. The interpreter's append rewrite causes
+  it, so `tools/env.sh` sets `LOUP_INTERP_NO_APPEND_REWRITE=1`. Native programs are not affected.
 
 When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
 

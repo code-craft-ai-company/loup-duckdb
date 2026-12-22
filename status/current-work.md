@@ -220,10 +220,40 @@
   - `((a JOIN b))` in FROM takes time that grows with the square of its depth.
 - Board not synced.
 
+## 2026-12-22: E05: all other statements (cloud session)
+
+- E05.16-E05.21: the statement classes, parse infos, constraints, columns and macros under `source/parser/`, with
+  toString and copy. E05.24, E05.35-E05.45: their transformers, so every statement of the grammar now gives a tree.
+  `check_transformer.loup`: 694 rules covered, none left without code or a reason.
+- Oracle for statements that are no queries, as the CLI prints no trees of them: after `PRAGMA enable_verification` it
+  parses the text of a copy of each statement again, and a debugger's breakpoint at `Parser::ParseQuery` reads that
+  text. `tests/harness/statement_corpus.loup` compares ours with a file of such texts. Results over the `.test` files:
+  - INSERT, UPDATE, DELETE, MERGE, TRUNCATE and WITH: 26,006 agree, 8 differed (PIVOT without values; compared before
+    that was ported);
+  - utility statements: 5,794 agree, 1 differed (the order in POSITION, since fixed);
+  - CREATE and ALTER: 6,331 agree, 2 differ. In one the reference cannot print the statement either ("FIXME: column
+    definition to string"), the other is a PIVOT without values, for which the reference records no text.
+- PIVOT without values becomes a MultiStatement of CREATE TYPE statements and the query. Nothing of the reference shows
+  that text, so it follows the source only.
+- SELECT corpus again: 36,058 of 36,060 with locations; depth 181 of 197, as before.
+- Unit test `tests/unit/parser/statements_test.lpscr`: 221 texts and 107 errors of the reference.
+- Memory: no CREATE or ALTER of the probes leaves an object behind; a PIVOT without values leaves one per column
+  (not explained). Statements that end in an error were not looked into.
+- More differences between the grammars, for E05.50:
+  - refused here only: `ON COMMIT .. AS SELECT`, `WITH (a = 1 + 2)`, `ALTER .. TYPE VARCHAR COLLATE x`, `f := 3` in
+    PRAGMA, `CALL f(DISTINCT a)`, `CALL f(1 ORDER BY a)`, `COPY .. TO foo.csv`, `DROP MACRO TABLE a.b`,
+    `SET SCHEMA 'x'`;
+  - accepted here only: `CREATE TEMP SCHEMA`, `CREATE OR REPLACE INDEX`, `CREATE TEMP INDEX`, `ENUM (1)`,
+    `ALTER TABLE t SET NOT NULL`, `ALTER .. a.b DROP DEFAULT`, `ALTER DATABASE`, `EXECUTE p()`,
+    `EXPLAIN ANALYZE (FORMAT json)`, `DROP TEMP SECRET`, and `?` in views, macros, defaults and checks;
+  - another error text: OR REPLACE with IF NOT EXISTS, `START 'a'`, mixed table and scalar macros.
+- The interpreter's append rewrite breaks some programs: switched off in `tools/env.sh`, see `docs/conventions.md`. Not
+  filed with Loup. Board not synced.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
 2. E00: the reference backend over upstream's own `duckdb` CLI (E00.28; no C++, D12),
    statements and queries (E00.14, E00.15), MD5 (E00.46); the first scoreboard (everything failing).
-3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next the
-   statement classes (E05.16-E05.21), then their transformers (E05.35-E05.45) and the grammar gaps (E05.50).
+3. E01 platform layer and E03 types/vectors (against the A6 adapter), E05 in parallel: next
+   ParseQuery and its helpers (E05.46, E05.47), syntax errors (E05.48, E05.49) and the grammar gaps (E05.50).

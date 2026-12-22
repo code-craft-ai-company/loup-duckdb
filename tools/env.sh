@@ -21,6 +21,9 @@ unset _k _v _loup_duckdb_pin_ok
 # Modules import each other by their path under source/ (e.g. `from main.version import (...)`).
 # The sqllogictest runner (tests/harness) imports by its path there too (`from sqllogictest.backend import (...)`).
 export LOUPPATH="${_LOUP_DUCKDB_ROOT}/source:${_LOUP_DUCKDB_ROOT}/tests/harness${LOUPPATH:+:${LOUPPATH}}"
+# The interpreter of 1.36.1 (loup run, loup test) can break on `out = out + x` in a method called through its base class:
+# "IndexError: list index -5010079 out of range" (docs/conventions.md). Without its append rewrite it does not.
+export LOUP_INTERP_NO_APPEND_REWRITE=1
 # Working space lives on /mnt/data, never on /tmp (a RAM-backed tmpfs on this machine).
 export LOUP_DUCKDB_SCRATCH="${LOUP_DUCKDB_SCRATCH:-/mnt/data/myron/scratch/loup-duckdb}"
 mkdir -p "$LOUP_DUCKDB_SCRATCH/tmp"
