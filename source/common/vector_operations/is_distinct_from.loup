@@ -1,0 +1,485 @@
+@mode(host.dual)
+
+# Comparisons in which NULL is a value, and all those of nested values.
+# Upstream: src/common/vector_operations/is_distinct_from.cpp.
+#
+# Three questions are enough: DISTINCT_FROM, DISTINCT_GREATER (NULL is the greatest value) and
+# DISTINCT_GREATER_NULLS_FIRST (the least one). The others change sides or results, as upstream has it.
+#
+# Nested values are compared in passes over all rows: one pass for each element, which sends away the rows that it
+# decides. So the rows of a selection come in the order in which they were decided, not in ascending order. A join shows
+# that order, so the passes have to be upstream's.
+#
+# Not here: the mask with the rows in which a comparison met a NULL. Upstream gives it to nested comparisons, but
+# nothing reads it.
+
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, LOGICAL_TYPE_ID_VARIANT);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException, InvalidInputException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.logical_type import (PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT);
+from common.types.max_logical_type import (tryMaxLogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.variant.variant_vector import (variantReader, variantValueAt);
+from common.types.vector import (arrayBuffer, listBuffer, structBuffer, UnifiedVectorFormat, Vector, vectorReferring);
+from common.vector_operations.binary_executor import (nullBit, selectBinary, testRows);
+from os.memory import (load64, store32, store8);
+
+pub const DISTINCT_FROM: int = 0;
+pub const DISTINCT_GREATER: int = 1;
+pub const DISTINCT_GREATER_NULLS_FIRST: int = 2;
+
+## The answers for NULLs, as testRows wants them.
+func nullAnswers(question: int): int {
+    return if (question == DISTINCT_FROM) { 3 } else if (question == DISTINCT_GREATER) { 1 } else { 2 };
+}
+
+func operationOf(question: int): int {
+    return if (question == DISTINCT_FROM) { EXPRESSION_TYPE_COMPARE_NOTEQUAL } else {
+        EXPRESSION_TYPE_COMPARE_GREATERTHAN
+    };
+}
+
+pub func isNestedType(physical: int): bool {
+    return physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY;
+}
+
+# ---- rows on their way
+
+## OptionalSelection: rows that are decided, one after another.
+class DecidedRows {
+    let rows: int;
+    pub var count: int = 0;
+
+    pub func constructor(rows: int) { this.rows = rows; }
+
+    pub modifier func add(row: int) {
+        store32(this.rows + this.count * 4, row);
+        this.count = this.count + 1;
+    }
+}
+
+## ExtractNestedSelection: the first `count` rows of `slice` are decided; `sel` says which rows these are outside.
+func decide(slice: SelectionVector, count: int, sel: SelectionVector, out: DecidedRows) {
+    let target = out;
+    for (i in 0..count) {
+        let row = sel.get(slice.get(i));
+        safe {
+            target.add(row);
+        }
+    }
+}
+
+## DensifyNestedSelection
+func copyRows(source: SelectionVector, count: int, target: SelectionVector) {
+    for (i in 0..count) {
+        target.set(i, source.get(i));
+    }
+}
+
+func allRows(count: int): SelectionVector {
+    let out = selectionWithRoom(count);
+    for (i in 0..count) {
+        out.set(i, i);
+    }
+    return out;
+}
+
+# ---- one element (PositionComparator)
+
+## Possible: the rows for which the next element counts.
+func selectPossible(question: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    if (question == DISTINCT_FROM) {
+        return count;
+    }
+    return selectNestedEquals(left, right, sel, count, trueSel, falseSel);
+}
+
+## Definite and Final: what this element decides if it is not equal, or is the last one. NULLs within a nested value
+## are always the greatest ones.
+func selectFinal(question: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    let inner = if (question == DISTINCT_FROM) { DISTINCT_FROM } else { DISTINCT_GREATER };
+    return selectDistinct(inner, left, right, sel, count, trueSel, falseSel);
+}
+
+## TieBreak, when one side has no more elements: by the lengths.
+func decidesByLength(question: int, left: int, right: int): bool {
+    return if (question == DISTINCT_FROM) { left != right } else { left > right };
+}
+
+# ---- nested values
+
+## Everything that the passes over the elements share.
+class NestedPasses {
+    let question: int;
+    ## The rows outside, by the rows of the vectors that are compared.
+    let sel: SelectionVector;
+    let trueRows: DecidedRows;
+    let falseRows: DecidedRows;
+    ## The rows that are not decided yet: `count` ones.
+    pub let slice: SelectionVector;
+    pub var count: int;
+    let passed: SelectionVector;
+    let failed: SelectionVector;
+
+    pub func constructor(question: int, sel: SelectionVector, count: int, trueRows: DecidedRows,
+        falseRows: DecidedRows) {
+        this.question = question;
+        this.sel = sel;
+        this.trueRows = trueRows;
+        this.falseRows = falseRows;
+        this.slice = allRows(count);
+        this.count = count;
+        this.passed = selectionWithRoom(count);
+        this.failed = selectionWithRoom(count);
+    }
+
+    ## Definite. Row i of the vectors is row slice[i]. Gives whether there are rows less now.
+    pub modifier func definite(left: Vector, right: Vector): bool {
+        let count = this.count;
+        let n = selectFinal(this.question, left, right, this.slice, count, this.passed, this.failed);
+        if (n == 0) {
+            return false;
+        }
+        decide(if (n < count) { this.passed } else { this.slice }, n, this.sel, this.trueRows);
+        copyRows(this.failed, count - n, this.slice);
+        this.count = count - n;
+        return true;
+    }
+
+    ## Possible, or Final behind the last field of a STRUCT.
+    pub modifier func remaining(left: Vector, right: Vector, isLast: bool) {
+        let count = this.count;
+        let n = if (isLast) {
+            selectFinal(this.question, left, right, this.slice, count, this.passed, this.failed)
+        } else {
+            selectPossible(this.question, left, right, this.slice, count, this.passed, this.failed)
+        };
+        if (isLast) {
+            decide(if (n < count) { this.passed } else { this.slice }, n, this.sel, this.trueRows);
+        }
+        decide(if (n > 0) { this.failed } else { this.slice }, count - n, this.sel, this.falseRows);
+        if (n < count) {
+            copyRows(this.passed, n, this.slice);
+        }
+        this.count = n;
+    }
+
+    ## Decides the rows with a side that has no element at `position`.
+    pub modifier func endAt(position: int, left: UnifiedVectorFormat, right: UnifiedVectorFormat) {
+        var n = 0;
+        let yes = this.trueRows;
+        let no = this.falseRows;
+        for (i in 0..this.count) {
+            let row = this.slice.get(i);
+            let leftLength = load64(left.data + left.index(row) * 16 + 8);
+            let rightLength = load64(right.data + right.index(row) * 16 + 8);
+            if (leftLength == position or rightLength == position) {
+                let outside = this.sel.get(row);
+                safe {
+                    if (decidesByLength(this.question, leftLength, rightLength)) {
+                        yes.add(outside);
+                    } else {
+                        no.add(outside);
+                    }
+                }
+            } else {
+                this.slice.set(n, row);
+                n = n + 1;
+            }
+        }
+        this.count = n;
+    }
+
+    ## The rows that are left at the end of an ARRAY are equal.
+    pub modifier func rest() {
+        decide(this.slice, this.count, this.sel, this.falseRows);
+        this.count = 0;
+    }
+}
+
+func fieldOf(child: Vector, rows: int, slice: SelectionVector, count: int): Vector {
+    let out = vectorReferring(child);
+    out.flatten(rows);
+    out.slice(slice, count);
+    return out;
+}
+
+## DistinctSelectStruct
+func compareStructs(left: Vector, right: Vector, passes: NestedPasses, rows: int) {
+    let state = passes;
+    let leftFields = structBuffer(left);
+    let rightFields = structBuffer(right);
+    let n = leftFields.children.length();
+    for (i in 0..n) {
+        # vectors that look at the rows through `slice`, also after rows went away
+        let a = fieldOf(leftFields.children[i], rows, state.slice, state.count);
+        let b = fieldOf(rightFields.children[i], rows, state.slice, state.count);
+        safe {
+            state.definite(a, b);
+            state.remaining(a, b, i == n - 1);
+        }
+    }
+}
+
+## The elements of a LIST or an ARRAY, one for each row: that at `position` once `move` was called.
+class ElementCursor {
+    let rows: SelectionVector;
+    pub let format: UnifiedVectorFormat;
+    ## The length of an ARRAY, 0 for a LIST.
+    pub let arraySize: int;
+    pub let element: Vector;
+
+    pub func constructor(v: Vector, count: int) {
+        let isArray = v.valueType.internalType() == PHYSICAL_TYPE_ARRAY;
+        this.rows = allRows(count);
+        this.format = v.toUnifiedFormat(count);
+        if (isArray) {
+            let buffer = arrayBuffer(v);
+            let child = vectorReferring(buffer.child);
+            child.flatten(buffer.arraySize * buffer.size);
+            this.element = child;
+            this.arraySize = buffer.arraySize;
+        } else {
+            let buffer = listBuffer(v);
+            let child = vectorReferring(buffer.child);
+            child.flatten(buffer.size);
+            this.element = child;
+            this.arraySize = 0;
+        }
+        this.element.slice(this.rows, count);
+    }
+
+    ## PositionListCursor and PositionArrayCursor
+    pub func move(slice: SelectionVector, count: int, position: int) {
+        for (i in 0..count) {
+            let at = this.format.index(slice.get(i));
+            let start = if (this.arraySize > 0) { at * this.arraySize } else { load64(this.format.data + at * 16) };
+            this.rows.set(i, start + position);
+        }
+    }
+}
+
+## DistinctSelectList and DistinctSelectArray
+func compareElements(left: Vector, right: Vector, passes: NestedPasses, rows: int) {
+    let state = passes;
+    let a = ElementCursor(left, rows);
+    let b = ElementCursor(right, rows);
+    let size = a.arraySize;
+    var position = 0;
+    while (state.count > 0) {
+        if (size > 0 and position == size) {
+            safe {
+                state.rest();
+            }
+            return;
+        }
+        if (size == 0) {
+            safe {
+                state.endAt(position, a.format, b.format);
+            }
+        }
+        a.move(state.slice, state.count, position);
+        b.move(state.slice, state.count, position);
+        var isLess = false;
+        safe {
+            isLess = state.definite(a.element, b.element);
+        }
+        if (isLess) {
+            a.move(state.slice, state.count, position);
+            b.move(state.slice, state.count, position);
+        }
+        safe {
+            state.remaining(a.element, b.element, false);
+        }
+        position = position + 1;
+    }
+}
+
+## DistinctSelectVariant
+func compareVariants(question: int, left: Vector, right: Vector, count: int, sel: SelectionVector,
+    trueRows: DecidedRows, falseRows: DecidedRows) {
+    let a = variantReader(left, count);
+    let b = variantReader(right, count);
+    let yes = trueRows;
+    let no = falseRows;
+    for (i in 0..count) {
+        let x = variantValueAt(a, i, 0);
+        let y = variantValueAt(b, i, 0);
+        if (tryMaxLogicalType(x.valueType, y.valueType) == None) {
+            let leftType = x.valueType.toString();
+            let rightType = y.valueType.toString();
+            let leftText = x.toString();
+            let rightText = y.toString();
+            throw InvalidInputException("Can't compare values of type " + leftType + " (" + leftText + ") and type " +
+                rightType + " (" + rightText + ") - an explicit cast is required");
+        }
+        if (question == DISTINCT_GREATER_NULLS_FIRST) {
+            throw InternalException("Unsupported operation for VARIANT comparison");
+        }
+        let passes: bool = if (question == DISTINCT_FROM) { not x.notDistinctFrom(y) } else {
+            x.distinctGreaterThan(y)
+        };
+        safe {
+            if (passes) {
+                yes.add(sel.get(i));
+            } else {
+                no.add(sel.get(i));
+            }
+        }
+    }
+}
+
+## DistinctSelectNested
+func selectNested(question: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    let yes = selectionWithRoom(count);
+    let no = selectionWithRoom(count);
+    let trueRows = DecidedRows(yes.rows);
+    let falseRows = DecidedRows(no.rows);
+    let a = vectorReferring(left);
+    let b = vectorReferring(right);
+    let undecided = selectionWithRoom(count);
+    let n = decideNulls(question, a, b, sel, count, undecided, trueRows, falseRows);
+    if (n > 0) {
+        if (left.valueType.id == LOGICAL_TYPE_ID_VARIANT) {
+            # upstream takes `sel` here and not the rows that are left. So with NULLs in the vectors the results of a
+            # DISTINCT FROM are at wrong rows, and some rows get none; the reference shows that.
+            compareVariants(question, a, b, n, sel, trueRows, falseRows);
+        } else {
+            let passes = NestedPasses(question, undecided, n, trueRows, falseRows);
+            if (left.valueType.internalType() == PHYSICAL_TYPE_STRUCT) {
+                compareStructs(a, b, passes, n);
+            } else {
+                compareElements(a, b, passes, n);
+            }
+        }
+    }
+    let matches = trueRows.count;
+    if (trueSel.isSet()) {
+        copyRows(yes, matches, trueSel);
+    }
+    if (falseSel.isSet()) {
+        copyRows(no, count - matches, falseSel);
+    }
+    return matches;
+}
+
+## DistinctSelectNotNull: decides the rows with a NULL and slices the vectors down to the others, whose rows outside go
+## to `undecided`. Gives how many there are.
+func decideNulls(question: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    undecided: SelectionVector, trueRows: DecidedRows, falseRows: DecidedRows): int {
+    let a = left.toUnifiedFormat(count);
+    let b = right.toUnifiedFormat(count);
+    if (a.validity.allValid() and b.validity.allValid()) {
+        copyRows(sel, count, undecided);
+        return count;
+    }
+    let yes = trueRows;
+    let no = falseRows;
+    let slicer = selectionWithRoom(count);
+    let nulls = nullAnswers(question);
+    var n = 0;
+    for (i in 0..count) {
+        let row = sel.get(i);
+        let leftValid = a.isValid(i);
+        let rightValid = b.isValid(i);
+        if (leftValid and rightValid) {
+            slicer.set(n, i);
+            undecided.set(n, row);
+            n = n + 1;
+        } else {
+            safe {
+                if (nullBit(nulls, leftValid, rightValid) == 1) {
+                    yes.add(row);
+                } else {
+                    no.add(row);
+                }
+            }
+        }
+    }
+    if (n > 0 and n < count) {
+        left.slice(slicer, n);
+        right.slice(slicer, n);
+    }
+    return n;
+}
+
+# ---- selections
+
+## TemplatedDistinctSelectOperation: sorts the rows of `sel` (or 0 to `count`) into those for which the answer is yes
+## and the others. Row i of the vectors is for the row sel[i]; a result without room for rows is one that nobody
+## wants. Gives the number of rows with a yes.
+pub func selectDistinct(question: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    let physical = left.valueType.internalType();
+    if (isNestedType(physical)) {
+        return selectNested(question, left, right, sel, count, trueSel, falseSel);
+    }
+    let kernel = comparisonOf(operationOf(question), physical);
+    return selectBinary(kernel, nullAnswers(question), left, right, sel, count, trueSel, falseSel);
+}
+
+## NestedEquals: NULLs are equal.
+pub func selectNestedEquals(left: Vector, right: Vector, sel: SelectionVector, count: int, trueSel: SelectionVector,
+    falseSel: SelectionVector): int {
+    return count - selectDistinct(DISTINCT_FROM, left, right, sel, count, falseSel, trueSel);
+}
+
+## The comparisons with NULL as a value by their ExpressionType, and those that order NULLs last by the operator that is
+## otherwise used without NULLs.
+pub func selectWithNulls(operation: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    if (operation == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM or operation == EXPRESSION_TYPE_COMPARE_NOTEQUAL) {
+        return selectDistinct(DISTINCT_FROM, left, right, sel, count, trueSel, falseSel);
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM or operation == EXPRESSION_TYPE_COMPARE_EQUAL) {
+        return count - selectDistinct(DISTINCT_FROM, left, right, sel, count, falseSel, trueSel);
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_GREATERTHAN) {
+        return selectDistinct(DISTINCT_GREATER, left, right, sel, count, trueSel, falseSel);
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_LESSTHAN) {
+        return selectDistinct(DISTINCT_GREATER, right, left, sel, count, trueSel, falseSel);
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO) {
+        return count - selectDistinct(DISTINCT_GREATER, right, left, sel, count, falseSel, trueSel);
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO) {
+        return count - selectDistinct(DISTINCT_GREATER, left, right, sel, count, falseSel, trueSel);
+    }
+    throw InternalException("Unknown comparison type!");
+}
+
+# ---- results
+
+## VectorOperations::DistinctFrom and NotDistinctFrom: `result` is a BOOLEAN and never NULL.
+pub func distinctFrom(left: Vector, right: Vector, result: Vector, count: int, isNot: bool) {
+    let isConstant = left.isConstant() and right.isConstant();
+    let rows = if (isConstant) { 1 } else { count };
+    let physical = left.valueType.internalType();
+    let differs = if (isNot) { 0 } else { 1 };
+    if (isNestedType(physical)) {
+        let yes = selectionWithRoom(rows);
+        let no = selectionWithRoom(rows);
+        let every = SelectionVector();
+        let n = selectNested(DISTINCT_FROM, left, right, every, rows, yes, no);
+        result.setVectorType(if (isConstant) { VECTOR_TYPE_CONSTANT_VECTOR } else { VECTOR_TYPE_FLAT_VECTOR });
+        for (i in 0..n) {
+            store8(result.data + yes.get(i), differs);
+        }
+        for (i in 0..rows - n) {
+            store8(result.data + no.get(i), 1 - differs);
+        }
+        return;
+    }
+    let operation = if (isNot) { EXPRESSION_TYPE_COMPARE_EQUAL } else { EXPRESSION_TYPE_COMPARE_NOTEQUAL };
+    let kernel = comparisonOf(operation, physical);
+    result.setVectorType(if (isConstant) { VECTOR_TYPE_CONSTANT_VECTOR } else { VECTOR_TYPE_FLAT_VECTOR });
+    testRows(kernel, left, right, rows, if (isNot) { 4 } else { 3 }, result.data);
+}

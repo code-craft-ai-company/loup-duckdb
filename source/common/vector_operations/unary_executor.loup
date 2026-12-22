@@ -1,0 +1,183 @@
+@mode(host.dual)
+
+# Runs a kernel over all rows of a vector.
+# Upstream: src/include/duckdb/common/vector_operations/unary_executor.hpp.
+#
+# How upstream's templates look here (E04.1, docs/design/templates.md): a kernel is an object with its operator in it.
+# It gets the address of a value and the address of its result, so it knows the types and the executor only their sizes.
+# What upstream passes as `dataptr` (the vector of a string's text, the parameters of a cast) are its fields.
+#   row     one row; false makes the result NULL (upstream's ...WithNulls and adds_nulls).
+#   rows    rows that follow one another, none of them NULL. The one of the base class calls `row` for each, some 4 ns.
+#           A hot kernel has a loop of its own there.
+# A kernel for TRY does not throw: it keeps its first error in a field and says NULL.
+
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.vector import (constantIsNull, constantSetNull, dictionaryBuffer, dictionaryChild, Vector);
+from os.memory import (load64, store32);
+
+pub class UnaryKernel {
+    pub let inputSize: int;
+    pub let resultSize: int;
+    ## Whether `row` can say NULL.
+    pub let addsNulls: bool;
+    ## FunctionErrors: a kernel that never throws may see values of a dictionary that no row has.
+    pub let canThrow: bool;
+
+    pub func constructor(inputSize: int, resultSize: int, addsNulls: bool = false, canThrow: bool = true) {
+        this.inputSize = inputSize;
+        this.resultSize = resultSize;
+        this.addsNulls = addsNulls;
+        this.canThrow = canThrow;
+    }
+
+    pub func row(input: int, result: int): bool { return true; }
+
+    ## The rows from `first` to `end`; `input` and `result` are where row `first` is.
+    pub func rows(input: int, result: int, first: int, end: int, validity: ValidityMask) {
+        var a = input;
+        var r = result;
+        for (i in first..end) {
+            if (not this.row(a, r)) {
+                setInvalid(validity, i);
+            }
+            a = a + this.inputSize;
+            r = r + this.resultSize;
+        }
+    }
+}
+
+pub func setInvalid(validity: ValidityMask, row: int) {
+    let mask = validity;
+    safe {
+        mask.setInvalid(row);
+    }
+}
+
+# ---- Execute
+
+## ExecuteFlat
+func executeFlat(kernel: UnaryKernel, input: int, inputValidity: ValidityMask, result: Vector, count: int) {
+    let out = result.data;
+    let words = inputValidity.words;
+    if (words == 0) {
+        kernel.rows(input, out, 0, count, result.validity);
+        return;
+    }
+    let mask = result.validity;
+    safe {
+        if (kernel.addsNulls) {
+            mask.copyFrom(inputValidity, count);
+        } else {
+            mask.initializeFrom(inputValidity);
+        }
+    }
+    runValid(kernel, input, out, words, count, mask);
+}
+
+## The rows that are valid in `words`, in runs as long as they are.
+func runValid(kernel: UnaryKernel, input: int, out: int, words: int, count: int, mask: ValidityMask) {
+    var base = 0;
+    while (base < count) {
+        let end = if (base + 64 < count) { base + 64 } else { count };
+        let entry = load64(words + (base >> 6) * 8);
+        if (entry == -1) {
+            kernel.rows(input + base * kernel.inputSize, out + base * kernel.resultSize, base, end, mask);
+        } else if (entry != 0) {
+            for (i in base..end) {
+                if (((entry >> (i - base)) & 1) != 0 and
+                    not kernel.row(input + i * kernel.inputSize, out + i * kernel.resultSize)) {
+                    setInvalid(mask, i);
+                }
+            }
+        }
+        base = end;
+    }
+}
+
+## ExecuteStandard: `result` gets a value for each of the first `count` rows; it has the vector type of the input when
+## that is constant or flat.
+pub func executeUnary(kernel: UnaryKernel, input: Vector, result: Vector, count: int) {
+    if (input.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        if (constantIsNull(input)) {
+            constantSetNull(result, true);
+        } else {
+            constantSetNull(result, false);
+            if (not kernel.row(input.data, result.data)) {
+                constantSetNull(result, true);
+            }
+        }
+        return;
+    }
+    if (input.isFlat()) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        executeFlat(kernel, input.data, input.validity, result, count);
+        return;
+    }
+    if (input.isDictionary() and not kernel.canThrow) {
+        let own = dictionaryBuffer(input);
+        let size = own.dictionarySize;
+        let values = dictionaryChild(input);
+        if (size >= 0 and size * 2 <= count and values.isFlat()) {
+            # once for each value of the dictionary
+            executeFlat(kernel, values.data, values.validity, result, size);
+            let rows = own.selection;
+            result.dictionary(size, rows, count);
+            return;
+        }
+    }
+    let format = input.toUnifiedFormat(count);
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    let words = format.validity.words;
+    var out = result.data;
+    for (i in 0..count) {
+        let at = selectedRow(format.rows, i);
+        if (not rowIsValid(words, at) or not kernel.row(format.data + at * kernel.inputSize, out)) {
+            setInvalid(result.validity, i);
+        }
+        out = out + kernel.resultSize;
+    }
+}
+
+# ---- Select
+
+## A question about a value.
+pub class UnaryTest {
+    pub let inputSize: int;
+
+    pub func constructor(inputSize: int) { this.inputSize = inputSize; }
+
+    pub func test(input: int): bool { return false; }
+}
+
+## UnaryExecutor::Select: sorts the rows of `sel` (or 0 to `count`) into those that pass and the others; a NULL does
+## not pass. Row i of the input is for the row sel[i]. A result without room for rows is one that nobody wants. Gives
+## how many rows pass.
+pub func selectUnary(kernel: UnaryTest, input: Vector, sel: SelectionVector, count: int, trueSel: SelectionVector,
+    falseSel: SelectionVector): int {
+    let format = input.toUnifiedFormat(count);
+    let words = format.validity.words;
+    let source = sel.rows;
+    let passed = trueSel.rows;
+    let others = falseSel.rows;
+    var trueCount = 0;
+    var falseCount = 0;
+    for (i in 0..count) {
+        let row = selectedRow(source, i);
+        let at = selectedRow(format.rows, i);
+        if (rowIsValid(words, at) and kernel.test(format.data + at * kernel.inputSize)) {
+            if (passed != 0) {
+                store32(passed + trueCount * 4, row);
+            }
+            trueCount = trueCount + 1;
+        } else {
+            if (others != 0) {
+                store32(others + falseCount * 4, row);
+            }
+            falseCount = falseCount + 1;
+        }
+    }
+    return trueCount;
+}

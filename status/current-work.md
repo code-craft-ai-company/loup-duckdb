@@ -464,3 +464,16 @@
 - E03.35: VARIANT in `common/types/variant/` (rows, vectors, trees of values), its values in `common/types/value.loup`,
   VARIANT to JSON in `function/cast/variant/to_json.loup`. A column of 46 rows from the reference's WAL reads, shows
   and writes as there (`variant.tsv`). Open: the casts of vectors (E18).
+
+## 2026-12-22: vector operations (E04.1 to E04.7)
+
+- The kernels and executors in `common/vector_operations`: `unary_executor`, `binary_executor`, `ternary_executor`,
+  `generic_executor` (also for the functions with six and seven arguments) and `aggregate_executor`. The scheme is in
+  the header of `unary_executor.loup`, the measurements in `docs/design/templates.md`.
+- E04.6, E04.7: `comparison_operators`, `is_distinct_from`, `boolean_operators`, `null_operations`, and
+  `execution/expression_executor/execute_comparison.loup`. 36 types compared with the reference under all eight
+  operators (`tests/unit/vector_operations/comparisons.tsv`), with the order in which nested comparisons select rows.
+- E04.1 is not at its goal: the checked addition of INTEGER takes 1.7 ns a row at best, the reference 0.68; the goal is
+  twice that. E04.15 writes that loop. The upstream tests the other items name need functions and a planner.
+- The larger tests (`all_comparisons.lpscr`, `all_executors.lpscr`) run natively only.
+- Next: E04.8 (hashes of 10,000 values a type), E04.9, then casts and arithmetic (E04.10 to E04.15).

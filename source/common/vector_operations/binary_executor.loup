@@ -1,0 +1,343 @@
+@mode(host.dual)
+
+# Runs a kernel over the rows of two vectors. How kernels work is in unary_executor.loup.
+# Upstream: src/include/duckdb/common/vector_operations/binary_executor.hpp.
+#
+# Comparisons are BinaryTests. Upstream has a loop that selects rows and one that writes booleans for every operator and
+# type; here a test writes booleans (`fill`), and one loop for all of them makes selections from those.
+
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.vector import (constantIsNull, constantSetNull, UnifiedVectorFormat, Vector);
+from common.vector_operations.unary_executor import (setInvalid);
+from os.memory import (load32, load64, load8, store32, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+
+pub class BinaryKernel {
+    pub let leftSize: int;
+    pub let rightSize: int;
+    pub let resultSize: int;
+    ## Whether `row` can say NULL (AddsNulls).
+    pub let addsNulls: bool;
+
+    pub func constructor(leftSize: int, rightSize: int, resultSize: int, addsNulls: bool = false) {
+        this.leftSize = leftSize;
+        this.rightSize = rightSize;
+        this.resultSize = resultSize;
+        this.addsNulls = addsNulls;
+    }
+
+    pub func row(left: int, right: int, result: int): bool { return true; }
+
+    ## The rows from `first` to `end`, none of them NULL; the addresses are those of row `first`. A constant side has
+    ## the step 0, else a step is the size of a value.
+    pub func rows(left: int, leftStep: int, right: int, rightStep: int, result: int, first: int, end: int,
+        validity: ValidityMask) {
+        var a = left;
+        var b = right;
+        var r = result;
+        for (i in first..end) {
+            if (not this.row(a, b, r)) {
+                setInvalid(validity, i);
+            }
+            a = a + leftStep;
+            b = b + rightStep;
+            r = r + this.resultSize;
+        }
+    }
+}
+
+# ---- Execute
+
+func setConstantNull(result: Vector) {
+    result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    constantSetNull(result, true);
+}
+
+## Whether a vector is one that has its values in their places, or the same one in each.
+func isPlain(v: Vector): bool { return v.isFlat() or v.isConstant(); }
+
+## The validity of the result before the kernel runs: a row is valid when it is on both sides.
+func combineValidity(left: Vector, right: Vector, result: Vector, count: int, own: bool) {
+    let mask = result.validity;
+    let a = left.validity;
+    let b = right.validity;
+    safe {
+        if (left.isConstant() or right.isConstant()) {
+            let only = if (left.isConstant()) { b } else { a };
+            if (own) {
+                mask.copyFrom(only, count);
+            } else {
+                mask.initializeFrom(only);
+            }
+        } else if (own) {
+            mask.copyFrom(a, count);
+            if (mask.allValid()) {
+                mask.copyFrom(b, count);
+            } else {
+                mask.combine(b, count);
+            }
+        } else {
+            mask.initializeFrom(a);
+            mask.combine(b, count);
+        }
+    }
+}
+
+pub func executeBinary(kernel: BinaryKernel, left: Vector, right: Vector, result: Vector, count: int) {
+    if (not isPlain(left) or not isPlain(right)) {
+        executeGeneric(kernel, left, right, result, count);
+        return;
+    }
+    if ((left.isConstant() and constantIsNull(left)) or (right.isConstant() and constantIsNull(right))) {
+        setConstantNull(result);
+        return;
+    }
+    if (left.isConstant() and right.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        if (not kernel.row(left.data, right.data, result.data)) {
+            constantSetNull(result, true);
+        }
+        return;
+    }
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    combineValidity(left, right, result, count, kernel.addsNulls);
+    let leftStep = if (left.isConstant()) { 0 } else { kernel.leftSize };
+    let rightStep = if (right.isConstant()) { 0 } else { kernel.rightSize };
+    let mask = result.validity;
+    if (mask.allValid()) {
+        kernel.rows(left.data, leftStep, right.data, rightStep, result.data, 0, count, mask);
+        return;
+    }
+    var base = 0;
+    while (base < count) {
+        let end = if (base + 64 < count) { base + 64 } else { count };
+        let entry = mask.entry(base >> 6);
+        let a = left.data + base * leftStep;
+        let b = right.data + base * rightStep;
+        let r = result.data + base * kernel.resultSize;
+        if (entry == -1) {
+            kernel.rows(a, leftStep, b, rightStep, r, base, end, mask);
+        } else if (entry != 0) {
+            for (i in 0..end - base) {
+                if (((entry >> i) & 1) != 0 and
+                    not kernel.row(a + i * leftStep, b + i * rightStep, r + i * kernel.resultSize)) {
+                    setInvalid(mask, base + i);
+                }
+            }
+        }
+        base = end;
+    }
+}
+
+func executeGeneric(kernel: BinaryKernel, left: Vector, right: Vector, result: Vector, count: int) {
+    let a = left.toUnifiedFormat(count);
+    let b = right.toUnifiedFormat(count);
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    let leftWords = a.validity.words;
+    let rightWords = b.validity.words;
+    var out = result.data;
+    for (i in 0..count) {
+        let atLeft = selectedRow(a.rows, i);
+        let atRight = selectedRow(b.rows, i);
+        if (not rowIsValid(leftWords, atLeft) or not rowIsValid(rightWords, atRight)
+            or not kernel.row(a.data + atLeft * kernel.leftSize, b.data + atRight * kernel.rightSize, out)) {
+            setInvalid(result.validity, i);
+        }
+        out = out + kernel.resultSize;
+    }
+}
+
+# ---- Select
+
+## A question about two values of one type.
+pub class BinaryTest {
+    ## The size of a value: 1, 2, 4, 8 or 16.
+    pub let size: int;
+    ## Whether a value can be an address of more: what stands in the place of a NULL must not be looked at then.
+    pub let hasPointers: bool;
+
+    pub func constructor(size: int, hasPointers: bool = false) {
+        this.size = size;
+        this.hasPointers = hasPointers;
+    }
+
+    pub func test(left: int, right: int): bool { return false; }
+
+    ## Writes 1 or 0 for each of `count` rows that follow one another, also for what stands in the place of a NULL.
+    pub func fill(left: int, leftStep: int, right: int, rightStep: int, result: int, count: int) {
+        var a = left;
+        var b = right;
+        for (r in result..result + count) {
+            store8(r, if (this.test(a, b)) { 1 } else { 0 });
+            a = a + leftStep;
+            b = b + rightStep;
+        }
+    }
+}
+
+## The values that `format` has in `count` rows, one after another.
+func gather(format: UnifiedVectorFormat, size: int, count: int, out: int) {
+    let data = format.data;
+    var p = format.rows;
+    let end = p + count * 4;
+    var r = out;
+    if (size == 8) {
+        while (p < end) {
+            store64(r, load64(data + load32(p) * 8));
+            p = p + 4;
+            r = r + 8;
+        }
+    } else if (size == 4) {
+        while (p < end) {
+            store32(r, load32(data + load32(p) * 4));
+            p = p + 4;
+            r = r + 4;
+        }
+    } else if (size == 16) {
+        while (p < end) {
+            let a = data + load32(p) * 16;
+            store64(r, load64(a));
+            store64(r + 8, load64(a + 8));
+            p = p + 4;
+            r = r + 16;
+        }
+    } else {
+        while (p < end) {
+            let a = data + load32(p) * size;
+            for (i in 0..size) {
+                store8(r + i, load8(a + i));
+            }
+            p = p + 4;
+            r = r + size;
+        }
+    }
+}
+
+## Writes 1 for a row that passes and 0 for one that does not. A row with a NULL on the left only gets the first bit of
+## `nulls`, one with a NULL on the right only the second one, one with two the third one.
+pub func testRows(kernel: BinaryTest, left: Vector, right: Vector, count: int, nulls: int, out: int) {
+    let a = left.toUnifiedFormat(count);
+    let b = right.toUnifiedFormat(count);
+    let leftWords = a.validity.words;
+    let rightWords = b.validity.words;
+    let hasNulls = leftWords != 0 or rightWords != 0;
+    let size = kernel.size;
+    if (not hasNulls or not kernel.hasPointers) {
+        # a constant has a selection of zeros, which is faster as a step of 0
+        let leftStep = if (left.isConstant()) { 0 } else { size };
+        let rightStep = if (right.isConstant()) { 0 } else { size };
+        let gatherLeft = a.rows != 0 and leftStep != 0;
+        let gatherRight = b.rows != 0 and rightStep != 0;
+        let room = if (gatherLeft or gatherRight) { count * size * 2 } else { 0 };
+        let copies = if (room > 0) { allocateBytes(room) } else { 0 };
+        let leftData = if (gatherLeft) { copies } else { a.data };
+        let rightData = if (gatherRight) { copies + count * size } else { b.data };
+        if (gatherLeft) {
+            gather(a, size, count, leftData);
+        }
+        if (gatherRight) {
+            gather(b, size, count, rightData);
+        }
+        kernel.fill(leftData, leftStep, rightData, rightStep, out, count);
+        if (room > 0) {
+            freeBytes(copies, room);
+        }
+        if (not hasNulls) {
+            return;
+        }
+    }
+    for (i in 0..count) {
+        let atLeft = selectedRow(a.rows, i);
+        let atRight = selectedRow(b.rows, i);
+        let leftValid = rowIsValid(leftWords, atLeft);
+        let rightValid = rowIsValid(rightWords, atRight);
+        if (not leftValid or not rightValid) {
+            store8(out + i, nullBit(nulls, leftValid, rightValid));
+        } else if (kernel.hasPointers) {
+            store8(out + i, if (kernel.test(a.data + atLeft * size, b.data + atRight * size)) { 1 } else { 0 });
+        }
+    }
+}
+
+## What a row with a NULL gets.
+pub func nullBit(nulls: int, leftValid: bool, rightValid: bool): int {
+    return (nulls >> (if (rightValid) { 0 } else if (leftValid) { 1 } else { 2 })) & 1;
+}
+
+## The rows of `source` (0: 0 to `count`) whose byte is 1 go to `passed`, the others to `others`, where these are not 0.
+## Gives how many bytes are 1.
+pub func selectBytes(bytes: int, count: int, source: int, passed: int, others: int): int {
+    var t = passed;
+    var f = others;
+    var trueCount = 0;
+    for (i in 0..count) {
+        let row = if (source == 0) { i } else { load32(source + i * 4) };
+        let passes = load8(bytes + i);
+        # both are written each time, and only the count goes on when it was right: no jump that depends on the data
+        if (passed != 0) {
+            store32(t, row);
+            t = t + passes * 4;
+        }
+        if (others != 0) {
+            store32(f, row);
+            f = f + 4 - passes * 4;
+        }
+        trueCount = trueCount + passes;
+    }
+    return trueCount;
+}
+
+## All rows go to one side.
+pub func selectAllRows(count: int, source: int, out: int) {
+    if (out != 0) {
+        for (i in 0..count) {
+            store32(out + i * 4, selectedRow(source, i));
+        }
+    }
+}
+
+## BinaryExecutor::Select and DistinctSelect: sorts the rows of `sel` (or 0 to `count`) into those that pass and the
+## others. Row i of the inputs is for the row sel[i]. A result without room for rows is one that nobody wants. `nulls`
+## is that of testRows: 0 for a comparison that a NULL never passes. Gives how many rows pass.
+pub func selectBinary(kernel: BinaryTest, nulls: int, left: Vector, right: Vector, sel: SelectionVector, count: int,
+    trueSel: SelectionVector, falseSel: SelectionVector): int {
+    if (count == 0) {
+        return 0;
+    }
+    if (left.isConstant() and right.isConstant()) {
+        let leftValid = not constantIsNull(left);
+        let rightValid = not constantIsNull(right);
+        let passes: bool = if (leftValid and rightValid) { kernel.test(left.data, right.data) } else {
+            nullBit(nulls, leftValid, rightValid) == 1
+        };
+        selectAllRows(count, sel.rows, if (passes) { trueSel.rows } else { falseSel.rows });
+        return if (passes) { count } else { 0 };
+    }
+    let bytes = allocateBytes(count);
+    testRows(kernel, left, right, count, nulls, bytes);
+    let n = selectBytes(bytes, count, sel.rows, trueSel.rows, falseSel.rows);
+    freeBytes(bytes, count);
+    return n;
+}
+
+## A test as a kernel: its result is a BOOLEAN.
+pub class TestKernel : BinaryKernel {
+    let question: BinaryTest;
+
+    pub func constructor(question: BinaryTest) {
+        super(question.size, question.size, 1, false);
+        this.question = question;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        store8(result, if (this.question.test(left, right)) { 1 } else { 0 });
+        return true;
+    }
+
+    pub override func rows(left: int, leftStep: int, right: int, rightStep: int, result: int, first: int, end: int,
+        validity: ValidityMask) {
+        this.question.fill(left, leftStep, right, rightStep, result, end - first);
+    }
+}

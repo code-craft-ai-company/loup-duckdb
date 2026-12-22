@@ -10,6 +10,7 @@ Upstream makes a loop for each type and operator from templates. Measured native
 | the same, through `load64` and `store64` of `os.memory` | 1.8 |
 | a loop for the type, address computed as `a + i * 8` | 2.5 |
 | INT32, moving addresses, result checked for overflow | 2.8 |
+| INT32, moving addresses, all of it `wrapping int`, `Volatile` accesses in the loop, checked once at the end | 1.7 |
 | a virtual method or a function value for each row | 3.4 to 3.9 |
 | the operator chosen by a number in a function for each row | 3.6 |
 | the type chosen for each access | 6.6 |
@@ -23,6 +24,10 @@ So:
   bodies are the same text with another load, store and width.
 - **Everything else** takes a function value for the row (`fn(int, int): int`): 3 ns more per row is nothing next to a
   date part, a string function or a cast. The executors of E04 come in both forms.
+- **What still costs**: a call that is not inlined away, and after each such access the test for a pending exception
+  (`load32` of `os.memory` has both). A kernel with `Volatile` accesses has to be a native module, so the few loops
+  worth it (E04.15) go behind the platform seam, as `copyMemory` does. Through the executor, for 2,048 rows without
+  NULLs: a virtual `row` 4.3 ns, a loop over `os.memory` 3.4, a comparison to booleans 3.0, a selection 5.9.
 - **Class hierarchies** (operators, expressions, catalog entries) are abstract classes. A virtual call per vector costs
   nothing that can be measured.
 - **Generics**: a generic function that calls a method of its type parameter does not build natively in 1.36.1
