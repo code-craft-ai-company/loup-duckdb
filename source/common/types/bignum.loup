@@ -1,0 +1,580 @@
+@mode(host.dual)
+
+# BIGNUM: a whole number of up to 8388607 bytes. A header of three bytes holds how many bytes there are, with the
+# highest bit set; then the magnitude follows, highest byte first. All bytes of a negative number are inverted, so that
+# BIGNUMs are ordered like their bytes. The functions work on these bytes, an address and a length, and write a result
+# where the caller made room for as many as the size function says.
+# Upstream: src/common/types/bignum.cpp, src/include/duckdb/common/types/bignum.hpp, src/function/cast/bignum_casts.cpp
+# without the switches that choose a cast (E05), src/common/bignum.cpp.
+
+from common.exception import (ConversionException, InvalidInputException, OutOfRangeException);
+from common.numeric import (doubleBits, INT64_MIN, leadingZeros);
+from common.types.hugeint import (Hugeint, hugeint, negate128, uhugeintLess);
+from os.memory import (copyMemory, fillMemory, freeSmall, getSmall, load8, loadString, store8);
+from storage.arena_allocator import (ArenaAllocator);
+
+pub const BIGNUM_HEADER_SIZE: int = 3;
+## The most bytes a magnitude can have.
+pub const BIGNUM_MAX_DATA_SIZE: int = 8388607;
+
+const DECIMAL_BASE: int = 1000000000;
+const LOW_32: int = 4294967295;
+
+## Bignum::SetHeader
+pub func writeBignumHeader(out: int, bytes: int, negative: bool) {
+    let header: int = if (negative) { -1 - (bytes | 8388608) } else { bytes | 8388608 };
+    store8(out, header >> 16);
+    store8(out + 1, header >> 8);
+    store8(out + 2, header);
+}
+
+pub func bignumIsNegative(data: int): bool { return load8(data) < 128; }
+
+func checkSize(n: int) {
+    if (n < 4) {
+        throw InvalidInputException("Invalid blob size.");
+    }
+}
+
+# What a byte of the magnitude is combined with by xor.
+func flip(negative: bool): int { return if (negative) { 255 } else { 0 }; }
+
+# ---- numbers to BIGNUM
+
+# How many bytes upstream takes for a number of 64 unsigned bits. It asks log2(v + 1), whose rounding leaves out the
+# eighth byte of 2^56 and the 182 numbers after it.
+func bytesOf(v: int): int {
+    if (v >= 72057594037927936 and v <= 72057594037928118) {
+        return 7;
+    }
+    return (71 - leadingZeros(v)) / 8;
+}
+
+## The bytes of the BIGNUM for a number of any integer type, given its magnitude.
+pub func bignumSizeOfMagnitude(upper: int, lower: int): int {
+    let high = bytesOf(upper);
+    if (high > 0) {
+        return BIGNUM_HEADER_SIZE + 8 + high;
+    }
+    let low = bytesOf(lower);
+    return BIGNUM_HEADER_SIZE + (if (low == 0) { 1 } else { low });
+}
+
+## IntToBignum and HugeintCastToBignum: `size` is that of bignumSizeOfMagnitude.
+pub func writeBignumOfMagnitude(upper: int, lower: int, negative: bool, out: int, size: int) {
+    let bytes = size - BIGNUM_HEADER_SIZE;
+    writeBignumHeader(out, bytes, negative);
+    let inverted = flip(negative);
+    for (i in 0..bytes) {
+        let place = bytes - 1 - i;
+        let byte = if (place < 8) { lower >> (place * 8) } else { upper >> (place * 8 - 64) };
+        store8(out + BIGNUM_HEADER_SIZE + i, (byte & 255) ^ inverted);
+    }
+}
+
+# The power of two of a double's highest bit; below 0 for what is less than 1, 1024 for infinities and NaN.
+func exponentOf(v: float): int { return ((doubleBits(v) >> 52) & 2047) - 1023; }
+
+## The bytes of the BIGNUM for a FLOAT or DOUBLE, or -1 when it is not finite.
+pub func bignumSizeOfDouble(v: float): int {
+    let exponent = exponentOf(v);
+    if (exponent == 1024) {
+        return -1;
+    }
+    return BIGNUM_HEADER_SIZE + (if (exponent < 0) { 1 } else { exponent / 8 + 1 });
+}
+
+## DoubleToBignum: the fraction is cut off. What is between -1 and 0 becomes a negative zero, as upstream has it.
+pub func writeBignumOfDouble(v: float, out: int, size: int) {
+    let bits = doubleBits(v);
+    let mantissa = (bits & 4503599627370495) | 4503599627370496;
+    let exponent = exponentOf(v);
+    let bytes = size - BIGNUM_HEADER_SIZE;
+    let negative = v < 0.0;
+    writeBignumHeader(out, bytes, negative);
+    let inverted = flip(negative);
+    for (i in 0..bytes) {
+        # how far the mantissa has to go to the right to have this byte at its end
+        let by = (bytes - 1 - i) * 8 + 52 - exponent;
+        var byte = 0;
+        if (exponent >= 0 and by < 53) {
+            byte = if (by >= 0) { mantissa >> by } else if (by > -8) { mantissa << (0 - by) } else { 0 };
+        }
+        store8(out + BIGNUM_HEADER_SIZE + i, (byte & 255) ^ inverted);
+    }
+}
+
+# ---- text to BIGNUM
+
+## Reads one text after the other: parse, then the size of the BIGNUM, then its bytes.
+pub class BignumParser {
+    # The digits that count, from `first` to `end`; none for a zero.
+    var data: int = 0;
+    var first: int = 0;
+    var end: int = 0;
+    var negative: bool = false;
+    # The magnitude, 32 bits an element, the lowest first.
+    var parts: list[int] = [];
+
+    pub func constructor() {}
+
+    ## Bignum::VarcharFormatting: digits, perhaps with a sign in front and a fraction behind, which is cut off.
+    pub modifier func parse(data: int, n: int): bool {
+        this.data = data;
+        this.negative = false;
+        this.first = 0;
+        this.end = 0;
+        if (n == 0) {
+            return false;
+        }
+        let sign = load8(data);
+        this.negative = sign == 45;
+        let start: int = if (sign == 45 or sign == 43) { 1 } else { 0 };
+        var i = start;
+        while (i < n and load8(data + i) == 48) {
+            i = i + 1;
+        }
+        let hasZeros = i > start;
+        let first = i;
+        while (i < n and isDigit(load8(data + i))) {
+            i = i + 1;
+        }
+        let end = i;
+        if (i < n) {
+            if (load8(data + i) != 46) {
+                return false;
+            }
+            i = i + 1;
+            while (i < n) {
+                if (not isDigit(load8(data + i))) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            if (end == first and not hasZeros and end + 1 == n) {
+                return false;
+            }
+        } else if (end == first and not hasZeros) {
+            return false;
+        }
+        this.first = first;
+        this.end = end;
+        if (end == first) {
+            this.negative = false;
+        }
+        return true;
+    }
+
+    ## Bignum::EncodeBignum: the bytes that writeTo needs.
+    pub modifier func size(): int {
+        var parts: list[int] = [];
+        var i = this.first;
+        while (i < this.end) {
+            # nine digits at a time, the first time the odd ones
+            let left = (this.end - i) % 9;
+            let stop: int = if (left == 0) { i + 9 } else { i + left };
+            var carry = 0;
+            var scale = 1;
+            while (i < stop) {
+                carry = carry * 10 + load8(this.data + i) - 48;
+                scale = scale * 10;
+                i = i + 1;
+            }
+            for (k in 0..parts.length()) {
+                let v = parts[k] * scale + carry;
+                parts[k] = v & LOW_32;
+                carry = v >> 32;
+            }
+            if (carry > 0) {
+                parts.push(carry);
+            }
+        }
+        this.parts = parts;
+        if (parts.length() == 0) {
+            return BIGNUM_HEADER_SIZE + 1;
+        }
+        let last = parts.length() - 1;
+        return BIGNUM_HEADER_SIZE + last * 4 + (71 - leadingZeros(parts[last])) / 8;
+    }
+
+    pub func writeTo(out: int, size: int) {
+        let bytes = size - BIGNUM_HEADER_SIZE;
+        writeBignumHeader(out, bytes, this.negative);
+        if (this.parts.length() == 0) {
+            store8(out + BIGNUM_HEADER_SIZE, 0);
+            return;
+        }
+        let inverted = flip(this.negative);
+        let end = out + size - 1;
+        for (i in 0..bytes) {
+            let part = this.parts[i >> 2];
+            store8(end - i, ((part >> ((i & 3) * 8)) & 255) ^ inverted);
+        }
+    }
+}
+
+func isDigit(c: int): bool { return c >= 48 and c <= 57; }
+
+pub func bignumTextError(data: int, n: int): string {
+    return "Could not convert string '" + loadString(data, n) + "' to Bignum";
+}
+
+# ---- BIGNUM to text
+
+## Bignum::BignumToVarchar: one BIGNUM after the other; read, then the size of the text, then the text.
+pub class BignumPrinter {
+    var negative: bool = false;
+    # The magnitude, nine decimal digits an element, the lowest first.
+    var parts: list[int] = [];
+
+    pub func constructor() {}
+
+    pub modifier func read(data: int, n: int) {
+        checkSize(n);
+        this.negative = bignumIsNegative(data);
+        let inverted = flip(this.negative);
+        var parts: list[int] = [];
+        var i = BIGNUM_HEADER_SIZE;
+        while (i < n) {
+            # four bytes at a time, the first time the odd ones
+            let left = (n - i) % 4;
+            let stop: int = if (left == 0) { i + 4 } else { i + left };
+            let bits = (stop - i) * 8;
+            var carry = 0;
+            while (i < stop) {
+                carry = (carry << 8) | (load8(data + i) ^ inverted);
+                i = i + 1;
+            }
+            for (k in 0..parts.length()) {
+                let v = (parts[k] << bits) | carry;
+                carry = v / DECIMAL_BASE;
+                parts[k] = v - carry * DECIMAL_BASE;
+            }
+            while (carry > 0) {
+                parts.push(carry % DECIMAL_BASE);
+                carry = carry / DECIMAL_BASE;
+            }
+        }
+        if (parts.length() == 0) {
+            parts.push(0);
+        }
+        this.parts = parts;
+    }
+
+    pub func size(): int {
+        let last = this.parts.length() - 1;
+        var size: int = if (this.negative) { last * 9 + 2 } else { last * 9 + 1 };
+        var v = this.parts[last] / 10;
+        while (v > 0) {
+            v = v / 10;
+            size = size + 1;
+        }
+        return size;
+    }
+
+    pub func writeTo(out: int, size: int) {
+        var at = out + size - 1;
+        let start: int = if (this.negative) { out + 1 } else { out };
+        for (part in this.parts) {
+            var v = part;
+            var left = 9;
+            while (left > 0 and at >= start) {
+                store8(at, 48 + v % 10);
+                v = v / 10;
+                at = at - 1;
+                left = left - 1;
+            }
+        }
+        if (this.negative) {
+            store8(out, 45);
+        }
+    }
+}
+
+pub func bignumToString(data: int, n: int): string {
+    let printer = BignumPrinter();
+    safe {
+        printer.read(data, n);
+    }
+    let size = printer.size();
+    let out = getSmall(size);
+    printer.writeTo(out, size);
+    let text = loadString(out, size);
+    freeSmall(out, size);
+    return text;
+}
+
+# ---- BIGNUM to numbers
+
+## Bignum::BignumToDouble
+pub func bignumToDouble(data: int, n: int): float {
+    checkSize(n);
+    let negative = bignumIsNegative(data);
+    let inverted = flip(negative);
+    var result = 0.0;
+    var scale = 1.0;
+    var i = n - 1;
+    while (i > 2) {
+        result = result + ((load8(data + i) ^ inverted) as float) * scale;
+        scale = scale * 256.0;
+        i = i - 1;
+    }
+    # neither an infinity nor NaN is equal to itself times 0
+    if (result * 0.0 != 0.0) {
+        throw ConversionException("Could not convert bignum '" + bignumToString(data, n) + "' to Double");
+    }
+    return if (negative) { result * -1.0 } else { result };
+}
+
+## Bignum::BignumToInt for a type whose greatest value is `highest`, as 128 bits, of which the caller keeps
+## those of the type (-1 becomes 255 as a UTINYINT). Of a longer number upstream looks only
+## at the last 128 bits. For HUGEINT and UHUGEINT `highest` has to be 0: upstream asks std::numeric_limits, which does
+## not know these types, and so refuses all but 0 and -1.
+pub func bignumToInteger(data: int, n: int, highest: Hugeint): Hugeint {
+    let negative = bignumIsNegative(data);
+    let inverted = flip(negative);
+    var upper = 0;
+    var lower = 0;
+    for (i in BIGNUM_HEADER_SIZE..n) {
+        upper = (upper << 8) | ((lower >> 56) & 255);
+        lower = (lower << 8) | (load8(data + i) ^ inverted);
+    }
+    let v = hugeint(upper, lower);
+    if (negative) {
+        if (uhugeintLess(highest, v) and not isNext(highest, v)) {
+            throw OutOfRangeException("Negative bignum too small for type");
+        }
+        return negate128(v);
+    }
+    if (uhugeintLess(highest, v)) {
+        throw OutOfRangeException("Positive bignum too large for type");
+    }
+    return v;
+}
+
+func isNext(a: Hugeint, b: Hugeint): bool {
+    # a.lower is never -1 where a.upper is not 0
+    if (a.lower == -1) {
+        return b.upper == a.upper + 1 and b.lower == 0;
+    }
+    return a.upper == b.upper and (if (a.lower == 9223372036854775807) { INT64_MIN } else { a.lower + 1 }) == b.lower;
+}
+
+# ---- arithmetic
+
+## BignumIntermediate: the magnitude of a BIGNUM, or of a sum in the making, which may have zeros in front. The bytes
+## belong to someone else, those of a sum to the arena that its functions are given.
+pub class BignumOperand {
+    pub var data: int = 0;
+    pub var size: int = 0;
+    pub var negative: bool = false;
+
+    pub func constructor() {}
+
+    ## BignumIntermediate(bignum_t)
+    pub modifier func set(bignum: int, n: int) {
+        this.negative = bignumIsNegative(bignum);
+        this.data = bignum + BIGNUM_HEADER_SIZE;
+        this.size = n - BIGNUM_HEADER_SIZE;
+    }
+
+    ## BignumIntermediate::Initialize: zero.
+    pub modifier func initialize(arena: ArenaAllocator) {
+        this.negative = false;
+        this.size = 1;
+        let room = arena;
+        safe {
+            this.data = room.allocate(1);
+        }
+        store8(this.data, 0);
+    }
+
+    ## BignumIntermediate::GetAbsoluteByte
+    func byteAt(i: int): int {
+        if (i < 0) {
+            return 0;
+        }
+        return if (this.negative) { 255 - load8(this.data + i) } else { load8(this.data + i) };
+    }
+
+    ## BignumIntermediate::IsMSBSet
+    func highestBit(): bool { return this.byteAt(0) >= 128; }
+
+    ## BignumIntermediate::GetStartDataPos: the zeros in front.
+    pub func leadingZeroBytes(): int { return zerosInFront(this.data, this.size, this.negative); }
+
+    ## BignumIntermediate::IsAbsoluteBigger: below, equal to or above zero.
+    pub func compareMagnitude(other: BignumOperand): int {
+        let start = this.leadingZeroBytes();
+        let otherStart = other.leadingZeroBytes();
+        let n = this.size - start;
+        if (n != other.size - otherStart) {
+            return n - (other.size - otherStart);
+        }
+        for (i in 0..n) {
+            let d = this.byteAt(start + i) - other.byteAt(otherStart + i);
+            if (d != 0) {
+                return d;
+            }
+        }
+        return 0;
+    }
+
+    ## BignumIntermediate::NegateInPlace
+    pub modifier func negateInPlace() {
+        if (not this.negative and this.size == 1 and load8(this.data) == 0) {
+            return;
+        }
+        this.negative = not this.negative;
+        for (i in 0..this.size) {
+            store8(this.data + i, 255 - load8(this.data + i));
+        }
+    }
+
+    ## BignumIntermediate::Trim
+    pub modifier func trim() { this.size = trimBytes(this.data, this.size, this.negative); }
+
+    ## BignumIntermediate::Reallocate
+    modifier func makeRoom(arena: ArenaAllocator, least: int) {
+        if (least < this.size) {
+            return;
+        }
+        var size = this.size;
+        while (size <= least) {
+            size = size * 2;
+        }
+        let room = arena;
+        safe {
+            let data = room.allocate(size);
+            fillMemory(data, flip(this.negative), size - this.size);
+            copyMemory(data + size - this.size, this.data, this.size);
+            this.data = data;
+        }
+        this.size = size;
+    }
+
+    ## BignumIntermediate::AddInPlace
+    pub modifier func addInPlace(arena: ArenaAllocator, other: BignumOperand) {
+        let sameSign = this.negative == other.negative;
+        let n = this.size - this.leadingZeroBytes();
+        let m = other.size - other.leadingZeroBytes();
+        if (n < m or (sameSign and (this.highestBit() or (other.highestBit() and this.size == other.size)))) {
+            this.makeRoom(arena, if (n < m) { m + 1 } else { this.size + 1 });
+        }
+        var thisIsBigger = true;
+        if (not sameSign) {
+            let order = this.compareMagnitude(other);
+            if (order == 0) {
+                this.initialize(arena);
+                return;
+            }
+            thisIsBigger = order > 0;
+        }
+        let negative: bool = if (thisIsBigger) { this.negative } else { other.negative };
+        addMagnitudes(this.data, this.size, thisIsBigger, this, other);
+        this.negative = negative;
+        checkOverflow(this.data, this.size, negative);
+    }
+}
+
+func zerosInFront(data: int, size: int, negative: bool): int {
+    let zero = flip(negative);
+    var i = 0;
+    while (i < size and load8(data + i) == zero) {
+        i = i + 1;
+    }
+    return i;
+}
+
+# Moves the bytes to the front over the zeros there and tells how many are left, at least one.
+func trimBytes(data: int, size: int, negative: bool): int {
+    let zeros = zerosInFront(data, size, negative);
+    if (zeros == 0) {
+        return size;
+    }
+    if (zeros == size) {
+        return 1;
+    }
+    copyMemory(data, data + zeros, size - zeros);
+    return size - zeros;
+}
+
+# BignumIntermediate::OverOrUnderflow
+func checkOverflow(data: int, size: int, negative: bool) {
+    if (size <= BIGNUM_MAX_DATA_SIZE) {
+        return;
+    }
+    let zeros = zerosInFront(data, size, negative);
+    if (size - zeros > BIGNUM_MAX_DATA_SIZE) {
+        throw OutOfRangeException((if (negative) { "Underflow " } else { "Overflow " }) +
+            "in Bignum Operation. A Bignum can hold max " + BIGNUM_MAX_DATA_SIZE.to_string() +
+            " data bytes. Current bignum has " + (size - zeros).to_string() + " bytes.");
+    }
+}
+
+# BignumAddition: `out` may be the bytes of `a`, which are then `size` long.
+func addMagnitudes(out: int, size: int, aIsBigger: bool, a: BignumOperand, b: BignumOperand) {
+    let negative: bool = if (aIsBigger) { a.negative } else { b.negative };
+    let inverted = flip(negative);
+    let sameSign = a.negative == b.negative;
+    var i = a.size - 1;
+    var j = b.size - 1;
+    var k = size - 1;
+    # what is carried is 0 or 1 when adding, 0 or -1 when subtracting
+    var carry = 0;
+    while (k >= 0) {
+        let x = a.byteAt(i);
+        let y = b.byteAt(j);
+        let sum = carry + (if (sameSign) { x + y } else if (aIsBigger) { x - y } else { y - x });
+        carry = sum >> 8;
+        store8(out + k, (sum & 255) ^ inverted);
+        i = i - 1;
+        j = j - 1;
+        k = k - 1;
+    }
+}
+
+## The bytes that writeBignumSum may need.
+pub func bignumSumBound(a: BignumOperand, b: BignumOperand): int {
+    let n = a.size - a.leadingZeroBytes();
+    let m = b.size - b.leadingZeroBytes();
+    return BIGNUM_HEADER_SIZE + (if (n < m) { m } else { n }) + 1;
+}
+
+## BignumIntermediate::Add: tells how many bytes there are now at `out`.
+pub func writeBignumSum(a: BignumOperand, b: BignumOperand, out: int): int {
+    let bytes = bignumSumBound(a, b) - BIGNUM_HEADER_SIZE;
+    let data = out + BIGNUM_HEADER_SIZE;
+    var aIsBigger = true;
+    if (a.negative != b.negative) {
+        let order = a.compareMagnitude(b);
+        if (order == 0) {
+            writeBignumHeader(out, 1, false);
+            store8(data, 0);
+            return BIGNUM_HEADER_SIZE + 1;
+        }
+        aIsBigger = order > 0;
+    }
+    addMagnitudes(data, bytes, aIsBigger, a, b);
+    let negative: bool = if (aIsBigger) { a.negative } else { b.negative };
+    checkOverflow(data, bytes, negative);
+    let size = trimBytes(data, bytes, negative);
+    writeBignumHeader(out, size, negative);
+    return BIGNUM_HEADER_SIZE + size;
+}
+
+## BignumIntermediate::Negate: as many bytes as the number has.
+pub func writeNegatedBignum(a: BignumOperand, out: int) {
+    let isZero = not a.negative and a.size == 1 and load8(a.data) == 0;
+    writeBignumHeader(out, a.size, if (isZero) { false } else { not a.negative });
+    for (i in 0..a.size) {
+        let byte = load8(a.data + i);
+        store8(out + BIGNUM_HEADER_SIZE + i, if (isZero) { byte } else { 255 - byte });
+    }
+}
+
+## The BIGNUM that a sum has become (BignumIntermediate::ToBignum): size + 3 bytes, after trim.
+pub func writeBignumOf(a: BignumOperand, out: int) {
+    writeBignumHeader(out, a.size, a.negative);
+    copyMemory(out + BIGNUM_HEADER_SIZE, a.data, a.size);
+}
