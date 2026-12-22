@@ -546,3 +546,6 @@
   several lines. 3,000 random results (and 500 with up to thousands of rows) with random settings are the reference's,
   with every name, type, value, NULL and quoted text marked. Values become text one by one until the casts of vectors
   are there (E18).
+- E02.36: `common/progress_bar/`, `common/profiler.loup`, `execution/progress_data.loup`: the bar, the texts of the
+  times and the Kalman filter give the reference's lines and estimates (to the last bit) for 3,000 made-up queries.
+  The executor of E09 has to be a `ProgressSource`; the settings that switch the bar on come with ClientConfig (E09).
