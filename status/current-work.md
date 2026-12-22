@@ -481,4 +481,8 @@
 - Of upstream's statement classes only `relation_statement` is left; it goes with the Relation API.
 - E04.9: copies of every type, form and offset (`tests/unit/types/all_copies.lpscr`), sequences with a selection. The
   entry points for casts come with the cast functions (E18).
-- Next: casts and arithmetic (E04.10 to E04.15).
+- E04.10: `common/operator/numeric_cast.loup`: every number type to every other (`numeric_casts.tsv`, values and error
+  texts); `general_cast.loup` and `function/cast/default_casts.loup` have what a cast reports.
+- The text of FLOAT and DOUBLE is fmt's own algorithm now (`lib/fmt/grisu.loup`): it prints 50331648 where the shortest
+  FLOAT is 50331650. 400,000 texts agree with the reference (`all_real_texts.lpscr`).
+- Next: E04.11 (text to numbers), then E04.12 to E04.15.
