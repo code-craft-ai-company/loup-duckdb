@@ -168,6 +168,12 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   of thousands of elements takes seconds. Keep the lists of code that unit tests run short, or gate the size on
   `hasThreads()`.
 
+- A list constant of a module whose elements are constants of another module can be made before these are, and then
+  holds `none`s (seen interpreted). Give such a list by a function.
+- A program of more than about 2 million syntax nodes that uses `system.text` gets compiler errors in modules that are
+  right: "function '__text_b64_val' expects 1 argument(s)", "the callee's default could not be located for lowering"
+  (loup#2607, `status/loup-asks/A13-program-size.md`). Import `system.text`, `system.env` only in the tools.
+
 When this project hits a new one, add it here and to `CLAUDE.md`, with a repro in `status/loup-asks/`.
 
 ## Tests and the reference
