@@ -1,0 +1,363 @@
+@mode(host.dual)
+
+# Rows in several collections: a hash table that is larger than the memory works on one of them at a time.
+# Upstream: src/common/types/row/partitioned_tuple_data.cpp,
+# src/include/duckdb/common/types/row/partitioned_tuple_data.hpp, and what src/include/duckdb/common/fixed_size_map.hpp
+# is for.
+#
+# How many rows of a chunk go to which partition is in one array with a place for each partition. Upstream has a map for
+# more than 256 of them, so it gets memory for the partitions in another order there. The rows are the same.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.row.tuple_data_collection import (initializeChunkState, rowFormatsOf, TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_layout import (TupleDataLayout);
+from common.types.row.tuple_data_scatter_gather import (computeHeapSizes, scatterColumns);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_DESTROY_AFTER_DONE, PIN_PROPERTIES_UNPIN_AFTER_DONE,
+    TupleDataChunkState, TupleDataPinState);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (fillMemory, load64, store32, store64);
+from platform.thread import (Lock, SleepCheck);
+from storage.buffer.block_handle import (BufferManager);
+
+pub class PartitionedTupleDataAppendState {
+    ## partition_indices: 64 bits for each row, the number of its partition; if `isConstant`, one for all rows.
+    pub let indices: AllocatedData;
+    pub var isConstant: bool = false;
+    ## The rows, those of the first partition first.
+    pub let partitionSel: SelectionVector;
+    ## Where each row is in `partitionSel`.
+    pub let reversePartitionSel: SelectionVector;
+    ## partition_entries: 64 bits for where the rows of a partition end in `partitionSel`, and 64 for how many there
+    ## are.
+    pub var entries: AllocatedData;
+    pub var pinStates: list[TupleDataPinState] = [];
+    pub let chunkState: TupleDataChunkState;
+
+    pub func constructor() {
+        this.indices = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 8);
+        this.partitionSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.reversePartitionSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.entries = defaultAllocator().newData(16);
+        this.chunkState = TupleDataChunkState();
+    }
+
+    pub safe func setConstant(isConstant: bool) { let me = this; me.isConstant = isConstant; }
+
+    pub safe func usePartitions(pinStates: list[TupleDataPinState]) {
+        let me = this;
+        me.pinStates = pinStates;
+        me.entries = defaultAllocator().newData((pinStates.length() + 1) * 16);
+    }
+}
+
+pub abstract class PartitionedTupleData {
+    pub let bufferManager: BufferManager;
+    pub let layout: TupleDataLayout;
+    pub let tag: int;
+    pub var count: int = 0;
+    pub var dataSize: int = 0;
+    ## For `combine`, which several threads call.
+    let lock: Lock;
+    pub var partitions: list[TupleDataCollection] = [];
+
+    pub func constructor(bufferManager: BufferManager, layout: TupleDataLayout, tag: int) {
+        this.bufferManager = bufferManager;
+        this.layout = layout;
+        this.tag = tag;
+        this.lock = Lock();
+    }
+
+    ## ComputePartitionIndices, of `count` rows of a chunk (`selected`, or 0 for the first ones), into
+    ## `state.indices`.
+    abstract func indicesOfChunk(state: PartitionedTupleDataAppendState, chunk: DataChunk, selected: int, count: int);
+    ## The same for rows at the addresses `rows`.
+    abstract func indicesOfRows(state: PartitionedTupleDataAppendState, rows: int, count: int);
+
+    ## RepartitionFinalizeStates: the rows of partition `finished` are all in `target`.
+    func finishPartition(target: PartitionedTupleData, state: PartitionedTupleDataAppendState, finished: int) {}
+
+    pub func partitionCount(): int { return this.partitions.length(); }
+    pub func sizeInBytes(): int { return this.dataSize; }
+
+    pub safe func setPartitions(partitions: list[TupleDataCollection]) {
+        let me = this;
+        me.partitions = partitions;
+    }
+
+    pub func createCollection(): TupleDataCollection {
+        return TupleDataCollection(this.bufferManager, this.layout, this.tag);
+    }
+
+    ## InitializeAppendState
+    pub func initializeAppend(state: PartitionedTupleDataAppendState,
+        properties: int = PIN_PROPERTIES_UNPIN_AFTER_DONE) {
+        var pinStates: list[TupleDataPinState] = [];
+        for (partition in this.partitions) {
+            let pins = TupleDataPinState();
+            partition.initializePins(pins, properties);
+            pinStates.push(pins);
+        }
+        state.usePartitions(pinStates);
+        var columns: list[int] = [];
+        for (i in 0..this.layout.columnCount()) {
+            columns.push(i);
+        }
+        initializeChunkState(state.chunkState, this.layout.types, columns);
+    }
+
+    ## Append: `count` rows of a chunk (-1 for all).
+    pub func append(state: PartitionedTupleDataAppendState, chunk: DataChunk, selected: int = 0, count: int = -1) {
+        rowFormatsOf(state.chunkState, chunk);
+        this.appendUnified(state, chunk, selected, count);
+    }
+
+    ## AppendUnified: after `rowFormatsOf`.
+    pub safe func appendUnified(state: PartitionedTupleDataAppendState, chunk: DataChunk, selected: int = 0,
+        count: int = -1) {
+        let me = this;
+        let rows = if (count < 0) { chunk.count } else { count };
+        if (rows == 0) {
+            return;
+        }
+        me.indicesOfChunk(state, chunk, selected, rows);
+        let only = me.sortByPartition(state, selected, rows);
+        if (only >= 0) {
+            let partition = me.partitions[only];
+            let before = partition.dataSize;
+            partition.appendUnified(state.pinStates[only], state.chunkState, chunk, selected, rows);
+            me.dataSize = me.dataSize + partition.dataSize - before;
+        } else {
+            let order = state.partitionSel.rows;
+            if (not me.layout.allConstant) {
+                computeHeapSizes(state.chunkState, chunk.data, order, rows);
+            }
+            me.buildPartitions(state);
+            scatterColumns(state.chunkState, chunk.data, me.layout, order, rows);
+        }
+        me.count = me.count + rows;
+    }
+
+    ## Append, of rows with their heaps that an iterator is at.
+    pub safe func appendRows(state: PartitionedTupleDataAppendState, input: TupleDataChunkState, count: int) {
+        let me = this;
+        if (count == 0) {
+            return;
+        }
+        me.indicesOfRows(state, input.rowLocations.data, count);
+        let only = me.sortByPartition(state, 0, count);
+        let order = if (only >= 0) { 0 } else { state.partitionSel.rows };
+        if (not me.layout.allConstant) {
+            let sizes = state.chunkState.heapSizes.data;
+            for (i in 0..count) {
+                store64(sizes + i * 8, load64(input.heapSizes.data + selectedRow(order, i) * 8));
+            }
+        }
+        if (only >= 0) {
+            let partition = me.partitions[only];
+            let before = partition.dataSize;
+            partition.build(state.pinStates[only], state.chunkState, 0, count);
+            me.dataSize = me.dataSize + partition.dataSize - before;
+        } else {
+            me.buildPartitions(state);
+        }
+        me.partitions[0].copyRows(state.chunkState, input, order, count);
+        me.count = me.count + count;
+    }
+
+    ## BuildPartitionSel, and GetPartitionIndexIfSinglePartition: if all rows are of one partition this gives its number
+    ## and leaves `partitionSel` as it is; else it gives -1.
+    func sortByPartition(state: PartitionedTupleDataAppendState, selected: int, count: int): int {
+        let indices = state.indices.address;
+        let reverse = state.reversePartitionSel.rows;
+        let entries = state.entries.address;
+        let partitionCount = this.partitions.length();
+        var only = load64(indices);
+        if (partitionCount > 1 and not state.isConstant) {
+            fillMemory(entries, 0, partitionCount * 16);
+            var p = indices;
+            let end = indices + count * 8;
+            while (p < end) {
+                let length = entries + load64(p) * 16 + 8;
+                store64(length, load64(length) + 1);
+                p = p + 8;
+            }
+            if (load64(entries + only * 16 + 8) != count) {
+                only = -1;
+            }
+        } else if (partitionCount == 1) {
+            only = 0;
+        }
+        if (only >= 0) {
+            for (i in 0..count) {
+                store32(reverse + selectedRow(selected, i) * 4, i);
+            }
+            return only;
+        }
+        var offset = 0;
+        for (i in 0..partitionCount) {
+            store64(entries + i * 16, offset);
+            offset = offset + load64(entries + i * 16 + 8);
+        }
+        let order = state.partitionSel.rows;
+        for (i in 0..count) {
+            let row = selectedRow(selected, i);
+            let entry = entries + load64(indices + i * 8) * 16;
+            let at = load64(entry);
+            store32(reverse + row * 4, at);
+            store32(order + at * 4, row);
+            store64(entry, at + 1);
+        }
+        return -1;
+    }
+
+    ## BuildBufferSpace
+    safe func buildPartitions(state: PartitionedTupleDataAppendState) {
+        let me = this;
+        let entries = state.entries.address;
+        for (i in 0..me.partitions.length()) {
+            let length = load64(entries + i * 16 + 8);
+            if (length > 0) {
+                let partition = me.partitions[i];
+                let before = partition.dataSize;
+                partition.build(state.pinStates[i], state.chunkState, load64(entries + i * 16) - length, length);
+                me.dataSize = me.dataSize + partition.dataSize - before;
+            }
+        }
+    }
+
+    ## FlushAppendState: lets go of the pins.
+    pub func flushAppendState(state: PartitionedTupleDataAppendState) {
+        for (i in 0..this.partitions.length()) {
+            this.partitions[i].finalizePinState(state.pinStates[i]);
+        }
+    }
+
+    ## Combine: the rows of the other one become part of this one.
+    pub safe func combine(other: PartitionedTupleData) {
+        let me = this;
+        if (other.count == 0) {
+            return;
+        }
+        me.lock.acquire();
+        try {
+            if (me.partitions.length() == 0) {
+                let theirs: list[TupleDataCollection] = other.partitions;
+                me.partitions = theirs;
+                other.setPartitions([]);
+            } else {
+                if (me.partitions.length() != other.partitions.length()) {
+                    throw InternalException("PartitionedTupleData::Combine with another number of partitions");
+                }
+                for (i in 0..me.partitions.length()) {
+                    me.partitions[i].combine(other.partitions[i]);
+                }
+            }
+            me.count = me.count + other.count;
+            me.dataSize = me.dataSize + other.dataSize;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    pub safe func reset() {
+        let me = this;
+        for (partition in me.partitions) {
+            partition.reset();
+        }
+        me.count = 0;
+        me.dataSize = 0;
+    }
+
+    ## Repartition: all rows go to `target`, which has more partitions, and leave this one empty. `interruption` is
+    ## asked for each chunk.
+    pub safe func repartition(target: PartitionedTupleData, interruption: SleepCheck? = None) {
+        let me = this;
+        let partitionCount = me.partitions.length();
+        if (partitionCount == target.partitions.length()) {
+            target.combine(me);
+            return;
+        }
+        if (partitionCount > target.partitions.length()) {
+            throw InternalException("PartitionedTupleData::Repartition into fewer partitions ("
+                + partitionCount.to_string() + " -> " + target.partitions.length().to_string() + ")");
+        }
+        let state = PartitionedTupleDataAppendState();
+        target.initializeAppend(state);
+        for (i in 0..partitionCount) {
+            let partition = me.partitions[i];
+            if (partition.count > 0) {
+                let iterator = TupleDataChunkIterator(partition, PIN_PROPERTIES_DESTROY_AFTER_DONE, true);
+                var more = true;
+                while (more) {
+                    match (interruption) {
+                        Some(asked) => { asked.check(); }
+                        None => {}
+                    }
+                    target.appendRows(state, iterator.chunkState(), iterator.count());
+                    more = iterator.next();
+                }
+                me.finishPartition(target, state, i);
+            }
+            partition.reset();
+        }
+        target.flushAppendState(state);
+        me.count = 0;
+        me.dataSize = 0;
+    }
+
+    pub func unpin() {
+        for (partition in this.partitions) {
+            partition.unpin();
+        }
+    }
+
+    ## GetUnpartitioned: all rows in one collection. None are left here.
+    pub safe func takeUnpartitioned(): TupleDataCollection {
+        let me = this;
+        let all = me.partitions[0];
+        let fresh = me.createCollection();
+        me.partitions[0] = fresh;
+        for (i in 1..me.partitions.length()) {
+            all.combine(me.partitions[i]);
+        }
+        me.count = 0;
+        me.dataSize = 0;
+        return all;
+    }
+
+    ## GetSizesAndCounts: adds to both lists, which have a place for each partition.
+    pub func addSizesAndCounts(edits sizes: list[int], edits counts: list[int]) {
+        for (i in 0..this.partitions.length()) {
+            sizes[i] = sizes[i] + this.partitions[i].sizeInBytes();
+            counts[i] = counts[i] + this.partitions[i].count;
+        }
+    }
+
+    ## Verify, which upstream does in debug builds.
+    pub func verify() {
+        var rows = 0;
+        var bytes = 0;
+        for (partition in this.partitions) {
+            partition.verify();
+            rows = rows + partition.count;
+            bytes = bytes + partition.dataSize;
+        }
+        if (rows != this.count or bytes != this.dataSize) {
+            throw InternalException("a PartitionedTupleData does not have the rows or the bytes of its partitions");
+        }
+    }
+
+    pub func toString(): string {
+        var parts: list[string] = ["PartitionedTupleData - [" + this.partitions.length().to_string() + " Partitions, "
+            + this.count.to_string() + " Rows]\n"];
+        for ((i, partition) in this.partitions.enumerate()) {
+            let text = partition.toString();
+            parts.push("Partition " + i.to_string() + ": " + text);
+        }
+        return parts.join("");
+    }
+}

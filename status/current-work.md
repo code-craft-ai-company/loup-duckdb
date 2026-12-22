@@ -513,4 +513,9 @@
   pointers that move), scatter and gather of every type, the collection and its iterator. `tests/unit/row/rows.tsv` has
   rows and heaps of the reference library, byte for byte (1,500 random chunks were compared once more). Where it writes
   bits it never set, these are zeros here. Large collections are destroyed by one thread until there are tasks (E09).
-- Next: E04.22 (RowMatcher, aggregates in rows), and E04.23 on.
+- E04.22: `common/row_operations/row_matcher.loup` (what matches, and in which order, is that of the reference library in
+  `matches.tsv`; 1,500 larger random cases were compared once more) and `row_aggregate.loup`; the callbacks for states
+  are `StateFunctions` of `aggregate_object.loup`. Filters of aggregates come with E10.
+- E04.23: `common/types/row/block_iterator.loup`: a place among rows is one integer; `RowPlaces` says where the row is.
+- E04.24: `common/types/row/partitioned_tuple_data.loup` and `common/radix_partitioning.loup`.
+- Next: E04.25 to E04.27 (columnar collections).

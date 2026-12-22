@@ -1,0 +1,297 @@
+@mode(host.dual)
+
+# Compares the rows of a chunk with rows of a hash table, column after column.
+# Upstream: src/common/row_operations/row_matcher.cpp.
+#
+# Upstream has a loop for each type, operator and mix of NULLs. Here the values of both sides are brought together first
+# and compared with the loops of common/operator/comparison_operators.loup.
+# LIST, ARRAY and the comparisons of a STRUCT that are not equality go through vectors, and there NULLs have a place in
+# the order and are equal to each other, whatever the operator.
+
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, expressionTypeToChars);
+from common.exception import (InternalException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT,
+    structInfo);
+from common.types.row.tuple_data_allocator import (rowColumnIsValid);
+from common.types.row.tuple_data_layout import (TupleDataLayout);
+from common.types.row.tuple_data_scatter_gather import (formatOf, gatherColumn);
+from common.types.row.tuple_data_states import (TupleDataChunkState, TupleDataVectorFormat);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (structChild, Vector);
+from common.vector_operations.binary_executor import (BinaryTest, nullBit, selectBytes);
+from common.vector_operations.is_distinct_from import (selectWithNulls);
+from os.memory import (load16, load32, load64, load8, store16, store32, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+
+## MatchFunction: how a column is compared.
+class ColumnMatch {
+    pub let operation: int;
+    ## What compares two values, or None for nested types.
+    pub let kernel: BinaryTest?;
+    ## What a NULL gives, as testRows of binary_executor.loup has it.
+    pub let nulls: int;
+    ## The members of a STRUCT, when it is compared like a row.
+    pub let members: list[ColumnMatch];
+
+    pub func constructor(operation: int, kernel: BinaryTest?, nulls: int, members: list[ColumnMatch]) {
+        this.operation = operation;
+        this.kernel = kernel;
+        this.nulls = nulls;
+        this.members = members;
+    }
+}
+
+## GetMatchFunction
+func columnMatch(t: LogicalType, operation: int): ColumnMatch {
+    let physical = t.internalType();
+    let isStruct = physical == PHYSICAL_TYPE_STRUCT;
+    let isList = physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY;
+    let nulls = nullsOf(operation,
+        if (isStruct) { "GetStructMatchFunction" } else if (isList) { "GetListMatchFunction" } else {
+            "GetMatchFunction"
+        });
+    var members: list[ColumnMatch] = [];
+    if (isStruct) {
+        if (operation == EXPRESSION_TYPE_COMPARE_EQUAL or operation == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+            let info = structInfo(t);
+            for (i in 0..info.childTypes.length()) {
+                let member = columnMatch(info.childTypes[i], EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM);
+                members.push(member);
+            }
+        }
+        return ColumnMatch(operation, None, nulls, members);
+    }
+    if (isList) {
+        return ColumnMatch(operation, None, nulls, members);
+    }
+    let plain = if (operation == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) { EXPRESSION_TYPE_COMPARE_NOTEQUAL } else {
+        if (operation == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) { EXPRESSION_TYPE_COMPARE_EQUAL } else { operation }
+    };
+    let kernel = comparisonOf(plain, physical);
+    return ColumnMatch(operation, Some(kernel), nulls, members);
+}
+
+func nullsOf(operation: int, caller: string): int {
+    if (operation == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) {
+        return 3;
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+        return 4;
+    }
+    if (operation == EXPRESSION_TYPE_COMPARE_EQUAL or operation == EXPRESSION_TYPE_COMPARE_NOTEQUAL
+        or operation == EXPRESSION_TYPE_COMPARE_GREATERTHAN or operation == EXPRESSION_TYPE_COMPARE_LESSTHAN
+        or operation == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO
+        or operation == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO) {
+        return 0;
+    }
+    throw InternalException("Unsupported ExpressionType for RowMatcher::" + caller + ": "
+        + expressionTypeToChars(operation));
+}
+
+pub class RowMatcher {
+    let layout: TupleDataLayout;
+    let columns: list[int];
+    let matches: list[ColumnMatch];
+
+    ## `predicates` are ExpressionTypes for the columns in `columns`, or for the first ones if that is empty.
+    pub func constructor(layout: TupleDataLayout, predicates: list[int], columns: list[int] = []) {
+        var chosen: list[int] = [];
+        var matches: list[ColumnMatch] = [];
+        for ((i, predicate) in predicates.enumerate()) {
+            let column = if (columns.length() == 0) { i } else { columns[i] };
+            chosen.push(column);
+            let made = columnMatch(layout.types[column], predicate);
+            matches.push(made);
+        }
+        this.layout = layout;
+        this.columns = chosen;
+        this.matches = matches;
+    }
+
+    ## Match: the first `count` rows of `sel` are rows of the chunk, which `state` has the formats of, and of the
+    ## addresses at `rows` as well. Those that match stay in `sel`, and the result says how many these are. The others
+    ## are added to `noMatch`, after the `noMatchCount` that it has already, unless it has no room for rows because
+    ## nobody wants them.
+    pub func matchRows(chunk: DataChunk, state: TupleDataChunkState, sel: SelectionVector, count: int, rows: int,
+        noMatch: SelectionVector, noMatchCount: int): int {
+        # two values of up to 16 bytes and a boolean for each row
+        let room = allocateBytes(count * 33 + 1);
+        var left = count;
+        for ((i, column) in this.columns.enumerate()) {
+            let others = if (noMatch.rows == 0) { 0 } else { noMatch.rows + (noMatchCount + count - left) * 4 };
+            left = matchColumn(this.matches[i], chunk.data[column], formatOf(state, column), sel, left, this.layout,
+                rows, 0, column, others, room);
+        }
+        freeBytes(room, count * 33 + 1);
+        return left;
+    }
+}
+
+## `others` is where the rows go that do not match, or 0; `base` is where the row of the layout begins, for a STRUCT in
+## a row.
+func matchColumn(rule: ColumnMatch, source: Vector, format: TupleDataVectorFormat, sel: SelectionVector, count: int,
+    layout: TupleDataLayout, rows: int, base: int, column: int, others: int, room: int): int {
+    if (count == 0) {
+        return 0;
+    }
+    match (rule.kernel) {
+        Some(kernel) => {
+            return matchValues(kernel, rule.nulls, format, sel, count, layout, rows, base, column, others, room);
+        }
+        None => {}
+    }
+    if (rule.members.length() > 0) {
+        return matchStruct(rule, source, format, sel, count, layout, rows, base, column, others, room);
+    }
+    return matchNested(rule.operation, source, sel, count, layout, rows, base, column, others);
+}
+
+## TemplatedMatch
+func matchValues(kernel: BinaryTest, nulls: int, format: TupleDataVectorFormat, sel: SelectionVector, count: int,
+    layout: TupleDataLayout, rows: int, base: int, column: int, others: int, room: int): int {
+    let view = format.unified;
+    let words = view.validity.words;
+    let place = base + layout.offsets[column];
+    let hasNulls = words != 0 or not layout.allValid;
+    let size = kernel.size;
+    let bytes = room + count * 32;
+    if (not hasNulls or not kernel.hasPointers) {
+        let mine = room;
+        let theirs = room + count * 16;
+        collect(view.data, view.rows, sel.rows, count, size, mine);
+        collectFromRows(rows, place, sel.rows, count, size, theirs);
+        kernel.fill(mine, size, theirs, size, bytes, count);
+    }
+    if (hasNulls) {
+        for (i in 0..count) {
+            let index = load32(sel.rows + i * 4);
+            let at = selectedRow(view.rows, index);
+            let row = load64(rows + index * 8);
+            let leftValid = rowIsValid(words, at);
+            let rightValid = layout.allValid or rowColumnIsValid(row + base, column);
+            if (not leftValid or not rightValid) {
+                store8(bytes + i, nullBit(nulls, leftValid, rightValid));
+            } else if (kernel.hasPointers) {
+                store8(bytes + i, if (kernel.test(view.data + at * size, row + place)) { 1 } else { 0 });
+            }
+        }
+    }
+    return selectBytes(bytes, count, sel.rows, sel.rows, others);
+}
+
+## The values of the rows of the chunk, one after another.
+func collect(data: int, chosen: int, selected: int, count: int, size: int, target: int) {
+    var out = target;
+    var p = selected;
+    let end = p + count * 4;
+    if (size == 8) {
+        while (p < end) {
+            store64(out, load64(data + selectedRow(chosen, load32(p)) * 8));
+            p = p + 4;
+            out = out + 8;
+        }
+    } else if (size == 4) {
+        while (p < end) {
+            store32(out, load32(data + selectedRow(chosen, load32(p)) * 4));
+            p = p + 4;
+            out = out + 4;
+        }
+    } else {
+        while (p < end) {
+            copyValue(out, data + selectedRow(chosen, load32(p)) * size, size);
+            p = p + 4;
+            out = out + size;
+        }
+    }
+}
+
+## And those of the rows at the addresses.
+func collectFromRows(rows: int, place: int, selected: int, count: int, size: int, target: int) {
+    var out = target;
+    var p = selected;
+    let end = p + count * 4;
+    if (size == 8) {
+        while (p < end) {
+            store64(out, load64(load64(rows + load32(p) * 8) + place));
+            p = p + 4;
+            out = out + 8;
+        }
+    } else if (size == 4) {
+        while (p < end) {
+            store32(out, load32(load64(rows + load32(p) * 8) + place));
+            p = p + 4;
+            out = out + 4;
+        }
+    } else {
+        while (p < end) {
+            copyValue(out, load64(rows + load32(p) * 8) + place, size);
+            p = p + 4;
+            out = out + size;
+        }
+    }
+}
+
+func copyValue(target: int, source: int, size: int) {
+    if (size == 16) {
+        store64(target, load64(source));
+        store64(target + 8, load64(source + 8));
+    } else if (size == 2) {
+        store16(target, load16(source));
+    } else {
+        store8(target, load8(source));
+    }
+}
+
+## StructMatchEquality: a STRUCT that is NULL on one side is decided here, and the members by themselves.
+func matchStruct(rule: ColumnMatch, source: Vector, format: TupleDataVectorFormat, sel: SelectionVector, count: int,
+    layout: TupleDataLayout, rows: int, base: int, column: int, others: int, room: int): int {
+    let view = format.unified;
+    let words = view.validity.words;
+    var left = count;
+    if (words != 0 or not layout.allValid) {
+        let bytes = room + count * 32;
+        for (i in 0..count) {
+            let index = load32(sel.rows + i * 4);
+            let leftValid = rowIsValid(words, selectedRow(view.rows, index));
+            let rightValid = layout.allValid or rowColumnIsValid(load64(rows + index * 8) + base, column);
+            store8(bytes + i, if (leftValid and rightValid) { 1 } else { nullBit(rule.nulls, leftValid, rightValid) });
+        }
+        left = selectBytes(bytes, count, sel.rows, sel.rows, others);
+    }
+    let inner = layout.structLayout(column);
+    let place = base + layout.offsets[column];
+    for ((i, member) in rule.members.enumerate()) {
+        let rest = if (others == 0) { 0 } else { others + (count - left) * 4 };
+        left = matchColumn(member, structChild(source, i), format.children[i], sel, left, inner, rows, place, i, rest,
+            room);
+    }
+    return left;
+}
+
+## GenericNestedMatch
+func matchNested(operation: int, source: Vector, sel: SelectionVector, count: int, layout: TupleDataLayout, rows: int,
+    base: int, column: int, others: int): int {
+    let starts = allocateBytes(count * 8);
+    for (i in 0..count) {
+        store64(starts + i * 8, load64(rows + load32(sel.rows + i * 4) * 8) + base);
+    }
+    let key = Vector(layout.types[column]);
+    gatherColumn(layout, starts, column, 0, count, key, 0, None);
+    freeBytes(starts, count * 8);
+    let sliced = Vector(source.valueType, false);
+    sliced.reference(source);
+    sliced.slice(sel, count);
+    let rest = SelectionVector();
+    if (others != 0) {
+        safe {
+            rest.useRows(others);
+        }
+    }
+    return selectWithNulls(operation, sliced, key, sel, count, sel, rest);
+}
