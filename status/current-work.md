@@ -667,7 +667,18 @@
   `source/function/{function_list,built_in_functions}.loup` and `source/extension/core_functions/function_list.loup`
   register those that are ported. `tests/unit/function/function_entries.tsv` has every entry of the reference with its
   descriptions and overloads: the test compares each function that gets registered with it.
-- The cost of an implicit cast for all pairs of 81 types equals the reference (`tests/unit/planner/cast_cost_test.lpscr`).
+- The cost of an implicit cast for all pairs of 81 types equals the reference
+  (`tests/unit/planner/cast_cost_test.lpscr`).
 - `source/main/config.loup` has `parseLogicalType` only.
 - Open: aggregates in the lists (E19), collations in the catalog (they wait for `lower`, `strip_accents`,
   `nfc_normalize`), registration when a database opens (E13).
+
+## 2026-12-23: The design of the binder, and how names find columns (E07.2, E07.4) (cloud session)
+
+- `docs/design/binder.md`: the modules (`BinderBase` and functions, since imports may not go in a circle), who holds
+  whom, how expressions are replaced, errors, order, limits.
+- `source/planner/{binding_alias,bind_result,table_binding,bind_context}.loup`, `source/common/column_index.loup`,
+  `setChildList` of the parsed expressions.
+- Checked against the reference: 20,000 bind contexts with 162,877 answers (names, errors, candidates, `*`, USING,
+  positions), 0 differ, no leaks natively.
+- Open in E07.4: the binding of a CTE that is bound late (E07.32); generated columns are tested with whole queries.

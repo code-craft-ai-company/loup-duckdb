@@ -1,0 +1,67 @@
+# The binder
+
+How a statement becomes a plan (E07.2). Upstream: `src/planner/binder.cpp`, `src/planner/binder/`,
+`src/planner/expression_binder.cpp`, `src/planner/expression_binder/`, `src/planner/bind_context.cpp`,
+`src/planner/table_binding.cpp`.
+
+## Modules
+
+Upstream has one class `Binder` whose methods stand in some eighty files, and likewise `ExpressionBinder`. A Loup class
+is one module, and modules may not import each other in a circle. So:
+
+- `BinderBase` (`source/planner/binder_base.loup`) has the state of a binder and, as abstract methods, the few entries
+  through which the parts call each other: bind a query node, bind a table reference, make a child binder, plan a
+  subquery.
+- The methods of each upstream file are functions in the module of the same path, with the binder as their first
+  argument: `Binder::Bind(JoinRef &)` is `bindJoinRef(binder, ref)` in `source/planner/binder/tableref/`.
+- `Binder` (`source/planner/binder.loup`) extends `BinderBase`, imports all of them and answers the abstract methods.
+- `ExpressionBinderBase` and `ExpressionBinder` are made the same way; the binders of clauses extend
+  `ExpressionBinder`.
+
+## Who holds whom
+
+- A binder holds its parent, never a child. Its `BindContext` holds bindings and does not know the binder (upstream asks
+  it for the binding mode only, which is an argument here).
+- `GlobalBinderState` is shared by all binders of a statement, `QueryBinderState` by those of one query (a view starts a
+  new one). An expression binder holds its binder, and the query state holds the active expression binders: a circle,
+  cut by `close()`, which stands for the destructor and is called in a `finally`.
+- A `CTEBinding` that nobody has named holds its bind state, that holds the binder, and the binder holds the binding.
+  The global state knows these bindings; `GlobalBinderState.release()`, at the end of the statement whether it failed or
+  not, drops their states and the active binders.
+- A `TableBinding` and the scan of its table share a `ColumnIndexList` (`source/common/column_index.loup`): binding a
+  column adds it to what the scan reads.
+
+## Replacing expressions
+
+Upstream passes `unique_ptr<ParsedExpression> &` and puts a `BoundExpression` where the syntax was. What failed stays as
+it is, so when an outer query tries again, what the inner one has bound stays bound. Here a function that may replace
+an expression returns what belongs in its place, and the caller stores it, also after an error. Walks over all children
+take `childList()` and give the changed list to `setChildList()`.
+
+## Errors
+
+An error that another scope may still repair comes back in a `BindResult`, or in a `BindError` that the caller passed
+on; everything else is thrown, at the same places as upstream. `BindError.keepFirst` is for the children of an
+expression, where the first error counts. Candidates and the order of the extra information are in
+`source/planner/bind_result.loup`. An exception may leave active expression binders behind: code that catches one while
+binding goes on puts the list back as it was.
+
+## Order
+
+| Upstream container | Order here |
+| --- | --- |
+| EXCLUDE, REPLACE, RENAME of a star | upstream's, made by the parser with `source/common/unordered_order.loup` |
+| sets of USING columns (by address) | as they were added; upstream's order differs from run to run |
+| `name_map` of a binding | never walked where it shows |
+| table names, replacement scans | upstream's, through `unordered_order.loup`, when they are read |
+
+## Limits
+
+`max_expression_depth` (1000) counts three things with the same error: binders inside binders (`Binder::IncreaseDepth`),
+expressions inside expressions (`StackCheck`), where a new expression binder starts 5 above the active one, and the
+parser's own depth. Native stacks must hold what the limit allows (E07.51 measures it).
+
+## Tests
+
+`tests/unit/planner/bind_contexts.tsv` has bind contexts that the reference filled with random tables and asked for
+names, with its answers and errors.

@@ -1,0 +1,876 @@
+@mode(host.dual)
+
+# The tables and columns that the binder of a query has met, and how names find them.
+# Upstream: src/planner/bind_context.cpp, src/include/duckdb/planner/bind_context.hpp.
+# Upstream's object knows its binder, only to ask for the binding mode: here generateAllColumnExpressions is told.
+# The sets of USING columns are ordered by their addresses upstream, and here by when they were added.
+
+from catalog.catalog_entry import (StandardEntry);
+from catalog.catalog_entry.table_catalog_entry import (VirtualColumn);
+from common.column_index import (ColumnIndexList);
+from common.enum_util import (EXPRESSION_TYPE_OPERATOR_COALESCE, LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (BinderException, InternalException);
+from common.string_util import (candidatesMessage, ciEquals, lower, similarityRating, topNJaroWinkler, topNRated);
+from common.types.logical_type import (LogicalType, structInfo);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.expression.positional_reference_expression import (PositionalReferenceExpression);
+from parser.expression.star_expression import (StarExpression, qualifiedColumnMatches);
+from parser.parsed_expression import (ParsedExpression);
+from parser.qualified_name import (QualifiedColumnName, qualifiedColumnNameToString);
+from planner.bind_result import (BindError, BindResult);
+from planner.binding_alias import (BindingAlias, aliasOfColumnRef, columnRefOf, qualifiedColumnOf);
+from planner.table_binding import (Binding, BINDING_TYPE_BASE, BINDING_TYPE_TABLE, CTEBinding, EntryBinding,
+    TableBinding);
+
+## The columns that a USING of a join makes one.
+pub class UsingColumnSet {
+    pub var primaryBinding: BindingAlias;
+    pub var bindings: list[BindingAlias] = [];
+
+    pub func constructor() { this.primaryBinding = BindingAlias(); }
+
+    pub safe func setPrimaryBinding(alias: BindingAlias) {
+        let me = this;
+        me.primaryBinding = alias;
+    }
+
+    pub safe func addBinding(alias: BindingAlias) {
+        let me = this;
+        me.bindings.push(alias);
+    }
+
+    pub safe func removeBinding(alias: BindingAlias) {
+        let me = this;
+        var kept: list[BindingAlias] = [];
+        for (binding in me.bindings) {
+            if (not binding.equals(alias)) {
+                kept.push(binding);
+            }
+        }
+        me.bindings = kept;
+    }
+}
+
+## The sets for one name of a column.
+class UsingColumn {
+    pub let name: string;
+    pub var sets: list[UsingColumnSet] = [];
+
+    pub func constructor(name: string) { this.name = name; }
+
+    pub safe func add(set: UsingColumnSet) {
+        let me = this;
+        for (i in 0..me.sets.length()) {
+            if (me.sets[i] == set) {
+                return;
+            }
+        }
+        me.sets.push(set);
+    }
+
+    pub safe func remove(set: UsingColumnSet) {
+        let me = this;
+        var kept: list[UsingColumnSet] = [];
+        for (known in me.sets) {
+            if (known != set) {
+                kept.push(known);
+            }
+        }
+        me.sets = kept;
+    }
+}
+
+## The column that #1 stands for, or why there is none.
+pub class PositionedColumn {
+    pub let table: string;
+    pub let column: string;
+    pub let error: string;
+
+    pub func constructor(table: string, column: string, error: string = "") {
+        this.table = table;
+        this.column = column;
+        this.error = error;
+    }
+}
+
+func minimumUniqueAlias(alias: BindingAlias, other: BindingAlias): string {
+    if (not ciEquals(alias.name(), other.name())) {
+        return alias.name();
+    }
+    if (not ciEquals(alias.schema, other.schema)) {
+        return alias.schema + "." + alias.name();
+    }
+    return alias.toString();
+}
+
+func getCandidateAlias(mainAlias: BindingAlias, newAlias: BindingAlias): string {
+    var out = "";
+    if (mainAlias.catalog != "" and newAlias.catalog != "") {
+        out = newAlias.catalog + ".";
+    }
+    if (mainAlias.schema != "" and newAlias.schema != "") {
+        out = out + newAlias.schema + ".";
+    }
+    return out + newAlias.name();
+}
+
+func ambiguityException(alias: BindingAlias, bindings: list[Binding]): string {
+    var out = "(use: ";
+    let count = bindings.length();
+    for (i in 0..count) {
+        if (i > 0) {
+            out = out + if (i + 1 == count) { " or " } else { ", " };
+        }
+        let current = bindings[i].alias;
+        var minimum = "";
+        var isDuplicate = false;
+        for (k in 0..count) {
+            if (k == i) {
+                continue;
+            }
+            let other = bindings[k].alias;
+            isDuplicate = isDuplicate or current.equals(other);
+            let candidate = minimumUniqueAlias(current, other);
+            if (candidate.byteLength() > minimum.byteLength()) {
+                minimum = candidate;
+            }
+        }
+        if (isDuplicate) {
+            out = "(duplicate alias \"" + alias.toString()
+                + "\", explicitly alias one of the tables using \"AS my_alias\"";
+        } else {
+            out = out + minimum;
+        }
+    }
+    return out + ")";
+}
+
+## What * has left out, replaced and written so far.
+class StarExpansion {
+    pub let star: StarExpression;
+    pub var out: list[ParsedExpression] = [];
+    var excluded: list[QualifiedColumnName] = [];
+    var replaced: dict[string, bool] = {};
+
+    pub func constructor(star: StarExpression) { this.star = star; }
+
+    ## CheckExclusionList
+    pub safe func isExcluded(name: QualifiedColumnName): bool {
+        let me = this;
+        let star = me.star;
+        for (i in 0..star.excludeList.length()) {
+            let entry = star.excludeList[i];
+            if (qualifiedColumnMatches(entry, name)) {
+                me.excluded.push(name);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## The place of a replacement for this column, or -1.
+    func replacementOf(key: string): int {
+        let star = this.star;
+        for (i in 0..star.replaceList.length()) {
+            if (lower(star.replaceList[i].name) == key) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    ## HandleRename, and the push behind it: a replacement is written once.
+    pub safe func add(name: QualifiedColumnName, expression: ParsedExpression) {
+        let me = this;
+        let star = me.star;
+        let key = lower(name.column);
+        let at = me.replacementOf(key);
+        if (at < 0) {
+            me.addRenamed(name, expression);
+        } else if (not me.replaced.contains(key)) {
+            me.replaced[key] = true;
+            let entry = star.replaceList[at];
+            let result = entry.expression.copy();
+            result.alias = entry.name;
+            me.addRenamed(name, result);
+        }
+    }
+
+    safe func addRenamed(name: QualifiedColumnName, expression: ParsedExpression) {
+        let me = this;
+        let star = me.star;
+        let result = expression;
+        for (i in 0..star.renameList.length()) {
+            let entry = star.renameList[i];
+            if (qualifiedColumnMatches(entry.column, name)) {
+                result.alias = entry.newName;
+                break;
+            }
+        }
+        me.out.push(result);
+    }
+
+    func place(): string {
+        return if (this.star.relationName == "") { "FROM clause" } else { this.star.relationName };
+    }
+
+    ## Whether all that EXCLUDE and REPLACE name was there.
+    pub func verify() {
+        for (entry in this.star.excludeList) {
+            var found = false;
+            for (name in this.excluded) {
+                found = found or qualifiedColumnMatches(name, entry);
+            }
+            if (not found) {
+                throw BinderException("Column \"" + qualifiedColumnNameToString(entry)
+                    + "\" in EXCLUDE list not found in " + this.place());
+            }
+        }
+        for (entry in this.star.replaceList) {
+            if (not this.replaced.contains(lower(entry.name))) {
+                throw BinderException("Column \"" + entry.name + "\" in REPLACE list not found in " + this.place());
+            }
+        }
+    }
+}
+
+pub class BindContext {
+    ## In the order in which they came.
+    pub var bindings: list[Binding] = [];
+    var usingColumns: list[UsingColumn] = [];
+    pub var cteBindings: list[CTEBinding] = [];
+
+    pub func constructor() {}
+
+    ## GetMatchingBinding: the table that has a column of this name, an error if several have.
+    pub func getMatchingBinding(columnName: string, position: int = -1): Binding? {
+        var found = -1;
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            if (this.getUsingBindingOf(columnName, binding.alias) != None
+                or not binding.hasMatchingBinding(columnName)) {
+                continue;
+            }
+            if (found >= 0) {
+                let first = this.bindings[found].alias;
+                throw BinderException("Ambiguous reference to column name \"" + columnName + "\" (use: \""
+                    + minimumUniqueAlias(first, binding.alias) + "." + columnName + "\" or \""
+                    + minimumUniqueAlias(binding.alias, first) + "." + columnName + "\")", position);
+            }
+            found = i;
+        }
+        if (found < 0) {
+            return None;
+        }
+        return Some(this.bindings[found]);
+    }
+
+    ## GetMatchingBindings: all tables that have it.
+    pub func getMatchingBindings(columnName: string): list[Binding] {
+        var out: list[Binding] = [];
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            if (binding.hasMatchingBinding(columnName)) {
+                out.push(binding);
+            }
+        }
+        return out;
+    }
+
+    ## GetSimilarBindings: the columns whose names are most like it.
+    pub func getSimilarBindings(columnName: string): list[string] {
+        var texts: list[string] = [];
+        var ratings: list[float] = [];
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            for (name in binding.names) {
+                ratings.push(similarityRating(name, columnName));
+                let matching = this.getMatchingBindings(name);
+                if (matching.length() > 1) {
+                    texts.push(binding.name() + "." + name);
+                } else {
+                    texts.push(name);
+                }
+            }
+        }
+        return topNRated(texts, ratings);
+    }
+
+    func usingIndex(columnName: string): int {
+        for (i in 0..this.usingColumns.length()) {
+            if (ciEquals(this.usingColumns[i].name, columnName)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    pub safe func addUsingBinding(columnName: string, set: UsingColumnSet) {
+        let me = this;
+        var at = me.usingIndex(columnName);
+        if (at < 0) {
+            at = me.usingColumns.length();
+            let column = UsingColumn(columnName);
+            me.usingColumns.push(column);
+        }
+        let known = me.usingColumns[at];
+        safe {
+            known.add(set);
+        }
+    }
+
+    ## GetUsingBinding: the set of USING for this name; several are an error.
+    pub func getUsingBinding(columnName: string): UsingColumnSet? {
+        let at = this.usingIndex(columnName);
+        if (at < 0) {
+            return None;
+        }
+        let sets = this.usingColumns[at].sets;
+        if (sets.length() > 1) {
+            var error = "Ambiguous column reference: column \"" + columnName + "\" can refer to either:\n";
+            for (set in sets) {
+                var parts: list[string] = [];
+                for (binding in set.bindings) {
+                    parts.push(binding.name() + "." + this.getActualColumnName(binding, columnName));
+                }
+                error = error + "[" + parts.join(", ") + "]";
+            }
+            throw BinderException(error);
+        }
+        return Some(sets[0]);
+    }
+
+    ## GetUsingBinding: the set of USING for this name that has a column of the table.
+    pub func getUsingBindingOf(columnName: string, alias: BindingAlias): UsingColumnSet? {
+        if (not alias.isSet()) {
+            throw InternalException("GetUsingBinding: expected non-empty binding_name");
+        }
+        let at = this.usingIndex(columnName);
+        if (at < 0) {
+            return None;
+        }
+        let sets = this.usingColumns[at].sets;
+        for (i in 0..sets.length()) {
+            let set = sets[i];
+            for (k in 0..set.bindings.length()) {
+                if (set.bindings[k].equals(alias)) {
+                    return Some(set);
+                }
+            }
+        }
+        return None;
+    }
+
+    pub safe func removeUsingBinding(columnName: string, set: UsingColumnSet) {
+        let me = this;
+        let at = me.usingIndex(columnName);
+        if (at < 0) {
+            throw InternalException("Attempting to remove using binding that is not there");
+        }
+        let column = me.usingColumns[at];
+        safe {
+            column.remove(set);
+        }
+        if (column.sets.length() == 0) {
+            me.dropUsingColumn(columnName);
+        }
+    }
+
+    safe func dropUsingColumn(columnName: string) {
+        let me = this;
+        var kept: list[UsingColumn] = [];
+        for (column in me.usingColumns) {
+            if (not ciEquals(column.name, columnName)) {
+                kept.push(column);
+            }
+        }
+        me.usingColumns = kept;
+    }
+
+    ## TransferUsingBinding: takes the set of a side of a join over as a part of a new one.
+    pub safe func transferUsingBinding(current: BindContext, currentSet: UsingColumnSet?, newSet: UsingColumnSet,
+        columnName: string) {
+        let me = this;
+        me.addUsingBinding(columnName, newSet);
+        match (currentSet) {
+            Some(set) => {
+                safe {
+                    current.removeUsingBinding(columnName, set);
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## GetActualColumnName: as the table spells it.
+    pub func getActualColumnName(alias: BindingAlias, columnName: string): string {
+        let failure = BindError();
+        match (this.getBinding(alias, failure)) {
+            Some(binding) => { return actualColumnName(binding, columnName); }
+            None => {
+                let why: string = match (failure.error) {
+                    Some(e) => { e.rawMessage }
+                    None => { "" }
+                };
+                throw InternalException("No binding with name \"" + alias.name() + "\": " + why);
+            }
+        }
+    }
+
+    ## CreateColumnReference: a qualified reference, or the expression of a generated column.
+    pub func createColumnReference(alias: BindingAlias, columnName: string,
+        expandGenerated: bool = true): ParsedExpression {
+        let out = columnRefOf(alias, columnName);
+        let failure = BindError();
+        match (this.getBindingWith(alias, columnName, failure)) {
+            Some(binding) => {
+                let at = binding.getBindingIndex(columnName);
+                if (expandGenerated and binding.bindingType == BINDING_TYPE_TABLE) {
+                    let table: TableBinding = binding as TableBinding;
+                    if (table.isGenerated(at)) {
+                        return expandGeneratedColumn(table, columnName);
+                    }
+                }
+                # the name as the table spells it
+                if (at >= 0 and binding.names[at] != columnName) {
+                    safe {
+                        out.alias = binding.names[at];
+                    }
+                }
+            }
+            None => {}
+        }
+        return out;
+    }
+
+    ## GetBindings: the tables that an alias names; without any there is an error.
+    pub func getBindings(alias: BindingAlias, failure: BindError): list[Binding] {
+        if (not alias.isSet()) {
+            throw InternalException("BindingAlias is not set");
+        }
+        var out: list[Binding] = [];
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            if (binding.alias.matches(alias)) {
+                out.push(binding);
+            }
+        }
+        if (out.length() == 0) {
+            var candidates: list[string] = [];
+            for (i in 0..this.bindings.length()) {
+                candidates.push(getCandidateAlias(alias, this.bindings[i].alias));
+            }
+            let mainAlias = getCandidateAlias(alias, alias);
+            let closest = topNJaroWinkler(candidates, mainAlias);
+            safe {
+                failure.fail("Referenced table \"" + mainAlias + "\" not found!"
+                    + candidatesMessage(closest, "Candidate tables"));
+            }
+        }
+        return out;
+    }
+
+    ## GetBinding, of an alias and a column.
+    pub func getBindingWith(alias: BindingAlias, columnName: string, failure: BindError): Binding? {
+        let matching = this.getBindings(alias, failure);
+        if (matching.length() == 0) {
+            return None;
+        }
+        var found = -1;
+        for (i in 0..matching.length()) {
+            if (not matching[i].hasMatchingBinding(columnName)) {
+                continue;
+            }
+            if (found >= 0) {
+                throw ambiguousTable(alias, matching);
+            }
+            found = i;
+        }
+        if (found < 0) {
+            let first = matching[0];
+            let error = first.columnNotFoundError(columnName);
+            safe {
+                failure.setError(Some(error));
+            }
+            return None;
+        }
+        return Some(matching[found]);
+    }
+
+    ## GetBinding, of an alias.
+    pub func getBinding(alias: BindingAlias, failure: BindError): Binding? {
+        let matching = this.getBindings(alias, failure);
+        if (matching.length() == 0) {
+            return None;
+        }
+        if (matching.length() > 1) {
+            throw ambiguousTable(alias, matching);
+        }
+        return Some(matching[0]);
+    }
+
+    ## BindColumn, of a qualified reference.
+    pub func bindColumn(colref: ColumnRefExpression, depth: int): BindResult {
+        if (not colref.isQualified()) {
+            throw InternalException("Could not bind alias \"" + colref.columnName() + "\"!");
+        }
+        let failure = BindError();
+        let alias = aliasOfColumnRef(colref);
+        match (this.getBindingWith(alias, colref.columnName(), failure)) {
+            Some(binding) => {
+                safe {
+                    return binding.bind(colref, depth);
+                }
+            }
+            None => { return BindResult(None, failure.error); }
+        }
+    }
+
+    ## BindColumn, of a position.
+    pub func bindPosition(reference: PositionalReferenceExpression): PositionedColumn {
+        var total = 0;
+        var at = reference.index - 1;
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            if (reference.index == 0) {
+                return PositionedColumn(binding.name(), "rowid");
+            }
+            let count = binding.names.length();
+            if (at < count) {
+                return PositionedColumn(binding.name(), binding.names[at]);
+            }
+            total = total + count;
+            at = at - count;
+        }
+        return PositionedColumn("", "", "Positional reference " + reference.index.to_string()
+            + " out of range (total " + total.to_string() + " columns)");
+    }
+
+    ## PositionToColumn
+    pub func positionToColumn(reference: PositionalReferenceExpression): ColumnRefExpression {
+        let found = this.bindPosition(reference);
+        if (found.error != "") {
+            throw BinderException(found.error);
+        }
+        return ColumnRefExpression([found.table, found.column]);
+    }
+
+    ## GenerateAllColumnExpressions: the columns that * or tbl.* stands for. When only names are wanted (EXTRACT_NAMES,
+    ## EXTRACT_QUALIFIED_NAMES), EXCLUDE and REPLACE may name what is not there.
+    pub func generateAllColumnExpressions(star: StarExpression, namesOnly: bool = false): list[ParsedExpression] {
+        if (this.bindings.length() == 0) {
+            throw BinderException("* expression without FROM clause!");
+        }
+        let expansion = StarExpansion(star);
+        if (star.relationName == "") {
+            this.expandAll(expansion);
+        } else {
+            this.expandRelation(expansion);
+        }
+        if (namesOnly) {
+            let taken = star;
+            safe {
+                taken.excludeList = [];
+                taken.replaceList = [];
+            }
+        }
+        expansion.verify();
+        return expansion.out;
+    }
+
+    ## SELECT *: the columns of each table in order, those of a USING once.
+    func expandAll(expansion: StarExpansion) {
+        var handled: list[UsingColumnSet] = [];
+        for (i in 0..this.bindings.length()) {
+            let binding = this.bindings[i];
+            let alias = binding.alias;
+            for (columnName in binding.names) {
+                let qualified = qualifiedColumnOf(alias, columnName);
+                var isExcluded = false;
+                safe {
+                    isExcluded = expansion.isExcluded(qualified);
+                }
+                if (isExcluded) {
+                    continue;
+                }
+                var expression: ParsedExpression? = None;
+                match (this.getUsingBindingOf(columnName, alias)) {
+                    Some(set) => {
+                        if (not isHandled(handled, set)) {
+                            handled.push(set);
+                            let once = usingExpression(set, columnName);
+                            expression = Some(once);
+                        }
+                    }
+                    None => {
+                        let own = this.createColumnReference(alias, columnName, false);
+                        expression = Some(own);
+                    }
+                }
+                match (expression) {
+                    Some(e) => {
+                        safe {
+                            expansion.add(qualified, e);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    ## SELECT tbl.*, or the fields of a struct for SELECT column.*
+    func expandRelation(expansion: StarExpansion) {
+        let star = expansion.star;
+        let failure = BindError();
+        let named = BindingAlias(star.relationName);
+        var found = this.getBinding(named, failure);
+        let isTable = found != None;
+        if (not isTable) {
+            found = this.getMatchingBinding(star.relationName, star.queryLocation);
+        }
+        match (found) {
+            Some(binding) => {
+                if (isTable) {
+                    this.expandTable(expansion, binding);
+                } else {
+                    expandStruct(expansion, binding);
+                }
+            }
+            None => { failure.raise(); }
+        }
+    }
+
+    func expandTable(expansion: StarExpansion, binding: Binding) {
+        for (columnName in binding.names) {
+            let qualified = qualifiedColumnOf(binding.alias, columnName);
+            if (not expansion.isExcluded(qualified)) {
+                let e = this.createColumnReference(binding.alias, columnName, false);
+                expansion.add(qualified, e);
+            }
+        }
+    }
+
+    ## GetBindingAliases
+    pub func getBindingAliases(): list[BindingAlias] {
+        var out: list[BindingAlias] = [];
+        for (i in 0..this.bindings.length()) {
+            out.push(this.bindings[i].alias);
+        }
+        return out;
+    }
+
+    ## GetTypesAndNames: the names of all columns.
+    pub func allNames(): list[string] {
+        var out: list[string] = [];
+        for (i in 0..this.bindings.length()) {
+            for (name in this.bindings[i].names) {
+                out.push(name);
+            }
+        }
+        return out;
+    }
+
+    ## GetTypesAndNames: the types of all columns.
+    pub func allTypes(): list[LogicalType] {
+        var out: list[LogicalType] = [];
+        for (i in 0..this.bindings.length()) {
+            for (columnType in this.bindings[i].types) {
+                out.push(columnType);
+            }
+        }
+        return out;
+    }
+
+    pub safe func addBinding(binding: Binding) {
+        let me = this;
+        me.bindings.push(binding);
+    }
+
+    ## AddBaseTable of an entry, and AddTableFunction.
+    pub safe func addTable(index: int, alias: string, names: list[string], types: list[LogicalType],
+        boundColumnIds: ColumnIndexList, entry: StandardEntry?, virtualColumns: list[VirtualColumn]) {
+        let me = this;
+        let binding = TableBinding(alias, types, names, boundColumnIds, entry, index, virtualColumns);
+        me.bindings.push(binding);
+    }
+
+    ## AddSubquery and AddGenericBinding; the names of a subquery go through aliasColumnNames.
+    pub safe func addGenericBinding(index: int, alias: string, names: list[string], types: list[LogicalType]) {
+        let me = this;
+        let own = BindingAlias(alias);
+        let binding = Binding(BINDING_TYPE_BASE, own, types, names, index);
+        me.bindings.push(binding);
+    }
+
+    ## AddEntryBinding, and AddView
+    pub safe func addEntryBinding(index: int, alias: string, names: list[string], types: list[LogicalType],
+        entry: StandardEntry) {
+        let me = this;
+        let binding = EntryBinding(alias, types, names, index, entry);
+        me.bindings.push(binding);
+    }
+
+    pub safe func addCTEBinding(binding: CTEBinding) {
+        let me = this;
+        for (i in 0..me.cteBindings.length()) {
+            if (me.cteBindings[i].alias.equals(binding.alias)) {
+                throw BinderException("Duplicate CTE binding \"" + binding.alias.toString() + "\" in query!");
+            }
+        }
+        me.cteBindings.push(binding);
+    }
+
+    ## GetCTEBinding
+    pub func getCTEBinding(name: BindingAlias): CTEBinding? {
+        for (i in 0..this.cteBindings.length()) {
+            let binding = this.cteBindings[i];
+            if (binding.alias.matches(name)) {
+                return Some(binding);
+            }
+        }
+        return None;
+    }
+
+    ## AddContext: takes over what another one has.
+    pub safe func addContext(other: BindContext) {
+        let me = this;
+        for (i in 0..other.bindings.length()) {
+            let binding = other.bindings[i];
+            me.bindings.push(binding);
+        }
+        for (i in 0..other.usingColumns.length()) {
+            let column = other.usingColumns[i];
+            for (k in 0..column.sets.length()) {
+                let set = column.sets[k];
+                me.addUsingBinding(column.name, set);
+            }
+        }
+    }
+
+    ## RemoveContext: a semi or anti join drops the tables of its right side once the condition is bound.
+    pub safe func removeContext(aliases: list[BindingAlias]) {
+        let me = this;
+        for (alias in aliases) {
+            var removed: list[string] = [];
+            for (i in 0..me.usingColumns.length()) {
+                let column = me.usingColumns[i];
+                for (k in 0..column.sets.length()) {
+                    let set = column.sets[k];
+                    safe {
+                        set.removeBinding(alias);
+                    }
+                    if (set.bindings.length() == 0 or set.primaryBinding.equals(alias)) {
+                        removed.push(column.name);
+                    }
+                }
+            }
+            for (name in removed) {
+                me.dropUsingColumn(name);
+            }
+            var kept: list[Binding] = [];
+            for (i in 0..me.bindings.length()) {
+                let binding = me.bindings[i];
+                if (not binding.alias.equals(alias)) {
+                    kept.push(binding);
+                }
+            }
+            me.bindings = kept;
+        }
+    }
+}
+
+func expandStruct(expansion: StarExpansion, binding: Binding) {
+    let star = expansion.star;
+    let at = binding.getBindingIndex(star.relationName);
+    if (at < 0) {
+        # a virtual column, whose number upstream takes for a place among the others
+        throw InternalException("Attempted to access index -1 within vector of size "
+            + binding.types.length().to_string());
+    }
+    let columnType = binding.types[at];
+    if (columnType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw BinderException("Cannot extract field from expression \"" + star.toString()
+            + "\" because it is not a struct");
+    }
+    let info = structInfo(columnType);
+    for (field in info.childNames) {
+        let qualified = QualifiedColumnName("", "", "", field);
+        if (not expansion.isExcluded(qualified)) {
+            let e = ColumnRefExpression([binding.name(), star.relationName, field]);
+            expansion.add(qualified, e);
+        }
+    }
+}
+
+func isHandled(handled: list[UsingColumnSet], set: UsingColumnSet): bool {
+    for (i in 0..handled.length()) {
+        if (handled[i] == set) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func ambiguousTable(alias: BindingAlias, bindings: list[Binding]): BinderException {
+    return BinderException("Ambiguous reference to table \"" + alias.toString() + "\" "
+        + ambiguityException(alias, bindings));
+}
+
+## The column of a USING: that of the side that has all rows, or else the first that is not NULL.
+func usingExpression(set: UsingColumnSet, columnName: string): ParsedExpression {
+    if (set.primaryBinding.isSet()) {
+        return columnRefOf(set.primaryBinding, columnName);
+    }
+    var children: list[ParsedExpression] = [];
+    for (binding in set.bindings) {
+        let child = columnRefOf(binding, columnName);
+        children.push(child);
+    }
+    let coalesce = OperatorExpression(EXPRESSION_TYPE_OPERATOR_COALESCE, children);
+    safe {
+        coalesce.alias = columnName;
+    }
+    return coalesce;
+}
+
+## BindContext::ExpandGeneratedColumn
+pub func expandGeneratedColumn(table: TableBinding, columnName: string): ParsedExpression {
+    let out = table.expandGeneratedColumn(columnName);
+    safe {
+        out.alias = columnName;
+    }
+    return out;
+}
+
+## GetActualColumnName, of a binding.
+pub func actualColumnName(binding: Binding, columnName: string): string {
+    if (not binding.hasMatchingBinding(columnName)) {
+        throw InternalException("Binding with name \"" + binding.name() + "\" does not have a column named \""
+            + columnName + "\"");
+    }
+    return binding.names[binding.getBindingIndex(columnName)];
+}
+
+## AliasColumnNames: the names after AS t(a, b), then those of the table; a name that is taken gets a number.
+pub func aliasColumnNames(tableName: string, names: list[string], columnAliases: list[string]): list[string] {
+    if (columnAliases.length() > names.length()) {
+        throw BinderException("table \"" + tableName + "\" has " + names.length().to_string()
+            + " columns available but " + columnAliases.length().to_string() + " columns specified");
+    }
+    var taken: dict[string, bool] = {};
+    var out: list[string] = [];
+    for ((i, own) in names.enumerate()) {
+        let base: string = if (i < columnAliases.length()) { columnAliases[i] } else { own };
+        var name = base;
+        var number = 1;
+        while (taken.contains(lower(name))) {
+            name = base + "_" + number.to_string();
+            number = number + 1;
+        }
+        taken[lower(name)] = true;
+        out.push(name);
+    }
+    return out;
+}
