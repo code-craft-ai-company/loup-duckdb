@@ -1,0 +1,399 @@
+@mode(host.dual)
+
+# ALTER TABLE for the fields inside a column: the new type of the column, and the call of remap_struct that makes its
+# values. A mapping says for every field of the new type which one of the old type it is.
+# Upstream: AddFieldToStruct, DropFieldFromStruct, RenameFieldFromStruct and ConstructMapping of
+# src/catalog/catalog_entry/duck_table_entry.cpp, with AddField, RemoveField and RenameField up to where these have
+# made a ChangeColumnTypeInfo.
+
+from common.enum_util import (LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (BinderException, CatalogException);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (listType, LogicalType, mapKeyType, mapType, mapValueType, nestedChildType,
+    structInfo, structType);
+from common.types.value import (nullValue, sqlNull, structValue, Value, varcharValue);
+from parser.column_definition import (ColumnDefinition);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.parsed_data.alter_table_info import (AddFieldInfo, AlterTableInfo, ChangeColumnTypeInfo,
+    RemoveFieldInfo, RenameFieldInfo);
+from parser.parsed_expression import (ParsedExpression);
+
+# Each change is done twice: `check…` goes the whole way as upstream does and throws, or answers why nothing is to be
+# done ("" for a change); what makes the new type and the mapping after that cannot throw any more. Natively lists of
+# types stay behind when a function that has them throws.
+
+## StructMappingInfo and DroppedFieldMapping
+class FieldChange {
+    pub let newType: LogicalType;
+    pub let mapping: Value;
+
+    pub func constructor(newType: LogicalType, mapping: Value) {
+        this.newType = newType;
+        this.mapping = mapping;
+    }
+}
+
+# ---- GetChildList
+
+func childCount(columnType: LogicalType): int {
+    if (columnType.id == LOGICAL_TYPE_ID_LIST) {
+        return 1;
+    }
+    if (columnType.id == LOGICAL_TYPE_ID_MAP) {
+        return 2;
+    }
+    if (columnType.id == LOGICAL_TYPE_ID_STRUCT) {
+        let info = structInfo(columnType);
+        return info.childNames.length();
+    }
+    throw BinderException("Can't ConstructMapping for type '" + columnType.toString() + "'");
+}
+
+func childName(columnType: LogicalType, index: int): string {
+    if (columnType.id == LOGICAL_TYPE_ID_LIST) {
+        return "list";
+    }
+    if (columnType.id == LOGICAL_TYPE_ID_MAP) {
+        return if (index == 0) { "key" } else { "value" };
+    }
+    let info = structInfo(columnType);
+    return info.childNames[index];
+}
+
+func childType(columnType: LogicalType, index: int): LogicalType {
+    if (columnType.id == LOGICAL_TYPE_ID_LIST) {
+        return nestedChildType(columnType, 0);
+    }
+    if (columnType.id == LOGICAL_TYPE_ID_MAP) {
+        return if (index == 0) { mapKeyType(columnType) } else { mapValueType(columnType) };
+    }
+    let info = structInfo(columnType);
+    return info.childTypes[index];
+}
+
+## ConstructNewType: `original` with other children.
+func withChildren(original: LogicalType, names: list[string], types: list[LogicalType]): LogicalType {
+    if (original.id == LOGICAL_TYPE_ID_STRUCT) {
+        return structType(names, types);
+    }
+    if (original.id == LOGICAL_TYPE_ID_LIST) {
+        return listType(types[0]);
+    }
+    return mapType(types[0], types[1]);
+}
+
+# ---- the mapping
+
+## Throws when a type has no mapping: one with an array or a union in it.
+func checkMapping(columnType: LogicalType): void {
+    if (columnType.isNested()) {
+        for (i in 0..childCount(columnType)) {
+            let child = childType(columnType, i);
+            checkMapping(child);
+        }
+    }
+}
+
+## The old name, and for a nested type the mapping of what is inside with it.
+func mappingOf(name: string, columnType: LogicalType, inside: Value): Value {
+    let old = varcharValue(name);
+    if (not columnType.isNested()) {
+        return old;
+    }
+    let values = [old, inside];
+    return structValue(["", ""], values);
+}
+
+## ConstructMapping: everything stays.
+func mappingFor(name: string, columnType: LogicalType): Value {
+    if (not columnType.isNested()) {
+        return varcharValue(name);
+    }
+    var names: list[string] = [];
+    var values: list[Value] = [];
+    for (i in 0..childCount(columnType)) {
+        let child = childType(columnType, i);
+        let known = childName(columnType, i);
+        let inside = mappingFor(known, child);
+        let value = mappingOf(known, child, inside);
+        names.push(known);
+        values.push(value);
+    }
+    return structValue(names, values);
+}
+
+pub func constructMapping(name: string, columnType: LogicalType): Value {
+    checkMapping(columnType);
+    return mappingFor(name, columnType);
+}
+
+## Whether the path goes on into this child. The child of a list is called "element".
+func isMeant(columnType: LogicalType, child: string, wanted: string): bool {
+    return (columnType.id == LOGICAL_TYPE_ID_LIST and ciEquals(wanted, "element")) or ciEquals(child, wanted);
+}
+
+func placeOf(columnType: LogicalType, wanted: string): int {
+    for (i in 0..childCount(columnType)) {
+        if (isMeant(columnType, childName(columnType, i), wanted)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+# ---- ADD COLUMN
+
+func checkAdd(columnType: LogicalType, path: list[string], fieldName: string, depth: int): string {
+    if (not columnType.isNested()) {
+        throw BinderException("Column '" + path[depth]
+            + "' is not a nested type, ADD COLUMN can only be used on nested types");
+    }
+    let count = childCount(columnType);
+    if (depth + 1 == path.length()) {
+        if (columnType.id != LOGICAL_TYPE_ID_STRUCT) {
+            throw BinderException("Column " + path[depth]
+                + " is not a struct - ALTER TABLE can only add fields to structs");
+        }
+        for (i in 0..count) {
+            if (ciEquals(childName(columnType, i), fieldName)) {
+                return "Duplicate field \"" + fieldName + "\" - field already exists in struct " + path[depth];
+            }
+        }
+        return "";
+    }
+    let place = placeOf(columnType, path[depth + 1]);
+    if (place < 0) {
+        throw BinderException("Sub-field " + path[depth + 1] + " does not exist in column " + path[depth]);
+    }
+    let child = childType(columnType, place);
+    return checkAdd(child, path, fieldName, depth + 1);
+}
+
+func addedType(columnType: LogicalType, path: list[string], field: ColumnDefinition, depth: int): LogicalType {
+    let isLast = depth + 1 == path.length();
+    let place = if (isLast) { -1 } else { placeOf(columnType, path[depth + 1]) };
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (i in 0..childCount(columnType)) {
+        names.push(childName(columnType, i));
+        let child = childType(columnType, i);
+        if (i == place) {
+            let changed = addedType(child, path, field, depth + 1);
+            types.push(changed);
+        } else {
+            types.push(child);
+        }
+    }
+    if (isLast) {
+        names.push(field.name);
+        let added = field.columnType;
+        types.push(added);
+    }
+    return withChildren(columnType, names, types);
+}
+
+## PackExpression: struct_pack(name := expression).
+safe func packed(expression: ParsedExpression, name: string): ParsedExpression {
+    let target = expression;
+    target.alias = name;
+    let arguments: list[ParsedExpression] = [target];
+    return FunctionExpression("", "", "struct_pack", arguments);
+}
+
+func valueOfField(field: ColumnDefinition): ParsedExpression {
+    if (field.hasDefaultValue()) {
+        let written = field.defaultValue();
+        return written.copy();
+    }
+    let missing = nullValue(field.columnType);
+    return ConstantExpression(missing);
+}
+
+## The value of the new field, inside a struct_pack for every step of the path.
+func defaultInside(columnType: LogicalType, path: list[string], field: ColumnDefinition, depth: int):
+    ParsedExpression {
+    if (depth + 1 == path.length()) {
+        let value = valueOfField(field);
+        return packed(value, field.name);
+    }
+    let place = placeOf(columnType, path[depth + 1]);
+    let child = childType(columnType, place);
+    let inside = defaultInside(child, path, field, depth + 1);
+    return packed(inside, childName(columnType, place));
+}
+
+# ---- DROP COLUMN and RENAME COLUMN
+
+## DropFieldFromStruct and RenameFieldFromStruct (with a new name) up to what they throw.
+func checkChange(columnType: LogicalType, path: list[string], newName: string?, depth: int): string {
+    let verb = if (newName == None) { "drop" } else { "rename" };
+    if (not columnType.isNested()) {
+        throw CatalogException("Cannot " + verb + " field from column \"" + path[0] + "\" - not a nested type");
+    }
+    var found = false;
+    for (i in 0..childCount(columnType)) {
+        let child = childType(columnType, i);
+        if (not isMeant(columnType, childName(columnType, i), path[depth])) {
+            checkMapping(child);
+            continue;
+        }
+        found = true;
+        if (depth + 1 < path.length()) {
+            let failure = checkChange(child, path, newName, depth + 1);
+            if (failure != "") {
+                return failure;
+            }
+            continue;
+        }
+        match (newName) {
+            Some(given) => {
+                expectRenamable(columnType, path, given);
+                checkMapping(child);
+            }
+            None => {
+                expectDroppable(columnType, path);
+            }
+        }
+    }
+    return if (found) { "" } else { "Cannot " + verb + " field \"" + path[depth] + "\" - it does not exist" };
+}
+
+func expectDroppable(columnType: LogicalType, path: list[string]) {
+    let last = path[path.length() - 1];
+    if (columnType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw CatalogException("Cannot drop field '" + last + "' from column '" + path[0]
+            + "' - it's not a struct");
+    }
+    if (childCount(columnType) == 1) {
+        throw CatalogException("Cannot drop field " + last + " from column " + path[0]
+            + " - it is the last field of the struct");
+    }
+}
+
+func expectRenamable(columnType: LogicalType, path: list[string], newName: string) {
+    let last = path[path.length() - 1];
+    if (columnType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw CatalogException("Cannot rename field '" + last + "' from column '" + path[0]
+            + "' - can only rename fields inside a struct");
+    }
+    for (i in 0..childCount(columnType)) {
+        if (ciEquals(newName, childName(columnType, i))) {
+            throw CatalogException("Cannot rename field " + last + " from column " + path[0] + " to " + newName
+                + " - a field with this name already exists");
+        }
+    }
+}
+
+## What becomes of one child that stays: its type, and the mapping of what is inside it.
+func changedChild(child: LogicalType, name: string, path: list[string], newName: string?, depth: int, goesOn: bool):
+    FieldChange {
+    if (goesOn) {
+        return changedType(child, path, newName, depth + 1);
+    }
+    let inside = mappingFor(name, child);
+    return FieldChange(child, inside);
+}
+
+func changedType(columnType: LogicalType, path: list[string], newName: string?, depth: int): FieldChange {
+    let isLast = depth + 1 == path.length();
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    var values: list[Value] = [];
+    for (i in 0..childCount(columnType)) {
+        let name = childName(columnType, i);
+        let meant = isMeant(columnType, name, path[depth]);
+        if (meant and isLast and newName == None) {
+            continue;
+        }
+        let child = childType(columnType, i);
+        let change = changedChild(child, name, path, newName, depth, meant and not isLast);
+        let inside = change.mapping;
+        let value = mappingOf(name, child, inside);
+        let changed = change.newType;
+        names.push(if (meant and isLast) { givenName(newName) } else { name });
+        types.push(changed);
+        values.push(value);
+    }
+    let mapping = structValue(names, values);
+    let made = withChildren(columnType, names, types);
+    return FieldChange(made, mapping);
+}
+
+func givenName(newName: string?): string {
+    return match (newName) {
+        Some(name) => { name }
+        None => { "" }
+    };
+}
+
+## remap_struct(column, NULL::<the new type>, mapping, default values)
+func remapped(column: string, newType: LogicalType, mapping: Value, defaults: ParsedExpression): ParsedExpression {
+    let old = ColumnRefExpression([column]);
+    let empty = nullValue(newType);
+    let target = ConstantExpression(empty);
+    let changes = ConstantExpression(mapping);
+    let arguments: list[ParsedExpression] = [old, target, changes, defaults];
+    return FunctionExpression("", "", "remap_struct", arguments);
+}
+
+func columnChange(info: AlterTableInfo, column: string, newType: LogicalType, mapping: Value,
+    defaults: ParsedExpression): ChangeColumnTypeInfo {
+    let expression = remapped(column, newType, mapping, defaults);
+    let data = info.getAlterEntryData();
+    return ChangeColumnTypeInfo(data, column, newType, Some(expression));
+}
+
+## AddField: None when the field is there already and that is no error.
+pub func addFieldChange(column: ColumnDefinition, info: AddFieldInfo): ChangeColumnTypeInfo? {
+    let old = column.columnType;
+    let field = info.newField;
+    let path = info.columnPath;
+    let failure = checkAdd(old, path, field.name, 0);
+    if (failure != "") {
+        if (not info.ifFieldNotExists) {
+            throw CatalogException(failure);
+        }
+        return None;
+    }
+    let mapping = constructMapping(column.name, old);
+    let newType = addedType(old, path, field, 0);
+    let defaults = defaultInside(old, path, field, 0);
+    return Some(columnChange(info, path[0], newType, mapping, defaults));
+}
+
+func mappedChange(info: AlterTableInfo, columnType: LogicalType, path: list[string], newName: string?):
+    ChangeColumnTypeInfo {
+    let change = changedType(columnType, path, newName, 1);
+    let nothing = sqlNull();
+    let defaults = ConstantExpression(nothing);
+    let newType = change.newType;
+    let mapping = change.mapping;
+    return columnChange(info, path[0], newType, mapping, defaults);
+}
+
+## RemoveField: None when there is no such field and that is no error.
+pub func removeFieldChange(column: ColumnDefinition, info: RemoveFieldInfo): ChangeColumnTypeInfo? {
+    let old = column.columnType;
+    let path = info.columnPath;
+    let failure = checkChange(old, path, None, 1);
+    if (failure != "") {
+        if (not info.ifColumnExists) {
+            throw CatalogException(failure);
+        }
+        return None;
+    }
+    return Some(mappedChange(info, old, path, None));
+}
+
+## RenameField
+pub func renameFieldChange(column: ColumnDefinition, info: RenameFieldInfo): ChangeColumnTypeInfo {
+    let old = column.columnType;
+    let path = info.columnPath;
+    let failure = checkChange(old, path, Some(info.newName), 1);
+    if (failure != "") {
+        throw CatalogException(failure);
+    }
+    return mappedChange(info, old, path, Some(info.newName));
+}

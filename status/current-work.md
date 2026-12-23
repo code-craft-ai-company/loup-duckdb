@@ -585,3 +585,19 @@
 - `tests/unit/catalog/catalog_lookup_test.lpscr`: made-up databases, schemas, entries, default tables, search paths and
   retrievers, with what the reference answered (entry, or error with its extra info). 4,218 longer ones gave the same
   natively without leaks. Not tried: autoloading (E24.30).
+- E06.8, E06.10 to E06.13, E06.16 to E06.18, as far as they need no binder and no storage: in `catalog_entry/` the
+  tables (`table_catalog_entry.loup`, still abstract: DuckTableEntry is E06.9), views, sequences, types, macros,
+  coordinate systems, and the base classes of functions and indexes; `column_dependency_manager.loup`;
+  `duck_table_fields.loup` (ALTER TABLE for fields inside a struct, up to the call of `remap_struct`);
+  `source/common/index_map.loup` (upstream's hash sets of column numbers, in their order). The CREATE functions of
+  `duck_schema_entry.loup` for sequences, types, views, macros and coordinate systems.
+- In `default/` the generators of the schemas, views, macros, types and coordinate systems that are always there. Their
+  definitions are in `default_entries.loup`, which `tools/codegen/default_entries.loup` writes from upstream's sources.
+  A session should override `ClientContextBase.parserMatcher` with the grammar it has: without that every default entry
+  loads it anew.
+- Open there: function entries with function sets, collations (E18), the entries of tables and indexes with their
+  storage and foreign keys (E06.9, E06.12: E13, E17), the parameters of the built-in types (`TryDefaultBind`: casts of
+  values, E18), binding a view (`ClientContextBase.bindView`, E07), sequences in the write-ahead log (E15).
+- Tests, all against the reference: `catalog_entry_test` (4,411 longer runs natively, no differences),
+  `column_dependency_test` (3,600 tables), `table_fields_test` (3,000 changes), `default_entries_test` (all 250).
+  `tests/harness/bound_types.loup` stands in for the binder where a test needs the types of a CREATE statement.

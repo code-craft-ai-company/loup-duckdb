@@ -159,6 +159,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   took about a second. Give the interpreter a small file of its own.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
+- Two functions of the same name in different modules, one returning an object and the other a number, leak natively:
+  what the first returns is not freed (`typeOf` of the transformer and of a test, E06.8). Neither need be `pub`. Give
+  them different names.
+- `textOfFile` of `tests/harness/row_samples.loup` takes a minute for 40 KB in the interpreter. A test without a buffer
+  manager reads its file with `fs.readText`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold
   each other share a module or a base class in a lower one.
 - `loup build` does not see changes in modules found through `LOUPPATH`, only in the package's own files: delete the
