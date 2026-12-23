@@ -706,6 +706,28 @@
 - Checked against the reference: 24,000 random queries, names, types, serialized plans and errors. 70 differ, all for
   known reasons: calls that would have to run while binding (E10), `||`, `list_filter` and `regexp_full_match` in
   COLUMNS (E18), RE2's own error messages (E28). No leaks natively.
-- Open: aggregates and windows (E07.17, E19), groups by a collation (`first`), UNNEST (E07.20), planning subqueries
-  (E07.30, E07.31), joins (E07.25), CTEs (E07.32), set operations (E07.29), tables (E07.22); the binders of CHECK,
-  ALTER, UPDATE, relations, indexes and lateral joins (E07.11).
+- Open: UNNEST (E07.20), tables (E07.22); the binders of CHECK, ALTER, UPDATE, relations and indexes (E07.11).
+
+## 2026-12-23: Aggregate functions, binding aggregates and windows (E19.1, E19.4, E07.17) (cloud session)
+
+- `docs/design/aggregates.md`: states as bytes in an arena with the sizes of upstream, a kernel for each function, and
+  what upstream's templates became. `source/function/aggregate_function.loup`, `aggregate_state.loup`,
+  `source/function/aggregate/` (count, first, last, any_value, min, max, also with a number n) and
+  `source/extension/core_functions/aggregate/` (sum, sum_no_overflow, kahan_sum, count_if, string_agg).
+- `bind_aggregate_expression.loup`, `bind_window_expression.loup`, `bound_aggregate_expression.loup`,
+  `bound_window_expression.loup`; plans with aggregates are read back too (`function_serialization.loup`).
+- Tests: `aggregate_function_test.lpscr` runs 480 calls on made-up rows against the results of the reference: by
+  group, all in one state, and combined. `select_binder_test.lpscr` has 357 more queries with aggregates and windows;
+  7,600 random ones differ only where a function is missing (`list_value`, `+`, `||`) or RE2 words an error.
+- Open: aggregates with an order at run time (E19.2), EXPORT_STATE (E19.3), the other aggregates (E19.5 ff.), their
+  statistics (E08); RANGE frames with an offset need `+` and `-` (E18).
+
+## 2026-12-23: Subqueries, joins, set operations and CTEs (E07.25, E07.29-E07.33) (cloud session)
+
+- `plan_subquery.loup`, `source/planner/subquery/` (the flattening of dependent joins with its rewriters),
+  `source/planner/operator/create_join.loup`, `bind_joinref.loup`, `plan_joinref.loup`, `lateral_binder.loup`,
+  `bind_setop_node.loup`, `plan_setop.loup`, `bind_cte_node.loup`, `bind_recursive_cte_node.loup`, and of
+  `bind_basetableref.loup` the names of CTEs. The functions `error`, `row` and `struct_pack`.
+- `docs/design/binder.md` says how they go together.
+- Open: conditions of joins that are true only once they are computed (`ON 1 = 1`) stay in the plan until expressions
+  run (E10); decorrelating a table function with an input (E07.22); type pushdown into scans (E07.22).

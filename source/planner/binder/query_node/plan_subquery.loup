@@ -1,19 +1,58 @@
 @mode(host.dual)
 
 # Subqueries of expressions become joins of the plan below.
-# Upstream: src/planner/binder/query_node/plan_subquery.cpp.
-# Not ported here yet: all but PlanSubqueries (E07.30).
+# Upstream: src/planner/binder/query_node/plan_subquery.cpp,
+# src/include/duckdb/planner/subquery/recursive_dependent_join_planner.hpp.
+# Left out: RecursiveDependentJoinPlanner, which runs when a binder has unplanned dependent joins, and nothing says so.
 
-from common.enum_util import (EXPRESSION_CLASS_BOUND_SUBQUERY);
-from common.exception import (NotImplementedException);
+from common.engine_enums import (PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT);
+from common.enum_util import (JOIN_REF_TYPE_REGULAR, JOIN_TYPE_INNER, SUBQUERY_TYPE_INVALID,
+    EXPRESSION_CLASS_BOUND_SUBQUERY, EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN, JOIN_TYPE_MARK,
+    JOIN_TYPE_SINGLE, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN, SUBQUERY_TYPE_ANY, SUBQUERY_TYPE_EXISTS,
+    SUBQUERY_TYPE_SCALAR);
+from common.exception import (BinderException, NotImplementedException);
+from common.types.logical_type import (PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT, LogicalType, structInfo);
+from common.types.value import (integerValue, varcharValue);
+from function.aggregate.distributive.count import (countStarFunction);
+from function.aggregate.distributive.first_last_any import (firstFunctionOf);
+from function.cast.cast_function_set import (CastFunctionSet);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from function.scalar.generic.error import (errorFunction);
+from function.scalar.struct.struct_pack import (rowFunction);
+from planner.binder_base import (BinderBase);
+from planner.bound_result_modifier import (BoundLimitNode, limitOfValue);
+from planner.column_binding import (ColumnBinding);
+from planner.correlated_columns import (CorrelatedColumnInfo, CorrelatedColumns);
 from planner.expression import (Expression);
+from planner.expression.bound_case_expression import (BoundCaseExpression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_subquery_expression import (BoundSubqueryExpression);
+from planner.joinside import (JoinCondition);
 from planner.logical_operator import (LogicalOperator);
+from planner.operator.create_join import (JoinParts, extractJoinConditions);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cross_product import (createCrossProduct);
+from planner.operator.logical_dependent_join import (LogicalDependentJoin);
+from planner.operator.logical_limit import (LogicalLimit);
+from planner.operator.logical_projection import (LogicalProjection);
+
+const MORE_THAN_ONE_ROW: string = "More than one row returned by a subquery used as an expression - scalar subqueries "
+    + "can only return a single row.\n\nUse \"SET scalar_subquery_error_on_multiple_rows=false\" to revert to previous "
+    + "behavior of returning a random row.";
 
 ## A plan that grows while the expressions above it are planned.
 pub class PlanRoot {
+    pub let binder: BinderBase;
     pub var plan: LogicalOperator;
 
-    pub func constructor(plan: LogicalOperator) { this.plan = plan; }
+    pub func constructor(binder: BinderBase, plan: LogicalOperator) {
+        this.binder = binder;
+        this.plan = plan;
+    }
 
     pub safe func setPlan(plan: LogicalOperator) {
         let me = this;
@@ -27,6 +66,289 @@ pub class PlanRoot {
         above.addChild(me.plan);
         me.plan = above;
     }
+
+    ## One row beside each.
+    safe func addBeside(op: LogicalOperator) {
+        let me = this;
+        let before = me.plan;
+        me.plan = createCrossProduct(before, op);
+    }
+}
+
+## The first column of the table that has the result.
+func resultRef(subquery: BoundSubqueryExpression, returnType: LogicalType, tableIndex: int): Expression {
+    let name = subquery.getName();
+    let binding = ColumnBinding(tableIndex, 0);
+    return BoundColumnRefExpression(name, returnType, binding);
+}
+
+func subqueryColumn(call: Expression, tableIndex: int, column: int): Expression {
+    let binding = ColumnBinding(tableIndex, column);
+    return BoundColumnRefExpression("", call.returnType, binding);
+}
+
+safe func withChild(op: LogicalOperator, child: LogicalOperator): LogicalOperator {
+    let out = op;
+    out.addChild(child);
+    return out;
+}
+
+# ---- subqueries that use no columns of the outer query
+
+## EXISTS: whether the number of rows, of which at most one is read, is 1.
+func planExists(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot): Expression {
+    let binder = root.binder;
+    let functions = FunctionBinder(binder.context);
+    let limited = withChild(LogicalLimit(limitOfValue(1), BoundLimitNode()), plan);
+    let countStar = countStarFunction();
+    let count = functions.bindAggregateFunction(countStar, []);
+    let aggregateIndex = binder.generateTableIndex();
+    let groupIndex = binder.generateTableIndex();
+    let counted = withChild(LogicalAggregate(groupIndex, aggregateIndex, [count]), limited);
+    let found = subqueryColumn(count, aggregateIndex, 0);
+    let one = BoundConstantExpression(integerValue(count.returnType, 1));
+    let comparison = BoundComparisonExpression(EXPRESSION_TYPE_COMPARE_EQUAL, found, one);
+    let projectionIndex = binder.generateTableIndex();
+    let projected = withChild(LogicalProjection(projectionIndex, [comparison]), counted);
+    root.addBeside(projected);
+    let boolean = LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+    return resultRef(subquery, boolean, projectionIndex);
+}
+
+## CASE WHEN count > 1 THEN error(...) ELSE first END
+func firstOrError(functions: FunctionBinder, first: Expression, count: Expression): Expression {
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let one = BoundConstantExpression(integerValue(bigint, 1));
+    let isMore = BoundComparisonExpression(EXPRESSION_TYPE_COMPARE_GREATERTHAN, count, one);
+    let message = BoundConstantExpression(varcharValue(MORE_THAN_ONE_ROW));
+    let function = errorFunction();
+    let messages: list[Expression] = [message];
+    let error = functions.bindScalarFunction(function, messages);
+    let returnType = first.returnType;
+    safe {
+        error.setReturnType(returnType);
+    }
+    return BoundCaseExpression(returnType, [isMore], [error], first);
+}
+
+## A single value: the first row, when there is any.
+func planScalar(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot): Expression {
+    let binder = root.binder;
+    let functions = FunctionBinder(binder.context);
+    let returnType = subquery.returnType;
+    let bindings = plan.columnBindings();
+    let only = bindings[0];
+    let tableIndex = only.tableIndex;
+    let checksRows = binder.context.scalarSubqueryErrorOnMultipleRows();
+    let binding = ColumnBinding(tableIndex, 0);
+    let column = BoundColumnRefExpression("", returnType, binding);
+    let function = firstFunctionOf(returnType);
+    let columns: list[Expression] = [column];
+    let first = functions.bindAggregateFunction(function, columns);
+    var calls: list[Expression] = [first];
+    if (checksRows) {
+        let countStar = countStarFunction();
+        let count = functions.bindAggregateFunction(countStar, []);
+        calls.push(count);
+    }
+    let aggregateIndex = binder.generateTableIndex();
+    let groupIndex = binder.generateTableIndex();
+    let aggregated = withChild(LogicalAggregate(groupIndex, aggregateIndex, calls), plan);
+    if (not checksRows) {
+        root.addBeside(aggregated);
+        return resultRef(subquery, returnType, aggregateIndex);
+    }
+    let projectionIndex = binder.generateTableIndex();
+    let firstRef = subqueryColumn(calls[0], aggregateIndex, 0);
+    let countRef = subqueryColumn(calls[1], aggregateIndex, 1);
+    let value = firstOrError(functions, firstRef, countRef);
+    let projected = withChild(LogicalProjection(projectionIndex, [value]), aggregated);
+    root.addBeside(projected);
+    return resultRef(subquery, returnType, projectionIndex);
+}
+
+func castColumn(casts: CastFunctionSet, subquery: BoundSubqueryExpression, bindings: list[ColumnBinding],
+    index: int): Expression {
+    let column = BoundColumnRefExpression("", subquery.childTypes[index], bindings[index]);
+    return addCastToType(casts, column, subquery.childTargets[index]);
+}
+
+func collatedColumn(functions: FunctionBinder, expression: Expression, t: LogicalType): Expression {
+    return functions.pushCollation(expression, t, COLLATION_TYPE_ALL_COLLATIONS);
+}
+
+func anyConditions(subquery: BoundSubqueryExpression, plan: LogicalOperator, binder: BinderBase):
+    list[JoinCondition] {
+    let functions = FunctionBinder(binder.context);
+    let casts = CastFunctionSet();
+    let bindings = plan.columnBindings();
+    let comparison = subquery.comparisonType;
+    var out: list[JoinCondition] = [];
+    if (subquery.children.length() == 1 and subquery.childTypes.length() > 1) {
+        # (a, b) < ANY (...): a struct is compared, so the columns of the subquery become one
+        var fields: list[Expression] = [];
+        for (i in 0..subquery.childTypes.length()) {
+            let field = castColumn(casts, subquery, bindings, i);
+            fields.push(field);
+        }
+        let function = rowFunction();
+        let row = functions.bindScalarFunction(function, fields);
+        let given = subquery.children[0];
+        let left = collatedColumn(functions, given, given.returnType);
+        let right = collatedColumn(functions, row, row.returnType);
+        out.push(JoinCondition(left, right, comparison));
+        return out;
+    }
+    for (i in 0..subquery.children.length()) {
+        let target = subquery.childTargets[i];
+        let given = subquery.children[i];
+        let column = castColumn(casts, subquery, bindings, i);
+        let left = collatedColumn(functions, given, target);
+        let right = collatedColumn(functions, column, target);
+        out.push(JoinCondition(left, right, comparison));
+    }
+    return out;
+}
+
+## ANY: a MARK join, which gives TRUE, FALSE or NULL for each row.
+func planAny(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot): Expression {
+    let markIndex = root.binder.generateTableIndex();
+    let join = LogicalComparisonJoin(JOIN_TYPE_MARK);
+    let conditions = anyConditions(subquery, plan, root.binder);
+    let left = root.plan;
+    safe {
+        join.setTableIndex(markIndex);
+        join.addChild(left);
+        join.addChild(plan);
+        join.setConditions(conditions);
+    }
+    root.setPlan(join);
+    return resultRef(subquery, subquery.returnType, markIndex);
+}
+
+## PlanUncorrelatedSubquery
+func planUncorrelated(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot): Expression {
+    if (subquery.subqueryType == SUBQUERY_TYPE_EXISTS) {
+        return planExists(subquery, plan, root);
+    }
+    if (subquery.subqueryType == SUBQUERY_TYPE_SCALAR) {
+        return planScalar(subquery, plan, root);
+    }
+    return planAny(subquery, plan, root);
+}
+
+# ---- subqueries that use columns of the outer query
+
+## PerformDelimOnType: lists are too costly to compare.
+func canEliminate(t: LogicalType): bool {
+    let physical = t.internalType();
+    if (physical == PHYSICAL_TYPE_LIST) {
+        return false;
+    }
+    if (physical == PHYSICAL_TYPE_STRUCT) {
+        let fields = structInfo(t).childTypes;
+        for (i in 0..fields.length()) {
+            if (not canEliminate(fields[i])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+## PerformDuplicateElimination: otherwise a number for each row is the first of the columns.
+func eliminatesDuplicates(binder: BinderBase, columns: CorrelatedColumns): bool {
+    if (not binder.context.enableOptimizer()) {
+        return true;
+    }
+    var can = true;
+    for (i in 0..columns.size()) {
+        can = can and canEliminate(columns.columns[i].columnType);
+    }
+    if (can) {
+        return true;
+    }
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let binding = ColumnBinding(binder.generateTableIndex(), 0);
+    columns.addColumn(CorrelatedColumnInfo(binding, bigint, "delim_index", 0));
+    columns.setDelimIndexToZero();
+    return false;
+}
+
+## CreateDuplicateEliminatedJoin
+func dependentJoin(correlated: CorrelatedColumns, left: LogicalOperator, right: LogicalOperator,
+    joinType: int): LogicalDependentJoin {
+    let columns = correlated.copy();
+    let join = LogicalDependentJoin(left, right, columns, joinType, None);
+    var values: list[Expression] = [];
+    var types: list[LogicalType] = [];
+    for (i in 0..columns.size()) {
+        let info = columns.columns[i];
+        let binding = info.binding;
+        let value = BoundColumnRefExpression("", info.columnType, binding);
+        values.push(value);
+        types.push(info.columnType);
+    }
+    safe {
+        join.setDuplicateEliminatedColumns(values);
+        join.setMarkTypes(types);
+    }
+    return join;
+}
+
+func subqueryJoin(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot, joinType: int,
+    performDelim: bool): LogicalDependentJoin {
+    let join = dependentJoin(subquery.binder.correlatedColumns, root.plan, plan, joinType);
+    safe {
+        join.setSubquery(subquery.subqueryType, performDelim, joinType == JOIN_TYPE_MARK, true);
+    }
+    return join;
+}
+
+## PlanCorrelatedSubquery: a dependent join, which FlattenDependentJoins turns into another one later.
+func planCorrelated(subquery: BoundSubqueryExpression, plan: LogicalOperator, root: PlanRoot): Expression {
+    let isAny = subquery.subqueryType == SUBQUERY_TYPE_ANY;
+    let performDelim = isAny or eliminatesDuplicates(root.binder, subquery.binder.correlatedColumns);
+    if (subquery.subqueryType == SUBQUERY_TYPE_SCALAR) {
+        # a SINGLE join: the value of the subquery beside each row, or NULL
+        let bindings = plan.columnBindings();
+        let join = subqueryJoin(subquery, plan, root, JOIN_TYPE_SINGLE, performDelim);
+        root.setPlan(join);
+        let name = subquery.getName();
+        let mark = bindings[bindings.length() - 1];
+        return BoundColumnRefExpression(name, subquery.returnType, mark);
+    }
+    let markIndex = root.binder.generateTableIndex();
+    let join = subqueryJoin(subquery, plan, root, JOIN_TYPE_MARK, performDelim);
+    if (isAny and subquery.children.length() > 1) {
+        throw NotImplementedException("Correlated IN/ANY/ALL with multiple columns not yet supported");
+    }
+    let children = subquery.children;
+    let types = subquery.childTypes;
+    let targets = subquery.childTargets;
+    safe {
+        join.setTableIndex(markIndex);
+        if (isAny) {
+            join.setComparedChildren(children, types, targets, subquery.comparisonType);
+        }
+    }
+    root.setPlan(join);
+    return resultRef(subquery, subquery.returnType, markIndex);
+}
+
+# ---- expressions
+
+## PlanSubquery
+func planSubquery(subquery: BoundSubqueryExpression, root: PlanRoot): Expression {
+    let binder = root.binder;
+    # upstream makes a binder here, whose depth is checked
+    let nested = binder.createChild();
+    let plan = subquery.subquery.root();
+    let out = if (subquery.isCorrelated()) { planCorrelated(subquery, plan, root) } else {
+        planUncorrelated(subquery, plan, root)
+    };
+    binder.increaseDepth();
+    return out;
 }
 
 ## PlanSubqueries: the expression without its subqueries, which are in the plan then.
@@ -34,14 +356,14 @@ pub func planSubqueries(e: Expression, root: PlanRoot): Expression {
     if (not e.hasSubquery()) {
         return e;
     }
-    if (e.exprClass == EXPRESSION_CLASS_BOUND_SUBQUERY) {
-        throw NotImplementedException("Planning subqueries is not ported yet");
-    }
     let tree = e;
     for (i in 0..tree.childCount()) {
         let child = tree.childAt(i);
         let planned = planSubqueries(child, root);
         safe { tree.setChild(i, planned); }
+    }
+    if (tree.exprClass == EXPRESSION_CLASS_BOUND_SUBQUERY) {
+        return planSubquery(tree as BoundSubqueryExpression, root);
     }
     return tree;
 }
@@ -54,4 +376,30 @@ pub func planAllSubqueries(expressions: list[Expression], root: PlanRoot): list[
         out.push(planned);
     }
     return out;
+}
+
+# ---- lateral joins
+
+## PlanLateralJoin: a join whose right side uses columns of the left one.
+pub func planLateralJoin(binder: BinderBase, left: LogicalOperator, right: LogicalOperator,
+    correlated: CorrelatedColumns, joinType: int, condition: Expression?): LogicalOperator {
+    let parts = JoinParts(left, right);
+    match (condition) {
+        Some(e) => {
+            if (e.hasSubquery()) {
+                throw BinderException("Subqueries are not supported in LATERAL join conditions", e.queryLocation);
+            }
+            extractJoinConditions(joinType, JOIN_REF_TYPE_REGULAR, e, parts);
+        }
+        None => {}
+    }
+    let performDelim = eliminatesDuplicates(binder, correlated);
+    let join = dependentJoin(correlated, parts.left, parts.right, joinType);
+    safe {
+        join.setSubquery(SUBQUERY_TYPE_INVALID, performDelim, false, joinType != JOIN_TYPE_INNER);
+        join.setIsLateralJoin(true);
+        join.setArbitraryExpressions(parts.arbitrary);
+        join.setConditions(parts.conditions);
+    }
+    return join;
 }

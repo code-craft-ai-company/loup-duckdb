@@ -1,0 +1,423 @@
+@mode(host.dual)
+
+# min and max, also of the n least or greatest values.
+# Upstream: src/function/aggregate/distributive/minmax.cpp.
+
+from catalog.catalog import (CatalogEntryRetriever, getCatalog, getEntryIn);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.constants import (SYSTEM_CATALOG);
+from common.engine_enums import (AGGREGATE_DISTINCT_DEPENDENT_NOT_DISTINCT_DEPENDENT,
+    AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_UNKNOWN,
+    LOGICAL_TYPE_ID_VARCHAR, ON_ENTRY_NOT_FOUND_RETURN_NULL, ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING,
+    ORDER_TYPE_DESCENDING);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, InternalException, NotImplementedException,
+    ParameterNotResolvedException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.logical_type import (collationOf, listType, LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_DOUBLE,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INVALID, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT,
+    PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.vector import (addStringT, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from common.vector_operations.binary_executor import (BinaryTest);
+from function.aggregate.minmax_n_helpers import (AggregateHeap, ArgMinMaxFunctionData, HEAP_STATE_SIZE, HeapFunctions,
+    HeapValue, newKeys);
+from function.aggregate.state_values import (copyValue, initializeStringState, SortKeyFunctions, STRING_STATE_IS_SET,
+    STRING_STATE_SIZE, storeStateString);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (KernelFunctions, StateFunctions);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from function.function_set import (AggregateFunctionSet);
+from function.scalar.create_sort_key import (decodeSortKey, OrderModifiers);
+from os.memory import (load64, load8, loadDouble, loadSigned32, store8);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+
+func comparisonFor(isMax: bool): int {
+    return if (isMax) { EXPRESSION_TYPE_COMPARE_GREATERTHAN } else { EXPRESSION_TYPE_COMPARE_LESSTHAN };
+}
+
+# ---- one value
+
+# The place of the least or greatest of `count` values without NULLs, for the types that are used most.
+
+func bestSigned32(input: int, count: int, isMax: bool): int {
+    var best = loadSigned32(input);
+    var at = input;
+    for (i in 1..count) {
+        let v = loadSigned32(input + i * 4);
+        if (if (isMax) { v > best } else { v < best }) {
+            best = v;
+            at = input + i * 4;
+        }
+    }
+    return at;
+}
+
+func bestSigned64(input: int, count: int, isMax: bool): int {
+    var best = load64(input);
+    var at = input;
+    for (i in 1..count) {
+        let v = load64(input + i * 8);
+        if (if (isMax) { v > best } else { v < best }) {
+            best = v;
+            at = input + i * 8;
+        }
+    }
+    return at;
+}
+
+## A NaN is greater than all other numbers.
+func bestDouble(input: int, count: int, isMax: bool): int {
+    var best = loadDouble(input);
+    var at = input;
+    for (i in 1..count) {
+        let v = loadDouble(input + i * 8);
+        let isGreater = v > best or (v != v and best == best);
+        let isLess = v < best or (best != best and v == v);
+        let isBetter = if (isMax) { isGreater } else { isLess };
+        if (isBetter) {
+            best = v;
+            at = input + i * 8;
+        }
+    }
+    return at;
+}
+
+## MinOperation and MaxOperation: the value, then whether it is set.
+class MinMaxKernel : AggregateKernel {
+    let better: BinaryTest;
+    let physical: int;
+    let isMax: bool;
+
+    pub func constructor(physical: int, isMax: bool) {
+        let size = physicalTypeSize(physical);
+        # as large as the struct is in C++
+        super(if (size > 8) { size + 8 } else { size * 2 }, size);
+        this.better = comparisonOf(comparisonFor(isMax), physical);
+        this.physical = physical;
+        this.isMax = isMax;
+    }
+
+    pub override func initialize(state: int) { store8(state + this.inputSize, 0); }
+
+    func take(state: int, input: int) {
+        let flag = state + this.inputSize;
+        if (load8(flag) == 0) {
+            store8(flag, 1);
+            copyValue(state, input, this.inputSize);
+        } else if (this.better.test(input, state)) {
+            copyValue(state, input, this.inputSize);
+        }
+    }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        this.take(state, input);
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        if (count == 0) {
+            return;
+        }
+        let physical = this.physical;
+        if (physical == PHYSICAL_TYPE_INT32) {
+            this.take(state, bestSigned32(input, count, this.isMax));
+        } else if (physical == PHYSICAL_TYPE_INT64) {
+            this.take(state, bestSigned64(input, count, this.isMax));
+        } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+            this.take(state, bestDouble(input, count, this.isMax));
+        } else {
+            for (i in 0..count) {
+                this.take(state, input + i * this.inputSize);
+            }
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (load8(source + this.inputSize) != 0) {
+            this.take(target, source);
+        }
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load8(state + this.inputSize) == 0) {
+            return false;
+        }
+        copyValue(result.data + row * this.inputSize, state, this.inputSize);
+        return true;
+    }
+}
+
+## MinOperationString and MaxOperationString
+class MinMaxStringKernel : AggregateKernel {
+    let better: BinaryTest;
+
+    pub func constructor(isMax: bool) {
+        super(STRING_STATE_SIZE, 16);
+        this.better = comparisonOf(comparisonFor(isMax), PHYSICAL_TYPE_VARCHAR);
+    }
+
+    pub override func initialize(state: int) { initializeStringState(state); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        let flag = state + STRING_STATE_IS_SET;
+        if (load8(flag) == 0) {
+            store8(flag, 1);
+            storeStateString(state, input, data);
+        } else if (this.better.test(input, state)) {
+            storeStateString(state, input, data);
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (load8(source + STRING_STATE_IS_SET) != 0) {
+            this.update(target, source, true, 1, data);
+        }
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load8(state + STRING_STATE_IS_SET) == 0) {
+            return false;
+        }
+        this.writeValue(state, result, row);
+        return true;
+    }
+
+    func writeValue(state: int, result: Vector, row: int) { addStringT(result, result.data + row * 16, state); }
+}
+
+func minMaxModifiers(isMax: bool): OrderModifiers {
+    return OrderModifiers(if (isMax) { ORDER_TYPE_DESCENDING } else { ORDER_TYPE_ASCENDING },
+        ORDER_BY_NULL_TYPE_NULLS_LAST);
+}
+
+## VectorMinMaxBase: the least sort key, which is that of the greatest value when it is made for DESC.
+class MinMaxNestedKernel : MinMaxStringKernel {
+    let isMax: bool;
+
+    pub func constructor(isMax: bool) {
+        super(false);
+        this.isMax = isMax;
+    }
+
+    override func writeValue(state: int, result: Vector, row: int) {
+        let modifiers = minMaxModifiers(this.isMax);
+        decodeSortKey(state, result, row, modifiers);
+    }
+}
+
+func isNestedPhysical(physical: int): bool {
+    return physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_STRUCT or physical == PHYSICAL_TYPE_ARRAY;
+}
+
+func stateSizeOf(physical: int): int {
+    if (physical == PHYSICAL_TYPE_VARCHAR or isNestedPhysical(physical)) {
+        return STRING_STATE_SIZE;
+    }
+    let size = physicalTypeSize(physical);
+    return if (size > 8) { size + 8 } else { size * 2 };
+}
+
+func minMaxName(isMax: bool): string { return if (isMax) { "max" } else { "min" }; }
+
+class MinMaxBody : AggregateBody {
+    let physical: int;
+    let isMax: bool;
+
+    pub func constructor(physical: int, isMax: bool) {
+        super(minMaxName(isMax) + " " + physical.to_string(), stateSizeOf(physical));
+        this.physical = physical;
+        this.isMax = isMax;
+    }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        if (this.physical == PHYSICAL_TYPE_VARCHAR) {
+            let kernel = MinMaxStringKernel(this.isMax);
+            return KernelFunctions(kernel);
+        }
+        if (isNestedPhysical(this.physical)) {
+            let kernel = MinMaxNestedKernel(this.isMax);
+            return SortKeyFunctions(kernel, minMaxModifiers(this.isMax));
+        }
+        let kernel = MinMaxKernel(this.physical, this.isMax);
+        return KernelFunctions(kernel);
+    }
+}
+
+## GetMinMaxOperator
+func minMaxOfType(t: LogicalType, isMax: bool): AggregateFunction {
+    let physical = t.internalType();
+    if (physical == PHYSICAL_TYPE_INVALID) {
+        throw InternalException("Unimplemented type for min/max aggregate");
+    }
+    let out = AggregateFunction("", [t], t, MinMaxBody(physical, isMax));
+    safe {
+        out.setOrderDependent(AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+        out.setDistinctDependent(AGGREGATE_DISTINCT_DEPENDENT_NOT_DISTINCT_DEPENDENT);
+    }
+    return out;
+}
+
+## BindMinMax
+class MinMaxBinding : AggregateBinding {
+    let isMax: bool;
+
+    pub func constructor(isMax: bool) {
+        super("BindMinMax");
+        this.isMax = isMax;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let argument = arguments.at(0);
+        let t = argument.returnType;
+        if (t.id == LOGICAL_TYPE_ID_VARCHAR and (collationOf(t) != "" or context.defaultCollation() != "")) {
+            let given = argument.copy();
+            let binder = FunctionBinder(context);
+            let collated = binder.pushCollation(given, given.returnType, COLLATION_TYPE_ALL_COLLATIONS);
+            if (collated != given) {
+                let changed = arguments;
+                safe {
+                    changed.add(collated);
+                }
+                return this.bindCollated(context, function, t, collated.returnType);
+            }
+        }
+        if (t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+            throw ParameterNotResolvedException();
+        }
+        let chosen = minMaxOfType(t, this.isMax);
+        let changed = function;
+        safe {
+            changed.become(chosen);
+        }
+        return NoFunctionData();
+    }
+
+    ## The text whose collated form is the least: arg_min(x, collated x).
+    func bindCollated(context: ClientContextBase, function: AggregateFunction, t: LogicalType,
+        collated: LogicalType): FunctionData {
+        let retriever = CatalogEntryRetriever(context);
+        let system = getCatalog(context, SYSTEM_CATALOG);
+        let lookup = EntryLookupInfo(CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY,
+            if (this.isMax) { "arg_max" } else { "arg_min" });
+        match (getEntryIn(retriever, system, DEFAULT_SCHEMA, lookup, ON_ENTRY_NOT_FOUND_RETURN_NULL)) {
+            Some(entry) => {
+                let found: AggregateFunctionCatalogEntry = entry as AggregateFunctionCatalogEntry;
+                let binder = FunctionBinder(context);
+                let types = [t, collated];
+                let overloads = found.functions.overloads();
+                let choice = binder.bindFunctionFromTypes(found.name, overloads, types);
+                match (choice.error) {
+                    Some(error) => {
+                        throw BinderException("Fail to find corresponding function for collation min/max: "
+                            + errorOf(error).message);
+                    }
+                    None => {}
+                }
+                let chosen = found.functions.functionAt(choice.index);
+                let changed = function;
+                safe {
+                    chosen.setArgument(0, t);
+                    chosen.setReturnType(t);
+                    changed.become(chosen);
+                    changed.setName(chosen.name);
+                }
+                return ArgMinMaxFunctionData();
+            }
+            None => {}
+        }
+        throw NotImplementedException("Failure while binding function \"" + function.name
+            + "\" using collations - arg_min/arg_max do not exist in the catalog - load the core_functions module to "
+            + "fix this issue");
+    }
+}
+
+# ---- n values
+
+## MinMaxNUpdate
+class MinMaxNFunctions : HeapFunctions {
+    pub func constructor(heap: AggregateHeap) { super(heap, true); }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let keys = newKeys();
+        let values = this.heap.value.prepare(payload[first], count, true, keys);
+        let numbers = payload[first + 1].toUnifiedFormat(count);
+        let targets = states.toUnifiedFormat(count);
+        let size = this.heap.value.valueSize();
+        for (i in 0..count) {
+            if (values.isValid(i)) {
+                let state = load64(targets.data + targets.index(i) * 8);
+                this.prepareState(state, numbers, i, "MIN/MAX", data);
+                this.heap.insert(state, values.data + values.index(i) * size, data);
+            }
+        }
+    }
+}
+
+class MinMaxNBody : AggregateBody {
+    let physical: int;
+    let isMax: bool;
+
+    pub func constructor(physical: int, isMax: bool) {
+        super(minMaxName(isMax) + " n " + physical.to_string(), HEAP_STATE_SIZE);
+        this.physical = physical;
+        this.isMax = isMax;
+    }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let value = HeapValue(this.physical);
+        let before = comparisonOf(comparisonFor(this.isMax), value.compared(this.physical));
+        let heap = AggregateHeap(value, before);
+        return MinMaxNFunctions(heap);
+    }
+}
+
+## MinMaxNBind
+class MinMaxNBinding : AggregateBinding {
+    let isMax: bool;
+
+    pub func constructor(isMax: bool) {
+        super("MinMaxNBind");
+        this.isMax = isMax;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        for (i in 0..arguments.count()) {
+            if (arguments.at(i).returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+        }
+        let t = arguments.at(0).returnType;
+        let changed = function;
+        let body = MinMaxNBody(t.internalType(), this.isMax);
+        safe {
+            changed.setBody(body);
+            changed.setReturnType(listType(t));
+        }
+        return NoFunctionData();
+    }
+}
+
+func minMaxFunctions(isMax: bool): AggregateFunctionSet {
+    let out = AggregateFunctionSet(minMaxName(isMax));
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let one = AggregateFunction("", [any], any, UnboundAggregateBody(), Some(MinMaxBinding(isMax)));
+    let some = AggregateFunction("", [any, LogicalType(LOGICAL_TYPE_ID_BIGINT)], listType(any), UnboundAggregateBody(),
+        Some(MinMaxNBinding(isMax)));
+    safe {
+        out.addFunction(one);
+        out.addFunction(some);
+    }
+    return out;
+}
+
+pub func minFunctions(): AggregateFunctionSet { return minMaxFunctions(false); }
+
+pub func maxFunctions(): AggregateFunctionSet { return minMaxFunctions(true); }

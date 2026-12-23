@@ -164,6 +164,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   them different names. One that returns a list and one that returns a text crash (`splitText` of `string_util.loup`
   and of a test, E07.8), also where the program calls only one of them. So do two that return options of different
   classes (`copyOptional` for parsed and for bound expressions, E07.9): search `source/` before naming a function.
+  Even two that both return a `LogicalType` leaked once one of them called itself (`commonType`, E07.29).
+- An object built in the arguments of `super(...)` leaks natively: let the constructor take it.
 - Two classes whose methods have the same name and number of parameters, one returning nothing and the other a `bool`:
   the native build stops at calls of the first with `E_OWN_UNKNOWN_TYPE` once a program has both (`insert` of `TextMap`
   and of `ExpressionMap`, E07.9). Give one of them another name.
@@ -184,7 +186,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - a field that is an object, or an element of a field's list, as an argument of a call that throws
     (`bindRow(clause, ref.values[i])`): bind it to a `let` first;
   - `super.f(...)` that returns an option of an object: call the function behind it instead;
-  - an object built in the arguments of a call that returns it (`placed(BoundConstantExpression(v), ...)`).
+  - an object built in the arguments of a call that returns it (`placed(BoundConstantExpression(v), ...)`);
+  - an object built in the arguments of `super(...)` (`super(name, LogicalType(id))`): bind it to a `let` before it.
+- A class with a method `sort` that returns something breaks `list.sort(f)` in the whole program natively
+  (`E_OWN_UNKNOWN_TYPE` at a call of `sort`, E19.5). Take another name. The same error comes from a `match` that gives
+  either of two parameters: write a function with two `return`s.
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
   `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
   `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the

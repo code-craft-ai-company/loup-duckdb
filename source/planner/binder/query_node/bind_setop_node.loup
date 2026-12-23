@@ -1,0 +1,323 @@
+@mode(host.dual)
+
+# UNION, EXCEPT and INTERSECT.
+# Upstream: src/planner/binder/query_node/bind_setop_node.cpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_INVALID, SET_OPERATION_TYPE_UNION, SET_OPERATION_TYPE_UNION_BY_NAME);
+from common.exception import (BinderException, InternalException);
+from common.string_util import (lower);
+from common.types.logical_type import (LogicalType);
+from common.types.max_logical_type import (forceMaxLogicalType);
+from common.types.value import (nullValue);
+from parser.query_node.set_operation_node import (SetOperationNode);
+from parser.result_modifier import (DistinctModifier, ResultModifier);
+from planner.binder.query_node.bind_modifiers import (bindModifiers, prepareModifiers);
+from planner.binder.query_node.plan_setop import (planSetOperation);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression_binder import (containsNullType, exchangeNullType);
+from planner.expression_binder.order_binder import (AMBIGUOUS_ENTRY, OrderBinder);
+from planner.expression_binder.select_bind_state import (SelectBindState);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.query_node.bound_set_operation_node import (BoundSetOperationNode, SetOperationParts);
+
+# ---- the names and expressions that ORDER BY may use
+
+## SetOpAliasGatherer: where the entries of the SELECT lists end up in the result.
+class AliasGatherer {
+    let state: SelectBindState;
+
+    pub func constructor(state: SelectBindState) { this.state = state; }
+
+    func gatherQuery(statement: BoundStatement, places: list[int]) {
+        match (statement.extra) {
+            Some(extra) => {
+                let parts: SetOperationParts = extra as SetOperationParts;
+                this.gatherSetOperation(parts, statement.names, places);
+                return;
+            }
+            None => {}
+        }
+        for (i in 0..statement.names.length()) {
+            let name = statement.names[i];
+            if (this.state.placeOfAlias(name) < 0) {
+                this.state.addAlias(name, places[i]);
+            }
+        }
+        let written = statement.originalExpressions;
+        for (i in 0..written.length()) {
+            let e = written[i];
+            let known = this.state.projectionMap.find(e);
+            if (known == -1) {
+                this.state.projectionMap.put(e, places[i]);
+            } else if (known != places[i]) {
+                this.state.projectionMap.put(e, AMBIGUOUS_ENTRY);
+            }
+        }
+    }
+
+    pub func gatherSetOperation(parts: SetOperationParts, names: list[string], places: list[int]) {
+        if (parts.setopType != SET_OPERATION_TYPE_UNION_BY_NAME) {
+            for (i in 0..parts.children.length()) {
+                let child = parts.children[i];
+                this.gatherQuery(child, places);
+            }
+            return;
+        }
+        var placeOf: dict[string, int] = {};
+        for (i in 0..names.length()) {
+            placeOf[lower(names[i])] = places[i];
+        }
+        for (i in 0..parts.children.length()) {
+            let child = parts.children[i];
+            var own: list[int] = [];
+            for (name in child.names) {
+                let key = lower(name);
+                if (not placeOf.contains(key)) {
+                    throw InternalException("SetOp - Column name not found in reorder_map in UNION BY NAME");
+                }
+                own.push(placeOf[key]);
+            }
+            this.gatherQuery(child, own);
+        }
+    }
+}
+
+func gatherAliases(node: BoundSetOperationNode, state: SelectBindState) {
+    let gatherer = AliasGatherer(state);
+    var places: list[int] = [];
+    for (i in 0..node.names.length()) {
+        places.push(i);
+    }
+    gatherer.gatherSetOperation(node.parts, node.names, places);
+}
+
+## GatherSetOpBinders: those of set operations inside too.
+class BinderList {
+    pub var binders: list[BinderBase] = [];
+
+    pub func constructor() {}
+
+    pub safe func gather(parts: SetOperationParts) {
+        let me = this;
+        for (i in 0..parts.binders.length()) {
+            let binder = parts.binders[i];
+            me.binders.push(binder);
+        }
+        for (i in 0..parts.children.length()) {
+            match (parts.children[i].extra) {
+                Some(extra) => { me.gather(extra as SetOperationParts); }
+                None => {}
+            }
+        }
+    }
+}
+
+# ---- the columns of the result
+
+func setOperationType(binder: BinderBase, t: LogicalType): LogicalType {
+    if (not binder.canContainNulls and containsNullType(t)) {
+        return exchangeNullType(t);
+    }
+    return t;
+}
+
+## The type of a column that holds those of the first `count` queries; `places` says where they have it.
+func typeOfQueries(children: list[BoundStatement], places: list[int], count: int): LogicalType {
+    if (count == 0) {
+        return LogicalType(LOGICAL_TYPE_ID_INVALID);
+    }
+    let before = typeOfQueries(children, places, count - 1);
+    let place = places[count - 1];
+    if (place < 0) {
+        return before;
+    }
+    let child = children[count - 1];
+    let own = child.types[place];
+    if (before.id == LOGICAL_TYPE_ID_INVALID) {
+        return own;
+    }
+    return forceMaxLogicalType(before, own);
+}
+
+## UNION by position: as many columns everywhere, named as in the first query.
+func mergeByPosition(binder: BinderBase, node: BoundSetOperationNode) {
+    let children = node.parts.children;
+    let first = children[0];
+    for (i in 1..children.length()) {
+        let child = children[i];
+        if (child.types.length() != first.types.length()) {
+            throw BinderException("Set operations can only apply to expressions with the same number of result "
+                + "columns");
+        }
+    }
+    for (column in 0..first.types.length()) {
+        var places: list[int] = [];
+        for (i in 0..children.length()) {
+            places.push(column);
+        }
+        let merged = typeOfQueries(children, places, children.length());
+        let result = setOperationType(binder, merged);
+        node.addColumn(first.names[column], result);
+    }
+}
+
+## Where the queries of UNION BY NAME have each name, in lower case.
+class NamedColumns {
+    pub var places: list[dict[string, int]] = [];
+    pub var names: list[string] = [];
+    var known: dict[string, bool] = {};
+
+    pub func constructor() {}
+
+    pub safe func add(child: BoundStatement) {
+        let me = this;
+        var own: dict[string, int] = {};
+        for (i in 0..child.names.length()) {
+            let name = child.names[i];
+            let key = lower(name);
+            if (own.contains(key)) {
+                throw BinderException("UNION (ALL) BY NAME operation doesn't support duplicate names in the SELECT "
+                    + "list - the name \"" + name + "\" occurs multiple times");
+            }
+            if (not me.known.contains(key)) {
+                me.known[key] = true;
+                me.names.push(name);
+            }
+            own[key] = i;
+        }
+        me.places.push(own);
+    }
+
+    ## Where a query has the column of the result, or -1.
+    pub func placeInQuery(child: int, column: int): int {
+        let key = lower(this.names[column]);
+        let own = this.places[child];
+        return if (own.contains(key)) { own[key] } else { -1 };
+    }
+}
+
+func columnIn(child: BoundStatement, place: int, resultType: LogicalType): Expression {
+    if (place < 0) {
+        let missing = nullValue(resultType);
+        return BoundConstantExpression(missing);
+    }
+    let binding = ColumnBinding(child.root().rootIndex(), place);
+    let own = child.types[place];
+    return BoundColumnRefExpression("", own, binding);
+}
+
+## A query whose columns are those of the result, in the same order.
+func reordered(binder: BinderBase, child: BoundStatement, index: int, columns: NamedColumns,
+    types: list[LogicalType]) {
+    var expressions: list[Expression] = [];
+    var own: list[LogicalType] = [];
+    for (column in 0..types.length()) {
+        let result = types[column];
+        let e = columnIn(child, columns.placeInQuery(index, column), result);
+        expressions.push(e);
+        own.push(e.returnType);
+    }
+    let projection = LogicalProjection(binder.generateTableIndex(), expressions);
+    safe { projection.addChild(child.root()); }
+    child.setPlan(Some(projection));
+    child.setTypes(own);
+}
+
+## BuildUnionByNameInfo
+func mergeByName(binder: BinderBase, node: BoundSetOperationNode) {
+    let children = node.parts.children;
+    let columns = NamedColumns();
+    for (i in 0..children.length()) {
+        columns.add(children[i]);
+    }
+    var needsReorder = false;
+    for (column in 0..columns.names.length()) {
+        var places: list[int] = [];
+        for (i in 0..children.length()) {
+            let place = columns.placeInQuery(i, column);
+            needsReorder = needsReorder or place != column;
+            places.push(place);
+        }
+        let merged = typeOfQueries(children, places, children.length());
+        let result = setOperationType(binder, merged);
+        node.addColumn(columns.names[column], result);
+    }
+    if (needsReorder) {
+        for (i in 0..children.length()) {
+            reordered(binder, children[i], i, columns, node.types);
+        }
+    }
+}
+
+# ---- the operation
+
+func bindQueries(binder: BinderBase, statement: SetOperationNode, node: BoundSetOperationNode) {
+    for (i in 0..statement.children.length()) {
+        let child = binder.createChild();
+        child.setCanContainNulls(true);
+        let bound = child.bindNode(statement.children[i]);
+        binder.moveCorrelatedExpressions(child);
+        node.parts.add(bound, child);
+    }
+}
+
+func checkCount(statement: SetOperationNode) {
+    let count = statement.children.length();
+    if (count < 2) {
+        throw InternalException("Set Operations must have at least 2 children");
+    }
+    if (count != 2 and statement.setopType != SET_OPERATION_TYPE_UNION
+        and statement.setopType != SET_OPERATION_TYPE_UNION_BY_NAME) {
+        throw InternalException("Set Operation type must have exactly 2 children - except for UNION/UNION_BY_NAME");
+    }
+}
+
+## Without ALL the rows are made distinct: a UNION by an operator above it, the others themselves too.
+func addDistinct(statement: SetOperationNode, node: BoundSetOperationNode) {
+    let changed = statement;
+    var modifiers: list[ResultModifier] = [];
+    let distinct = DistinctModifier([]);
+    modifiers.push(distinct);
+    for (i in 0..statement.modifiers.length()) {
+        modifiers.push(statement.modifiers[i]);
+    }
+    safe { changed.modifiers = modifiers; }
+    if (statement.setopType == SET_OPERATION_TYPE_UNION or statement.setopType == SET_OPERATION_TYPE_UNION_BY_NAME) {
+        node.setAll(true);
+    }
+}
+
+## BindNode(SetOperationNode &)
+pub func bindSetOperation(binder: BinderBase, statement: SetOperationNode): BoundStatement {
+    let node = BoundSetOperationNode(statement.setopType, statement.setopAll, binder.generateTableIndex());
+    checkCount(statement);
+    bindQueries(binder, statement, node);
+    if (statement.setopType == SET_OPERATION_TYPE_UNION_BY_NAME) {
+        mergeByName(binder, node);
+    } else {
+        mergeByPosition(binder, node);
+    }
+    if (not statement.setopAll) {
+        addDistinct(statement, node);
+    }
+    let state = SelectBindState();
+    if (statement.modifiers.length() > 0) {
+        let all = BinderList();
+        all.gather(node.parts);
+        gatherAliases(node, state);
+        let orders = OrderBinder(all.binders, state);
+        prepareModifiers(binder, orders, statement, node);
+    }
+    let names = node.names;
+    let types = node.types;
+    bindModifiers(binder, node, node.setopIndex, names, types, state);
+    let plan = planSetOperation(binder, node);
+    let out = BoundStatement(Some(plan), types, names);
+    out.setExtra(node.parts);
+    return out;
+}

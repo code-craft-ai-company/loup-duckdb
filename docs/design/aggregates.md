@@ -1,0 +1,69 @@
+# Aggregates
+
+How aggregate functions keep their states and what runs on them (E19.1). Upstream:
+`src/include/duckdb/function/{aggregate_function,aggregate_state}.hpp`,
+`src/include/duckdb/common/vector_operations/aggregate_executor.hpp`,
+`src/include/duckdb/function/aggregate/{distributive_function_utils,sort_key_helpers,minmax_n_helpers}.hpp`. How a
+function is described, chosen and bound is the same as for scalar functions: `docs/design/functions.md`.
+
+## A state is bytes
+
+A hash aggregate has the states in its rows (`TupleDataCollection`), a window in memory of its own. So a state is an
+address and a number of bytes, never an object. **The number is upstream's `sizeof`**, because it decides how wide the
+rows are, and with that when a hash table is split. What the bytes mean is up to the function.
+
+What does not fit goes into the arena of the call (`AggregateInput.arena`), which lives as long as the states. A string
+in a state is a `string_t`: a short one stands there itself, a long one lies in the arena. Upstream has some of them on
+the heap and needs destructors for these; here no function needs one so far. `hasDestructor` and `destroyAll` are there
+for functions that will (`quantile`).
+
+## The classes
+
+| Class | What it stands for |
+| --- | --- |
+| `AggregateFunction` | the overload: types, `orderDependent`, `distinctDependent`, a body and a binding |
+| `AggregateBody` | the size of a state, `canAggregate`, `canWindow`, and `functions(bindInfo)` |
+| `StateFunctions` | the callbacks of one bound call: `initialize`, `update`, `updateOne`, `combine`, `finish` |
+| `AggregateBinding` | `bind`, `serialize`, `deserialize`; `key` is the name of upstream's bind function |
+| `AggregateKernel` | what upstream's templates get as `OP` and `STATE`: one value into one state |
+
+`AggregateBody.functions` is asked once for each call with the `FunctionData` that binding found, so the callbacks need
+no such parameter. One `StateFunctions` serves all threads: its fields do not change. The method that ends a state is
+called `finish` and `resolve`, not `finalize`: that name is the native destructor of a class.
+
+`KernelFunctions` runs an `AggregateKernel` over the vectors with the loops of `aggregate_executor.loup`, which know
+constant vectors (`count` rows at once), NULLs that a function skips, and dictionaries. A function that has to see whole
+vectors is a subclass of `StateFunctions`: `count`, the nested types in `min` and `first` (`SortKeyFunctions` compares
+sort keys), `min(x, n)` (`HeapFunctions`).
+
+`updateOne` is upstream's `simple_update`, all rows into one state. By default it calls `update` with a constant vector
+of states.
+
+## Order of results
+
+`min(x, n)` keeps the values in a heap, and which of several equal ones stay depends on how the heap moves them. So
+`AggregateHeap` does what libstdc++'s `push_heap`, `pop_heap` and `sort_heap` do, step by step. Sums of DOUBLE add in
+the order of the rows. Changes in this order are changes in results.
+
+## Bound calls
+
+`BoundAggregateExpression` has the function, the arguments, `FILTER`, `ORDER BY` and DISTINCT;
+`FunctionBinder.bindAggregateFunction` makes it, and `bindAggregateExpression` does so for the SELECT list: arguments
+are bound in the query itself, and only when that fails in the queries around it. `BoundWindowExpression` is a window
+function or an aggregate over a window. Both are serialized as upstream does it, functions by name and types
+(`docs/design/functions.md`).
+
+`ORDER BY` in an aggregate that does not depend on the order is dropped when the call is bound. Running the others is
+upstream's `SortedAggregateFunction`, which is not ported yet.
+
+## Not there yet
+
+The callbacks for the frames of windows (`window`, `window_init`: E12), statistics (E08), exported states
+(`EXPORT_STATE`: E19.3), ordered aggregates at run time (E19.2).
+
+## Tests
+
+`tests/unit/function/aggregate_function_test.lpscr` runs the callbacks on rows for which the reference's gave the
+answers: rows spread over four states, all rows in one state, and the states of two halves combined; with flat and
+with dictionary vectors, NULLs and all types (`tests/harness/aggregate_calls.loup` describes the data). It also compares
+the size of a state. A new function gets lines there.

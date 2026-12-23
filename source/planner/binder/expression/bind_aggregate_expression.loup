@@ -1,0 +1,368 @@
+@mode(host.dual)
+
+# Calls of aggregate functions in a SELECT.
+# Upstream: src/planner/binder/expression/bind_aggregate_expression.cpp.
+# Not ported here yet: EXPORT_STATE (ExportAggregateFunction::Bind of
+# src/function/scalar/system/aggregate_export.cpp, E19.17).
+
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from common.engine_enums import (AGGREGATE_TYPE_DISTINCT, AGGREGATE_TYPE_NON_DISTINCT);
+from common.enum_util import (EXPRESSION_TYPE_VALUE_CONSTANT, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_LIST, ORDER_TYPE_DESCENDING);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, NotImplementedException);
+from common.types.hugeint import (hugeint, negate128);
+from common.types.logical_type import (decimalScale, decimalWidth, LogicalType);
+from common.types.value import (decimalValue, listValue, realValue, Value);
+from execution.constant_evaluation import (evaluateConstant);
+from function.function_binder import (FunctionBinder, returnTypes);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.result_modifier import (OrderByNode);
+from planner.bind_result import (BindError, bindFailure, BindResult, boundResult, failedWith);
+from planner.binder.query_node.bind_modifiers import (resolveNullOrder, resolveOrder);
+from planner.binder_base import (ExpressionBinderBase);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_expression import (BoundExpression, boundExpressionOf);
+from planner.expression_binder import (extractCorrelatedExpressions);
+from planner.expression_binder.aggregate_binder import (AggregateBinder);
+from planner.query_node.bound_select_node import (BoundSelectNode);
+
+## IsFunctionallyDependent: whether an expression is the same wherever all of `others` are the same.
+func isDependent(e: Expression, others: list[Expression]): bool {
+    if (e.isVolatile()) {
+        return false;
+    }
+    if (e.isFoldable()) {
+        return true;
+    }
+    for (i in 0..others.length()) {
+        if (e.equals(others[i])) {
+            return true;
+        }
+    }
+    let count = e.childCount();
+    for (i in 0..count) {
+        let child = e.childAt(i);
+        if (not isDependent(child, others)) {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+# ---- PERCENTILE_CONT(...) WITHIN GROUP (ORDER BY ... DESC) counts from the other end
+
+## NegatePercentileValue
+func negatedFraction(value: Value, isDescending: bool): Value {
+    if (value.isNull) {
+        return value;
+    }
+    let fraction = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_DOUBLE)).real;
+    if (fraction < 0.0 or fraction > 1.0) {
+        throw BinderException("PERCENTILEs can only take parameters in the range [0, 1]");
+    }
+    if (not isDescending) {
+        return value;
+    }
+    let t = value.valueType;
+    if (t.id == LOGICAL_TYPE_ID_DECIMAL) {
+        let negated = negate128(hugeint(value.upper, value.number));
+        return decimalValue(negated.lower, negated.upper, decimalWidth(t), decimalScale(t));
+    }
+    return realValue(LogicalType(LOGICAL_TYPE_ID_DOUBLE), 0.0 - fraction);
+}
+
+## NegatePercentileFractions
+func negatedFractions(fractions: Expression, isDescending: bool): Expression {
+    if (not fractions.isFoldable()) {
+        return fractions;
+    }
+    let value = evaluateConstant(fractions);
+    if (value.valueType.id != LOGICAL_TYPE_ID_LIST) {
+        return BoundConstantExpression(negatedFraction(value, isDescending));
+    }
+    var values: list[Value] = [];
+    for (i in 0..value.children.length()) {
+        let element = negatedFraction(value.children[i], isDescending);
+        values.push(element);
+    }
+    if (values.length() == 0) {
+        throw BinderException("Empty list in percentile not allowed");
+    }
+    return BoundConstantExpression(listValue(values[0].valueType, values));
+}
+
+# ---- the parts of the call
+
+func ordersOf(aggregate: FunctionExpression): list[OrderByNode] {
+    match (aggregate.orderBys) {
+        Some(modifier_) => { return modifier_.orders; }
+        None => { return []; }
+    }
+}
+
+func setChildAt(aggregate: FunctionExpression, index: int, child: ParsedExpression) {
+    let target = aggregate;
+    safe { target.children[index] = child; }
+}
+
+func setFilterOf(aggregate: FunctionExpression, filter: ParsedExpression) {
+    let target = aggregate;
+    safe { target.filter = Some(filter); }
+}
+
+func setOrderExpression(order: OrderByNode, expression: ParsedExpression) {
+    let target = order;
+    safe { target.expression = expression; }
+}
+
+func checkOrderConstant(binder: ExpressionBinderBase, e: ParsedExpression) {
+    if (e.exprType != EXPRESSION_TYPE_VALUE_CONSTANT) {
+        return;
+    }
+    let constant: ConstantExpression = e as ConstantExpression;
+    if (not constant.value.valueType.isIntegral() and not binder.context.orderByNonIntegerLiteral()) {
+        throw BinderException("ORDER BY non-integer literal has no effect.\n* SET order_by_non_integer_literal=true to "
+            + "allow this behavior.\n\nPerhaps you misplaced ORDER BY; ORDER BY must appear "
+            + "after all regular arguments of the aggregate.", e.queryLocation);
+    }
+}
+
+## What is special about mode() and the quantiles, whose arguments may be in WITHIN GROUP (ORDER BY ...).
+class OrderedSet {
+    ## How many arguments the function has with the one that it is ordered by, 0 for the other functions.
+    pub let count: int;
+    pub let isDescending: bool;
+    ## Whether the order counts as well.
+    pub let keepsOrder: bool;
+
+    pub func constructor(binder: ExpressionBinderBase, aggregate: FunctionExpression, orders: list[OrderByNode]) {
+        let name = aggregate.functionName;
+        var count = 0;
+        var isDescending = false;
+        if (orders.length() == 1) {
+            if (name == "mode") {
+                count = 1;
+            } else if (name == "quantile_cont" or name == "quantile_disc") {
+                count = 2;
+                isDescending = resolveOrder(binder.context, orders[0].orderType) == ORDER_TYPE_DESCENDING;
+            }
+        }
+        this.count = count;
+        this.isDescending = isDescending;
+        this.keepsOrder = name == "mode";
+    }
+}
+
+func bindParts(inside: AggregateBinder, aggregate: FunctionExpression, orders: list[OrderByNode], ordered: OrderedSet,
+    failure: BindError) {
+    match (aggregate.filter) {
+        Some(filter) => {
+            let bound = inside.bindPart(filter, 0, failure);
+            setFilterOf(aggregate, bound);
+        }
+        None => {}
+    }
+    let count = aggregate.children.length();
+    for (i in 0..count) {
+        let child = aggregate.children[i];
+        var bound = inside.bindPart(child, 0, failure);
+        if (not failure.hasError() and ordered.count > 0 and i == count - 1) {
+            let fractions = boundExpressionOf(bound);
+            let negated = negatedFractions(fractions, ordered.isDescending);
+            bound = BoundExpression(negated);
+        }
+        setChildAt(aggregate, i, bound);
+    }
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        let expression = order.expression;
+        checkOrderConstant(inside, expression);
+        let bound = inside.bindPart(expression, 0, failure);
+        setOrderExpression(order, bound);
+    }
+}
+
+## A part that may belong to the queries around this one, although others are of this one.
+func bindOutside(inside: AggregateBinder, part: ParsedExpression, failure: BindError): ParsedExpression {
+    let next = BindError();
+    next.setError(failure.error);
+    let bound = inside.bindInOuterQueries(part, next);
+    if (next.hasError()) {
+        next.raise();
+    }
+    let expression = boundExpressionOf(bound);
+    extractCorrelatedExpressions(inside.binder, expression);
+    return bound;
+}
+
+func bindPartsOutside(inside: AggregateBinder, aggregate: FunctionExpression, orders: list[OrderByNode],
+    failure: BindError) {
+    for (i in 0..aggregate.children.length()) {
+        let child = aggregate.children[i];
+        let bound = bindOutside(inside, child, failure);
+        setChildAt(aggregate, i, bound);
+    }
+    match (aggregate.filter) {
+        Some(filter) => {
+            let bound = bindOutside(inside, filter, failure);
+            setFilterOf(aggregate, bound);
+        }
+        None => {}
+    }
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        let expression = order.expression;
+        let bound = bindOutside(inside, expression, failure);
+        setOrderExpression(order, bound);
+    }
+}
+
+# ---- the call
+
+## The arguments, with those that are only in the ORDER BY.
+func argumentsOf(aggregate: FunctionExpression, orders: list[OrderByNode], ordered: OrderedSet): list[Expression] {
+    var out: list[Expression] = [];
+    if (aggregate.children.length() < ordered.count) {
+        for (i in 0..orders.length()) {
+            let bound = boundExpressionOf(orders[i].expression);
+            let argument = if (ordered.keepsOrder) { bound.copy() } else { bound };
+            out.push(argument);
+        }
+    }
+    for (i in 0..aggregate.children.length()) {
+        let child = boundExpressionOf(aggregate.children[i]);
+        out.push(child);
+    }
+    return out;
+}
+
+func boundOrders(binder: ExpressionBinderBase, orders: list[OrderByNode]): list[BoundOrderByNode] {
+    let context = binder.context;
+    var out: list[BoundOrderByNode] = [];
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        let bound = boundExpressionOf(order.expression);
+        let collated = binder.pushCollation(bound, bound.returnType);
+        let orderType = resolveOrder(context, order.orderType);
+        let nullOrder = resolveNullOrder(context, orderType, order.nullOrder);
+        let node = BoundOrderByNode(orderType, nullOrder, collated);
+        out.push(node);
+    }
+    return out;
+}
+
+func checkDistinctOrders(orders: list[BoundOrderByNode], arguments: list[Expression]) {
+    for (i in 0..orders.length()) {
+        let expression = orders[i].expression;
+        if (not isDependent(expression, arguments)) {
+            throw BinderException("In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list");
+        }
+    }
+}
+
+func boundFilter(binder: ExpressionBinderBase, aggregate: FunctionExpression): Expression? {
+    match (aggregate.filter) {
+        Some(filter) => {
+            let bound = boundExpressionOf(filter);
+            let cast = binder.castTo(bound, LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+            return Some(cast);
+        }
+        None => { return None; }
+    }
+}
+
+## The aggregate of the node that the call is, a new one unless it has the same already: its place there.
+func placeOfCall(binder: ExpressionBinderBase, aggregate: FunctionExpression, orders: list[OrderByNode],
+    ordered: OrderedSet, entry: AggregateFunctionCatalogEntry, node: BoundSelectNode): int {
+    let filter = boundFilter(binder, aggregate);
+    let arguments = argumentsOf(aggregate, orders, ordered);
+    let functions = FunctionBinder(binder.context);
+    let overloads = entry.functions.overloads();
+    let types = returnTypes(arguments);
+    let choice = functions.bindFunctionFromTypes(entry.name, overloads, types);
+    match (choice.error) {
+        Some(error) => {
+            let data = errorOf(error);
+            data.addQueryLocation(aggregate.queryLocation);
+            data.raise();
+        }
+        None => {}
+    }
+    let function = entry.functions.functionAt(choice.index);
+    if (not function.body.canAggregate() and function.body.canWindow()) {
+        throw BinderException("Function '" + function.name + "' can only be used as a window function",
+            aggregate.queryLocation);
+    }
+    var sorted: list[BoundOrderByNode] = [];
+    if (ordered.count == 0 or ordered.keepsOrder) {
+        sorted = boundOrders(binder, orders);
+    }
+    if (aggregate.distinct) {
+        checkDistinctOrders(sorted, arguments);
+    }
+    let kind = if (aggregate.distinct) { AGGREGATE_TYPE_DISTINCT } else { AGGREGATE_TYPE_NON_DISTINCT };
+    let bound = functions.bindAggregateFunction(function, arguments, filter, kind);
+    if (aggregate.exportState) {
+        throw NotImplementedException("EXPORT_STATE is not ported yet");
+    }
+    let map = node.aggregateMap;
+    safe {
+        bound.setOrders(sorted);
+        let known = map.find(bound);
+        if (known >= 0) {
+            return known;
+        }
+        let place = node.addAggregate(bound);
+        map.addKey(bound, place);
+        return place;
+    }
+}
+
+func bindWith(binder: ExpressionBinderBase, inside: AggregateBinder, aggregate: FunctionExpression,
+    entry: AggregateFunctionCatalogEntry, depth: int, node: BoundSelectNode): BindResult {
+    let failure = BindError();
+    let orders = ordersOf(aggregate);
+    let ordered = OrderedSet(binder, aggregate, orders);
+    bindParts(inside, aggregate, orders, ordered, failure);
+    match (failure.error) {
+        Some(error) => {
+            if (not inside.hasBoundColumns()) {
+                # nothing of it belongs to this query, so the aggregate may not either
+                return failedWith(error);
+            }
+            bindPartsOutside(inside, aggregate, orders, failure);
+        }
+        None => {
+            if (depth > 0 and not inside.hasBoundColumns()) {
+                return bindFailure("Aggregate with only constant parameters has to be bound in the root subquery");
+            }
+        }
+    }
+    let place = placeOfCall(binder, aggregate, orders, ordered, entry, node);
+    let bound = node.aggregates[place];
+    let name = if (aggregate.alias == "") { bound.toString() } else { aggregate.alias };
+    let binding = ColumnBinding(node.aggregateIndex, place);
+    let out = BoundColumnRefExpression(name, bound.returnType, binding, depth);
+    return boundResult(out);
+}
+
+## BaseSelectBinder::BindAggregate
+pub func bindAggregateExpression(binder: ExpressionBinderBase, aggregate: FunctionExpression,
+    entry: AggregateFunctionCatalogEntry, depth: int, node: BoundSelectNode): BindResult {
+    let inside = AggregateBinder(binder.binder);
+    # not returned from inside, which would leak natively
+    var out: BindResult? = None;
+    try {
+        out = Some(bindWith(binder, inside, aggregate, entry, depth, node));
+    } finally {
+        inside.close();
+    }
+    return out!;
+}

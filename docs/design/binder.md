@@ -26,9 +26,9 @@ is one module, and modules may not import each other in a circle. So:
 - `GlobalBinderState` is shared by all binders of a statement, `QueryBinderState` by those of one query (a view starts a
   new one). An expression binder holds its binder, and the query state holds the active expression binders: a circle,
   cut by `close()`, which stands for the destructor and is called in a `finally`.
-- A `CTEBinding` that nobody has named holds its bind state, that holds the binder, and the binder holds the binding.
-  The global state knows these bindings; `GlobalBinderState.release()`, at the end of the statement whether it failed or
-  not, drops their states and the active binders.
+- A `CTEBinding` holds its bind state, and that holds the binder around the CTE and the one of its query. The global
+  state knows these bindings; `GlobalBinderState.release()`, at the end of the statement whether it failed or not, drops
+  their states and the active binders.
 - A `TableBinding` and the scan of its table share a `ColumnIndexList` (`source/common/column_index.loup`): binding a
   column adds it to what the scan reads.
 
@@ -58,6 +58,29 @@ to the list, then, once the types are known, a reference to it (`bind_modifiers.
 `plan_select_node.loup` builds the operators. A `PlanRoot` holds the plan so far, as a subquery in an expression puts
 joins below the operator that is being planned.
 
+## Subqueries and joins
+
+A subquery in an expression is bound where it stands and planned with the operator that holds the expression
+(`plan_subquery.loup`). One that uses no outer column becomes a cross product with one row, or a MARK join. One that
+does becomes a `LogicalDependentJoin`, and `decorrelateIndependent` (`source/planner/subquery/`) turns those into delim
+joins once the whole statement is bound, as `Planner::CreatePlan` does. The plans of upstream are kept and rewritten in
+place, so no operator may stand twice in a plan.
+
+`bind_joinref.loup` binds both sides with a binder each and puts their contexts together. While the right side is
+bound a `LateralBinder` on the left one is active: if a column was found there the join is lateral, otherwise what the
+right side uses of the queries around is one level too deep, and `reduceExpressionDepth` corrects it. A binder keeps
+copies of `CorrelatedColumnInfo`, because these depths and bindings change. What a join does with its condition is in
+`source/planner/operator/create_join.loup`, which the optimizer needs too.
+
+## Set operations and CTEs
+
+`BoundStatement.extra` of a set operation has the bound queries and their binders (`SetOperationParts`), because an
+ORDER BY around it may name the columns and expressions of any of them. The operation itself drops duplicates with a
+DISTINCT in front of the other modifiers.
+
+A CTE is bound at its first use, with the expression binders that were active where the WITH stands
+(`bind_cte_node.loup`). One that nobody uses is never bound and never in the plan.
+
 ## Errors
 
 An error that another scope may still repair comes back in a `BindResult`, or in a `BindError` that the caller passed
@@ -86,5 +109,5 @@ parser's own depth. Native stacks must hold what the limit allows (E07.51 measur
 `tests/unit/planner/bind_contexts.tsv` has bind contexts that the reference filled with random tables and asked for
 names, with its answers and errors. `expression_binds.tsv` has random expressions with what each kind of binder made of
 them: the bound tree, the correlated columns, or the error and its position.
-`select_binds.tsv` has random SELECTs over VALUES
-and subqueries with their columns and their serialized plans, or the error.
+`select_binds.tsv` has random queries over VALUES, with aggregates, windows, subqueries, joins, set operations and CTEs,
+with their columns and their serialized plans after decorrelation, or the error.

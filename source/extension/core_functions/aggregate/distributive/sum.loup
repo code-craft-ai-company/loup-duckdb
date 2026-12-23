@@ -1,0 +1,421 @@
+@mode(host.dual)
+
+# sum, kahan_sum, count_if and sum_no_overflow.
+# Upstream: extension/core_functions/aggregate/distributive/sum.cpp,
+# extension/core_functions/include/core_functions/aggregate/sum_helpers.hpp.
+# Not ported here yet: SumPropagateStats, which takes sum_no_overflow when the statistics allow it (E08).
+#
+# A state is as in C++: whether a value came (1 byte), then at 8 the sum; that of kahan_sum has the error at 16.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BIGNUM, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_SMALLINT);
+from common.exception import (BinderException, InternalException, OutOfRangeException);
+from common.operator.integer_access import (loadSigned);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.bignum import (BIGNUM_HEADER_SIZE, BignumOperand, writeBignumOf);
+from common.types.hugeint import (add128, Hugeint, hugeint, hugeintAddOverflows, hugeintMultiplyOverflows, hugeintOf,
+    hugeintToString, multiply128);
+from common.types.logical_type import (decimalScale, decimalType, LogicalType, PHYSICAL_TYPE_BOOL,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64);
+from common.types.string_type import (finalizeString, stringData, stringSize);
+from common.types.vector import (emptyString, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from function.aggregate_function import (AggregateBinding, AggregateFunction, KernelBody, UnboundAggregateBody);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_set import (AggregateFunctionSet);
+from common.numeric import (addWrap, mulWrap, unsignedLess);
+from os.memory import (load32, load64, load8, loadDouble, store32, store64, store8, storeDouble);
+
+const SUM_VALUE: int = 8;
+const KAHAN_ERROR: int = 16;
+const MAX_WIDTH_DECIMAL: int = 38;
+
+func hugeintIn(a: int): Hugeint { return hugeint(load64(a + 8), load64(a)); }
+
+func storeHugeint(a: int, v: Hugeint) {
+    store64(a, v.lower);
+    store64(a + 8, v.upper);
+}
+
+## What the sums have in common: nothing came yet, or a sum.
+class SumKernel : AggregateKernel {
+    pub func constructor(stateSize: int, inputSize: int) { super(stateSize, inputSize); }
+
+    pub override func initialize(state: int) {
+        store8(state, 0);
+        for (i in 1..this.stateSize / 8) {
+            store64(state + i * 8, 0);
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (load8(source) != 0) {
+            store8(target, 1);
+        }
+        this.addState(target, source);
+    }
+
+    func addState(target: int, source: int) {}
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load8(state) == 0) {
+            return false;
+        }
+        this.writeSum(state, result.data + row * 16);
+        return true;
+    }
+
+    func writeSum(state: int, out: int) {}
+}
+
+## IntegerSumOperation: a sum that fits 64 bits.
+class SmallSumKernel : SumKernel {
+    pub func constructor(inputSize: int) { super(16, inputSize); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        store8(state, 1);
+        let added = mulWrap(loadSigned(input, this.inputSize), count);
+        store64(state + SUM_VALUE, addWrap(load64(state + SUM_VALUE), added));
+    }
+
+    override func addState(target: int, source: int) {
+        store64(target + SUM_VALUE, addWrap(load64(target + SUM_VALUE), load64(source + SUM_VALUE)));
+    }
+
+    override func writeSum(state: int, out: int) { storeHugeint(out, hugeintOf(load64(state + SUM_VALUE))); }
+}
+
+## SumToHugeintOperation
+class WideSumKernel : SumKernel {
+    pub func constructor(inputSize: int) { super(24, inputSize); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        store8(state, 1);
+        let v = hugeintOf(loadSigned(input, this.inputSize));
+        let added = if (count == 1) { v } else { multiply128(v, hugeintOf(count)) };
+        storeHugeint(state + SUM_VALUE, add128(hugeintIn(state + SUM_VALUE), added));
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        if (count == 0) {
+            return;
+        }
+        store8(state, 1);
+        let size = this.inputSize;
+        var lower = load64(state + SUM_VALUE);
+        var upper = load64(state + SUM_VALUE + 8);
+        for (i in 0..count) {
+            let v = loadSigned(input + i * size, size);
+            lower = addWrap(lower, v);
+            # the sum became smaller although something was added, or greater although something was taken away
+            upper = upper + (v >> 63) + if (unsignedLess(lower, v)) { 1 } else { 0 };
+        }
+        store64(state + SUM_VALUE, lower);
+        store64(state + SUM_VALUE + 8, upper);
+    }
+
+    override func addState(target: int, source: int) {
+        storeHugeint(target + SUM_VALUE, add128(hugeintIn(target + SUM_VALUE), hugeintIn(source + SUM_VALUE)));
+    }
+
+    override func writeSum(state: int, out: int) { storeHugeint(out, hugeintIn(state + SUM_VALUE)); }
+}
+
+## HugeintSumOperation: the only one that can overflow, but not when two states are combined.
+class HugeSumKernel : WideSumKernel {
+    pub func constructor() { super(16); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        store8(state, 1);
+        let v = hugeintIn(input);
+        let times = hugeintOf(count);
+        if (hugeintMultiplyOverflows(v, times)) {
+            throw OutOfRangeException("Overflow in HUGEINT multiplication: " + hugeintToString(v.upper, v.lower) + " * "
+                + count.to_string());
+        }
+        let added = multiply128(v, times);
+        let sum = hugeintIn(state + SUM_VALUE);
+        if (hugeintAddOverflows(sum, added)) {
+            throw OutOfRangeException("Overflow in HUGEINT addition: " + hugeintToString(sum.upper, sum.lower) + " + "
+                + hugeintToString(added.upper, added.lower));
+        }
+        storeHugeint(state + SUM_VALUE, add128(sum, added));
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        for (i in 0..count) {
+            this.update(state, input + i * 16, true, 1, data);
+        }
+    }
+}
+
+## NumericSumOperation
+class DoubleSumKernel : SumKernel {
+    pub func constructor(stateSize: int = 16) { super(stateSize, 8); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        store8(state, 1);
+        storeDouble(state + SUM_VALUE, loadDouble(state + SUM_VALUE) + loadDouble(input) * (count as float));
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        if (count == 0) {
+            return;
+        }
+        store8(state, 1);
+        var sum = loadDouble(state + SUM_VALUE);
+        for (i in 0..count) {
+            sum = sum + loadDouble(input + i * 8);
+        }
+        storeDouble(state + SUM_VALUE, sum);
+    }
+
+    override func addState(target: int, source: int) {
+        storeDouble(target + SUM_VALUE, loadDouble(target + SUM_VALUE) + loadDouble(source + SUM_VALUE));
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load8(state) == 0) {
+            return false;
+        }
+        store64(result.data + row * 8, load64(state + SUM_VALUE));
+        return true;
+    }
+}
+
+## KahanAddInternal
+func kahanAdd(state: int, input: float) {
+    let sum = loadDouble(state + SUM_VALUE);
+    let difference = input - loadDouble(state + KAHAN_ERROR);
+    let next = sum + difference;
+    storeDouble(state + KAHAN_ERROR, (next - sum) - difference);
+    storeDouble(state + SUM_VALUE, next);
+}
+
+## KahanSumOperation
+class KahanSumKernel : DoubleSumKernel {
+    pub func constructor() { super(24); }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        store8(state, 1);
+        kahanAdd(state, loadDouble(input) * (count as float));
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        for (i in 0..count) {
+            this.update(state, input + i * 8, true, 1, data);
+        }
+    }
+
+    override func addState(target: int, source: int) {
+        kahanAdd(target, loadDouble(source + SUM_VALUE));
+        kahanAdd(target, loadDouble(source + KAHAN_ERROR));
+    }
+}
+
+# BignumState: whether a value came, whether it is below zero, the size at 4, the address of the bytes at 8. Upstream
+# needs 24 bytes.
+const BIGNUM_NEGATIVE: int = 1;
+const BIGNUM_SIZE: int = 4;
+
+## BignumOperation
+class BignumSumKernel : SumKernel {
+    pub func constructor() { super(24, 16); }
+
+    pub override func initialize(state: int) {
+        store64(state, 0);
+        store64(state + 8, 0);
+    }
+
+    func sumOf(state: int): BignumOperand {
+        let sum = BignumOperand();
+        safe {
+            sum.negative = load8(state + BIGNUM_NEGATIVE) != 0;
+            sum.size = load32(state + BIGNUM_SIZE);
+            sum.data = load64(state + SUM_VALUE);
+        }
+        return sum;
+    }
+
+    func add(state: int, other: BignumOperand, data: AggregateInput) {
+        let sum = this.sumOf(state);
+        safe {
+            if (load8(state) == 0) {
+                store8(state, 1);
+                sum.initialize(data.arena);
+            }
+            sum.addInPlace(data.arena, other);
+        }
+        store8(state + BIGNUM_NEGATIVE, if (sum.negative) { 1 } else { 0 });
+        store32(state + BIGNUM_SIZE, sum.size);
+        store64(state + SUM_VALUE, sum.data);
+    }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        let other = BignumOperand();
+        safe {
+            other.set(stringData(input), stringSize(input));
+        }
+        for (i in 0..count) {
+            this.add(state, other, data);
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (load8(source) != 0) {
+            let other = this.sumOf(source);
+            this.add(target, other, data);
+        }
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load8(state) == 0) {
+            return false;
+        }
+        let sum = this.sumOf(state);
+        safe {
+            sum.trim();
+        }
+        let out = result.data + row * 16;
+        writeBignumOf(sum, emptyString(result, out, sum.size + BIGNUM_HEADER_SIZE));
+        finalizeString(out);
+        return true;
+    }
+}
+
+# ---- functions
+
+func orderFree(function: AggregateFunction): AggregateFunction {
+    let out = function;
+    safe {
+        out.setOrderDependent(AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+    }
+    return out;
+}
+
+func hugeResult(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_HUGEINT); }
+
+func integerSum(id: int, body: KernelBody): AggregateFunction {
+    let made = AggregateFunction("", [LogicalType(id)], hugeResult(), body);
+    return orderFree(made);
+}
+
+## GetSumAggregate
+func sumOfPhysical(physical: int): AggregateFunction {
+    if (physical == PHYSICAL_TYPE_BOOL) {
+        return integerSum(LOGICAL_TYPE_ID_BOOLEAN, KernelBody("IntegerSumOperation 1", SmallSumKernel(1)));
+    }
+    if (physical == PHYSICAL_TYPE_INT16) {
+        return integerSum(LOGICAL_TYPE_ID_SMALLINT, KernelBody("IntegerSumOperation 2", SmallSumKernel(2)));
+    }
+    if (physical == PHYSICAL_TYPE_INT32) {
+        return integerSum(LOGICAL_TYPE_ID_INTEGER, KernelBody("SumToHugeintOperation 4", WideSumKernel(4)));
+    }
+    if (physical == PHYSICAL_TYPE_INT64) {
+        return integerSum(LOGICAL_TYPE_ID_BIGINT, KernelBody("SumToHugeintOperation 8", WideSumKernel(8)));
+    }
+    if (physical == PHYSICAL_TYPE_INT128) {
+        return integerSum(LOGICAL_TYPE_ID_HUGEINT, KernelBody("HugeintSumOperation", HugeSumKernel()));
+    }
+    throw InternalException("Unimplemented sum aggregate");
+}
+
+## BindDecimalSum
+class DecimalSumBinding : AggregateBinding {
+    pub func constructor() { super("BindDecimalSum"); }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let t = arguments.at(0).returnType;
+        let chosen = sumOfPhysical(t.internalType());
+        let changed = function;
+        safe {
+            chosen.setArgument(0, t);
+            chosen.setReturnType(decimalType(MAX_WIDTH_DECIMAL, decimalScale(t)));
+            changed.become(chosen);
+            changed.setName("sum");
+        }
+        return NoFunctionData();
+    }
+}
+
+pub func sumFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("sum");
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    let double = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+    let bignum = LogicalType(LOGICAL_TYPE_ID_BIGNUM);
+    let ofDecimal = AggregateFunction("", [decimal], decimal, UnboundAggregateBody(), Some(DecimalSumBinding()));
+    let ofDouble = AggregateFunction("", [double], double, KernelBody("NumericSumOperation", DoubleSumKernel()));
+    let ofBignum = AggregateFunction("", [bignum], bignum, KernelBody("BignumOperation", BignumSumKernel()));
+    safe {
+        out.addFunction(ofDecimal);
+        for (physical in [PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64,
+            PHYSICAL_TYPE_INT128]) {
+            let ofIntegers = sumOfPhysical(physical);
+            out.addFunction(ofIntegers);
+        }
+        out.addFunction(ofDouble);
+        out.addFunction(ofBignum);
+    }
+    return out;
+}
+
+pub func countIfFunction(): AggregateFunction { return sumOfPhysical(PHYSICAL_TYPE_BOOL); }
+
+pub func kahanSumFunction(): AggregateFunction {
+    let double = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+    return AggregateFunction("", [double], double, KernelBody("KahanSumOperation", KahanSumKernel()));
+}
+
+# ---- sum_no_overflow
+
+## SumNoOverflowBind: only an optimizer may take it.
+class NoOverflowBinding : AggregateBinding {
+    pub func constructor() { super("SumNoOverflowBind"); }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        throw BinderException("sum_no_overflow is for internal use only!");
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: AggregateFunction) {}
+
+    pub override func deserialize(deserializer: Deserializer, function: AggregateFunction,
+        returnType: LogicalType): FunctionData {
+        let changed = function;
+        safe {
+            changed.setReturnType(returnType);
+        }
+        return NoFunctionData();
+    }
+}
+
+func noOverflow(id: int, size: int): AggregateFunction {
+    let body = KernelBody("IntegerSumOperation " + size.to_string(), SmallSumKernel(size));
+    let out = integerSum(id, body);
+    safe {
+        out.setName("sum_no_overflow");
+        out.setBinding(NoOverflowBinding());
+    }
+    return out;
+}
+
+pub func sumNoOverflowFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("sum_no_overflow");
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    let ofInteger = noOverflow(LOGICAL_TYPE_ID_INTEGER, 4);
+    let ofBigint = noOverflow(LOGICAL_TYPE_ID_BIGINT, 8);
+    let ofDecimal = AggregateFunction("", [decimal], decimal, UnboundAggregateBody(), Some(NoOverflowBinding()));
+    safe {
+        out.addFunction(ofInteger);
+        out.addFunction(ofBigint);
+        out.addFunction(ofDecimal);
+    }
+    return out;
+}

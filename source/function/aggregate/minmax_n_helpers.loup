@@ -1,0 +1,311 @@
+@mode(host.dual)
+
+# The heap that keeps the n least or greatest values, for min(x, n) and max(x, n).
+# Upstream: src/include/duckdb/function/aggregate/minmax_n_helpers.hpp.
+# Not ported here yet: BinaryAggregateHeap and MinMaxFixedValueOrNull, for arg_min and arg_max (E19.6).
+#
+# The order in which equal values leave the heap is that of push_heap, pop_heap and sort_heap in libstdc++.
+
+from common.enum_util import (LOGICAL_TYPE_ID_BLOB, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_BY_NULL_TYPE_NULLS_LAST,
+    ORDER_TYPE_ASCENDING);
+from common.exception import (InvalidInputException);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT32,
+    PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.vector import (addStringT, flatSetNull, listBuffer, UnifiedVectorFormat, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_operations.binary_executor import (BinaryTest);
+from function.aggregate.state_values import (copyValue, initializeStringState, STRING_STATE_SIZE, storeStateString);
+from function.aggregate_state import (StateFunctions);
+from function.function import (FunctionData);
+from function.scalar.create_sort_key import (createSortKeyWithValidity, decodeSortKey, OrderModifiers);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+
+const MIN_MAX_N_MAX_VALUE: int = 1000000;
+
+# ArgMinMaxNullHandling
+pub const ARG_MIN_MAX_IGNORE_ANY_NULL: int = 0;
+pub const ARG_MIN_MAX_HANDLE_ARG_NULL: int = 1;
+pub const ARG_MIN_MAX_HANDLE_ANY_NULL: int = 2;
+
+pub class ArgMinMaxFunctionData : FunctionData {
+    pub let nullHandling: int;
+    pub let nullsLast: bool;
+
+    pub func constructor(nullHandling: int = ARG_MIN_MAX_IGNORE_ANY_NULL, nullsLast: bool = true) {
+        super();
+        this.nullHandling = nullHandling;
+        this.nullsLast = nullsLast;
+    }
+
+    pub override func copy(): FunctionData { return ArgMinMaxFunctionData(this.nullHandling, this.nullsLast); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ArgMinMaxFunctionData = other as ArgMinMaxFunctionData;
+        return this.nullHandling == o.nullHandling and this.nullsLast == o.nullsLast;
+    }
+}
+
+## MinMaxFixedValue, MinMaxStringValue and MinMaxFallbackValue: how a value is kept in a heap.
+pub class HeapValue {
+    ## Of a slot in the heap.
+    pub let size: int;
+    let isText: bool;
+    ## Whether the text is a sort key.
+    pub let isKey: bool;
+
+    pub func constructor(physical: int) {
+        let isFixed = physical == PHYSICAL_TYPE_INT32 or physical == PHYSICAL_TYPE_INT64
+            or physical == PHYSICAL_TYPE_FLOAT or physical == PHYSICAL_TYPE_DOUBLE;
+        this.isText = not isFixed;
+        this.isKey = not isFixed and physical != PHYSICAL_TYPE_VARCHAR;
+        this.size = if (isFixed) { physicalTypeSize(physical) } else { STRING_STATE_SIZE };
+    }
+
+    ## The physical type that is compared.
+    pub func compared(physical: int): int { return if (this.isText) { PHYSICAL_TYPE_VARCHAR } else { physical }; }
+
+    ## PrepareData; `keys` holds the sort keys if there are any.
+    pub func prepare(input: Vector, count: int, nullsLast: bool, keys: Vector): UnifiedVectorFormat {
+        if (not this.isKey) {
+            return input.toUnifiedFormat(count);
+        }
+        createSortKeyWithValidity(input, keys, keyOrder(nullsLast), count);
+        return keys.toUnifiedFormat(count);
+    }
+
+    pub func valueSize(): int { return if (this.isText) { 16 } else { this.size }; }
+
+    ## HeapEntry::Assign
+    pub func assign(slot: int, value: int, data: AggregateInput) {
+        if (this.isText) {
+            storeStateString(slot, value, data);
+        } else {
+            copyValue(slot, value, this.size);
+        }
+    }
+
+    ## Assign of the value classes: to a row of the result.
+    pub func give(slot: int, result: Vector, row: int, nullsLast: bool) {
+        if (this.isKey) {
+            let order = keyOrder(nullsLast);
+            decodeSortKey(slot, result, row, order);
+        } else if (this.isText) {
+            addStringT(result, result.data + row * 16, slot);
+        } else {
+            copyValue(result.data + row * this.size, slot, this.size);
+        }
+    }
+}
+
+func keyOrder(nullsLast: bool): OrderModifiers {
+    return OrderModifiers(ORDER_TYPE_ASCENDING, if (nullsLast) { ORDER_BY_NULL_TYPE_NULLS_LAST } else {
+        ORDER_BY_NULL_TYPE_NULLS_FIRST });
+}
+
+pub func newKeys(): Vector { return Vector(LogicalType(LOGICAL_TYPE_ID_BLOB)); }
+
+# ---- UnaryAggregateHeap
+
+# A state is its capacity (0 before the first value), the address of the slots, and how many of them are full; the last
+# 8 bytes, upstream's is_initialized, are not used.
+pub const HEAP_STATE_SIZE: int = 32;
+const HEAP_SLOTS: int = 8;
+const HEAP_COUNT: int = 16;
+
+pub class AggregateHeap {
+    pub let value: HeapValue;
+    ## Whether a value comes before another one in the result.
+    let before: BinaryTest;
+
+    pub func constructor(value: HeapValue, before: BinaryTest) {
+        this.value = value;
+        this.before = before;
+    }
+
+    pub func clear(state: int) {
+        store64(state, 0);
+        store64(state + HEAP_SLOTS, 0);
+        store64(state + HEAP_COUNT, 0);
+    }
+
+    pub func initialize(state: int, capacity: int, data: AggregateInput) {
+        # one more slot, for a value that has no place at the moment
+        let bytes = (capacity + 1) * this.value.size;
+        let arena = data.arena;
+        safe {
+            let slots = arena.allocateAligned(bytes);
+            fillMemory(slots, 0, bytes);
+            store64(state + HEAP_SLOTS, slots);
+        }
+        store64(state, capacity);
+    }
+
+    ## push_heap from `hole` up, which `value` goes to.
+    func siftUp(slots: int, from_: int, value: int) {
+        let size = this.value.size;
+        var hole = from_;
+        while (hole > 0) {
+            let parent = (hole - 1) / 2;
+            if (not this.before.test(slots + parent * size, value)) {
+                break;
+            }
+            copyMemory(slots + hole * size, slots + parent * size, size);
+            hole = parent;
+        }
+        copyMemory(slots + hole * size, value, size);
+    }
+
+    ## __adjust_heap: the first of `count` slots is empty; `value` finds its place.
+    func adjust(slots: int, count: int, value: int) {
+        let size = this.value.size;
+        var hole = 0;
+        var child = 0;
+        while (child < (count - 1) / 2) {
+            child = 2 * (child + 1);
+            if (this.before.test(slots + child * size, slots + (child - 1) * size)) {
+                child = child - 1;
+            }
+            copyMemory(slots + hole * size, slots + child * size, size);
+            hole = child;
+        }
+        if ((count & 1) == 0 and child == (count - 2) / 2) {
+            child = 2 * (child + 1) - 1;
+            copyMemory(slots + hole * size, slots + child * size, size);
+            hole = child;
+        }
+        this.siftUp(slots, hole, value);
+    }
+
+    ## pop_heap: the first slot of `count` goes to the end.
+    func pop(state: int, count: int) {
+        if (count < 2) {
+            return;
+        }
+        let size = this.value.size;
+        let slots = load64(state + HEAP_SLOTS);
+        let spare = slots + load64(state) * size;
+        let last = slots + (count - 1) * size;
+        copyMemory(spare, last, size);
+        copyMemory(last, slots, size);
+        this.adjust(slots, count - 1, spare);
+    }
+
+    pub func insert(state: int, value: int, data: AggregateInput) {
+        let size = this.value.size;
+        let slots = load64(state + HEAP_SLOTS);
+        var count = load64(state + HEAP_COUNT);
+        let isFull = count == load64(state);
+        if (isFull and not this.before.test(value, slots)) {
+            return;
+        }
+        if (isFull) {
+            this.pop(state, count);
+        } else {
+            count = count + 1;
+            store64(state + HEAP_COUNT, count);
+        }
+        let last = slots + (count - 1) * size;
+        this.value.assign(last, value, data);
+        let spare = slots + load64(state) * size;
+        copyMemory(spare, last, size);
+        this.siftUp(slots, count - 1, spare);
+    }
+
+    ## Insert of another heap
+    pub func insertAll(state: int, other: int, data: AggregateInput) {
+        for (i in 0..load64(other + HEAP_COUNT)) {
+            this.insert(state, load64(other + HEAP_SLOTS) + i * this.value.size, data);
+        }
+    }
+
+    ## SortAndGetHeap
+    pub func sortHeap(state: int): int {
+        var count = load64(state + HEAP_COUNT);
+        while (count > 1) {
+            this.pop(state, count);
+            count = count - 1;
+        }
+        return load64(state + HEAP_SLOTS);
+    }
+}
+
+# ---- MinMaxNOperation
+
+## What min(x, n) and arg_min(x, y, n) do in the same way.
+pub class HeapFunctions : StateFunctions {
+    pub let heap: AggregateHeap;
+    pub let nullsLast: bool;
+
+    pub func constructor(heap: AggregateHeap, nullsLast: bool) {
+        super();
+        this.heap = heap;
+        this.nullsLast = nullsLast;
+    }
+
+    pub override func initialize(state: int) { this.heap.clear(state); }
+
+    ## Makes the heap of a state when its first row comes: n is that of the row.
+    pub func prepareState(state: int, n: UnifiedVectorFormat, row: int, name: string, data: AggregateInput) {
+        if (load64(state) != 0) {
+            return;
+        }
+        if (not n.isValid(row)) {
+            throw InvalidInputException("Invalid input for " + name + ": n value cannot be NULL");
+        }
+        let given = load64(n.data + n.index(row) * 8);
+        if (given <= 0) {
+            throw InvalidInputException("Invalid input for " + name + ": n value must be > 0");
+        }
+        if (given >= MIN_MAX_N_MAX_VALUE) {
+            throw InvalidInputException("Invalid input for " + name + ": n value must be < "
+                + MIN_MAX_N_MAX_VALUE.to_string());
+        }
+        this.heap.initialize(state, given, data);
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            let from_ = load64(source.data + i * 8);
+            let to = load64(target.data + i * 8);
+            let capacity = load64(from_);
+            if (capacity != 0) {
+                if (load64(to) == 0) {
+                    this.heap.initialize(to, capacity, data);
+                } else if (load64(to) != capacity) {
+                    throw InvalidInputException("Mismatched n values in min/max/arg_min/arg_max");
+                }
+                this.heap.insertAll(to, from_, data);
+            }
+        }
+    }
+
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        let view = states.toUnifiedFormat(count);
+        let holder = listBuffer(result);
+        var at = holder.size;
+        var total = at;
+        for (i in 0..count) {
+            total = total + load64(load64(view.data + view.index(i) * 8) + HEAP_COUNT);
+        }
+        holder.reserve(total);
+        for (i in 0..count) {
+            let state = load64(view.data + view.index(i) * 8);
+            let found = load64(state + HEAP_COUNT);
+            if (found == 0) {
+                flatSetNull(result, i + offset);
+            } else {
+                store64(result.data + (i + offset) * 16, at);
+                store64(result.data + (i + offset) * 16 + 8, found);
+                let slots = this.heap.sortHeap(state);
+                for (slot in 0..found) {
+                    this.heap.value.give(slots + slot * this.heap.value.size, holder.child, at + slot, this.nullsLast);
+                }
+                at = at + found;
+                holder.setSize(at);
+            }
+        }
+    }
+}
