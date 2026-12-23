@@ -35,6 +35,10 @@ through `ParserSerializer(s).writeType(t)`: vectors and chunks (`serialize_vecto
 parser's infos, table filters, and the logical operators, which get modules of their own because nothing below them
 needs them.
 
+What a statement or a catalog entry says has two more modules for each direction, on top of the parser's:
+`serialize_create_info.loup` for `CreateInfo` with its columns and constraints, and `serialize_parse_info.loup` for the
+other infos, some of which hold a `CreateInfo`. The plans use both.
+
 The JSON specifications of upstream (`src/include/duckdb/storage/serialization/*.json`) are followed by hand until the
 generator of E00.35 exists. A class marked `custom_implementation` there has hand-written parts upstream, too; here it
 is a function that the switch calls, as `writeUnboundTypeProperties`.
@@ -45,6 +49,10 @@ is a function that the switch calls, as `writeUnboundTypeProperties`.
 writes for older versions is at the place where upstream has it. A plain `BinarySerializer(stream, 1, "")` has version
 1, which is what upstream's default options have (the WAL is written with them).
 
+Versions before 7 know no unresolved types: the name of a built-in type, with its parameters, is written as that type
+(`tryDefaultBind` of `source/catalog/default/bind_default_types.loup`), any other name as a user type. A cast in the
+list of a PIVOT is computed then, too.
+
 ## What readers need from outside
 
 Upstream's `SerializationData` is a set of stacks that whoever calls `Deserialize` fills: the client context, the
@@ -53,9 +61,13 @@ of the enclosing expression. In most places the value is pushed directly around 
 `readValue(parentType)` is the first case. The context, the database, the catalog and the parameters are needed deep
 inside plans and catalog entries. They will be fields of the reader class of those modules, set when it is made,
 because there is one of each per call from outside. So nothing is popped, and what is missing is seen by the compiler.
+Plans have it as `PlanContext` (`source/planner/plan_context.loup`): it finds the tables and schemas that a plan names,
+and the binder will override what it binds anew, the constraints of a table and what CREATE TABLE says.
 
 ## Checks
 
 `tests/unit/types/serialize_test.lpscr` reads entries of WAL files that the reference build wrote and writes them
-again: the bytes are the same. The parser's half is checked with the reference's `json_serialize_sql` (E05.59). When a
-new class gets its serialization, take a WAL or a database file of the reference with it.
+again: the bytes are the same. `tests/unit/storage/serialize_info_test.lpscr` does that with the infos of statements
+and catalog entries, for the latest version and for v0.10.2, and `tests/unit/planner/` with expressions and plans. The
+parser's half is checked with the reference's `json_serialize_sql` (E05.59). When a new class gets its serialization,
+take a WAL or a database file of the reference with it.

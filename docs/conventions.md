@@ -162,7 +162,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Two functions of the same name in different modules, one returning an object and the other a number, leak natively:
   what the first returns is not freed (`typeOf` of the transformer and of a test, E06.8). Neither need be `pub`. Give
   them different names. One that returns a list and one that returns a text crash (`splitText` of `string_util.loup`
-  and of a test, E07.8), also where the program calls only one of them.
+  and of a test, E07.8), also where the program calls only one of them. So do two that return options of different
+  classes (`copyOptional` for parsed and for bound expressions, E07.9): search `source/` before naming a function.
+- Two classes whose methods have the same name and number of parameters, one returning nothing and the other a `bool`:
+  the native build stops at calls of the first with `E_OWN_UNKNOWN_TYPE` once a program has both (`insert` of `TextMap`
+  and of `ExpressionMap`, E07.9). Give one of them another name.
 - `textOfFile` of `tests/harness/row_samples.loup` takes a minute for 40 KB in the interpreter. A test without a buffer
   manager reads its file with `fs.readText`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold

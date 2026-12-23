@@ -627,4 +627,18 @@
   numbers, expressions, the text of EXPLAIN, estimates, deep copies, what a visitor that moves columns leaves), 0
   differ, no leaks natively; a part of them is in `tests/unit/planner/logical_plans.tsv`.
 - Open: LogicalGet; statistics in operators and filters that joins push into scans (E08); CreateJoin with the binder
-  (E07.25); the join side of a subquery (E07.31). DML, DDL and utility operators are E07.9.
+  (E07.25); the join side of a subquery (E07.31).
+
+## 2026-12-23: Operators of statements, infos in bytes (E07.9, E02.22, E06.20, E06.17) (cloud session)
+
+- `source/planner/operator/logical_{insert,delete,update,merge_into,simple,set,reset,explain,create,create_table,
+  create_index,vacuum,copy_database}.loup`, `bound_constraint.loup`, `constraints/`, `parsed_data/` and
+  `plan_context.loup`: what reading a plan needs of the session. The binder will override its two methods (E07.39).
+- `source/storage/serialization/{serialize,deserialize}_{create,parse}_info.loup`: all infos of statements and of
+  catalog entries. Of 8,842 statements only those differ whose text the reference cannot write itself (it follows a
+  null pointer).
+- `source/catalog/default/bind_default_types.loup`: DECIMAL(4, 1), STRUCT(a DATE) and the like without a connection.
+- Checked against the reference: 6,000 plans of queries and 6,000 of statements, which it read back itself; 0 differ,
+  no leaks natively. Statements that fail leave a few objects behind (6 of the 8,842).
+- Open in E07.9: PRAGMA, PREPARE, EXECUTE, CREATE SECRET, COPY TO, EXPORT (they need functions), the operators of
+  extensions, `RewriteInPlaceUpdates`, `BindExtraColumns` and the table of VACUUM (the binder).
