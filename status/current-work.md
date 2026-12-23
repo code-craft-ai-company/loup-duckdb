@@ -614,4 +614,17 @@
 - Checked against made-up trees that the reference serialized: 4,000 trees (bytes, text, name, hash, ten flags,
   equality both ways) and 6,000 casts, 0 differ; 400 and 651 of them are in the repository. The reference's hash of a
   NULL is 0 outside of vectors, so `Value` has `hash()` and `hashInVector()`.
-- Open: `bound_subquery_expression`, `expression_nullability.cpp`, expression maps, result modifiers.
+- Open: `bound_subquery_expression`, `expression_nullability.cpp`.
+
+## 2026-12-23: Logical operators (E07.7, E07.8) (cloud session)
+
+- `source/planner/logical_operator.loup`, `logical_operator_visitor.loup`, `logical_operator_deep_copy.loup` and
+  `source/planner/operator/`: every operator of E07.8 except LogicalGet, which needs table functions and filters. With
+  them `bound_result_modifier.loup`, `joinside.loup`, `correlated_columns.loup`, `expression_map.loup`,
+  `table_index_generator.loup`, `tableref/bound_pivotref.loup`, and the serializers
+  `serialize_logical_operator.loup` and `deserialize_logical_operator.loup`.
+- Checked against made-up plans that the reference serialized: 7,501 plans (bytes, column bindings, types, table
+  numbers, expressions, the text of EXPLAIN, estimates, deep copies, what a visitor that moves columns leaves), 0
+  differ, no leaks natively; a part of them is in `tests/unit/planner/logical_plans.tsv`.
+- Open: LogicalGet; statistics in operators and filters that joins push into scans (E08); CreateJoin with the binder
+  (E07.25); the join side of a subquery (E07.31). DML, DDL and utility operators are E07.9.

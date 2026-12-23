@@ -42,8 +42,9 @@ object: `ExpressionAction.apply(e)` to look, `ExpressionChange.apply(e)` to repl
 captures are fields of that object. Code that needs one walk of its own writes the loop over the children, which is
 shorter than a class.
 
-`LogicalOperatorVisitor` has a method for each class of expressions, like upstream; it returns the replacement or
-None, and None means to go on with the children.
+`LogicalOperatorVisitor` has one method `visitReplace` for all classes of expressions; a subclass looks at the class
+itself. Where upstream returns null, to go on with the children, it returns `super.visitReplace(expression)`. The
+visitor also moves the projection map of an operator when the columns of its child have changed places.
 
 ## Copies, equality, hashes
 
@@ -59,6 +60,15 @@ One module for each direction holds all classes, as for the parser (`serializati
 `source/storage/serialization/serialize_expression.loup` and `deserialize_expression.loup`. The reader keeps the data
 of the parameters by name, so two places of `$1` share it again.
 
+A plan is copied through its serialized form, as upstream (`copyPlan`), so what cannot be serialized cannot be copied.
+`deepCopyPlan` also gives the copy table numbers of its own.
+
+## Operators
+
+`columnBindings()` and `resolveTypes()` say what an operator returns; `resolveOperatorTypes()` asks the children first
+and keeps the answer in `types`. `ownCount()`, `ownAt(i)` and `setOwn(i, expression)` are the expressions that a class
+has in fields of its own; those in `expressions` follow them.
+
 ## Tests
 
 `tests/unit/planner/*.tsv` hold trees that the reference serialized, as hexadecimal digits, with what it says about
@@ -70,4 +80,6 @@ without needing a binder.
 - An expression that a method returns in an `Option` stays behind once. The reader returns `Expression` and throws where
   one is missing.
 - A type made in the arguments of `super(…)` stays behind: bind it to a `let` first.
+- Do not make a list or object that one branch does not need, `let left = …; if (…) { return right; }`: it stays
+  behind. Decide first, then make it.
 - A loop over a list of expressions that is left with `return` keeps the one it was at: loop over the places.

@@ -1,0 +1,369 @@
+@mode(host.scripted)
+
+# E07.7, E07.8: logical plans. logical_plans.tsv has made-up plans as the reference v1.5.6 serialized them, and what it
+# says about them. The cells: the bytes of a plan; its column bindings; the names of the expressions of its root in the
+# order of EnumerateExpressions; its table numbers, whether it has a projection map, GetRootIndex and the estimated
+# cardinality; its types; its text; each operator with its estimate; a deep copy whose tables count from 100; the
+# plan after TurnColumns, below, visited it. "!" stands for an error.
+# plan_parts.tsv, also of the reference: "split", the expressions of a filter, and what SplitPredicates made of them;
+# "simplify", the expressions of an ORDER BY, their directions (0 ASC NULLS FIRST, 1 ASC NULLS LAST, 2 and 3 DESC),
+# groups, grouping sets each ended by a dot, and what BoundOrderModifier::Simplify left; "side", an expression, the
+# tables of the left side, GetJoinSide and the tables that GetExpressionBindings found.
+
+import io.fs as fs;
+from bound_trees import (readPlan, readTree, writtenPlan);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_CASE, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_LEFT, LOGICAL_TYPE_ID_INTEGER, ORDER_BY_NULL_TYPE_NULLS_FIRST,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.exception import (DuckDBException);
+from common.numeric import (uint64ToString);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue);
+from debug.assert import (expectEq);
+from function.cast.cast_function_set import (CastFunctionSet);
+from os.threads import (hasThreads);
+from planner.bound_result_modifier import (BoundOrderByNode, simplifiedOrders);
+from planner.column_binding import (ColumnBinding);
+from planner.correlated_columns import (CorrelatedColumnInfo, CorrelatedColumns);
+from planner.expression import (Expression);
+from planner.expression.bound_case_expression import (BoundCaseExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.joinside import (JoinCondition, joinSideOf);
+from planner.logical_operator import (bindingsBelow, LogicalOperator, planToString);
+from planner.logical_operator_deep_copy import (deepCopyPlan, TableBindingReplacer, TableReplacements);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_cross_product import (createCrossProduct);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_dependent_join import (LogicalDependentJoin);
+from planner.operator.logical_dummy_scan import (LogicalDummyScan);
+from planner.operator.logical_filter import (splitPredicates);
+from planner.operator.logical_join import (expressionTables);
+from planner.operator.logical_positional_join import (createPositionalJoin);
+from planner.table_index_generator import (TableIndexGenerator);
+
+const PARTS: string = "tests/unit/planner/plan_parts.tsv";
+const FILE: string = "tests/unit/planner/logical_plans.tsv";
+
+func shown(text: string): string { return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t"); }
+
+func bindingsText(plan: LogicalOperator): string {
+    var out = "";
+    let bindings = plan.columnBindings();
+    for (binding in bindings) {
+        out = out + binding.toString() + " ";
+    }
+    return out;
+}
+
+func namesText(plan: LogicalOperator): string {
+    var out = "";
+    for (i in 0..plan.expressionCount()) {
+        let e = plan.expressionAt(i);
+        out = out + shown(e.getName()) + ";";
+    }
+    return out;
+}
+
+func rootText(plan: LogicalOperator): string {
+    try {
+        return plan.rootIndex().to_string();
+    } catch (DuckDBException as error) {
+        return "!" + error.message;
+    }
+}
+
+func numbersText(plan: LogicalOperator): string {
+    var out = "";
+    let tables = plan.tableIndexes();
+    for (table in tables) {
+        out = out + table.to_string() + " ";
+    }
+    return out + if (plan.hasProjectionMap()) { "map " } else { "- " } + rootText(plan);
+}
+
+func typesText(plan: LogicalOperator): string {
+    var out = "";
+    for (t in plan.types) {
+        out = out + t.toString() + "; ";
+    }
+    return shown(out);
+}
+
+func estimatesText(op: LogicalOperator): string {
+    let estimate = if (op.hasEstimatedCardinality) { uint64ToString(op.estimatedCardinality) } else { "-" };
+    var out = op.getName() + "/" + estimate + " ";
+    for (child in op.children) {
+        out = out + estimatesText(child);
+    }
+    return out;
+}
+
+## Turns the projection maps of filters and orders around, or gives them one without the first column; replaces
+## columns of depth 1 by 42 and CASE by its ELSE.
+class TurnColumns : LogicalOperatorVisitor {
+    pub func constructor() { super(); }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        super.visitOperator(op);
+        if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER
+            and op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY) {
+            return;
+        }
+        let before = op.projectionMapOf(0);
+        var columns: list[int] = [];
+        if (before.length() == 0) {
+            let bindings = bindingsBelow(op, 0);
+            var i = bindings.length();
+            while (i > 1) {
+                i = i - 1;
+                columns.push(i);
+            }
+        } else {
+            for (i in 0..before.length()) {
+                columns.push(before[before.length() - 1 - i]);
+            }
+        }
+        safe {
+            let changed = op;
+            changed.setProjectionMap(0, columns);
+        }
+    }
+
+    pub override modifier func visitReplace(expression: Expression): Expression {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            if (column.depth == 1) {
+                let value = integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), 42);
+                return BoundConstantExpression(value);
+            }
+        } else if (expression.exprClass == EXPRESSION_CLASS_BOUND_CASE) {
+            let choice: BoundCaseExpression = expression as BoundCaseExpression;
+            return choice.elseExpr;
+        }
+        return super.visitReplace(expression);
+    }
+}
+
+func copyText(plan: LogicalOperator, expected: string): string {
+    if (hasThreads() and expected.startsWith("!")) {
+        return expected;
+    }
+    try {
+        let casts = CastFunctionSet();
+        let tables = TableIndexGenerator(100);
+        let copied = deepCopyPlan(plan, casts, tables);
+        return writtenPlan(copied);
+    } catch (DuckDBException as error) {
+        return "!" + error.message;
+    }
+}
+
+func turnedText(plan: LogicalOperator, expected: string): string {
+    if (hasThreads() and expected.startsWith("!")) {
+        return expected;
+    }
+    try {
+        let visitor = TurnColumns();
+        safe {
+            visitor.visitOperator(plan);
+        }
+        return writtenPlan(plan);
+    } catch (DuckDBException as error) {
+        return "!" + error.message;
+    }
+}
+
+func cellDiffers(cell: int, found: string, cells: list[string]): string {
+    if (found == cells[cell]) {
+        return "";
+    }
+    return "cell " + cell.to_string() + "\n  here:      " + found + "\n  reference: " + cells[cell] + "\n";
+}
+
+func planDiffers(cells: list[string]): string {
+    let plan = readPlan(cells[0]);
+    var out = cellDiffers(0, writtenPlan(plan), cells) + cellDiffers(1, bindingsText(plan), cells)
+        + cellDiffers(2, namesText(plan), cells);
+    let numbers = numbersText(plan);
+    safe {
+        plan.resolveOperatorTypes();
+    }
+    out = out + cellDiffers(4, typesText(plan), cells) + cellDiffers(5, shown(planToString(plan)), cells);
+    var estimate = 0;
+    safe {
+        estimate = plan.estimateCardinality();
+    }
+    out = out + cellDiffers(3, numbers + " " + estimate.to_string(), cells)
+        + cellDiffers(6, estimatesText(plan), cells);
+    out = out + cellDiffers(7, copyText(plan, cells[7]), cells);
+    return out + cellDiffers(8, turnedText(plan, cells[8]), cells);
+}
+
+func test_plans() {
+    let text = fs.readText(FILE);
+    var count = 0;
+    var wrong = 0;
+    for (line in text.split("\n")) {
+        if (line == "" or (count == 5 and not hasThreads())) {
+            break;
+        }
+        count = count + 1;
+        let cells = line.split("\t");
+        let found = planDiffers(cells);
+        if (found != "") {
+            wrong = wrong + 1;
+            if (wrong < 9) {
+                println("line " + count.to_string() + ", " + found);
+            }
+        }
+    }
+    println(count.to_string() + " plans, " + wrong.to_string() + " differ");
+    expectEq(wrong, 0, "plans that differ");
+}
+
+func readTrees(text: string): list[Expression] {
+    var out: list[Expression] = [];
+    for (hex in text.split(" ")) {
+        if (hex != "") {
+            let e = readTree(hex);
+            out.push(e);
+        }
+    }
+    return out;
+}
+
+func tablesIn(text: string): list[int] {
+    var out: list[int] = [];
+    for (digit in 0..10) {
+        if (text.contains(digit.to_string())) {
+            out.push(digit);
+        }
+    }
+    return out;
+}
+
+func splitPartsText(cells: list[string]): string {
+    let trees = readTrees(cells[1]);
+    let parts = splitPredicates(trees);
+    var out = "";
+    for (e in parts) {
+        out = out + e.toString() + "; ";
+    }
+    return out;
+}
+
+func simplifiedText(cells: list[string]): string {
+    let trees = readTrees(cells[1]);
+    var orders: list[BoundOrderByNode] = [];
+    for (i in 0..trees.length()) {
+        let direction = cells[2].substring(i, i + 1);
+        let up = direction == "0" or direction == "1";
+        let nullsFirst = direction == "0" or direction == "2";
+        let order = BoundOrderByNode(if (up) { ORDER_TYPE_ASCENDING } else { ORDER_TYPE_DESCENDING },
+            if (nullsFirst) { ORDER_BY_NULL_TYPE_NULLS_FIRST } else { ORDER_BY_NULL_TYPE_NULLS_LAST }, trees[i]);
+        orders.push(order);
+    }
+    let groups = readTrees(cells[3]);
+    var sets: list[list[int]] = [];
+    let written = cells[4].split(".");
+    for (i in 0..written.length() - 1) {
+        sets.push(tablesIn(written[i]));
+    }
+    let left = simplifiedOrders(orders, groups, sets);
+    var out = "";
+    for (order in left) {
+        out = out + order.toString() + "; ";
+    }
+    return out;
+}
+
+func sideText(cells: list[string]): string {
+    let e = readTree(cells[1]);
+    let leftTables = tablesIn(cells[2]);
+    var side = "";
+    try {
+        side = joinSideOf(e, leftTables).to_string();
+    } catch (DuckDBException as error) {
+        side = "!" + error.message;
+    }
+    let tables = expressionTables(e);
+    var found = "";
+    for (table in 0..4) {
+        found = found + if (tables.contains(table)) { table.to_string() } else { "" };
+    }
+    return side + "\t" + found;
+}
+
+func test_parts() {
+    let text = fs.readText(PARTS);
+    var count = 0;
+    for (line in text.split("\n")) {
+        if (line != "" and (count < 12 or hasThreads())) {
+            let cells = line.split("\t");
+            count = count + 1;
+            let place = "line " + count.to_string();
+            if (cells[0] == "split") {
+                expectEq(splitPartsText(cells), cells[2], place);
+            } else if (cells[0] == "simplify") {
+                expectEq(simplifiedText(cells), cells[5], place);
+            } else {
+                expectEq(sideText(cells), cells[3] + "\t" + cells[4], place);
+            }
+        }
+    }
+}
+
+func integerColumn(table: int, column: int): Expression {
+    return BoundColumnRefExpression("", LogicalType(LOGICAL_TYPE_ID_INTEGER), ColumnBinding(table, column));
+}
+
+## What a file cannot show: the expressions of a dependent join, which upstream cannot read back, in their order, and
+## its correlated columns with other table numbers.
+func test_dependent_join() {
+    let left = LogicalDummyScan(1);
+    let right = LogicalDummyScan(2);
+    let correlated = CorrelatedColumns();
+    let integer = LogicalType(LOGICAL_TYPE_ID_INTEGER);
+    let join = LogicalDependentJoin(left, right, correlated, JOIN_TYPE_LEFT, None);
+    let condition = JoinCondition(integerColumn(1, 1), integerColumn(2, 2), EXPRESSION_TYPE_COMPARE_EQUAL);
+    var conditions: list[JoinCondition] = [];
+    conditions.push(condition);
+    var others: list[Expression] = [];
+    others.push(integerColumn(3, 3));
+    var comparedChildren: list[Expression] = [];
+    comparedChildren.push(integerColumn(1, 4));
+    var none: list[LogicalType] = [];
+    let first = CorrelatedColumnInfo(ColumnBinding(1, 0), integer, "a", 1);
+    let second = CorrelatedColumnInfo(ColumnBinding(7, 0), integer, "b", 1);
+    let replacements = TableReplacements();
+    let replacer = TableBindingReplacer(replacements);
+    safe {
+        correlated.addColumnToBack(first);
+        correlated.addColumn(second);
+        join.setConditions(conditions);
+        join.setArbitraryExpressions(others);
+        join.setComparedChildren(comparedChildren, none, none, EXPRESSION_TYPE_COMPARE_EQUAL);
+        replacements.add(1, 11);
+    }
+    expectEq(namesText(join), "#[1.1];#[2.2];#[3.3];#[1.4];", "expressions");
+    safe {
+        replacer.visitOperator(join);
+    }
+    expectEq(namesText(join), "#[11.1];#[2.2];#[3.3];#[11.4];", "replaced");
+    expectEq(correlated.columns[0].name + correlated.columns[0].binding.toString(), "b#[7.0]", "added in front");
+    expectEq(correlated.columns[1].binding.toString(), "#[11.0]", "replaced");
+    expectEq(correlated.find(ColumnBinding(11, 0)), 1, "found");
+    expectEq(correlated.find(ColumnBinding(1, 0)), -1, "not found");
+}
+
+func test_dummy_sides() {
+    let dummy = LogicalDummyScan(1);
+    let other = LogicalCTERef(5, 6, [], []);
+    let third = LogicalCTERef(8, 6, [], []);
+    expectEq(createCrossProduct(dummy, other).operatorType, other.operatorType, "left out");
+    expectEq(createPositionalJoin(other, dummy).operatorType, other.operatorType, "left out");
+    expectEq(createCrossProduct(third, other).operatorType, LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT, "both");
+}

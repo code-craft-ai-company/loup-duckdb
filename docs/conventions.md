@@ -161,7 +161,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   repro): hold such records in a class whose fields are `let`.
 - Two functions of the same name in different modules, one returning an object and the other a number, leak natively:
   what the first returns is not freed (`typeOf` of the transformer and of a test, E06.8). Neither need be `pub`. Give
-  them different names.
+  them different names. One that returns a list and one that returns a text crash (`splitText` of `string_util.loup`
+  and of a test, E07.8), also where the program calls only one of them.
 - `textOfFile` of `tests/harness/row_samples.loup` takes a minute for 40 KB in the interpreter. A test without a buffer
   manager reads its file with `fs.readText`.
 - `super()` needs an explicit constructor in the base class natively. Import cycles are an error, so classes that hold
@@ -169,8 +170,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - `loup build` does not see changes in modules found through `LOUPPATH`, only in the package's own files: delete the
   output and its `.loupbuild.fp` before measuring anything again.
 
-- Natively a method named `finalize` is the destructor of its class, whatever its parameters are: the program ends with a
-  segmentation fault when an object goes. Take another name.
+- Natively a method named `finalize` is the destructor of its class, whatever its parameters are: the program ends
+  with a segmentation fault when an object goes. Take another name.
 - Interpreted (`loup run`, `loup test`), `out = out + x` in a method called through its base class can end the program
   with `IndexError: list index -5010079 out of range`, which no `catch` sees. The interpreter's append rewrite causes
   it, so `tools/env.sh` sets `LOUP_INTERP_NO_APPEND_REWRITE=1`. Native programs are not affected.
