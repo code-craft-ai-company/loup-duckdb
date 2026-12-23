@@ -658,3 +658,16 @@
 - Open: aggregates (E19) and table functions (E20) in the function binder, bind functions that need the binder
   (E07.3), statistics (E08), the settings `old_implicit_casting` and `default_collation` (the session has fixed values
   for them), registration in the system catalog (E18.4).
+
+## 2026-12-23: Functions in the catalog and in plans (E18.2, E18.4, E18.5, E07.15) (cloud session)
+
+- `source/function/function_serialization.loup`: calls in serialized expressions. 2,301 calls that the reference wrote
+  read back to the same text and the same bytes.
+- `tools/codegen/function_lists.loup` writes the lists of the 520 functions and aliases;
+  `source/function/{function_list,built_in_functions}.loup` and `source/extension/core_functions/function_list.loup`
+  register those that are ported. `tests/unit/function/function_entries.tsv` has every entry of the reference with its
+  descriptions and overloads: the test compares each function that gets registered with it.
+- The cost of an implicit cast for all pairs of 81 types equals the reference (`tests/unit/planner/cast_cost_test.lpscr`).
+- `source/main/config.loup` has `parseLogicalType` only.
+- Open: aggregates in the lists (E19), collations in the catalog (they wait for `lower`, `strip_accents`,
+  `nfc_normalize`), registration when a database opens (E13).

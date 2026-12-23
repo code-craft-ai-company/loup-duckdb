@@ -54,6 +54,22 @@ module has one function without arguments for each of upstream's `...Fun::GetFun
 and `list_extract.loup` (a body of its own, template types, a bind function that changes an argument) are examples of
 the three kinds.
 
+## How a function gets into the catalog
+
+`tools/codegen/function_lists.loup` reads upstream's 33 `functions.json` and writes `function_list_data.loup` in
+`source/function` and `source/extension/core_functions`: names, aliases, and what `duckdb_functions()` tells about them,
+in upstream's order (`check` compares it with upstream's `function_list.cpp`). `internalFunction` and `coreFunction` in
+the two `function_list.loup` have the overloads by name; a function that they do not have is left out of the catalog.
+**So porting a function ends with a line there.** `registerBuiltInFunctions` (`built_in_functions.loup`) fills the
+schema: first the stand-ins for functions that several extensions have overloads of, then the two lists. Adding
+`core_functions` replaces the stand-ins and, as upstream, makes such an entry forget what it is another name of.
+
+## Functions in serialized plans
+
+`function_serialization.loup` writes the name, the types and, if the function has any, its own data; reading looks the
+function up in the catalog and binds it again. An expression with functions therefore needs a session to be read:
+`ExpressionDeserializer` has an optional one.
+
 ## Tests
 
 - `tests/unit/function/function_binder_test.lpscr` compares choices, errors and bound calls with those of the
