@@ -1,0 +1,566 @@
+@mode(host.dual)
+
+# *, COLUMNS(...) and *COLUMNS(...): an expression with one of them becomes as many expressions as it has columns.
+# Upstream: src/planner/binder/expression/bind_star_expression.cpp and bind_unpacked_star_expression.cpp.
+# Upstream changes the syntax tree in place; here the functions return what belongs in the place of what they are given.
+
+from common.enum_util import (expressionTypeToChars, EXPRESSION_CLASS_CONSTANT, EXPRESSION_CLASS_FUNCTION,
+    EXPRESSION_CLASS_OPERATOR, EXPRESSION_CLASS_STAR, EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_COMPARE_IN,
+    EXPRESSION_TYPE_COMPARE_NOT_IN, EXPRESSION_TYPE_OPERATOR_COALESCE, EXPRESSION_TYPE_OPERATOR_NOT,
+    LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (BinderException, NotImplementedException, ParameterNotResolvedException);
+from common.string_util import (candidatesErrorMessage, lower);
+from common.types.logical_type import (LogicalType, nestedChildType);
+from common.types.value import (listValue, Value, varcharValue);
+from common.unordered_order import (ciHash, unorderedOrder);
+from lib.re2.re2 import (RE2);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.lambda_expression import (lambdaOfNames);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.expression.star_expression import (isColumnsUnpacked, isStar, StarExpression);
+from parser.parsed_expression import (ChildExpressions, ParsedExpression);
+from planner.binder_base import (BinderBase);
+from planner.expression import (Expression);
+from planner.expression_binder.table_function_binder import (TableFunctionBinder);
+
+const STAR_TYPE_NONE: int = 0;
+const STAR_TYPE_STAR: int = 1;
+const STAR_TYPE_UNPACKED: int = 2;
+const LAMBDA_COLUMN: string = "__lambda_col";
+const STAR_OPERATORS: list[string] = ["~~", "!~~", "~~~", "!~~~", "~~*", "!~~*", "regexp_full_match",
+    "not_like_escape", "ilike_escape", "not_ilike_escape", "like_escape"];
+
+## GetColumnsStringValue
+func columnText(e: ParsedExpression): string {
+    if (e.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+        let colref: ColumnRefExpression = e as ColumnRefExpression;
+        return colref.columnName();
+    }
+    return e.toString();
+}
+
+## GetResolvedColumnExpression: the name of the column that an entry of a star is, None for another expression.
+pub func resolvedColumnName(e: ParsedExpression): string? {
+    var current = e;
+    while (current.exprType == EXPRESSION_TYPE_OPERATOR_COALESCE) {
+        let coalesce: OperatorExpression = current as OperatorExpression;
+        let first = coalesce.children[0];
+        current = first;
+    }
+    if (current.exprType != EXPRESSION_TYPE_COLUMN_REF) {
+        return None;
+    }
+    let colref: ColumnRefExpression = current as ColumnRefExpression;
+    return Some(colref.columnName());
+}
+
+# ---- finding the star
+
+## FindStarExpression
+class StarSearch {
+    let binder: BinderBase;
+    pub var star: StarExpression? = None;
+    pub var kind: int = STAR_TYPE_NONE;
+
+    pub func constructor(binder: BinderBase) { this.binder = binder; }
+
+    ## * inside COLUMNS is the list of the names.
+    func namesOf(star: StarExpression): ParsedExpression {
+        if (star.replaceList.length() > 0) {
+            throw BinderException("STAR expression with REPLACE list is only allowed as the root element of COLUMNS");
+        }
+        if (star.renameList.length() > 0) {
+            throw BinderException("STAR expression with RENAME list is only allowed as the root element of COLUMNS");
+        }
+        let columns = this.binder.bindContext.generateAllColumnExpressions(star);
+        var names: list[Value] = [];
+        for (i in 0..columns.length()) {
+            let name = columnText(columns[i]);
+            names.push(varcharValue(name));
+        }
+        let value = listValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR), names);
+        return ConstantExpression(value);
+    }
+
+    safe func findBelow(e: ParsedExpression, inColumns: bool, found: int): ParsedExpression {
+        let me = this;
+        var kind = found;
+        let children = ChildExpressions(e);
+        for (i in 0..children.items.length()) {
+            let child = children.items[i];
+            let next = me.find(child, false, inColumns);
+            children.put(i, next);
+            if (me.kind != STAR_TYPE_NONE) {
+                kind = me.kind;
+            }
+        }
+        children.store();
+        me.kind = kind;
+        return e;
+    }
+
+    safe func findUnpack(unpack: OperatorExpression, isRoot: bool, inColumns: bool): ParsedExpression {
+        let me = this;
+        let child = unpack.children[0];
+        let next = me.find(child, isRoot, inColumns);
+        unpack.setChildList([next]);
+        if (me.kind != STAR_TYPE_STAR) {
+            throw BinderException("UNPACK can only be used in combination with a STAR (*) expression or COLUMNS "
+                + "expression");
+        }
+        me.kind = STAR_TYPE_UNPACKED;
+        return unpack;
+    }
+
+    ## The star of the expression goes to `star`, and what it means to `kind`.
+    pub safe func find(e: ParsedExpression, isRoot: bool, inColumns: bool): ParsedExpression {
+        let me = this;
+        if (isColumnsUnpacked(e)) {
+            return me.findUnpack(e as OperatorExpression, isRoot, inColumns);
+        }
+        if (e.exprClass != EXPRESSION_CLASS_STAR) {
+            return me.findBelow(e, inColumns, STAR_TYPE_NONE);
+        }
+        let current: StarExpression = e as StarExpression;
+        me.kind = STAR_TYPE_STAR;
+        if (not current.columns) {
+            if (isRoot) {
+                me.star = Some(current);
+                return e;
+            }
+            if (not inColumns) {
+                throw BinderException("STAR expression is only allowed as the root element of an expression. Use "
+                    + "COLUMNS(*) instead.");
+            }
+            return me.namesOf(current);
+        }
+        if (inColumns) {
+            throw BinderException("COLUMNS expression is not allowed inside another COLUMNS expression");
+        }
+        match (me.star) {
+            Some(first) => {
+                if (not first.equals(current)) {
+                    throw BinderException("Multiple different STAR/COLUMNS in the same expression are not supported",
+                        e.queryLocation);
+                }
+                return e;
+            }
+            None => {}
+        }
+        me.star = Some(current);
+        return me.findBelow(e, true, STAR_TYPE_STAR);
+    }
+}
+
+# ---- * LIKE 'pattern'
+
+func isStarCall(e: ParsedExpression): bool {
+    if (e.exprClass != EXPRESSION_CLASS_FUNCTION) {
+        return false;
+    }
+    let function: FunctionExpression = e as FunctionExpression;
+    let count = function.children.length();
+    return count >= 2 and count <= 3 and isStar(function.children[0]);
+}
+
+func checkStarCall(root: ParsedExpression, function: FunctionExpression, star: StarExpression) {
+    let place = root.queryLocation;
+    if (not STAR_OPERATORS.contains(function.functionName)) {
+        throw BinderException("Function \"" + function.functionName + "\" cannot be applied to a star expression",
+            place);
+    }
+    if (function.children[1].exprClass != EXPRESSION_CLASS_CONSTANT) {
+        throw BinderException("Pattern applied to a star expression must be a constant", place);
+    }
+    if (star.renameList.length() > 0) {
+        throw BinderException("Rename list cannot be combined with a filtering operation", place);
+    }
+    if (star.replaceList.length() > 0) {
+        throw BinderException("Replace list cannot be combined with a filtering operation", place);
+    }
+}
+
+## What COLUMNS takes in the place of "* LIKE 'x'": list_filter(*, x -> x LIKE 'x').
+func filteredNames(function: FunctionExpression, inverse: bool): ParsedExpression {
+    var arguments = function.children;
+    let star = arguments[0];
+    arguments[0] = ColumnRefExpression([LAMBDA_COLUMN]);
+    let call = function;
+    safe { call.children = arguments; }
+    var body: ParsedExpression = call;
+    if (inverse) {
+        let inner: list[ParsedExpression] = [call];
+        body = OperatorExpression(EXPRESSION_TYPE_OPERATOR_NOT, inner);
+    }
+    let lambda = lambdaOfNames([LAMBDA_COLUMN], body);
+    let children: list[ParsedExpression] = [star, lambda];
+    return FunctionExpression("", "", "list_filter", children);
+}
+
+## TryTransformStarLike
+func withStarFilter(root: ParsedExpression): ParsedExpression {
+    let inverse = root.exprType == EXPRESSION_TYPE_OPERATOR_NOT;
+    var inner = root;
+    if (inverse) {
+        let negation: OperatorExpression = root as OperatorExpression;
+        let child = negation.children[0];
+        inner = child;
+    }
+    if (not isStarCall(inner)) {
+        return root;
+    }
+    let function: FunctionExpression = inner as FunctionExpression;
+    let star: StarExpression = function.children[0] as StarExpression;
+    checkStarCall(root, function, star);
+    let out = StarExpression(star.relationName);
+    let isPattern = not inverse and function.functionName == "regexp_full_match" and star.excludeList.length() == 0;
+    let argument: ParsedExpression = if (isPattern) { function.children[1] } else { filteredNames(function, inverse) };
+    safe {
+        out.columns = true;
+        out.expr = Some(argument);
+        out.alias = root.alias;
+    }
+    return out;
+}
+
+# ---- which columns
+
+## The columns of a star. Lists of expressions are in one too while calls can throw, as they would leak natively.
+class SelectedColumns {
+    pub var columns: list[ParsedExpression];
+    ## The pattern of COLUMNS('pattern'), whose groups the alias can use.
+    pub var pattern: RE2? = None;
+
+    pub func constructor(columns: list[ParsedExpression]) { this.columns = columns; }
+
+    pub safe func add(column: ParsedExpression) {
+        let me = this;
+        me.columns.push(column);
+    }
+}
+
+func columnsWithPattern(star: StarExpression, columns: list[ParsedExpression], text: string, pattern: RE2):
+    list[ParsedExpression] {
+    if (pattern.error != "") {
+        throw BinderException("Failed to compile regex \"" + text + "\": " + pattern.error, star.queryLocation);
+    }
+    let none: list[ParsedExpression] = [];
+    let kept = SelectedColumns(none);
+    var names: list[string] = [];
+    for (i in 0..columns.length()) {
+        match (resolvedColumnName(columns[i])) {
+            Some(name) => {
+                names.push(name);
+                if (pattern.partialMatch(name)) {
+                    kept.add(columns[i]);
+                }
+            }
+            None => {}
+        }
+    }
+    if (kept.columns.length() == 0) {
+        var similar = "";
+        if (names.length() > 0) {
+            similar = "\n" + candidatesErrorMessage(names, text, "Did you mean");
+        }
+        throw BinderException("No matching columns found that match regex \"" + text + "\"" + similar,
+            star.queryLocation);
+    }
+    return kept.columns;
+}
+
+func columnsWithNames(star: StarExpression, columns: list[ParsedExpression], names: Value): list[ParsedExpression] {
+    if (names.isNull or names.children.length() == 0) {
+        let text = star.toString();
+        throw BinderException("Star expression \"" + text + "\" resulted in an empty set of columns",
+            star.queryLocation);
+    }
+    var selected: list[string] = [];
+    var hashes: list[int] = [];
+    var places: dict[string, int] = {};
+    for (i in 0..names.children.length()) {
+        let name = names.children[i];
+        if (name.isNull) {
+            throw BinderException("Columns expression does not support NULL input parameters", star.queryLocation);
+        }
+        let key = lower(name.text);
+        if (not places.containsKey(key)) {
+            places[key] = selected.length();
+            selected.push(name.text);
+            hashes.push(ciHash(name.text));
+        }
+    }
+    let none: list[ParsedExpression] = [];
+    let kept = SelectedColumns(none);
+    var found: dict[string, bool] = {};
+    for (i in 0..columns.length()) {
+        let key = lower(columnText(columns[i]));
+        if (places.containsKey(key)) {
+            kept.add(columns[i]);
+            found[key] = true;
+        }
+    }
+    for (i in unorderedOrder(hashes)) {
+        if (not found.containsKey(lower(selected[i]))) {
+            throw BinderException("Column \"" + selected[i]
+                + "\" was selected but was not found in the FROM clause");
+        }
+    }
+    return kept.columns;
+}
+
+## The value of what COLUMNS takes.
+func columnsArgument(binder: BinderBase, argument: ParsedExpression): Value {
+    let clause = TableFunctionBinder(binder);
+    var bound: Expression? = None;
+    try {
+        let copied = argument.copy();
+        bound = Some(clause.bind(copied));
+    } finally {
+        clause.close();
+    }
+    let e = bound!;
+    if (not e.isFoldable()) {
+        if (argument.hasParameter()) {
+            throw ParameterNotResolvedException();
+        }
+        throw BinderException("Unsupported expression in COLUMNS");
+    }
+    return binder.evaluateScalar(e);
+}
+
+func selectColumns(binder: BinderBase, star: StarExpression): SelectedColumns {
+    let all = binder.bindContext.generateAllColumnExpressions(star);
+    let out = SelectedColumns(all);
+    match (star.expr) {
+        Some(argument) => {
+            let value = columnsArgument(binder, argument);
+            let t = value.valueType;
+            if (t.id == LOGICAL_TYPE_ID_VARCHAR) {
+                if (value.isNull) {
+                    throw BinderException("COLUMNS does not support NULL as regex argument");
+                }
+                let pattern = RE2(value.text);
+                let kept = columnsWithPattern(star, all, value.text, pattern);
+                safe {
+                    out.columns = kept;
+                    out.pattern = Some(pattern);
+                }
+            } else if (t.id == LOGICAL_TYPE_ID_LIST and nestedChildType(t, 0).id == LOGICAL_TYPE_ID_VARCHAR) {
+                let kept = columnsWithNames(star, all, value);
+                safe { out.columns = kept; }
+            } else {
+                throw BinderException("COLUMNS expects either a VARCHAR argument (regex) or a LIST of VARCHAR (list of "
+                    + "columns)", star.queryLocation);
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# ---- putting the columns in
+
+## ReplaceStarExpression
+func replaceStar(e: ParsedExpression, column: ParsedExpression): ParsedExpression {
+    if (e.exprClass == EXPRESSION_CLASS_STAR) {
+        let out = column.copy();
+        if (e.alias != "") {
+            safe { out.alias = e.alias; }
+        }
+        return out;
+    }
+    var children = e.childList();
+    for (i in 0..children.length()) {
+        let child = children[i];
+        let next = replaceStar(child, column);
+        children[i] = next;
+    }
+    e.setChildList(children);
+    return e;
+}
+
+func badEscape(alias: string, what: string): BinderException {
+    return BinderException(what + " in COLUMNS(*) \"" + alias + "\" alias. Backslashes must either be escaped or "
+        + "followed by a number");
+}
+
+## ReplaceColumnsAlias: \0 in the alias is the name of the column, \1 the first group of the pattern.
+func columnsAlias(alias: string, column: string, pattern: RE2?): string {
+    var out: list[string] = [];
+    let n = alias.length();
+    var i = 0;
+    while (i < n) {
+        let c = alias.charAt(i);
+        i = i + 1;
+        if (c != "\\") {
+            out.push(c);
+            continue;
+        }
+        if (i >= n) {
+            throw badEscape(alias, "Unterminated backslash");
+        }
+        let code = alias.charAt(i);
+        i = i + 1;
+        if (code == "\\") {
+            out.push("\\");
+            continue;
+        }
+        if (code < "0" or code > "9") {
+            throw badEscape(alias, "Invalid backslash code");
+        }
+        if (code == "0") {
+            out.push(column);
+            continue;
+        }
+        match (pattern) {
+            Some(re) => { out.push(re.extract(column, code.to_int())); }
+            None => {
+                throw BinderException("Only the backslash escape code \\0 can be used when no regex is supplied to "
+                    + "COLUMNS(*)");
+            }
+        }
+    }
+    return out.join("");
+}
+
+## The expression with one column in the place of the star.
+func withColumn(e: ParsedExpression, column: ParsedExpression, star: StarExpression, pattern: RE2?): ParsedExpression {
+    let copied = e.copy();
+    let out = replaceStar(copied, column);
+    if (not star.columns) {
+        return out;
+    }
+    match (resolvedColumnName(column)) {
+        Some(name) => {
+            let alias = if (out.alias == "") { name } else { columnsAlias(out.alias, name, pattern) };
+            safe { out.alias = alias; }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# ---- *COLUMNS(...)
+
+## AddChild for a list of expressions: *COLUMNS among them becomes its columns.
+func unpackList(expressions: list[ParsedExpression], star: StarExpression, selected: SelectedColumns):
+    list[ParsedExpression] {
+    let none: list[ParsedExpression] = [];
+    let out = SelectedColumns(none);
+    for (i in 0..expressions.length()) {
+        if (not isColumnsUnpacked(expressions[i])) {
+            out.add(expressions[i]);
+            continue;
+        }
+        let unpack: OperatorExpression = expressions[i] as OperatorExpression;
+        let child = unpack.children[0];
+        for (k in 0..selected.columns.length()) {
+            let column = selected.columns[k];
+            let next = withColumn(child, column, star, selected.pattern);
+            out.add(next);
+        }
+    }
+    return out.columns;
+}
+
+func unpackInFunction(function: FunctionExpression, star: StarExpression, selected: SelectedColumns) {
+    let children = unpackList(function.children, star, selected);
+    let call = function;
+    safe { call.children = children; }
+    match (call.orderBys) {
+        Some(modifier_) => {
+            var before: list[ParsedExpression] = [];
+            for (i in 0..modifier_.orders.length()) {
+                before.push(modifier_.orders[i].expression);
+            }
+            let after = unpackList(before, star, selected);
+            if (after.length() != before.length()) {
+                throw NotImplementedException("*COLUMNS(...) is not supported in the order expression");
+            }
+            for (i in 0..after.length()) {
+                let order = modifier_.orders[i];
+                safe { order.expression = after[i]; }
+            }
+        }
+        None => {}
+    }
+}
+
+func unpackInOperator(e: OperatorExpression, star: StarExpression, selected: SelectedColumns) {
+    if (e.exprType != EXPRESSION_TYPE_OPERATOR_COALESCE and e.exprType != EXPRESSION_TYPE_COMPARE_IN
+        and e.exprType != EXPRESSION_TYPE_COMPARE_NOT_IN) {
+        throw BinderException("*COLUMNS() can not be used together with the '" + expressionTypeToChars(e.exprType)
+            + "' operator");
+    }
+    let written = e.children;
+    let children = unpackList(written, star, selected);
+    e.setChildList(children);
+}
+
+## ReplaceUnpackedStarExpression
+func unpackStar(e: ParsedExpression, star: StarExpression, selected: SelectedColumns) {
+    if (e.exprClass == EXPRESSION_CLASS_FUNCTION) {
+        unpackInFunction(e as FunctionExpression, star, selected);
+    } else if (e.exprClass == EXPRESSION_CLASS_OPERATOR) {
+        if (isColumnsUnpacked(e)) {
+            throw BinderException("*COLUMNS() can not be used in this place");
+        }
+        unpackInOperator(e as OperatorExpression, star, selected);
+    }
+    let children = e.childList();
+    for (i in 0..children.length()) {
+        let child = children[i];
+        unpackStar(child, star, selected);
+    }
+}
+
+# ---- all of it
+
+## ExpandStarExpression
+pub func expandStarExpression(binder: BinderBase, expression: ParsedExpression): list[ParsedExpression] {
+    let filtered = withStarFilter(expression);
+    let search = StarSearch(binder);
+    let e = search.find(filtered, true, false);
+    if (search.kind == STAR_TYPE_NONE) {
+        let same: list[ParsedExpression] = [e];
+        return same;
+    }
+    let star = search.star!;
+    let selected = selectColumns(binder, star);
+    let copied = star.copy();
+    let original: StarExpression = copied as StarExpression;
+    if (search.kind == STAR_TYPE_UNPACKED) {
+        if (isColumnsUnpacked(e)) {
+            throw BinderException("*COLUMNS not allowed at the root level, use COLUMNS instead");
+        }
+        unpackStar(e, original, selected);
+        let whole: list[ParsedExpression] = [e];
+        return whole;
+    }
+    let none: list[ParsedExpression] = [];
+    let out = SelectedColumns(none);
+    for (i in 0..selected.columns.length()) {
+        let column = selected.columns[i];
+        let next = withColumn(e, column, original, selected.pattern);
+        out.add(next);
+    }
+    return out.columns;
+}
+
+## ExpandStarExpressions
+pub func expandStarExpressions(binder: BinderBase, expressions: list[ParsedExpression]): list[ParsedExpression] {
+    # in an object: a list of objects leaks natively when a call throws
+    let none: list[ParsedExpression] = [];
+    let out = SelectedColumns(none);
+    for (i in 0..expressions.length()) {
+        let expression = expressions[i];
+        let expanded = expandStarExpression(binder, expression);
+        for (k in 0..expanded.length()) {
+            out.add(expanded[k]);
+        }
+    }
+    return out.columns;
+}

@@ -47,6 +47,17 @@ name with its table. If binding failed, that is what an outer query goes on with
 `source/execution/constant_evaluation.loup` stands for `ExpressionExecutor::EvaluateScalar` until expressions run (E10):
 it knows constants and casts of them. The binder needs it for the parameters of types and for NULL arguments.
 
+## SELECT
+
+`source/planner/binder/query_node/bind_select_node.loup` goes in upstream's order: FROM, stars, the names of the list,
+WHERE, the modifiers, GROUP BY, HAVING, QUALIFY, the list. `SelectBindState` holds what the clauses share: aliases, the
+map from expressions to entries (`ParsedExpressionMap`, equality and hash of parsed expressions) and the original
+expressions. The modifiers are bound twice: first an expression becomes the number of an entry, which ORDER BY may add
+to the list, then, once the types are known, a reference to it (`bind_modifiers.loup`).
+
+`plan_select_node.loup` builds the operators. A `PlanRoot` holds the plan so far, as a subquery in an expression puts
+joins below the operator that is being planned.
+
 ## Errors
 
 An error that another scope may still repair comes back in a `BindResult`, or in a `BindError` that the caller passed
@@ -75,3 +86,5 @@ parser's own depth. Native stacks must hold what the limit allows (E07.51 measur
 `tests/unit/planner/bind_contexts.tsv` has bind contexts that the reference filled with random tables and asked for
 names, with its answers and errors. `expression_binds.tsv` has random expressions with what each kind of binder made of
 them: the bound tree, the correlated columns, or the error and its position.
+`select_binds.tsv` has random SELECTs over VALUES
+and subqueries with their columns and their serialized plans, or the error.

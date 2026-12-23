@@ -1,0 +1,407 @@
+@mode(host.dual)
+
+# Binds a SELECT.
+# Upstream: src/planner/binder/query_node/bind_select_node.cpp; DISTINCT, ORDER BY and LIMIT are in bind_modifiers.loup.
+# Not ported here yet: groups with a collation, which need the aggregate first() (E07.17).
+
+from common.enum_util import (AGGREGATE_HANDLING_FORCE_AGGREGATES, AGGREGATE_HANDLING_NO_AGGREGATES_ALLOWED,
+    EXPRESSION_CLASS_BOUND_EXPANDED, EXPRESSION_TYPE_CONJUNCTION_AND, EXPRESSION_TYPE_STAR);
+from common.exception import (BinderException, NotImplementedException, ParserException);
+from common.types.logical_type import (LogicalType);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from parser.expression.conjunction_expression import (ConjunctionExpression);
+from parser.expression.star_expression import (isColumns);
+from parser.parsed_expression import (ChildExpressions, ParsedExpression);
+from parser.query_node.select_node import (SelectNode);
+from planner.binder.expression.bind_columnref_expression import (qualifyColumnNames, qualifyColumnNamesIn);
+from planner.binder.expression.bind_star_expression import (expandStarExpression, expandStarExpressions);
+from planner.binder.query_node.bind_modifiers import (bindModifiers, prepareModifiers);
+from planner.binder.query_node.plan_select_node import (planSelectNode);
+from planner.binder_base import (BinderBase, BoundColumnReferenceInfo);
+from planner.bound_statement import (BoundStatement);
+from planner.column_binding import (ColumnBinding);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_expanded_expression import (BoundExpandedExpression);
+from planner.expression_binder.column_alias_binder import (ColumnAliasBinder);
+from planner.expression_binder.group_binder import (GroupBinder);
+from planner.expression_binder.having_binder import (HavingBinder);
+from planner.expression_binder.order_binder import (OrderBinder);
+from planner.expression_binder.qualify_binder import (QualifyBinder);
+from planner.expression_binder.select_binder import (SelectBinder);
+from planner.expression_binder.where_binder import (WhereBinder);
+from planner.query_node.bound_select_node import (BoundGroupInformation, BoundSelectNode);
+
+## How many tables a SELECT has for itself (BoundSelectNode).
+const OWN_TABLES: int = 6;
+
+func firstOwnTable(binder: BinderBase): int {
+    let first = binder.generateTableIndex();
+    for (i in 1..OWN_TABLES) {
+        binder.generateTableIndex();
+    }
+    return first;
+}
+
+## Names the entries of the SELECT list, for the clauses to find them.
+func registerSelectList(binder: BinderBase, statement: SelectNode, result: BoundSelectNode) {
+    let state = result.bindState;
+    var names: list[string] = [];
+    for (i in 0..statement.selectList.length()) {
+        let entry = statement.selectList[i];
+        var name = entry.getName();
+        let qualified = qualifyColumnNamesIn(binder, entry);
+        if (qualified.alias != "") {
+            name = qualified.alias;
+            state.addAlias(name, i);
+        }
+        names.push(name);
+        statement.setEntry(i, qualified);
+        state.projectionMap.put(qualified, i);
+        let copied = qualified.copy();
+        state.addOriginal(copied);
+    }
+    result.setNames(names);
+}
+
+# ---- WHERE
+
+## BindWhereStarExpression: COLUMNS in a condition holds for all columns.
+func expandCondition(binder: BinderBase, e: ParsedExpression): ParsedExpression {
+    if (e.exprType == EXPRESSION_TYPE_CONJUNCTION_AND) {
+        let children = ChildExpressions(e);
+        for (i in 0..children.items.length()) {
+            let child = children.items[i];
+            let next = expandCondition(binder, child);
+            children.put(i, next);
+        }
+        children.store();
+        return e;
+    }
+    if (e.exprType == EXPRESSION_TYPE_STAR and not isColumns(e)) {
+        throw ParserException("STAR expression is not allowed in the WHERE clause. Use COLUMNS(*) instead.");
+    }
+    let conditions = expandStarExpression(binder, e);
+    if (conditions.length() == 0) {
+        throw ParserException("COLUMNS expansion resulted in empty set of columns");
+    }
+    var out = conditions[0];
+    for (i in 1..conditions.length()) {
+        let both: list[ParsedExpression] = [out, conditions[i]];
+        out = ConjunctionExpression(EXPRESSION_TYPE_CONJUNCTION_AND, both);
+    }
+    return out;
+}
+
+func bindWhere(binder: BinderBase, condition: ParsedExpression, result: BoundSelectNode) {
+    let expanded = expandCondition(binder, condition);
+    let aliases = ColumnAliasBinder(result.bindState);
+    let clause = WhereBinder(binder, Some(aliases));
+    try {
+        let bound = clause.bind(expanded);
+        result.setWhere(bound);
+    } finally {
+        clause.close();
+    }
+}
+
+# ---- GROUP BY, HAVING and QUALIFY
+
+func bindGroup(binder: BinderBase, clause: GroupBinder, statement: SelectNode, index: int, result: BoundSelectNode,
+    groups: BoundGroupInformation) {
+    let written = statement.groupExpressions[index];
+    let unbound = written.copy();
+    clause.startGroup(index, unbound);
+    let bound = clause.bind(written);
+    let functions = FunctionBinder(binder.context);
+    let collated = functions.pushCollation(bound, bound.returnType, COLLATION_TYPE_ALL_COLLATIONS);
+    if (collated != bound and not bound.hasSubquery()) {
+        throw NotImplementedException("Grouping by a collation is not ported yet");
+    }
+    result.addGroup(collated);
+    # with the tables in its names, so that test.a and a are the same
+    let last = clause.unboundExpression;
+    let qualified = qualifyColumnNamesIn(binder, last);
+    groups.map.put(qualified, index);
+}
+
+func bindGroups(binder: BinderBase, statement: SelectNode, result: BoundSelectNode, groups: BoundGroupInformation) {
+    result.setGroupingSets(statement.groupingSets);
+    if (statement.groupExpressions.length() == 0) {
+        return;
+    }
+    let couldContainNulls = binder.canContainNulls;
+    let state = result.bindState;
+    let clause = GroupBinder(binder, statement, state, groups);
+    try {
+        # NULL stays of its own type
+        binder.setCanContainNulls(true);
+        for (i in 0..statement.groupExpressions.length()) {
+            bindGroup(binder, clause, statement, i, result, groups);
+        }
+    } finally {
+        clause.close();
+    }
+    binder.setCanContainNulls(couldContainNulls);
+}
+
+func bindHaving(binder: BinderBase, statement: SelectNode, result: BoundSelectNode, groups: BoundGroupInformation) {
+    match (statement.having) {
+        Some(condition) => {
+            let clause = HavingBinder(binder, result, groups, statement.aggregateHandling);
+            try {
+                let qualified = qualifyColumnNames(clause, condition);
+                let bound = clause.bind(qualified);
+                result.setHaving(bound);
+            } finally {
+                clause.close();
+            }
+        }
+        None => {}
+    }
+}
+
+func mixedAggregates(): BinderException {
+    return BinderException("Cannot mix aggregates with non-aggregated columns!");
+}
+
+## Gives the columns outside of aggregates.
+func bindQualify(binder: BinderBase, statement: SelectNode, result: BoundSelectNode, groups: BoundGroupInformation):
+    list[BoundColumnReferenceInfo] {
+    var columns: list[BoundColumnReferenceInfo] = [];
+    match (statement.qualify) {
+        Some(condition) => {
+            if (statement.aggregateHandling == AGGREGATE_HANDLING_FORCE_AGGREGATES) {
+                throw BinderException("Combining QUALIFY with GROUP BY ALL is not supported yet");
+            }
+            let clause = QualifyBinder(binder, result, groups);
+            try {
+                let qualified = qualifyColumnNamesIn(binder, condition);
+                let bound = clause.bind(qualified);
+                result.setQualify(bound);
+            } finally {
+                clause.close();
+            }
+            if (clause.hasBoundColumns() and clause.boundAggregate) {
+                throw mixedAggregates();
+            }
+            columns = clause.boundColumns;
+        }
+        None => {}
+    }
+    return columns;
+}
+
+# ---- the SELECT list
+
+## Binds the entries one by one.
+class SelectListBinding {
+    let statement: SelectNode;
+    let result: BoundSelectNode;
+    let clause: SelectBinder;
+    let groupsAll: bool;
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    ## The types with those of the entries for ORDER BY and the like.
+    pub var allTypes: list[LogicalType] = [];
+    ## GROUP BY ALL: the entries that are groups.
+    var newGroups: list[int] = [];
+
+    pub func constructor(statement: SelectNode, result: BoundSelectNode, clause: SelectBinder) {
+        this.statement = statement;
+        this.result = result;
+        this.clause = clause;
+        this.groupsAll = statement.aggregateHandling == AGGREGATE_HANDLING_FORCE_AGGREGATES;
+    }
+
+    ## An UNNEST of a STRUCT is several columns.
+    safe func addExpanded(expanded: BoundExpandedExpression, isOriginal: bool) {
+        let me = this;
+        if (not isOriginal) {
+            throw BinderException("UNNEST of struct cannot be used in ORDER BY/DISTINCT ON clause");
+        }
+        if (me.groupsAll) {
+            throw BinderException("UNNEST of struct cannot be combined with GROUP BY ALL");
+        }
+        let columns = expanded.expandedExpressions;
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            let name = column.getName();
+            me.names.push(name);
+            me.types.push(column.returnType);
+            me.allTypes.push(column.returnType);
+            me.result.addColumn(column);
+        }
+        me.result.bindState.addColumns(columns.length());
+    }
+
+    safe func noteGroup(index: int, isWindow: bool, hasUnnest: bool) {
+        let me = this;
+        if (not me.clause.hasBoundColumns()) {
+            return;
+        }
+        if (me.clause.boundAggregate) {
+            throw mixedAggregates();
+        }
+        if (isWindow) {
+            throw BinderException("Cannot group on a window clause");
+        }
+        if (hasUnnest) {
+            throw BinderException("Cannot group on an UNNEST or UNLIST clause");
+        }
+        me.newGroups.push(index);
+    }
+
+    pub safe func bindEntry(index: int) {
+        let me = this;
+        let entry = me.statement.selectList[index];
+        let isWindow = entry.isWindow();
+        let unnestCount = me.result.unnests.length();
+        let isOriginal = index < me.result.columnCount;
+        let bound = me.clause.bind(entry);
+        safe { me.result.boundColumnCount = me.result.boundColumnCount + 1; }
+        if (bound.exprClass == EXPRESSION_CLASS_BOUND_EXPANDED) {
+            me.addExpanded(bound as BoundExpandedExpression, isOriginal);
+            return;
+        }
+        let state = me.result.bindState;
+        if (bound.isVolatile()) {
+            state.markVolatile(index);
+        }
+        if (bound.hasSubquery()) {
+            state.markSubquery(index);
+        }
+        state.addColumns(1);
+        if (me.groupsAll and isOriginal) {
+            me.noteGroup(index, isWindow, me.result.unnests.length() > unnestCount);
+        }
+        me.result.addColumn(bound);
+        if (isOriginal) {
+            me.names.push(me.result.names[index]);
+            me.types.push(bound.returnType);
+        }
+        me.allTypes.push(bound.returnType);
+        if (me.groupsAll and isOriginal) {
+            me.clause.resetBindings();
+        }
+    }
+
+    ## GROUP BY ALL: makes groups of the entries that are none yet.
+    safe func addNewGroups() {
+        let me = this;
+        if (me.newGroups.length() == 0) {
+            return;
+        }
+        var columns = me.result.selectList;
+        for (index in me.newGroups) {
+            let column = columns[index];
+            let binding = ColumnBinding(me.result.groupIndex, me.result.groupExpressions.length());
+            let reference = BoundColumnRefExpression("", column.returnType, binding);
+            me.result.addGroup(column);
+            columns[index] = reference;
+        }
+        var all: list[int] = [];
+        for (i in 0..me.result.groupExpressions.length()) {
+            all.push(i);
+        }
+        safe {
+            me.result.selectList = columns;
+            me.result.groupingSets.push(all);
+        }
+    }
+
+    pub safe func finish() {
+        let me = this;
+        me.addNewGroups();
+        safe {
+            me.result.columnCount = me.names.length();
+            me.result.names = me.names;
+            me.result.types = me.types;
+            me.result.needPrune = me.result.selectList.length() > me.names.length();
+        }
+    }
+}
+
+## In a query with groups or aggregates every other column is wrong.
+func checkColumns(statement: SelectNode, result: BoundSelectNode, columns: list[BoundColumnReferenceInfo]) {
+    if (result.groupExpressions.length() == 0 and result.aggregates.length() == 0 and statement.having == None
+        and result.groupingSets.length() == 0) {
+        return;
+    }
+    if (statement.aggregateHandling == AGGREGATE_HANDLING_NO_AGGREGATES_ALLOWED) {
+        throw BinderException("Aggregates cannot be present in a Project relation!");
+    }
+    if (columns.length() == 0) {
+        return;
+    }
+    let name = columns[0].name;
+    var message = "column \"" + name
+        + "\" must appear in the GROUP BY clause or must be part of an aggregate function.";
+    if (statement.aggregateHandling == AGGREGATE_HANDLING_FORCE_AGGREGATES) {
+        message = message + "\nGROUP BY ALL will only group entries in the SELECT list. Add it to the SELECT list or "
+            + "GROUP BY this entry explicitly.";
+    } else {
+        message = message + "\nEither add it to the GROUP BY list, or use \"ANY_VALUE(" + name
+            + ")\" if the exact value of \"" + name + "\" is not important.";
+    }
+    throw BinderException(message, columns[0].queryLocation);
+}
+
+func bindSelectList(binder: BinderBase, statement: SelectNode, result: BoundSelectNode, groups: BoundGroupInformation,
+    qualifyColumns: list[BoundColumnReferenceInfo]) {
+    let clause = SelectBinder(binder, result, groups);
+    try {
+        let entries = SelectListBinding(statement, result, clause);
+        for (i in 0..statement.selectList.length()) {
+            entries.bindEntry(i);
+        }
+        entries.finish();
+        var columns = clause.boundColumns;
+        for (i in 0..qualifyColumns.length()) {
+            columns.push(qualifyColumns[i]);
+        }
+        checkColumns(statement, result, columns);
+        if (statement.qualify != None and result.windows.length() == 0) {
+            throw BinderException("at least one window function must appear in the SELECT column or QUALIFY clause");
+        }
+        let names = result.names;
+        let types = entries.allTypes;
+        let state = result.bindState;
+        bindModifiers(binder, result, result.projectionIndex, names, types, state);
+    } finally {
+        clause.close();
+    }
+}
+
+## BindSelectNode: the query over a FROM clause that is bound already.
+pub func bindSelectOver(binder: BinderBase, statement: SelectNode, fromTable: BoundStatement): BoundStatement {
+    let result = BoundSelectNode(fromTable, firstOwnTable(binder));
+    let written = statement.selectList;
+    let expanded = expandStarExpressions(binder, written);
+    if (expanded.length() == 0) {
+        throw BinderException("SELECT list is empty after resolving * expressions!");
+    }
+    result.setSampleOptions(statement.sample);
+    statement.setSelectList(expanded);
+    registerSelectList(binder, statement, result);
+    match (statement.whereClause) {
+        Some(condition) => { bindWhere(binder, condition, result); }
+        None => {}
+    }
+    let orders = OrderBinder([binder], result.bindState, Some(statement));
+    prepareModifiers(binder, orders, statement, result);
+    let groups = BoundGroupInformation();
+    bindGroups(binder, statement, result, groups);
+    bindHaving(binder, statement, result, groups);
+    let qualifyColumns = bindQualify(binder, statement, result, groups);
+    bindSelectList(binder, statement, result, groups, qualifyColumns);
+    let plan = planSelectNode(result);
+    let out = BoundStatement(Some(plan), result.types, result.names);
+    out.setOriginalExpressions(result.bindState.originalExpressions);
+    return out;
+}
+
+## BindNode of a SelectNode
+pub func bindSelectNode(binder: BinderBase, statement: SelectNode): BoundStatement {
+    let fromTable = binder.bindTableRef(statement.fromTable!);
+    return bindSelectOver(binder, statement, fromTable);
+}

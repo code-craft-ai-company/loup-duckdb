@@ -696,3 +696,16 @@
 - Open: `planner.loup` (CreatePlan, PrepareSQLStatement), the binders of select lists (E07.12, E07.16), queries,
   tables, statements, the binders of CHECK, ALTER, INSERT, UPDATE, RETURNING and indexes, unnesting, bind functions of
   extensions' types.
+
+## 2026-12-23: Binding and planning SELECT (E07.11, E07.12, E07.16, E07.18, E07.27, E07.28) (cloud session)
+
+- `source/planner/binder/query_node/`, `source/planner/binder/tableref/` (nothing, VALUES, subqueries), the binders of
+  the clauses in `source/planner/expression_binder/`, `source/planner/query_node/bound_select_node.loup`, stars
+  (`bind_star_expression.loup`), hashes of parsed expressions and `source/parser/parsed_expression_map.loup` (E03.12).
+- `source/lib/re2/re2.loup`: an adapter around `system.regex` for `COLUMNS('pattern')`, until RE2 is ported (E28).
+- Checked against the reference: 24,000 random queries, names, types, serialized plans and errors. 70 differ, all for
+  known reasons: calls that would have to run while binding (E10), `||`, `list_filter` and `regexp_full_match` in
+  COLUMNS (E18), RE2's own error messages (E28). No leaks natively.
+- Open: aggregates and windows (E07.17, E19), groups by a collation (`first`), UNNEST (E07.20), planning subqueries
+  (E07.30, E07.31), joins (E07.25), CTEs (E07.32), set operations (E07.29), tables (E07.22); the binders of CHECK,
+  ALTER, UPDATE, relations, indexes and lateral joins (E07.11).

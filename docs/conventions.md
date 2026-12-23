@@ -178,6 +178,20 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   class there (`let f: SimpleFunction = scalar; f.setArguments(types)`). Change the elements one by one, or take the
   object by its own class. Lists of objects written in the arguments of a call (`f([e])`) leak too: bind them first.
 
+- Leaks of the SELECT binder (E07.27), each seen as an object that stays when a query fails or succeeds:
+  - a list of objects that a function fills while calls can throw. Keep it in an object with a method that adds
+    (`SelectedColumns`, `BoundValues`, `BoundOrderModifier`), and return the field at the end;
+  - a field that is an object, or an element of a field's list, as an argument of a call that throws
+    (`bindRow(clause, ref.values[i])`): bind it to a `let` first;
+  - `super.f(...)` that returns an option of an object: call the function behind it instead;
+  - an object built in the arguments of a call that returns it (`placed(BoundConstantExpression(v), ...)`).
+- What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
+  `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
+  `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the
+  counts of what is left show the cause much sooner than trying variants.
+- Natively a class cannot have a field of the type `Regex?` (loup#587, the build stops): `source/lib/re2/re2.loup` keeps
+  the pattern in a list.
+
 - Natively a method named `finalize` is the destructor of its class, whatever its parameters are: the program ends
   with a segmentation fault when an object goes. Take another name.
 - Interpreted (`loup run`, `loup test`), `out = out + x` in a method called through its base class can end the program

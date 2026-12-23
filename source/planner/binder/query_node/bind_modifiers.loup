@@ -1,0 +1,415 @@
+@mode(host.dual)
+
+# DISTINCT, ORDER BY and LIMIT. First their expressions become the numbers of columns, before the SELECT list is bound;
+# with the types of its columns those become references.
+# Upstream: the first part of src/planner/binder/query_node/bind_select_node.cpp, and ResolveOrder and
+# ResolveNullOrder of src/main/config.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (DEFAULT_ORDER_BY_NULL_TYPE_NULLS_FIRST,
+    DEFAULT_ORDER_BY_NULL_TYPE_NULLS_FIRST_ON_ASC_LAST_ON_DESC, DEFAULT_ORDER_BY_NULL_TYPE_NULLS_LAST,
+    DEFAULT_ORDER_BY_NULL_TYPE_NULLS_LAST_ON_ASC_FIRST_ON_DESC, DISTINCT_TYPE_DISTINCT, DISTINCT_TYPE_DISTINCT_ON);
+from common.enum_util import (EXPRESSION_TYPE_STAR, EXPRESSION_TYPE_VALUE_CONSTANT, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VARCHAR, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_BY_NULL_TYPE_NULLS_LAST,
+    ORDER_BY_NULL_TYPE_ORDER_DEFAULT, ORDER_TYPE_ASCENDING, ORDER_TYPE_ORDER_DEFAULT,
+    RESULT_MODIFIER_TYPE_DISTINCT_MODIFIER, RESULT_MODIFIER_TYPE_LIMIT_MODIFIER,
+    RESULT_MODIFIER_TYPE_LIMIT_PERCENT_MODIFIER, RESULT_MODIFIER_TYPE_ORDER_MODIFIER);
+from common.exception import (BinderException, InternalException, OutOfRangeException);
+from common.types.logical_type import (collatedType, LogicalType);
+from common.types.value import (integerValue, Value, varcharValue);
+from function.cast.value_cast import (castValueAs);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.star_expression import (StarExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.query_node import (QueryNode);
+from parser.result_modifier import (DistinctModifier, LimitModifier, LimitPercentModifier, OrderByNode, OrderModifier);
+from planner.binder.expression.bind_star_expression import (expandStarExpression);
+from planner.binder_base import (BinderBase);
+from planner.bound_query_node import (BoundQueryNode);
+from planner.bound_result_modifier import (BoundDistinctModifier, BoundLimitModifier, BoundLimitNode, BoundOrderByNode,
+    BoundOrderModifier, limitOfExpression, limitOfPercentage, limitOfPercentageExpression, limitOfValue);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression_binder.order_binder import (OrderBinder);
+from planner.expression_binder.select_bind_state import (SelectBindState);
+
+const MAX_BIGINT: int = 9223372036854775807;
+## What stands for all columns, in ORDER BY ALL.
+const ALL_COLUMNS: string = "ALL";
+
+# ---- the settings
+
+## DBConfig::ResolveOrder
+pub func resolveOrder(context: ClientContextBase, orderType: int): int {
+    return if (orderType == ORDER_TYPE_ORDER_DEFAULT) { context.defaultOrder() } else { orderType };
+}
+
+## DBConfig::ResolveNullOrder; `orderType` is resolved.
+pub func resolveNullOrder(context: ClientContextBase, orderType: int, nullOrder: int): int {
+    if (nullOrder != ORDER_BY_NULL_TYPE_ORDER_DEFAULT) {
+        return nullOrder;
+    }
+    let setting = context.defaultNullOrder();
+    let ascending = orderType == ORDER_TYPE_ASCENDING;
+    if (setting == DEFAULT_ORDER_BY_NULL_TYPE_NULLS_FIRST) {
+        return ORDER_BY_NULL_TYPE_NULLS_FIRST;
+    }
+    if (setting == DEFAULT_ORDER_BY_NULL_TYPE_NULLS_LAST) {
+        return ORDER_BY_NULL_TYPE_NULLS_LAST;
+    }
+    if (setting == DEFAULT_ORDER_BY_NULL_TYPE_NULLS_FIRST_ON_ASC_LAST_ON_DESC) {
+        return if (ascending) { ORDER_BY_NULL_TYPE_NULLS_FIRST } else { ORDER_BY_NULL_TYPE_NULLS_LAST };
+    }
+    if (setting == DEFAULT_ORDER_BY_NULL_TYPE_NULLS_LAST_ON_ASC_FIRST_ON_DESC) {
+        return if (ascending) { ORDER_BY_NULL_TYPE_NULLS_LAST } else { ORDER_BY_NULL_TYPE_NULLS_FIRST };
+    }
+    throw InternalException("Unknown null order setting");
+}
+
+# ---- LIMIT and OFFSET
+
+func percentageLimit(value: Value): BoundLimitNode {
+    let percentage = if (value.isNull) { 100.0 } else { value.real };
+    if (not (percentage >= 0.0 and percentage <= 100.0)) {
+        throw OutOfRangeException("Limit percent out of range, should be between 0% and 100%");
+    }
+    return limitOfPercentage(percentage);
+}
+
+func constantLimit(binder: BinderBase, e: Expression, target: LogicalType, isPercentage: bool, isOffset: bool):
+    BoundLimitNode {
+    let value = castValueAs(binder.evaluateScalar(e), target);
+    if (isPercentage) {
+        return percentageLimit(value);
+    }
+    let count: int = if (not value.isNull) { value.number } else if (isOffset) { 0 } else { MAX_BIGINT };
+    if (count < 0) {
+        throw BinderException("LIMIT/OFFSET cannot be negative", e.queryLocation);
+    }
+    return limitOfValue(count);
+}
+
+func limitExpression(binder: BinderBase, limit: ParsedExpression, target: LogicalType): Expression {
+    let clause = binder.plainBinder();
+    clause.setTargetType(target);
+    var bound: Expression? = None;
+    try {
+        bound = Some(clause.bind(limit));
+    } finally {
+        clause.close();
+    }
+    return bound!;
+}
+
+## BindLimitValue
+func bindLimitValue(binder: BinderBase, orders: OrderBinder, limit: ParsedExpression, isPercentage: bool,
+    isOffset: bool): BoundLimitNode {
+    let inner = binder.createChild();
+    let target = LogicalType(if (isPercentage) { LOGICAL_TYPE_ID_DOUBLE } else { LOGICAL_TYPE_ID_BIGINT });
+    let original = limit.copy();
+    let e = limitExpression(inner, limit, target);
+    if (e.hasSubquery()) {
+        if (not orders.canAddEntries()) {
+            throw BinderException("Subquery in LIMIT/OFFSET not supported in set operation");
+        }
+        let entry = orders.addEntry(original);
+        return if (isPercentage) { limitOfPercentageExpression(entry) } else { limitOfExpression(entry) };
+    }
+    if (e.isFoldable()) {
+        return constantLimit(binder, e, target, isPercentage, isOffset);
+    }
+    if (inner.correlatedColumns.size() > 0) {
+        throw BinderException("Correlated columns not supported in LIMIT/OFFSET");
+    }
+    binder.moveCorrelatedExpressions(inner);
+    return if (isPercentage) { limitOfPercentageExpression(e) } else { limitOfExpression(e) };
+}
+
+## BindLimit and BindLimitPercent
+func bindLimit(binder: BinderBase, orders: OrderBinder, limit: ParsedExpression?, offset: ParsedExpression?,
+    isPercentage: bool): BoundLimitModifier {
+    var boundLimit = BoundLimitNode();
+    var boundOffset = BoundLimitNode();
+    match (limit) {
+        Some(e) => {
+            let bound = bindLimitValue(binder, orders, e, isPercentage, false);
+            boundLimit = bound;
+        }
+        None => {}
+    }
+    match (offset) {
+        Some(e) => {
+            let bound = bindLimitValue(binder, orders, e, false, true);
+            boundOffset = bound;
+        }
+        None => {}
+    }
+    return BoundLimitModifier(boundLimit, boundOffset);
+}
+
+# ---- DISTINCT and ORDER BY
+
+func hasEqual(expressions: list[Expression], e: Expression): bool {
+    for (i in 0..expressions.length()) {
+        if (e.equals(expressions[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func bindDistinct(orders: OrderBinder, distinct: DistinctModifier, columnCount: int): BoundDistinctModifier {
+    var written = distinct.distinctOnTargets;
+    let kind = if (written.length() == 0) { DISTINCT_TYPE_DISTINCT } else { DISTINCT_TYPE_DISTINCT_ON };
+    if (written.length() == 0) {
+        for (i in 0..columnCount) {
+            let place = integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), i + 1);
+            written.push(ConstantExpression(place));
+        }
+    }
+    orders.setQueryComponent("DISTINCT ON");
+    # the targets are in the modifier from the start: a list of objects leaks when a call throws
+    let out = BoundDistinctModifier(kind);
+    for (i in 0..written.length()) {
+        let one = written[i];
+        let expanded = expandStarExpression(orders.binders[0], one);
+        for (k in 0..expanded.length()) {
+            let target = expanded[k];
+            match (orders.bind(target)) {
+                Some(bound) => {
+                    if (not hasEqual(out.targets, bound)) {
+                        safe { out.addTarget(bound); }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    orders.setQueryComponent();
+    return out;
+}
+
+func isOrderByAll(orders: list[OrderByNode]): bool {
+    if (orders.length() != 1 or orders[0].expression.exprType != EXPRESSION_TYPE_STAR) {
+        return false;
+    }
+    let star: StarExpression = orders[0].expression as StarExpression;
+    return star.excludeList.length() == 0 and star.replaceList.length() == 0 and star.expr == None;
+}
+
+func bindOrder(orders: OrderBinder, order: OrderModifier): BoundOrderModifier {
+    let context = orders.binders[0].context;
+    let isAll = isOrderByAll(order.orders);
+    let bound = BoundOrderModifier();
+    for (i in 0..order.orders.length()) {
+        let node = order.orders[i];
+        let orderType = resolveOrder(context, node.orderType);
+        let nullOrder = resolveNullOrder(context, orderType, node.nullOrder);
+        if (isAll) {
+            let all = BoundConstantExpression(varcharValue(ALL_COLUMNS));
+            let ordered = BoundOrderByNode(orderType, nullOrder, all);
+            safe { bound.addOrder(ordered); }
+            break;
+        }
+        let expression = node.expression;
+        let expanded = expandStarExpression(orders.binders[0], expression);
+        for (k in 0..expanded.length()) {
+            let one = expanded[k];
+            match (orders.bind(one)) {
+                Some(entry) => {
+                    let ordered = BoundOrderByNode(orderType, nullOrder, entry);
+                    safe { bound.addOrder(ordered); }
+                }
+                None => {}
+            }
+        }
+    }
+    return bound;
+}
+
+## PrepareModifiers
+pub func prepareModifiers(binder: BinderBase, orders: OrderBinder, statement: QueryNode, result: BoundQueryNode) {
+    for (i in 0..statement.modifiers.length()) {
+        let current = statement.modifiers[i];
+        let kind = current.modifierType;
+        if (kind == RESULT_MODIFIER_TYPE_DISTINCT_MODIFIER) {
+            let distinct = bindDistinct(orders, current as DistinctModifier, result.names.length());
+            result.addModifier(distinct);
+        } else if (kind == RESULT_MODIFIER_TYPE_ORDER_MODIFIER) {
+            let order = bindOrder(orders, current as OrderModifier);
+            if (order.orders.length() > 0) {
+                result.addModifier(order);
+            }
+        } else if (kind == RESULT_MODIFIER_TYPE_LIMIT_MODIFIER) {
+            let limit: LimitModifier = current as LimitModifier;
+            let bound = bindLimit(binder, orders, limit.limitValue, limit.offsetValue, false);
+            result.addModifier(bound);
+        } else if (kind == RESULT_MODIFIER_TYPE_LIMIT_PERCENT_MODIFIER) {
+            let percent: LimitPercentModifier = current as LimitPercentModifier;
+            let bound = bindLimit(binder, orders, percent.limitValue, percent.offsetValue, true);
+            result.addModifier(bound);
+        } else {
+            throw InternalException("Unsupported result modifier");
+        }
+    }
+}
+
+# ---- with the types of the columns
+
+## The columns that the modifiers name, and how the numbers of entries become theirs.
+class ResultColumns {
+    let binder: BinderBase;
+    let table: int;
+    let names: list[string];
+    let types: list[LogicalType];
+    let state: SelectBindState;
+
+    pub func constructor(binder: BinderBase, table: int, names: list[string], types: list[LogicalType],
+        state: SelectBindState) {
+        this.binder = binder;
+        this.table = table;
+        this.names = names;
+        this.types = types;
+        this.state = state;
+    }
+
+    func columnTypeOf(index: int, collation: string): LogicalType {
+        if (collation == "") {
+            return this.types[index];
+        }
+        if (this.types[index].id != LOGICAL_TYPE_ID_VARCHAR) {
+            throw BinderException("COLLATE can only be applied to varchar columns");
+        }
+        return collatedType(collation);
+    }
+
+    ## CreateOrderExpression
+    func reference(e: Expression, index: int, collation: string = ""): Expression {
+        let count = this.types.length();
+        if (index < 0 or index >= count) {
+            throw BinderException("ORDER term out of range - should be between 1 and " + count.to_string(),
+                e.queryLocation);
+        }
+        let name = if (e.alias == "" and index < this.names.length()) { this.names[index] } else { e.alias };
+        let columnType = this.columnTypeOf(index, collation);
+        let binding = ColumnBinding(this.table, index);
+        return BoundColumnRefExpression(name, columnType, binding);
+    }
+
+    ## FinalizeBindOrderExpression; None for all columns.
+    pub func resolve(e: Expression): Expression? {
+        let constant: BoundConstantExpression = e as BoundConstantExpression;
+        let value = constant.value;
+        let kind = value.valueType.id;
+        if (kind == LOGICAL_TYPE_ID_UBIGINT) {
+            return Some(this.reference(e, this.state.finalIndex(value.number)));
+        }
+        if (kind == LOGICAL_TYPE_ID_VARCHAR) {
+            return None;
+        }
+        if (kind != LOGICAL_TYPE_ID_STRUCT) {
+            throw InternalException("Unknown type in FinalizeBindOrderExpression");
+        }
+        let collation = if (value.children.length() == 2) { value.children[1].text } else { "" };
+        return Some(this.reference(e, value.children[0].number, collation));
+    }
+
+    func collated(e: Expression): Expression {
+        let functions = FunctionBinder(this.binder.context);
+        return functions.pushCollation(e, e.returnType, COLLATION_TYPE_ALL_COLLATIONS);
+    }
+
+    pub func bindDistinct(distinct: BoundDistinctModifier) {
+        let found = BoundDistinctModifier();
+        for (i in 0..distinct.targets.length()) {
+            match (this.resolve(distinct.targets[i])) {
+                Some(target) => {
+                    safe { found.addTarget(target); }
+                }
+                None => { throw InternalException("DISTINCT ON ORDER BY ALL not supported"); }
+            }
+        }
+        let collated = BoundDistinctModifier();
+        for (i in 0..found.targets.length()) {
+            let target = this.collated(found.targets[i]);
+            safe { collated.addTarget(target); }
+        }
+        let modifier_ = distinct;
+        safe { modifier_.setTargets(collated.targets); }
+    }
+
+    ## ORDER BY ALL
+    func addAllColumns(order: BoundOrderByNode, found: BoundOrderModifier) {
+        let out = found;
+        for (i in 0..this.types.length()) {
+            let name = if (i < this.names.length()) { this.names[i] } else { "" };
+            let binding = ColumnBinding(this.table, i);
+            let column = BoundColumnRefExpression(name, this.types[i], binding);
+            let ordered = BoundOrderByNode(order.orderType, order.nullOrder, column);
+            safe { out.addOrder(ordered); }
+        }
+    }
+
+    pub func bindOrder(modifier_: BoundOrderModifier) {
+        let found = BoundOrderModifier();
+        for (i in 0..modifier_.orders.length()) {
+            let order = modifier_.orders[i];
+            match (this.resolve(order.expression)) {
+                Some(column) => {
+                    let ordered = BoundOrderByNode(order.orderType, order.nullOrder, column);
+                    safe { found.addOrder(ordered); }
+                }
+                None => { this.addAllColumns(order, found); }
+            }
+        }
+        for (i in 0..found.orders.length()) {
+            let order = found.orders[i];
+            let sorted = this.collated(order.expression);
+            safe { order.setExpression(sorted); }
+        }
+        let changed = modifier_;
+        safe { changed.setOrders(found.orders); }
+    }
+
+    ## AssignReturnType
+    pub func bindLimit(limit: BoundLimitNode) {
+        match (limit.expression) {
+            Some(e) => {
+                if (e.exprType != EXPRESSION_TYPE_VALUE_CONSTANT) {
+                    return;
+                }
+                match (this.resolve(e)) {
+                    Some(column) => {
+                        let changed = limit;
+                        safe { changed.setExpression(column); }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+## BindModifiers
+pub func bindModifiers(binder: BinderBase, result: BoundQueryNode, table: int, names: list[string],
+    types: list[LogicalType], state: SelectBindState) {
+    let columns = ResultColumns(binder, table, names, types, state);
+    for (i in 0..result.modifiers.length()) {
+        let current = result.modifiers[i];
+        let kind = current.modifierType;
+        if (kind == RESULT_MODIFIER_TYPE_DISTINCT_MODIFIER) {
+            columns.bindDistinct(current as BoundDistinctModifier);
+        } else if (kind == RESULT_MODIFIER_TYPE_LIMIT_MODIFIER) {
+            let limit: BoundLimitModifier = current as BoundLimitModifier;
+            columns.bindLimit(limit.limit);
+            columns.bindLimit(limit.offset);
+        } else if (kind == RESULT_MODIFIER_TYPE_ORDER_MODIFIER) {
+            columns.bindOrder(current as BoundOrderModifier);
+        }
+    }
+}
