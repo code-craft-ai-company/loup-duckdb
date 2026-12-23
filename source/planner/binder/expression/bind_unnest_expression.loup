@@ -1,0 +1,416 @@
+@mode(host.dual)
+
+# UNNEST in the SELECT list: the elements of a list as rows, the fields of a struct as columns.
+# Upstream: src/planner/binder/expression/bind_unnest_expression.cpp.
+
+from common.enum_util import (EXPRESSION_TYPE_BOUND_FUNCTION, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_STRUCT,
+    LOGICAL_TYPE_ID_UNKNOWN);
+from common.exception import (BinderException, InvalidInputException, ParameterNotAllowedException,
+    ParameterNotResolvedException);
+from common.string_util import (lower);
+from common.types.logical_type import (isUnnamedStruct, LogicalType, nestedChildType, structInfo);
+from common.types.value import (integerValue, Value, varcharValue);
+from execution.constant_evaluation import (evaluateConstant);
+from function.cast.value_cast import (booleanOfValue, uint32OfValue);
+from function.function import (ArgumentList);
+from function.scalar.struct.struct_extract import (indexExtractFunction, keyExtractFunction);
+from function.scalar_function import (ScalarFunction);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.parsed_expression import (ParsedExpression);
+from planner.bind_result import (BindError, BindResult, boundResult, failedBy, failedWith);
+from planner.binder_base import (ExpressionBinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addArrayCastToList);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_expanded_expression import (BoundExpandedExpression);
+from planner.expression.bound_expression import (boundExpressionOf);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_unnest_expression import (BoundUnnestExpression);
+from planner.expression_binder import (ExpressionBinder, extractCorrelatedExpressions);
+from planner.query_node.bound_select_node import (BoundSelectNode, BoundUnnestNode);
+
+## Deeper than any type.
+const EVERY_LEVEL: int = 9223372036854775807;
+
+# ---- the arguments after the first
+
+## How far to go, and what to call the columns.
+class UnnestOptions {
+    pub var maxDepth: int = 1;
+    pub var keepsParentNames: bool = false;
+
+    pub func constructor() {}
+
+    ## Takes one named argument; false when it has no name.
+    pub modifier func take(name: string, value: Value): bool {
+        if (name == "recursive") {
+            if (booleanOfValue(value)) {
+                this.maxDepth = EVERY_LEVEL;
+            }
+            return true;
+        }
+        if (name == "max_depth") {
+            this.maxDepth = uint32OfValue(value);
+            if (this.maxDepth == 0) {
+                throw BinderException("UNNEST cannot have a max depth of 0");
+            }
+            return true;
+        }
+        if (name == "keep_parent_names") {
+            this.keepsParentNames = booleanOfValue(value);
+            return true;
+        }
+        if (name != "") {
+            throw BinderException("Unsupported parameter \"" + name + "\" for unnest");
+        }
+        return false;
+    }
+}
+
+func unnestError(call: FunctionExpression, message: string): BindResult {
+    return failedBy(BinderException(message, call.queryLocation));
+}
+
+func setUnnestArgument(call: FunctionExpression, index: int, argument: ParsedExpression) {
+    let target = call;
+    safe { target.children[index] = argument; }
+}
+
+## Reads the options; whether there is one at least.
+func readUnnestOptions(binder: ExpressionBinderBase, call: FunctionExpression, options: UnnestOptions,
+    failure: BindError): bool {
+    var isAny = false;
+    for (i in 1..call.children.length()) {
+        let child = call.children[i];
+        if (child.hasParameter()) {
+            throw ParameterNotAllowedException("Parameter not allowed in unnest parameter");
+        }
+        if (not child.isScalar()) {
+            break;
+        }
+        let name = lower(child.alias);
+        let bound = binder.bindPart(child, 0, failure);
+        if (failure.hasError()) {
+            return false;
+        }
+        setUnnestArgument(call, i, bound);
+        let constant = boundExpressionOf(bound);
+        let value = evaluateConstant(constant);
+        let target = options;
+        safe {
+            if (not target.take(name, value)) {
+                break;
+            }
+        }
+        isAny = true;
+    }
+    return isAny;
+}
+
+# ---- the first argument
+
+## Binds it, in the queries around this one if need be; what is wrong is in `failure`.
+func bindUnnested(binder: ExpressionBinder, call: FunctionExpression, failure: BindError): Expression? {
+    let child = call.children[0];
+    let bound = binder.bindPart(child, 0, failure);
+    if (not failure.hasError()) {
+        return Some(boundExpressionOf(bound));
+    }
+    let outer = binder.bindInOuterQueries(bound, failure);
+    setUnnestArgument(call, 0, outer);
+    if (failure.hasError()) {
+        return None;
+    }
+    let found = boundExpressionOf(outer);
+    extractCorrelatedExpressions(binder.binder, found);
+    return Some(found);
+}
+
+## How often the type is a list of something, at most `most` times. NULL counts as a list.
+func listDepth(t: LogicalType, most: int): int {
+    if (t.id == LOGICAL_TYPE_ID_SQLNULL) {
+        return 1;
+    }
+    var type_ = t;
+    var depth = 0;
+    while (type_.id == LOGICAL_TYPE_ID_LIST and depth < most) {
+        type_ = nestedChildType(type_, 0);
+        depth = depth + 1;
+    }
+    return depth;
+}
+
+func elementAt(t: LogicalType, depth: int): LogicalType {
+    var type_ = t;
+    for (_ in 0..depth) {
+        if (type_.id == LOGICAL_TYPE_ID_LIST) {
+            type_ = nestedChildType(type_, 0);
+        }
+    }
+    return type_;
+}
+
+# ---- lists
+
+func newUnnestLevel(binder: ExpressionBinderBase, node: BoundSelectNode, level: int): BoundUnnestNode {
+    let index = binder.binder.generateTableIndex();
+    let made = BoundUnnestNode(level, index);
+    node.addUnnests(made);
+    return made;
+}
+
+func unnestLevelOf(binder: ExpressionBinderBase, node: BoundSelectNode, level: int): BoundUnnestNode {
+    match (node.unnestsOf(level)) {
+        Some(known) => { return known; }
+        None => { return newUnnestLevel(binder, node, level); }
+    }
+}
+
+## One UNNEST of a list: the column with its elements.
+func unnestedColumn(binder: ExpressionBinderBase, node: BoundSelectNode, level: int, alias: string,
+    source: Expression, element: LogicalType): Expression {
+    let unnest = BoundUnnestExpression(element, source);
+    let name = if (alias == "") { unnest.toString() } else { alias };
+    let place = unnestLevelOf(binder, node, level);
+    let binding = ColumnBinding(place.index, place.expressions.length());
+    place.add(unnest);
+    return BoundColumnRefExpression(name, element, binding, 0);
+}
+
+## The innermost list is unnested first, so it has the highest level.
+func unnestLists(binder: ExpressionBinderBase, node: BoundSelectNode, alias: string, source: Expression,
+    depth: int): Expression {
+    let whole = source.returnType;
+    var columns: list[Expression] = [source];
+    for (i in 0..depth) {
+        let element = elementAt(whole, i + 1);
+        let last = columns[i];
+        let column = unnestedColumn(binder, node, depth - i - 1, alias, last, element);
+        columns.push(column);
+    }
+    return columns[depth];
+}
+
+# ---- structs
+
+func extractCall(binder: ExpressionBinderBase, function: ScalarFunction, whole: Expression, key: Value,
+    alias: string): Expression {
+    let constant = BoundConstantExpression(key);
+    var parts: list[Expression] = [];
+    parts.push(whole);
+    parts.push(constant);
+    let arguments = ArgumentList(parts);
+    let binding = function.binding;
+    let info = binding.bind(binder.context, function, arguments);
+    let out = BoundFunctionExpression(function.returnType, function, parts, info);
+    safe { out.setAlias(alias); }
+    return out;
+}
+
+## CreateBoundStructExtract
+func namedField(binder: ExpressionBinderBase, whole: Expression, name: string, keepsParentNames: bool): Expression {
+    var alias = name;
+    if (keepsParentNames) {
+        # not everything is a call: the first is a column
+        if (whole.exprType == EXPRESSION_TYPE_BOUND_FUNCTION) {
+            alias = whole.alias + "." + name;
+        }
+        if (alias.startsWith(".")) {
+            alias = alias.slice(1, alias.byteLength());
+        }
+    }
+    let key = varcharValue(name);
+    let function = keyExtractFunction();
+    let copied = whole.copy();
+    return extractCall(binder, function, copied, key, alias);
+}
+
+## CreateBoundStructExtractIndex
+func fieldAt(binder: ExpressionBinderBase, whole: Expression, place: int): Expression {
+    let key = integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), place);
+    let function = indexExtractFunction();
+    let copied = whole.copy();
+    return extractCall(binder, function, copied, key, "element" + place.to_string());
+}
+
+## The columns with the structs among them opened.
+class FieldList {
+    pub var items: list[Expression] = [];
+    ## Whether one of them was a struct.
+    pub var hasStructs: bool = false;
+
+    pub func constructor() {}
+
+    pub safe func add(item: Expression) {
+        let me = this;
+        me.items.push(item);
+    }
+
+    pub safe func open(binder: ExpressionBinderBase, whole: Expression, keepsParentNames: bool) {
+        let me = this;
+        me.hasStructs = true;
+        let info = structInfo(whole.returnType);
+        let names = info.childNames;
+        let isUnnamed = isUnnamedStruct(whole.returnType);
+        for (i in 0..names.length()) {
+            if (isUnnamed) {
+                let field = fieldAt(binder, whole, i + 1);
+                me.add(field);
+            } else {
+                let field = namedField(binder, whole, names[i], keepsParentNames);
+                me.add(field);
+            }
+        }
+    }
+}
+
+func openedOnce(binder: ExpressionBinderBase, columns: FieldList, keepsParentNames: bool): FieldList {
+    let out = FieldList();
+    for (i in 0..columns.items.length()) {
+        let item = columns.items[i];
+        if (item.returnType.id == LOGICAL_TYPE_ID_STRUCT) {
+            out.open(binder, item, keepsParentNames);
+        } else {
+            out.add(item);
+        }
+    }
+    return out;
+}
+
+func unnestStructs(binder: ExpressionBinderBase, source: Expression, depth: int, keepsParentNames: bool): Expression {
+    var columns = FieldList();
+    columns.add(source);
+    for (_ in 0..depth) {
+        columns = openedOnce(binder, columns, keepsParentNames);
+        if (not columns.hasStructs) {
+            break;
+        }
+    }
+    return BoundExpandedExpression(columns.items);
+}
+
+# ---- the call
+
+func checkUnnestable(call: FunctionExpression, t: LogicalType): BindResult? {
+    if (t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+        throw ParameterNotResolvedException();
+    }
+    if (t.id == LOGICAL_TYPE_ID_LIST or t.id == LOGICAL_TYPE_ID_STRUCT or t.id == LOGICAL_TYPE_ID_SQLNULL) {
+        return None;
+    }
+    return Some(unnestError(call, "UNNEST() can only be applied to lists, structs and NULL, not " + t.toString()));
+}
+
+## The columns of the first argument, which is bound.
+func unnestBound(binder: ExpressionBinderBase, call: FunctionExpression, node: BoundSelectNode,
+    options: UnnestOptions, source: Expression, root: bool): BindResult {
+    let whole = source.returnType;
+    match (checkUnnestable(call, whole)) {
+        Some(wrong) => { return wrong; }
+        None => {}
+    }
+    let lists = listDepth(whole, options.maxDepth);
+    var structs = 0;
+    if (elementAt(whole, lists).id == LOGICAL_TYPE_ID_STRUCT) {
+        structs = options.maxDepth - lists;
+    }
+    if (structs > 0 and not root) {
+        return unnestError(call, "UNNEST() on a struct column can only be applied as the root element of a SELECT "
+            + "expression");
+    }
+    let column = unnestLists(binder, node, call.alias, source, lists);
+    if (structs == 0) {
+        return boundResult(column);
+    }
+    let opened = unnestStructs(binder, column, structs, options.keepsParentNames);
+    return boundResult(opened);
+}
+
+## What a call may not have, before anything of it is bound.
+func checkUnnestCall(call: FunctionExpression, depth: int, insideWindow: bool, unsupportedMessage: string):
+    BindResult? {
+    if (depth > 0) {
+        return Some(unnestError(call, "UNNEST() for correlated expressions is not supported yet"));
+    }
+    if (call.children.length() == 0) {
+        return Some(unnestError(call, "UNNEST() requires at lease one argument"));
+    }
+    if (insideWindow) {
+        return Some(unnestError(call, unsupportedMessage));
+    }
+    var isOrdered = false;
+    match (call.orderBys) {
+        Some(modifier_) => { isOrdered = modifier_.orders.length() > 0; }
+        None => {}
+    }
+    if (call.distinct or call.filter != None or isOrdered) {
+        throw InvalidInputException("\"DISTINCT\", \"FILTER\", and \"ORDER BY\" are not applicable to \"UNNEST\"");
+    }
+    return None;
+}
+
+## SelectBinder::BindUnnest. `nesting` counts the UNNEST calls that are being bound.
+pub func bindUnnestExpression(binder: ExpressionBinder, call: FunctionExpression, depth: int, root: bool,
+    node: BoundSelectNode, nesting: UnnestNesting, insideWindow: bool): BindResult {
+    match (checkUnnestCall(call, depth, insideWindow, binder.unsupportedUnnestMessage())) {
+        Some(wrong) => { return wrong; }
+        None => {}
+    }
+    let options = UnnestOptions();
+    let failure = BindError();
+    if (call.children.length() != 1) {
+        let isAny = readUnnestOptions(binder, call, options, failure);
+        match (failure.error) {
+            Some(error) => { return failedWith(error); }
+            None => {}
+        }
+        if (not isAny) {
+            return unnestError(call, "UNNEST - unsupported extra argument, unnest only supports recursive := "
+                + "[true/false], max_depth := # or keep_parent_names := [true/false]");
+        }
+    }
+    nesting.enter();
+    let found = bindUnnested(binder, call, failure);
+    match (found) {
+        Some(bound) => {
+            let source = addArrayCastToList(binder.binder.casts, bound);
+            nesting.leave();
+            if (nesting.level > 0) {
+                throw BinderException("Nested UNNEST calls are not supported - use UNNEST(x, recursive := true) to "
+                    + "unnest multiple levels", call.queryLocation);
+            }
+            return unnestBound(binder, call, node, options, source, root);
+        }
+        # upstream stays inside as well: nothing more is bound with this binder
+        None => { return failedWith(failure.error!); }
+    }
+}
+
+pub class UnnestNesting {
+    pub var level: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func enter() {
+        let me = this;
+        me.level = me.level + 1;
+    }
+
+    pub safe func leave() {
+        let me = this;
+        me.level = me.level - 1;
+    }
+}
+
+## SelectBinder::ThrowIfUnnestInLambda
+pub func refuseUnnestInLambda(node: BoundSelectNode, binding: ColumnBinding) {
+    for (i in 0..node.unnests.length()) {
+        let level = node.unnests[i];
+        if (level.index == binding.tableIndex and binding.columnIndex < level.expressions.length()) {
+            throw BinderException("UNNEST in lambda expressions is not supported");
+        }
+    }
+}

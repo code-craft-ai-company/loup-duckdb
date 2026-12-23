@@ -1,0 +1,291 @@
+@mode(host.dual)
+
+# UNPIVOT: columns become rows, with their names in a column of its own. It becomes a query that puts the columns in
+# lists and takes these apart with UNNEST.
+# Upstream: src/planner/binder/tableref/bind_pivot.cpp (BindUnpivot and what it calls).
+
+from common.enum_util import (EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL,
+    EXPRESSION_TYPE_SUBQUERY, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (BinderException, DuckDBException, InternalException);
+from common.string_util import (lower);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (listValue, Value, varcharValue);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.query_node.select_node import (SelectNode);
+from parser.tableref.pivotref import (PivotColumn, PivotColumnEntry, PivotRef);
+from planner.binder.expression.bind_star_expression import (expandStarExpression);
+from planner.binder.query_node.bind_cte_node import (deduplicateColumns);
+from planner.binder.tableref.pivot_helpers import (bindPivotInList, bothConditions, callNamed, callOfColumn,
+    columnNamed, NameSet, selectFrom, selectFromSelect);
+from planner.binder_base import (BinderBase);
+
+## UnpivotEntry: what one row takes its values from.
+class UnpivotEntry {
+    pub let alias: string;
+    pub let expressions: list[ParsedExpression];
+    pub var columnNames: list[string] = [];
+
+    pub func constructor(alias: string, expressions: list[ParsedExpression]) {
+        this.alias = alias;
+        this.expressions = expressions;
+    }
+
+    pub safe func setColumnNames(names: list[string]) {
+        let me = this;
+        me.columnNames = names;
+    }
+
+    ## The names of its columns as the table writes them, with _ between them.
+    pub func nameIn(tableNames: dict[string, string]): string {
+        if (this.alias != "") {
+            return this.alias;
+        }
+        var out = "";
+        for (column in this.columnNames) {
+            if (not tableNames.contains(lower(column))) {
+                throw InternalException("Unpivot - could not find column name in name map");
+            }
+            out = out + (if (out == "") { "" } else { "_" }) + tableNames[lower(column)];
+        }
+        return out;
+    }
+}
+
+class UnpivotEntries {
+    pub var items: list[UnpivotEntry] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(alias: string, expressions: list[ParsedExpression]) {
+        let me = this;
+        me.items.push(UnpivotEntry(alias, expressions));
+    }
+}
+
+## The query, and the condition that its rows have to meet.
+pub class UnpivotQuery {
+    pub let node: SelectNode;
+    pub let condition: ParsedExpression?;
+
+    pub func constructor(node: SelectNode, condition: ParsedExpression?) {
+        this.node = node;
+        this.condition = condition;
+    }
+}
+
+## ExtractUnpivotEntries
+func extractEntries(binder: BinderBase, entry: PivotColumnEntry, out: UnpivotEntries) {
+    var values = entry.values;
+    var written: ParsedExpression? = None;
+    match (entry.expr) {
+        Some(e) => {
+            let copied = e.copy();
+            try {
+                values = bindPivotInList(binder, copied);
+            } catch (DuckDBException as error) {
+                # neither names nor constants
+                written = Some(e);
+            }
+        }
+        None => {}
+    }
+    match (written) {
+        None => {
+            var columns: list[ParsedExpression] = [];
+            for (valueAt in 0..values.length()) {
+                let value = values[valueAt];
+                let name = value.toString();
+                if (name == "") {
+                    throw BinderException("UNPIVOT - empty column name not supported");
+                }
+                columns.push(columnNamed(name));
+            }
+            out.add(entry.alias, columns);
+        }
+        Some(e) => {
+            let columns = expandStarExpression(binder, e);
+            for (columnAt in 0..columns.length()) {
+                let column = columns[columnAt];
+                var one: list[ParsedExpression] = [];
+                one.push(column);
+                out.add(column.alias, one);
+            }
+        }
+    }
+}
+
+## ExtractUnpivotColumnName
+func columnNamesIn(e: ParsedExpression, before: list[string]): list[string] {
+    var out = before;
+    if (e.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+        let colref: ColumnRefExpression = e as ColumnRefExpression;
+        out.push(colref.columnName());
+        return out;
+    }
+    if (e.exprType == EXPRESSION_TYPE_SUBQUERY) {
+        throw BinderException("UNPIVOT list cannot contain subqueries", e.queryLocation);
+    }
+    let children = e.childList();
+    for (childAt in 0..children.length()) {
+        let child = children[childAt];
+        let more = columnNamesIn(child, out);
+        out = more;
+    }
+    return out;
+}
+
+func onlyColumnIn(e: ParsedExpression): string {
+    let none: list[string] = [];
+    let names = columnNamesIn(e, none);
+    if (names.length() == 1) {
+        return names[0];
+    }
+    let start = "UNPIVOT clause must contain exactly one column - expression \"" + e.toString() + "\" ";
+    if (names.length() == 0) {
+        throw BinderException(start + "does not contain any", e.queryLocation);
+    }
+    throw BinderException(start + "contains multiple (" + names.join(", ") + ")", e.queryLocation);
+}
+
+func nameColumnsOf(entry: UnpivotEntry, handled: NameSet) {
+    var names: list[string] = [];
+    for (i in 0..entry.expressions.length()) {
+        names.push(onlyColumnIn(entry.expressions[i]));
+        handled.add(names[i]);
+    }
+    entry.setColumnNames(names);
+}
+
+func checkCounts(ref: PivotRef, entries: list[UnpivotEntry]) {
+    let expected = entries[0].expressions.length();
+    for (entryAt in 0..entries.length()) {
+        let entry = entries[entryAt];
+        let count = entry.expressions.length();
+        if (count != expected) {
+            throw BinderException("UNPIVOT value count mismatch - entry has " + count.to_string()
+                + " values, but expected all entries to have " + expected.to_string() + " values", ref.queryLocation);
+        }
+    }
+    let named = ref.unpivotNames.length();
+    if (named != expected) {
+        throw BinderException("UNPIVOT name count mismatch - got " + named.to_string() + " names but "
+            + expected.to_string() + " expressions", ref.queryLocation);
+    }
+}
+
+func namesList(entries: list[UnpivotEntry], tableNames: dict[string, string], alias: string): ParsedExpression {
+    var names: list[Value] = [];
+    for (entryAt in 0..entries.length()) {
+        let entry = entries[entryAt];
+        names.push(varcharValue(entry.nameIn(tableNames)));
+    }
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    let out = ConstantExpression(listValue(text, names));
+    safe {
+        out.alias = alias;
+    }
+    return out;
+}
+
+## The columns with the same place in all entries.
+func columnsAt(entries: list[UnpivotEntry], place: int): list[ParsedExpression] {
+    var out: list[ParsedExpression] = [];
+    for (entryAt in 0..entries.length()) {
+        let entry = entries[entryAt];
+        out.push(entry.expressions[place]);
+    }
+    return out;
+}
+
+func isNotNull(name: string): ParsedExpression {
+    let column = columnNamed(name);
+    var children: list[ParsedExpression] = [];
+    children.push(column);
+    return OperatorExpression(EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL, children);
+}
+
+## The query over the lists: `names` are those of its columns, of which the first `kept` stay as they are.
+func unnestQuery(ref: PivotRef, lists: SelectNode, names: list[string], kept: int): UnpivotQuery {
+    var entries: list[ParsedExpression] = [];
+    for (i in 0..kept) {
+        entries.push(columnNamed(names[i]));
+    }
+    entries.push(callOfColumn("unnest", names[kept], ref.pivots[0].unpivotNames[0]));
+    var condition: ParsedExpression? = None;
+    for (i in 0..(names.length() - kept - 1)) {
+        let name: string = if (i < ref.columnNameAlias.length()) { ref.columnNameAlias[i] } else {
+            ref.unpivotNames[i]
+        };
+        entries.push(callOfColumn("unnest", names[kept + 1 + i], name));
+        if (not ref.includeNulls) {
+            let filter = isNotNull(name);
+            condition = Some(bothConditions(condition, filter));
+        }
+    }
+    let node = selectFromSelect(entries, lists, "unpivot");
+    return UnpivotQuery(node, condition);
+}
+
+## BindUnpivot. `binder` has bound the source.
+pub func bindUnpivot(binder: BinderBase, ref: PivotRef, allColumns: list[ParsedExpression]): UnpivotQuery {
+    let unpivot = ref.pivots[0];
+    let written = UnpivotEntries();
+    for (i in 0..unpivot.entries.length()) {
+        extractEntries(binder, unpivot.entries[i], written);
+    }
+    let entries = written.items;
+    if (entries.length() == 0) {
+        throw BinderException("UNPIVOT clause must unpivot on at least one column - zero were provided",
+            ref.queryLocation);
+    }
+    let handled = NameSet();
+    for (i in 0..entries.length()) {
+        nameColumnsOf(entries[i], handled);
+    }
+    let found = NameSet();
+    var tableNames: dict[string, string] = {};
+    var names: list[string] = [];
+    var selected: list[ParsedExpression] = [];
+    for (columnAt in 0..allColumns.length()) {
+        let column = allColumns[columnAt];
+        if (column.exprType != EXPRESSION_TYPE_COLUMN_REF) {
+            throw InternalException("Unexpected child of pivot source - not a ColumnRef");
+        }
+        let colref: ColumnRefExpression = column as ColumnRefExpression;
+        let name = colref.columnName();
+        if (handled.contains(name) and not found.contains(name)) {
+            tableNames[lower(name)] = name;
+            found.add(name);
+        } else {
+            let shown = column.getName();
+            names.push(shown);
+            selected.push(column);
+        }
+    }
+    match (handled.firstWithout(found)) {
+        Some(missing) => {
+            throw BinderException("Column \"" + missing
+                + "\" referenced in UNPIVOT but no matching entry was found in the table", ref.queryLocation);
+        }
+        None => {}
+    }
+    checkCounts(ref, entries);
+    let kept = names.length();
+    let lists = entries[0].expressions.length();
+    names.push("unpivot_names");
+    for (i in 0..lists) {
+        names.push(if (i > 0) { "unpivot_list_" + (i + 1).to_string() } else { "unpivot_list" });
+    }
+    let unique_ = deduplicateColumns(names);
+    let nameList = namesList(entries, tableNames, unique_[kept]);
+    selected.push(nameList);
+    for (i in 0..lists) {
+        let columns = columnsAt(entries, i);
+        selected.push(callNamed("unpivot_list", columns, unique_[kept + 1 + i]));
+    }
+    let inner = selectFrom(selected, ref.source);
+    return unnestQuery(ref, inner, unique_, kept);
+}

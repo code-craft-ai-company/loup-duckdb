@@ -694,7 +694,7 @@
 - `source/execution/constant_evaluation.loup` evaluates constants and casts of them until E10.
 - XML and HTML: the Loup runtime has `data.xml`, DuckDB has no XML; see `specs/loup-runtime.md`.
 - Open: `planner.loup` (CreatePlan, PrepareSQLStatement), the binders of select lists (E07.12, E07.16), queries,
-  tables, statements, the binders of CHECK, ALTER, INSERT, UPDATE, RETURNING and indexes, unnesting, bind functions of
+  tables, statements, the binders of CHECK, ALTER, INSERT, UPDATE, RETURNING and indexes, bind functions of
   extensions' types.
 
 ## 2026-12-23: Binding and planning SELECT (E07.11, E07.12, E07.16, E07.18, E07.27, E07.28) (cloud session)
@@ -706,7 +706,7 @@
 - Checked against the reference: 24,000 random queries, names, types, serialized plans and errors. 70 differ, all for
   known reasons: calls that would have to run while binding (E10), `||`, `list_filter` and `regexp_full_match` in
   COLUMNS (E18), RE2's own error messages (E28). No leaks natively.
-- Open: UNNEST (E07.20), tables (E07.22); the binders of CHECK, ALTER, UPDATE, relations and indexes (E07.11).
+- Open: tables (E07.22); the binders of CHECK, ALTER, UPDATE, relations and indexes (E07.11).
 
 ## 2026-12-23: Aggregate functions, binding aggregates and windows (E19.1, E19.4, E07.17) (cloud session)
 
@@ -731,3 +731,15 @@
 - `docs/design/binder.md` says how they go together.
 - Open: conditions of joins that are true only once they are computed (`ON 1 = 1`) stay in the plan until expressions
   run (E10); decorrelating a table function with an input (E07.22); type pushdown into scans (E07.22).
+
+## 2026-12-23: UNNEST, PIVOT and UNPIVOT (E07.20, E07.26, parts of E18 and E19) (cloud session)
+
+- `bind_unnest_expression.loup`; `bind_pivot.loup`, `bind_unpivot.loup` and `pivot_helpers.loup` in
+  `source/planner/binder/tableref/`. `docs/design/binder.md` says what they become.
+- Functions they need: `struct_extract`, `struct_extract_at`, `array_extract`, `list_value`, `unpivot_list`, `concat`,
+  `||`, `list_concat` and the aggregate `list`, each compared with the reference on made-up rows (385 calls and 512
+  calls of aggregates in the unit tests, 0 differ).
+- `value_cast.loup` casts single values between dates and times and from text to them.
+- Checked against the reference with random queries: names, types, serialized plans and errors are the same, but for
+  functions that are not ported and the names that "Did you mean" gives from them.
+- Next: base tables, views and table functions (E07.22, E07.23).

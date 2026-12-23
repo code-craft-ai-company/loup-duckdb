@@ -1,0 +1,771 @@
+@mode(host.dual)
+
+# PIVOT: values become columns. It becomes a query that groups: for a few values with an aggregate for each of them,
+# which has a FILTER; for many with one aggregate, whose results go into lists that the operator PIVOT takes apart.
+# Upstream: src/planner/binder/tableref/bind_pivot.cpp; UNPIVOT is in bind_unpivot.loup.
+
+from catalog.catalog import (CatalogEntryRetriever);
+from catalog.catalog_entry import (CatalogEntry);
+from catalog.catalog_entry.type_catalog_entry import (TypeCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, CATALOG_TYPE_TYPE_ENTRY,
+    EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_FUNCTION,
+    EXPRESSION_TYPE_OPERATOR_COALESCE, LOGICAL_TYPE_ID_ENUM, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_VARCHAR,
+    TABLE_REFERENCE_TYPE_SUBQUERY);
+from common.exception import (BinderException, InternalException, ParameterNotResolvedException);
+from common.types.logical_type import (enumInfo, LogicalType);
+from common.types.value import (integerValue, listValue, Value, varcharValue);
+from common.types.value_map import (ValueMap);
+from parser.expression.cast_expression import (CastExpression);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.comparison_expression import (ComparisonExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.expression.star_expression import (StarExpression);
+from parser.parsed_expression import (ChildExpressions, ParsedExpression);
+from parser.parsed_expression_iterator import (columnRefsOf);
+from parser.query_node.select_node import (SelectNode);
+from parser.tableref import (TableRef);
+from parser.tableref.pivotref import (PivotColumn, PivotColumnEntry, PivotRef, PivotValueElement);
+from planner.bind_context import (aliasColumnNames);
+from planner.binder.expression.bind_star_expression import (expandStarExpression, resolvedColumnName);
+from planner.binder.query_node.bind_cte_node import (deduplicateColumns);
+from planner.binder.query_node.bind_select_node import (bindSelectOver);
+from planner.binder.tableref.bind_unpivot import (bindUnpivot);
+from planner.binder.tableref.pivot_helpers import (bindPivotInList, bothConditions, callNamed, callOfColumn,
+    columnNamed, NameSet, selectFrom, selectFromSelect);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.expression import (Expression);
+from planner.operator.logical_pivot import (LogicalPivot);
+from planner.table_binding import (DUMMY_NAME);
+from planner.tableref.bound_pivotref import (BoundPivotInfo);
+
+const UNNAMED: string = "__unnamed_pivot";
+
+# ---- the aggregates
+
+## Whether a call is one of an aggregate.
+func callsAggregate(binder: BinderBase, call: FunctionExpression): bool {
+    let lookup = EntryLookupInfo(CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, call.functionName, call.queryLocation);
+    let catalog = CatalogEntryRetriever(binder.context);
+    match (catalog.getEntry(call.catalog, call.schema, lookup)) {
+        Some(entry) => { return entry.entryType == CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY; }
+        None => { return false; }
+    }
+}
+
+## The aggregates in an entry of the PIVOT, which are looked for or replaced.
+class PivotAggregates {
+    let binder: BinderBase;
+    ## Takes the place of the aggregate; None to leave it.
+    let replacement: ParsedExpression?;
+    pub var found: list[FunctionExpression] = [];
+
+    pub func constructor(binder: BinderBase, replacement: ParsedExpression?) {
+        this.binder = binder;
+        this.replacement = replacement;
+    }
+
+    ## ExtractPivotAggregateOperator, ReplacePivotAggregateOperator
+    safe func handle(call: FunctionExpression): ParsedExpression {
+        let me = this;
+        match (me.replacement) {
+            Some(column) => {
+                if (me.found.length() > 0) {
+                    throw BinderException("Pivot expression can only have one aggregate", call.queryLocation);
+                }
+                me.found.push(call);
+                return column;
+            }
+            None => {
+                me.found.push(call);
+                return call;
+            }
+        }
+    }
+
+    ## TemplatedHandlePivotAggregate: what belongs in the place of the expression.
+    pub safe func visit(e: ParsedExpression): ParsedExpression {
+        if (e.exprType == EXPRESSION_TYPE_FUNCTION) {
+            let call: FunctionExpression = e as FunctionExpression;
+            if (callsAggregate(this.binder, call)) {
+                return this.handle(call);
+            }
+        }
+        if (e.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+            throw BinderException("Columns can only be referenced within the aggregate of a PIVOT expression",
+                e.queryLocation);
+        }
+        let children = ChildExpressions(e);
+        for (i in 0..children.items.length()) {
+            let child = children.items[i];
+            let next = this.visit(child);
+            children.put(i, next);
+        }
+        if (this.replacement != None) {
+            children.store();
+        }
+        return e;
+    }
+}
+
+func aggregateIn(binder: BinderBase, e: ParsedExpression): list[FunctionExpression] {
+    let search = PivotAggregates(binder, None);
+    search.visit(e);
+    return search.found;
+}
+
+## The one aggregate of an entry.
+func onlyAggregateOf(binder: BinderBase, e: ParsedExpression): FunctionExpression {
+    if (e.hasSubquery()) {
+        throw BinderException("Pivot expression cannot contain subqueries", e.queryLocation);
+    }
+    if (e.isWindow()) {
+        throw BinderException("Pivot expression cannot contain window functions", e.queryLocation);
+    }
+    let found = aggregateIn(binder, e);
+    let count = found.length();
+    if (count != 1) {
+        let what = if (count == 0) { "but no aggregates were found" } else {
+            "but " + count.to_string() + " were found"
+        };
+        throw BinderException("Pivot expression must contain exactly one aggregate, " + what, e.queryLocation);
+    }
+    return found[0];
+}
+
+## ExtractPivotExpressions
+func extractColumns(binder: BinderBase, e: ParsedExpression, handled: NameSet) {
+    let columns = columnRefsOf(e);
+    for (colrefAt in 0..columns.length()) {
+        let colref = columns[colrefAt];
+        if (colref.isQualified()) {
+            let name = colref.getName();
+            match (binder.macroBinding) {
+                Some(macro_) => {
+                    if (colref.columnNames[0].contains(DUMMY_NAME) and macro_.hasMatchingBinding(name)) {
+                        throw ParameterNotResolvedException();
+                    }
+                }
+                None => {}
+            }
+            throw BinderException("PIVOT expression cannot contain qualified columns", colref.queryLocation);
+        }
+        handled.add(colref.columnName());
+    }
+}
+
+# ---- the values
+
+func inconsistentRows(expected: int, given: int, location: int): BinderException {
+    return BinderException("PIVOT IN list - inconsistent amount of rows - expected " + expected.to_string()
+        + " but got " + given.to_string(), location);
+}
+
+func bindInList(binder: BinderBase, pivot: PivotColumn) {
+    let expected = pivot.pivotExpressions.length();
+    for (entryAt in 0..pivot.entries.length()) {
+        let entry = pivot.entries[entryAt];
+        if (entry.values.length() == 0) {
+            let written = entry.expr!;
+            let values = bindPivotInList(binder, written);
+            if (values.length() != expected) {
+                throw inconsistentRows(expected, values.length(), -1);
+            }
+            safe {
+                entry.values = values;
+                entry.expr = None;
+            }
+        }
+    }
+}
+
+func enumEntryOf(binder: BinderBase, name: string): TypeCatalogEntry {
+    let catalog = CatalogEntryRetriever(binder.context);
+    let lookup = EntryLookupInfo(CATALOG_TYPE_TYPE_ENTRY, name);
+    let entry: CatalogEntry = catalog.getEntry("", "", lookup)!;
+    return entry as TypeCatalogEntry;
+}
+
+## The values of FOR x IN type.
+func addEnumValues(binder: BinderBase, ref: PivotRef, pivot: PivotColumn) {
+    let t = enumEntryOf(binder, pivot.pivotEnum).userType;
+    if (t.id != LOGICAL_TYPE_ID_ENUM) {
+        throw BinderException("Pivot must reference an ENUM type: \"" + pivot.pivotEnum + "\" is of type \""
+            + t.toString() + "\"", ref.queryLocation);
+    }
+    if (not t.isComplete()) {
+        throw BinderException("ENUM type is incomplete");
+    }
+    var entries = pivot.entries;
+    let info = enumInfo(t);
+    for (name in info.values) {
+        let values: list[Value] = [varcharValue(name)];
+        entries.push(PivotColumnEntry(values, None, name));
+    }
+    let changed = pivot;
+    safe {
+        changed.entries = entries;
+    }
+}
+
+func checkValues(ref: PivotRef, pivot: PivotColumn) {
+    let seen = ValueMap();
+    let expected = pivot.pivotExpressions.length();
+    for (entryAt in 0..pivot.entries.length()) {
+        let entry = pivot.entries[entryAt];
+        let count = entry.values.length();
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        let value: Value = if (count == 1) { entry.values[0] } else { listValue(text, entry.values) };
+        if (seen.find(value) >= 0) {
+            throw BinderException("The value \"" + value.toString()
+                + "\" was specified multiple times in the IN clause", ref.queryLocation);
+        }
+        if (count != expected) {
+            throw inconsistentRows(expected, count, ref.queryLocation);
+        }
+        safe {
+            seen.put(value, 0);
+        }
+    }
+}
+
+## ConstructPivots: all combinations of the entries of the pivots from `place` on.
+func combinePivots(ref: PivotRef, place: int, current: PivotValueElement, before: list[PivotValueElement]):
+    list[PivotValueElement] {
+    var out = before;
+    let pivot = ref.pivots[place];
+    for (entryAt in 0..pivot.entries.length()) {
+        let entry = pivot.entries[entryAt];
+        var values = current.values;
+        var name = entry.alias;
+        for (valueAt in 0..entry.values.length()) {
+            let value = entry.values[valueAt];
+            values.push(value);
+            if (entry.alias == "") {
+                let text = value.toString();
+                name = if (name == "") { text } else { name + "_" + text };
+            }
+        }
+        let whole = if (current.name == "") { name } else { current.name + "_" + name };
+        let next = PivotValueElement(values, whole);
+        if (place + 1 == ref.pivots.length()) {
+            out.push(next);
+        } else {
+            let more = combinePivots(ref, place + 1, next, out);
+            out = more;
+        }
+    }
+    return out;
+}
+
+# ---- the queries
+
+## Puts entries in the SELECT list of a query, which some of them group.
+class PivotSelect {
+    pub var entries: list[ParsedExpression] = [];
+    var groups: list[ParsedExpression] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(entry: ParsedExpression) {
+        let me = this;
+        me.entries.push(entry);
+    }
+
+    pub safe func addGroup(entry: ParsedExpression) {
+        let me = this;
+        let integer = LogicalType(LOGICAL_TYPE_ID_INTEGER);
+        me.groups.push(ConstantExpression(integerValue(integer, me.entries.length() + 1)));
+        me.entries.push(entry);
+    }
+
+    ## Once all are there.
+    pub func groupIn(node: SelectNode): SelectNode {
+        let query = node;
+        safe {
+            query.groupExpressions = this.groups;
+        }
+        return query;
+    }
+}
+
+## ConstructInitialGrouping: groups by what is named, or by all columns that have no other use.
+func initialGrouping(ref: PivotRef, allColumns: list[ParsedExpression], handled: NameSet): PivotSelect {
+    let out = PivotSelect();
+    for (name in ref.groups) {
+        out.addGroup(columnNamed(name));
+    }
+    if (ref.groups.length() > 0) {
+        return out;
+    }
+    for (columnAt in 0..allColumns.length()) {
+        let column = allColumns[columnAt];
+        match (resolvedColumnName(column)) {
+            Some(name) => {
+                if (not handled.contains(name)) {
+                    out.addGroup(columnNamed(name));
+                }
+            }
+            None => { throw InternalException("Unexpected child of pivot source - not a ColumnRef"); }
+        }
+    }
+    return out;
+}
+
+func asText(e: ParsedExpression): ParsedExpression {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    return CastExpression(text, e);
+}
+
+func pivotFilter(ref: PivotRef, pivotValue: PivotValueElement): ParsedExpression? {
+    var filter: ParsedExpression? = None;
+    var place = 0;
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    for (pivotAt in 0..ref.pivots.length()) {
+        let pivot = ref.pivots[pivotAt];
+        for (at in 0..pivot.pivotExpressions.length()) {
+            let e = pivot.pivotExpressions[at];
+            let copied = e.copy();
+            let left = asText(copied);
+            let value = pivotValue.values[place].defaultCastAs(text);
+            let right = ConstantExpression(value);
+            let one = ComparisonExpression(EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, left, right);
+            filter = Some(bothConditions(filter, one));
+            place = place + 1;
+        }
+    }
+    return filter;
+}
+
+## PivotFilteredAggregate
+func filteredAggregates(binder: BinderBase, ref: PivotRef, columns: PivotSelect,
+    pivotValues: list[PivotValueElement]): SelectNode {
+    for (pivotValueAt in 0..pivotValues.length()) {
+        let pivotValue = pivotValues[pivotValueAt];
+        let filter = pivotFilter(ref, pivotValue);
+        for (aggregateAt in 0..ref.aggregates.length()) {
+            let aggregate = ref.aggregates[aggregateAt];
+            let copied = aggregate.copy();
+            let found = aggregateIn(binder, copied);
+            let call = found[0];
+            let condition: ParsedExpression? = match (filter) {
+                Some(f) => { Some(f.copy()) }
+                None => { None }
+            };
+            var name = pivotValue.name;
+            if (ref.aggregates.length() > 1 or aggregate.alias != "") {
+                name = name + "_" + aggregate.getName();
+            }
+            safe {
+                call.filter = condition;
+                copied.alias = name;
+            }
+            columns.add(copied);
+        }
+    }
+    return columns.groupIn(selectFrom(columns.entries, ref.source));
+}
+
+## PivotBindState
+class PivotNames {
+    pub var groups: list[string] = [];
+    pub var internalGroups: list[string] = [];
+    pub var aggregates: list[string] = [];
+    pub var internalAggregates: list[string] = [];
+
+    pub func constructor() {}
+
+    pub safe func addGroup(name: string, internal: string) {
+        let me = this;
+        me.groups.push(name);
+        me.internalGroups.push(internal);
+    }
+
+    pub safe func addAggregate(name: string, internal: string) {
+        let me = this;
+        me.aggregates.push(name);
+        me.internalAggregates.push(internal);
+    }
+}
+
+func nameGroups(entries: list[ParsedExpression], names: PivotNames) {
+    var count = 0;
+    for (at in 0..entries.length()) {
+        let e = entries[at];
+        let name = e.getName();
+        if (e.alias == "") {
+            count = count + 1;
+            safe {
+                e.alias = "__internal_pivot_group" + count.to_string();
+            }
+        }
+        names.addGroup(name, e.alias);
+    }
+}
+
+## The expressions that make the values go into the query, and names take their places.
+func groupByPivots(ref: PivotRef, columns: PivotSelect) {
+    var count = 0;
+    for (pivotAt in 0..ref.pivots.length()) {
+        let pivot = ref.pivots[pivotAt];
+        var left: list[ParsedExpression] = [];
+        for (at in 0..pivot.pivotExpressions.length()) {
+            let e = pivot.pivotExpressions[at];
+            if (e.alias == "") {
+                count = count + 1;
+                safe {
+                    e.alias = "__internal_pivot_ref" + count.to_string();
+                }
+            }
+            columns.addGroup(e);
+            left.push(columnNamed(e.alias));
+        }
+        safe {
+            pivot.pivotExpressions = left;
+        }
+    }
+}
+
+## PivotInitialAggregate: SELECT {groups}, {pivots}, {aggregates} FROM {source} GROUP BY {groups}, {pivots}
+func initialAggregate(binder: BinderBase, ref: PivotRef, columns: PivotSelect, names: PivotNames): SelectNode {
+    nameGroups(columns.entries, names);
+    groupByPivots(ref, columns);
+    var left: list[ParsedExpression] = [];
+    for (aggregateAt in 0..ref.aggregates.length()) {
+        let aggregate = ref.aggregates[aggregateAt];
+        let internal = "__internal_pivot_aggregate" + (left.length() + 1).to_string();
+        var name = aggregate.alias;
+        if (name == "" and ref.aggregates.length() > 1) {
+            name = aggregate.toString();
+        }
+        let column = columnNamed(internal);
+        let replaced = PivotAggregates(binder, Some(column));
+        left.push(replaced.visit(aggregate));
+        names.addAggregate(if (name == "") { "" } else { "_" + name }, internal);
+        let call = replaced.found[0];
+        safe {
+            call.alias = internal;
+        }
+        columns.add(call);
+    }
+    let changed = ref;
+    safe {
+        changed.aggregates = left;
+    }
+    return columns.groupIn(selectFrom(columns.entries, ref.source));
+}
+
+## ConstructPivotExpression: coalesce(pivot::VARCHAR, 'NULL')
+func pivotText(e: ParsedExpression): ParsedExpression {
+    let text = asText(e);
+    let otherwise = ConstantExpression(varcharValue("NULL"));
+    var children: list[ParsedExpression] = [];
+    children.push(text);
+    children.push(otherwise);
+    return OperatorExpression(EXPRESSION_TYPE_OPERATOR_COALESCE, children);
+}
+
+## The text that tells which column a row belongs to.
+func pivotKey(ref: PivotRef): ParsedExpression {
+    var out: ParsedExpression? = None;
+    for (pivotAt in 0..ref.pivots.length()) {
+        let pivot = ref.pivots[pivotAt];
+        for (at in 0..pivot.pivotExpressions.length()) {
+            let e = pivot.pivotExpressions[at];
+            let next = pivotText(e);
+            match (out) {
+                Some(first) => {
+                    let between = ConstantExpression(varcharValue("_"));
+                    var parts: list[ParsedExpression] = [];
+                    parts.push(first);
+                    parts.push(between);
+                    parts.push(next);
+                    out = Some(callNamed("concat", parts));
+                }
+                None => { out = Some(next); }
+            }
+        }
+    }
+    return out!;
+}
+
+## PivotListAggregate: SELECT {groups}, LIST({aggregates}), LIST({pivots}) FROM {first} GROUP BY {groups}
+func listAggregates(ref: PivotRef, first: SelectNode, names: PivotNames): SelectNode {
+    let columns = PivotSelect();
+    for (name in names.internalGroups) {
+        columns.addGroup(columnNamed(name, name));
+    }
+    for (name in names.internalAggregates) {
+        columns.add(callOfColumn("list", name, name));
+    }
+    let key = pivotKey(ref);
+    var arguments: list[ParsedExpression] = [];
+    arguments.push(key);
+    columns.add(callNamed("list", arguments, "__internal_pivot_name"));
+    return columns.groupIn(selectFromSelect(columns.entries, first));
+}
+
+## The names of the columns that PIVOT makes.
+func pivotColumnNames(values: list[PivotValueElement], aggregates: list[string]): list[string] {
+    var out: list[string] = [];
+    for (valueAt in 0..values.length()) {
+        let value = values[valueAt];
+        for (aggregateAt in 0..aggregates.length()) {
+            let aggregate = aggregates[aggregateAt];
+            out.push(value.name + aggregate);
+        }
+    }
+    return out;
+}
+
+## PivotFinalOperator
+func finalOperator(ref: PivotRef, lists: SelectNode, names: PivotNames, values: list[PivotValueElement]):
+    SelectNode {
+    let none: list[ParsedExpression] = [];
+    let source = selectFromSelect(none, lists).fromTable!;
+    let pivot = PivotRef(source);
+    safe {
+        pivot.boundPivotValues = values;
+        pivot.boundGroupNames = names.groups;
+        pivot.boundAggregateNames = names.aggregates;
+    }
+    var entries: list[ParsedExpression] = [];
+    for (name in names.groups) {
+        entries.push(columnNamed(name));
+    }
+    let columnNames = deduplicateColumns(pivotColumnNames(values, names.aggregates));
+    for ((i, name) in columnNames.enumerate()) {
+        let entry = ref.aggregates[i % ref.aggregates.length()].copy();
+        let columns = columnRefsOf(entry);
+        safe {
+            for (colrefAt in 0..columns.length()) {
+                let colref = columns[colrefAt];
+                colref.columnNames[0] = name;
+            }
+            entry.alias = name;
+        }
+        entries.push(entry);
+    }
+    return selectFrom(entries, pivot);
+}
+
+## BindPivot
+func pivotQuery(binder: BinderBase, ref: PivotRef, allColumns: list[ParsedExpression]): SelectNode {
+    let handled = NameSet();
+    var calls: list[FunctionExpression] = [];
+    for (aggregateAt in 0..ref.aggregates.length()) {
+        let aggregate = ref.aggregates[aggregateAt];
+        calls.push(onlyAggregateOf(binder, aggregate));
+    }
+    for (callAt in 0..calls.length()) {
+        let call = calls[callAt];
+        extractColumns(binder, call, handled);
+    }
+    for (pivotAt in 0..ref.pivots.length()) {
+        let pivot = ref.pivots[pivotAt];
+        bindInList(binder, pivot);
+    }
+    var total = 1;
+    let limit = binder.context.pivotLimit();
+    for (pivotAt in 0..ref.pivots.length()) {
+        let pivot = ref.pivots[pivotAt];
+        if (pivot.pivotEnum != "") {
+            addEnumValues(binder, ref, pivot);
+        }
+        total = total * pivot.entries.length();
+        for (at in 0..pivot.pivotExpressions.length()) {
+            let e = pivot.pivotExpressions[at];
+            extractColumns(binder, e, handled);
+        }
+        checkValues(ref, pivot);
+    }
+    if (total >= limit) {
+        throw BinderException("Pivot column limit of " + limit.to_string()
+            + " exceeded. Use SET pivot_limit=X to increase the limit.", ref.queryLocation);
+    }
+    let noValues: list[Value] = [];
+    let start = PivotValueElement(noValues, "");
+    let noElements: list[PivotValueElement] = [];
+    let values = combinePivots(ref, 0, start, noElements);
+    let columns = initialGrouping(ref, allColumns, handled);
+    if (values.length() <= binder.context.pivotFilterThreshold()) {
+        return filteredAggregates(binder, ref, columns, values);
+    }
+    let names = PivotNames();
+    let first = initialAggregate(binder, ref, columns, names);
+    let lists = listAggregates(ref, first, names);
+    return finalOperator(ref, lists, names, values);
+}
+
+# ---- the operator PIVOT
+
+## ExtractPivotAggregates: the aggregates of the second GROUP BY from above.
+func innerAggregates(plan: BoundStatement): list[Expression] {
+    var op = plan.root();
+    var isInner = false;
+    while (true) {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            if (isInner) {
+                break;
+            }
+            isInner = true;
+        }
+        if (op.children.length() != 1) {
+            throw InternalException("Pivot - expected an aggregate");
+        }
+        let below = op.children[0];
+        op = below;
+    }
+    var out: list[Expression] = [];
+    for (at in 0..op.expressions.length()) {
+        let e = op.expressions[at];
+        if (e.alias != "__collated_group") {
+            out.push(e.copy());
+        }
+    }
+    return out;
+}
+
+## Aggregates that are the same were bound once: one for each name.
+func expandAggregates(found: list[Expression], names: list[string]): list[Expression] {
+    var unique_: dict[string, int] = {};
+    for (name in names) {
+        if (not unique_.contains(name)) {
+            unique_[name] = unique_.length();
+        }
+    }
+    if (unique_.length() != found.length()) {
+        throw InternalException("Pivot aggregate mismatch: " + unique_.length().to_string() + " unique names, "
+            + found.length().to_string() + " aggregates");
+    }
+    var out: list[Expression] = [];
+    for (name in names) {
+        out.push(found[unique_[name]].copy());
+    }
+    return out;
+}
+
+func joinedValues(value: PivotValueElement): string {
+    var out = "";
+    for (vAt in 0..value.values.length()) {
+        let v = value.values[vAt];
+        let text = v.toString();
+        out = if (out == "") { text } else { out + "_" + text };
+    }
+    return out;
+}
+
+## BindBoundPivot
+func bindBoundPivot(binder: BinderBase, ref: PivotRef): BoundStatement {
+    let index = binder.generateTableIndex();
+    let inner = binder.createChild();
+    let source = inner.bindTableRef(ref.source);
+    let names = ref.boundAggregateNames;
+    var aggregates = innerAggregates(source);
+    if (aggregates.length() < names.length()) {
+        let expanded = expandAggregates(aggregates, names);
+        aggregates = expanded;
+    }
+    if (aggregates.length() != names.length()) {
+        throw InternalException("Pivot aggregate count mismatch (expected " + names.length().to_string() + ", found "
+            + aggregates.length().to_string() + ")");
+    }
+    let innerTypes = inner.bindContext.allTypes();
+    let groups = ref.boundGroupNames.length();
+    var types: list[LogicalType] = [];
+    for (i in 0..groups) {
+        types.push(innerTypes[i]);
+    }
+    var pivotValues: list[string] = [];
+    for (valueAt in 0..ref.boundPivotValues.length()) {
+        let value = ref.boundPivotValues[valueAt];
+        let text = joinedValues(value);
+        for (aggregateAt in 0..aggregates.length()) {
+            let aggregate = aggregates[aggregateAt];
+            pivotValues.push(text);
+            types.push(aggregate.returnType);
+        }
+    }
+    var columnNames = ref.boundGroupNames;
+    for (name in pivotColumnNames(ref.boundPivotValues, names)) {
+        columnNames.push(name);
+    }
+    let info = BoundPivotInfo(groups, types, pivotValues, aggregates);
+    binder.bindContext.addGenericBinding(index, if (ref.alias == "") { UNNAMED } else { ref.alias },
+        deduplicateColumns(columnNames), types);
+    binder.moveCorrelatedExpressions(inner);
+    let plan = LogicalPivot(index, info);
+    safe {
+        plan.addChild(source.root());
+    }
+    return BoundStatement(Some(plan));
+}
+
+# ---- the table
+
+func bindResult(binder: BinderBase, ref: PivotRef, node: SelectNode, condition: ParsedExpression?): BoundStatement {
+    let inner = binder.createChild();
+    let result = inner.bindNode(node);
+    binder.moveCorrelatedExpressions(inner);
+    match (condition) {
+        Some(c) => {
+            # the condition holds for the rows after the UNNEST
+            let outer = binder.createChild();
+            addResult(outer, ref, result);
+            var entries: list[ParsedExpression] = [];
+            entries.push(StarExpression());
+            let filtered = SelectNode();
+            filtered.setSelectList(entries);
+            safe {
+                filtered.whereClause = Some(c);
+            }
+            return bindSelectOver(outer, filtered, result);
+        }
+        None => { return result; }
+    }
+}
+
+func addResult(binder: BinderBase, ref: PivotRef, result: BoundStatement) {
+    let index = result.root().rootIndex();
+    let alias = if (ref.alias == "") { UNNAMED } else { ref.alias };
+    let names = aliasColumnNames(alias, result.names, ref.columnNameAlias);
+    binder.bindContext.addGenericBinding(index, alias, names, result.types);
+}
+
+func bindPivotQuery(binder: BinderBase, ref: PivotRef, allColumns: list[ParsedExpression],
+    source: BinderBase): BoundStatement {
+    if (ref.aggregates.length() > 0) {
+        let node = pivotQuery(binder, ref, allColumns);
+        return bindResult(binder, ref, node, None);
+    }
+    let query = bindUnpivot(source, ref, allColumns);
+    return bindResult(binder, ref, query.node, query.condition);
+}
+
+## Bind of a PivotRef
+pub func bindPivotRef(binder: BinderBase, ref: PivotRef): BoundStatement {
+    if (ref.boundPivotValues.length() > 0 or ref.boundGroupNames.length() > 0
+        or ref.boundAggregateNames.length() > 0) {
+        return bindBoundPivot(binder, ref);
+    }
+    let source = ref.source;
+    if (source.tableRefType == TABLE_REFERENCE_TYPE_SUBQUERY and source.alias == "") {
+        let name = "__internal_pivot_alias_" + binder.generateTableIndex().to_string();
+        safe {
+            source.alias = name;
+        }
+    }
+    # bound once for the names of its columns
+    let copied: TableRef = source.copy();
+    let columns = binder.createChild();
+    columns.bindTableRef(copied);
+    let star = StarExpression();
+    let allColumns = expandStarExpression(columns, star);
+    let result = bindPivotQuery(binder, ref, allColumns, columns);
+    addResult(binder, ref, result);
+    return result;
+}

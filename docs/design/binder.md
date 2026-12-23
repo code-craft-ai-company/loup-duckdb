@@ -81,6 +81,17 @@ DISTINCT in front of the other modifiers.
 A CTE is bound at its first use, with the expression binders that were active where the WITH stands
 (`bind_cte_node.loup`). One that nobody uses is never bound and never in the plan.
 
+## UNNEST, PIVOT and UNPIVOT
+
+`bind_unnest_expression.loup` has the UNNEST of a SELECT list: the lists that it takes apart are kept by the
+`BoundSelectNode`, and `plan_select_node.loup` makes a `LogicalUnnest` for each level. One that gives several columns
+(a STRUCT, `recursive := true`) becomes a `BoundExpandedExpression`, which the SELECT list takes apart.
+
+PIVOT and UNPIVOT are written out as other queries, which are bound in their place: UNPIVOT with `unpivot_list` and
+`unnest` (`bind_unpivot.loup`), PIVOT with an aggregate that has a FILTER for each value, or above
+`pivot_filter_threshold` values with the aggregate `list` and a `LogicalPivot` (`bind_pivot.loup`). For the last one the
+binder makes a `PivotRef` of its own, which has the values already.
+
 ## Errors
 
 An error that another scope may still repair comes back in a `BindResult`, or in a `BindError` that the caller passed
@@ -109,5 +120,5 @@ parser's own depth. Native stacks must hold what the limit allows (E07.51 measur
 `tests/unit/planner/bind_contexts.tsv` has bind contexts that the reference filled with random tables and asked for
 names, with its answers and errors. `expression_binds.tsv` has random expressions with what each kind of binder made of
 them: the bound tree, the correlated columns, or the error and its position.
-`select_binds.tsv` has random queries over VALUES, with aggregates, windows, subqueries, joins, set operations and CTEs,
-with their columns and their serialized plans after decorrelation, or the error.
+`select_binds.tsv` has random queries over VALUES, with aggregates, windows, subqueries, joins, set operations, CTEs,
+UNNEST, PIVOT and UNPIVOT, with their columns and their serialized plans after decorrelation, or the error.

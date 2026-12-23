@@ -1,0 +1,337 @@
+@mode(host.dual)
+
+# concat, the operator || and list_concat, which put texts, blobs or lists together.
+# Upstream: src/function/scalar/string/concat.cpp.
+# Not ported here yet: ListConcatStats (E08).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_LIST,
+    LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (BinderException, ParameterNotResolvedException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, nestedChildType);
+from common.types.max_logical_type import (tryMaxLogicalType);
+from common.types.selection_vector import (SelectionVector);
+from common.types.string_type import (finalizeString, stringData, stringSize);
+from common.types.vector import (constantSetNull, emptyString, flatSetNull, listBuffer, UnifiedVectorFormat, Vector);
+from common.vector_operations.binary_executor import (BinaryKernel, executeBinary);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (copyMemory, load64, store64);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+
+class ConcatFunctionData : FunctionData {
+    pub let resultType: LogicalType;
+    pub let isOperator: bool;
+
+    pub func constructor(resultType: LogicalType, isOperator: bool) {
+        super();
+        this.resultType = resultType;
+        this.isOperator = isOperator;
+    }
+
+    pub override func copy(): FunctionData { return ConcatFunctionData(this.resultType, this.isOperator); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ConcatFunctionData = other as ConcatFunctionData;
+        return this.resultType.equals(o.resultType) and this.isOperator == o.isOperator;
+    }
+}
+
+# ---- running
+
+func allConstantOf(arguments: DataChunk): bool {
+    for (i in 0..arguments.data.length()) {
+        if (not arguments.data[i].isConstant()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## The arguments of concat, each as rows.
+class ConcatInputs {
+    pub var views: list[UnifiedVectorFormat] = [];
+
+    pub func constructor(arguments: DataChunk) {
+        for (i in 0..arguments.data.length()) {
+            let view = arguments.data[i].toUnifiedFormat(arguments.count);
+            this.views.push(view);
+        }
+    }
+
+    pub func sizeOfRow(row: int): int {
+        var size = 0;
+        for (i in 0..this.views.length()) {
+            let view = this.views[i];
+            if (view.isValid(row)) {
+                size = size + stringSize(view.data + view.index(row) * 16);
+            }
+        }
+        return size;
+    }
+
+    pub func copyRow(row: int, target: int) {
+        var at = target;
+        for (i in 0..this.views.length()) {
+            let view = this.views[i];
+            if (view.isValid(row)) {
+                let text = view.data + view.index(row) * 16;
+                let size = stringSize(text);
+                copyMemory(at, stringData(text), size);
+                at = at + size;
+            }
+        }
+    }
+}
+
+## StringConcatFunction: a NULL counts as "".
+func concatTexts(arguments: DataChunk, result: Vector) {
+    let isConstant = allConstantOf(arguments);
+    result.setVectorType(if (isConstant) { VECTOR_TYPE_CONSTANT_VECTOR } else { VECTOR_TYPE_FLAT_VECTOR });
+    let inputs = ConcatInputs(arguments);
+    for (row in 0..(if (isConstant) { 1 } else { arguments.count })) {
+        let out = result.data + row * 16;
+        inputs.copyRow(row, emptyString(result, out, inputs.sizeOfRow(row)));
+        finalizeString(out);
+    }
+}
+
+class ConcatKernel : BinaryKernel {
+    let result: Vector;
+
+    pub func constructor(result: Vector) {
+        super(16, 16, 16);
+        this.result = result;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let size = stringSize(left);
+        let target = emptyString(this.result, result, size + stringSize(right));
+        copyMemory(target, stringData(left), size);
+        copyMemory(target + size, stringData(right), stringSize(right));
+        finalizeString(result);
+        return true;
+    }
+}
+
+## One list of a row goes to the end of the elements; its length.
+func appendOneList(source: Vector, view: UnifiedVectorFormat, row: int, result: Vector): int {
+    let entry = view.data + view.index(row) * 16;
+    let first = load64(entry);
+    let length = load64(entry + 8);
+    if (length == 0) {
+        return 0;
+    }
+    let given = listBuffer(source);
+    let into = listBuffer(result);
+    let all = SelectionVector();
+    into.append(given.child, all, first + length, first);
+    return length;
+}
+
+## ListConcatFunction: list_concat takes NULL for an empty list, the operator does not.
+func concatLists(arguments: DataChunk, result: Vector, isOperator: bool) {
+    let inputs = ConcatInputs(arguments);
+    var offset = 0;
+    let isConstant = allConstantOf(arguments);
+    for (row in 0..(if (isConstant) { 1 } else { arguments.count })) {
+        let out = result.data + row * 16;
+        var length = 0;
+        for (i in 0..arguments.data.length()) {
+            let source = arguments.data[i];
+            if (source.valueType.id == LOGICAL_TYPE_ID_LIST) {
+                let view = inputs.views[i];
+                if (view.isValid(row)) {
+                    length = length + appendOneList(source, view, row, result);
+                } else if (isOperator) {
+                    flatSetNull(result, row);
+                }
+            }
+        }
+        store64(out, offset);
+        store64(out + 8, length);
+        offset = offset + length;
+    }
+    if (isConstant) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    }
+}
+
+class ConcatBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let info: ConcatFunctionData = call.bindInfo as ConcatFunctionData;
+        if (info.resultType.id == LOGICAL_TYPE_ID_SQLNULL) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(result, true);
+        } else if (info.resultType.id == LOGICAL_TYPE_ID_LIST) {
+            concatLists(arguments, result, info.isOperator);
+        } else if (info.isOperator) {
+            let kernel = ConcatKernel(result);
+            executeBinary(kernel, arguments.data[0], arguments.data[1], result, arguments.count);
+        } else {
+            concatTexts(arguments, result);
+        }
+    }
+}
+
+# ---- binding
+
+## SetArgumentType
+func boundConcat(function: ScalarFunction, t: LogicalType, isOperator: bool): FunctionData {
+    let changed = function;
+    safe {
+        for (i in 0..function.arguments.length()) {
+            changed.setArgument(i, t);
+        }
+        if (not isOperator) {
+            changed.setVarArgs(t);
+        }
+        changed.setReturnType(t);
+    }
+    return ConcatFunctionData(t, isOperator);
+}
+
+func cannotConcat(arguments: ArgumentList, wrong: int): BinderException {
+    var types = "";
+    for (i in 0..arguments.count()) {
+        if (types != "") {
+            types = types + if (i + 1 == arguments.count()) { " and " } else { ", " };
+        }
+        let argument = arguments.at(i);
+        types = types + argument.returnType.toString();
+    }
+    return BinderException("Cannot concatenate types " + types + " - an explicit cast is required",
+        arguments.at(wrong).queryLocation);
+}
+
+## The type of the elements of all lists; None when all arguments are NULL.
+func concatElementType(arguments: ArgumentList): LogicalType? {
+    var element = LogicalType(LOGICAL_TYPE_ID_SQLNULL);
+    var isAny = false;
+    for (i in 0..arguments.count()) {
+        let argument = arguments.at(i);
+        let t = argument.returnType;
+        if (t.id != LOGICAL_TYPE_ID_SQLNULL) {
+            isAny = true;
+            if (t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+            if (t.id != LOGICAL_TYPE_ID_LIST and t.id != LOGICAL_TYPE_ID_ARRAY) {
+                throw cannotConcat(arguments, i);
+            }
+            let next = nestedChildType(t, 0);
+            match (tryMaxLogicalType(element, next)) {
+                Some(both) => { element = both; }
+                None => {
+                    throw BinderException("Cannot concatenate lists of types " + element.toString() + "[] and "
+                        + next.toString() + "[] - an explicit cast is required", argument.queryLocation);
+                }
+            }
+        }
+    }
+    return if (isAny) { Some(element) } else { None };
+}
+
+## BindListConcat
+func bindListConcat(function: ScalarFunction, arguments: ArgumentList, isOperator: bool): FunctionData {
+    match (concatElementType(arguments)) {
+        Some(element) => {
+            let whole = listType(element);
+            return boundConcat(function, whole, isOperator);
+        }
+        None => {
+            let nothing = LogicalType(LOGICAL_TYPE_ID_SQLNULL);
+            return boundConcat(function, nothing, isOperator);
+        }
+    }
+}
+
+class ConcatBinding : ScalarBinding {
+    let isOperator: bool;
+
+    pub func constructor(isOperator: bool) {
+        super(if (isOperator) { "BindConcatOperator" } else { "BindConcatFunction" });
+        this.isOperator = isOperator;
+    }
+
+    ## BindConcatFunctionInternal
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        var hasList = false;
+        var allNull = true;
+        # concat turns blobs into texts
+        var allBlob = this.isOperator;
+        for (i in 0..arguments.count()) {
+            let argument = arguments.at(i);
+            let id = argument.returnType.id;
+            if (id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+            hasList = hasList or id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_ARRAY;
+            allBlob = allBlob and id == LOGICAL_TYPE_ID_BLOB;
+            allNull = allNull and id == LOGICAL_TYPE_ID_SQLNULL;
+        }
+        if (hasList) {
+            return bindListConcat(function, arguments, this.isOperator);
+        }
+        let more = function.varargs.id;
+        var id = LOGICAL_TYPE_ID_VARCHAR;
+        if (allNull) {
+            if (this.isOperator or more == LOGICAL_TYPE_ID_LIST or more == LOGICAL_TYPE_ID_ARRAY) {
+                id = LOGICAL_TYPE_ID_SQLNULL;
+            }
+        } else if (allBlob) {
+            id = LOGICAL_TYPE_ID_BLOB;
+        }
+        let t = LogicalType(id);
+        return boundConcat(function, t, this.isOperator);
+    }
+}
+
+## Takes any number of arguments, and NULL for nothing.
+func concatOfMany(name: string, arguments: list[LogicalType], t: LogicalType): ScalarFunction {
+    let body = ConcatBody();
+    let binding = ConcatBinding(false);
+    let out = ScalarFunction(name, arguments, t, body, Some(binding), Some(t));
+    safe {
+        out.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return out;
+}
+
+## ListConcatFun
+pub func listConcatFunction(): ScalarFunction {
+    let none: list[LogicalType] = [];
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let lists = listType(any);
+    return concatOfMany("list_concat", none, lists);
+}
+
+## ConcatFun: takes NULL for "".
+pub func concatFunction(): ScalarFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    var arguments: list[LogicalType] = [];
+    arguments.push(any);
+    return concatOfMany("concat", arguments, any);
+}
+
+## ConcatOperatorFun: with a NULL the result is NULL.
+pub func concatOperatorFunction(): ScalarFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let body = ConcatBody();
+    let binding = ConcatBinding(true);
+    var arguments: list[LogicalType] = [];
+    arguments.push(any);
+    arguments.push(any);
+    return ScalarFunction("||", arguments, any, body, Some(binding));
+}
