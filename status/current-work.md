@@ -601,3 +601,17 @@
 - Tests, all against the reference: `catalog_entry_test` (4,411 longer runs natively, no differences),
   `column_dependency_test` (3,600 tables), `table_fields_test` (3,000 changes), `default_entries_test` (all 250).
   `tests/harness/bound_types.loup` stands in for the binder where a test needs the types of a CREATE statement.
+
+## 2026-12-23: The planner's trees (E07.1, E07.5) (cloud session)
+
+- `docs/design/planner.md`: how trees are held, walked and rewritten. Children go by number, functions that rewrite
+  return what belongs in a node's place, walks take a small object instead of a closure.
+- `source/planner/expression.loup` and `source/planner/expression/`: every bound class except functions, aggregates,
+  windows (E07.6, they need E18) and subqueries (they need the binder). Casts are there with `addCastToType`,
+  `castIsInvertible` and `expressionReturnType`; `source/function/cast/cast_function_set.loup` stands in for the
+  casts themselves until E18.8.
+- `serialize_expression.loup`, `deserialize_expression.loup` and `expression_iterator.loup`.
+- Checked against made-up trees that the reference serialized: 4,000 trees (bytes, text, name, hash, ten flags,
+  equality both ways) and 6,000 casts, 0 differ; 400 and 651 of them are in the repository. The reference's hash of a
+  NULL is 0 outside of vectors, so `Value` has `hash()` and `hashInVector()`.
+- Open: `bound_subquery_expression`, `expression_nullability.cpp`, expression maps, result modifiers.
