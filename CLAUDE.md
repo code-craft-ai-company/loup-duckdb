@@ -31,7 +31,9 @@ Read `status/current-work.md`, then `specs/compatibility-target.md` (decisions D
   goes through a small adapter in `source/lib/`, so the switch to the shipped package is local. New needs of that
   kind become new asks (`status/loup-asks/`), filed through Link-AI to project `loup` by the lead (a liaison
   of `loup`).
-- Toolchain: Loup Lite 1.36.1 in `~/.loup`, pinned by `tools/toolchain-pin.txt` (env.sh refuses another build); run `. tools/env.sh` first in every shell (sets `LOUPPATH=source`, so
+- Toolchain: Loup Lite 1.36.1 in `~/.loup`, pinned by `tools/toolchain-pin.txt` (env.sh refuses another build, but for
+  the build of Loup's main named in `tools/toolchain-main.txt`, which our largest programs need until 1.36.2: set
+  `LOUP_HOME` to it); run `. tools/env.sh` first in every shell (sets `LOUPPATH=source`, so
   modules import by path: `from main.version import (...)`). Build: `tools/build.sh` → `build/duckdb`
   (`loup build --runtime libos`: static, no clang, no libc). Unit tests: `tests/unit/<area>/*_test.lpscr`,
   `@mode(host.scripted)`, `from debug.assert import (expectEq, expect)`; run `tools/test.sh`.

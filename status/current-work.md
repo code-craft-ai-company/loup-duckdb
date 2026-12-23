@@ -764,3 +764,20 @@
 - Not yet run: the native tests of these. Our largest test programs now meet loup#2607 (ask A13), and need a toolchain
   with its fix, from Loup's main.
 - Next: DROP, ALTER, CREATE (E07.38, E07.39, E07.41), then what changes data (E07.35 to E07.37).
+
+## 2026-12-23: DROP, ALTER, CREATE, changes of rows, PRAGMA, COPY and EXPORT (E07.34-E07.41) (cloud session)
+
+- In `source/planner/binder/statement/`: DROP, ALTER, COMMENT ON, CREATE (schemas, tables, views, macros, types,
+  sequences, indexes), INSERT with ON CONFLICT, UPDATE, DELETE, MERGE INTO, RETURNING, PRAGMA, COPY, EXPORT and COPY
+  FROM DATABASE; the binders of CHECK, ALTER, indexes and UPDATE (E07.11); `statement_preprocessor.loup`.
+  `docs/design/binder.md`, "Other statements".
+- `evaluateConstant` now runs functions with one row of constants, so options such as `partition_by (a, b)` bind.
+- `statement_binder_test.lpscr` compares 840 lines of statements with the plans of the reference and reads each plan
+  back; `statement_preprocessor_test.lpscr` compares what PRAGMAs become. No leaks natively.
+- Toolchain: `tools/toolchain-main.txt` names a build of Loup's main with the fix of loup#2607 (ask A13) that
+  `tools/env.sh` accepts beside the pinned release.
+- Known differences: names that "Did you mean" gives from functions that are not ported, `+`, LIKE and `random()`
+  (E18), the ICU overloads of `range`, formats (E21: a file name without a known format asks for `csv`).
+- Open: CREATE SECRET and formats that plan themselves (E24), checks against the storage of other tables (E13), the
+  statements of extensions and relations (rest of E07.41 and E07.11).
+- Next: E07.10 (verification of plans), table filters (E07.42, E07.43), then E08.

@@ -1,0 +1,511 @@
+@mode(host.dual)
+
+# COPY.
+# Upstream: src/planner/binder/statement/bind_copy.cpp, and DBConfig::ParseMemoryLimit of src/main/config.cpp. The
+# options are in bind_copy_options.loup.
+# Not ported here yet: formats that plan the statement themselves (copy_to_plan_t, E24).
+
+from catalog.catalog import (CatalogEntryRetriever, getCatalog, getEntryIn);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.copy_function_catalog_entry import (CopyFunctionCatalogEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.bind_helpers import (convertVectorToValue, parseColumnsOrdered);
+from common.constants import (SYSTEM_CATALOG);
+from common.engine_enums import (COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS,
+    COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST, COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS,
+    COPY_OVERWRITE_MODE_COPY_APPEND, COPY_OVERWRITE_MODE_COPY_ERROR_ON_CONFLICT, COPY_OVERWRITE_MODE_COPY_OVERWRITE,
+    COPY_OVERWRITE_MODE_COPY_OVERWRITE_OR_IGNORE, COPY_TO_TYPE_COPY_TO_FILE, PRESERVE_ORDER_TYPE_AUTOMATIC,
+    PRESERVE_ORDER_TYPE_DONT_PRESERVE_ORDER, PRESERVE_ORDER_TYPE_PRESERVE_ORDER,
+    QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED, STATEMENT_RETURN_TYPE_CHANGED_ROWS,
+    STATEMENT_RETURN_TYPE_QUERY_RESULT);
+from common.enum_util import (CATALOG_TYPE_COPY_FUNCTION_ENTRY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_VARCHAR, ON_ENTRY_NOT_FOUND_RETURN_NULL, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+from common.exception import (BinderException, CatalogException, InternalException, IOException,
+    NotImplementedException, ParserException);
+from common.file_system import (isRemoteFile);
+from common.filename_pattern import (FilenamePattern);
+from common.string_util import (lower, parseBytes);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from function.cast.value_cast import (booleanOfValue, castValueAs, uint64OfValue);
+from function.copy_function import (CopyBindInput, copyReturnNames, copyReturnTypes, CopyFunction);
+from main.extension.extension_entries import (EXTENSION_FILE_POSTFIXES);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.star_expression import (StarExpression);
+from parser.named_expressions import (NamedValues, orderedValues);
+from parser.parsed_data.copy_info import (CopyInfo);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from parser.query_node.select_node import (SelectNode);
+from parser.statement.copy_statement import (CopyStatement);
+from parser.statement.insert_statement import (InsertStatement);
+from parser.tableref.basetableref import (BaseTableRef);
+from planner.binder.bind_schema_or_catalog import (bindSchemaOrCatalog);
+from planner.binder.query_node.bind_cte_node import (deduplicateColumns);
+from planner.binder.statement.bind_copy_options import (bindCopyOptions, checkCopyOptions);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.operator.logical_copy_to_file import (LogicalCopyToFile, namesWithoutPartitions, typesWithoutPartitions);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_insert import (LogicalInsert);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.plan_context import (PlanContext);
+
+## GetBooleanArg
+func isOn(values: list[Value]): bool {
+    if (values.length() == 0) {
+        return true;
+    }
+    let cast = castValueAs(values[0], LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+    return booleanOfValue(cast);
+}
+
+func copyTextOption(values: list[Value], name: string): string {
+    if (values.length() == 0) {
+        throw IOException(name + " cannot be empty");
+    }
+    let text = castValueAs(values[0], LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+    return text.toString();
+}
+
+## DBConfig::ParseMemoryLimit; -1, the largest number, for no limit.
+pub func parseMemoryLimit(text: string): int {
+    if (text.starts_with("-") or text == "null" or text == "none") {
+        return -1;
+    }
+    let (bytes, problem) = parseBytes(text);
+    if (problem != "") {
+        throw ParserException(problem);
+    }
+    return bytes;
+}
+
+func bytesOption(values: list[Value]): int {
+    if (values.length() == 0) {
+        throw BinderException("FILE_SIZE_BYTES cannot be empty");
+    }
+    let value = values[0];
+    let bytes = if (value.valueType.id == LOGICAL_TYPE_ID_VARCHAR) {
+        parseMemoryLimit(value.toString())
+    } else {
+        uint64OfValue(value)
+    };
+    if (bytes == -1) {
+        throw InternalException("optional_idx cannot be initialized with an invalid index");
+    }
+    return bytes;
+}
+
+## The options of COPY TO that no format sees.
+class CopyToOptions {
+    let format: string;
+    let canRotate: bool;
+    ## The columns of the query.
+    let columns: list[string];
+    pub var useTmpFile: bool = true;
+    pub var setsUseTmpFile: bool = false;
+    pub var overwriteMode: int = COPY_OVERWRITE_MODE_COPY_ERROR_ON_CONFLICT;
+    var setsOverwriteMode: bool = false;
+    var setsPattern: bool = false;
+    pub let pattern: FilenamePattern;
+    pub var fileExtension: string;
+    pub var perThreadOutput: bool = false;
+    ## -1 for no limit.
+    pub var fileSizeBytes: int = -1;
+    pub var partitionColumns: list[int] = [];
+    pub var returnType: int = COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS;
+    pub var preserveOrder: int = PRESERVE_ORDER_TYPE_AUTOMATIC;
+    pub var writePartitionColumns: bool = false;
+    pub var writeEmptyFile: bool = true;
+    pub var hiveFilePattern: bool = true;
+    ## What is left for the format.
+    pub var others: list[NamedValues] = [];
+
+    pub func constructor(format: string, function: CopyFunction, columns: list[string]) {
+        this.format = format;
+        this.canRotate = function.body.hasRotateFiles();
+        this.columns = columns;
+        this.pattern = FilenamePattern();
+        this.fileExtension = function.extension;
+    }
+
+    modifier func readOverwriteMode(name: string, values: list[Value]) {
+        if (this.setsOverwriteMode) {
+            throw BinderException("Can only set one of OVERWRITE_OR_IGNORE, OVERWRITE or APPEND");
+        }
+        this.setsOverwriteMode = true;
+        if (not isOn(values)) {
+            return;
+        }
+        if (name == "overwrite_or_ignore") {
+            this.overwriteMode = COPY_OVERWRITE_MODE_COPY_OVERWRITE_OR_IGNORE;
+        } else if (name == "overwrite") {
+            this.overwriteMode = COPY_OVERWRITE_MODE_COPY_OVERWRITE;
+        } else {
+            if (not this.setsPattern) {
+                this.pattern.setPattern("{uuid}");
+            }
+            this.overwriteMode = COPY_OVERWRITE_MODE_COPY_APPEND;
+        }
+    }
+
+    ## Those that say how many files there are and what they are called.
+    modifier func readFileOption(name: string, values: list[Value]): bool {
+        if (name == "use_tmp_file") {
+            this.useTmpFile = isOn(values);
+            this.setsUseTmpFile = true;
+        } else if (name == "overwrite_or_ignore" or name == "overwrite" or name == "append") {
+            this.readOverwriteMode(name, values);
+        } else if (name == "filename_pattern") {
+            this.pattern.setPattern(copyTextOption(values, "FILENAME_PATTERN"));
+            this.setsPattern = true;
+        } else if (name == "file_extension") {
+            this.fileExtension = copyTextOption(values, "FILE_EXTENSION");
+        } else if (name == "per_thread_output") {
+            this.perThreadOutput = isOn(values);
+        } else if (name == "file_size_bytes") {
+            if (values.length() > 0 and not this.canRotate) {
+                throw NotImplementedException("FILE_SIZE_BYTES not implemented for FORMAT \"" + this.format + "\"");
+            }
+            this.fileSizeBytes = bytesOption(values);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    pub modifier func read(option: NamedValues) {
+        let name = lower(option.name);
+        let values = option.values;
+        if (this.readFileOption(name, values)) {
+            return;
+        }
+        if (name == "partition_by") {
+            this.partitionColumns = parseColumnsOrdered(convertVectorToValue(values), this.columns, name);
+        } else if (name == "return_files") {
+            if (isOn(values)) {
+                this.returnType = COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST;
+            }
+        } else if (name == "preserve_order") {
+            this.preserveOrder = if (isOn(values)) {
+                PRESERVE_ORDER_TYPE_PRESERVE_ORDER
+            } else {
+                PRESERVE_ORDER_TYPE_DONT_PRESERVE_ORDER
+            };
+        } else if (name == "return_stats") {
+            if (isOn(values)) {
+                this.returnType = COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS;
+            }
+        } else if (name == "write_partition_columns") {
+            this.writePartitionColumns = isOn(values);
+        } else if (name == "write_empty_file") {
+            this.writeEmptyFile = isOn(values);
+        } else if (name == "hive_file_pattern") {
+            this.hiveFilePattern = isOn(values);
+        } else {
+            this.others.push(option);
+        }
+    }
+
+    pub func isPartitioned(): bool { return this.partitionColumns.length() > 0; }
+
+    ## Refuses what does not go together.
+    pub func check() {
+        if (this.overwriteMode == COPY_OVERWRITE_MODE_COPY_APPEND and not this.pattern.hasUuid()) {
+            throw BinderException("APPEND mode requires a {uuid} label in filename_pattern");
+        }
+        if (this.setsUseTmpFile and this.perThreadOutput) {
+            throw NotImplementedException("Can't combine USE_TMP_FILE and PER_THREAD_OUTPUT for COPY");
+        }
+        if (this.setsUseTmpFile and this.fileSizeBytes != -1) {
+            throw NotImplementedException("Can't combine USE_TMP_FILE and FILE_SIZE_BYTES for COPY");
+        }
+        if (this.setsUseTmpFile and this.isPartitioned()) {
+            throw NotImplementedException("Can't combine USE_TMP_FILE and PARTITION_BY for COPY");
+        }
+        if (this.perThreadOutput and this.isPartitioned()) {
+            throw NotImplementedException("Can't combine PER_THREAD_OUTPUT and PARTITION_BY for COPY");
+        }
+        if (this.fileSizeBytes != -1 and this.isPartitioned()) {
+            throw NotImplementedException("Can't combine FILE_SIZE_BYTES and PARTITION_BY for COPY");
+        }
+        if (not this.writePartitionColumns and this.partitionColumns.length() == this.columns.length()) {
+            throw NotImplementedException("No column to write as all columns are specified as partition columns. "
+                + "WRITE_PARTITION_COLUMNS option can be used to write partition columns.");
+        }
+    }
+
+    ## The checks that upstream makes once the format has bound its options.
+    pub func checkBound(function: CopyFunction, rotate: bool) {
+        if (rotate) {
+            if (not function.body.hasRotateNextFile()) {
+                throw InternalException("rotate_next_file not implemented for \"" + function.extension + "\"");
+            }
+            if (this.setsUseTmpFile) {
+                throw NotImplementedException(
+                    "Can't combine USE_TMP_FILE and file rotation (e.g., ROW_GROUPS_PER_FILE) for COPY");
+            }
+            if (this.isPartitioned()) {
+                throw NotImplementedException(
+                    "Can't combine file rotation (e.g., ROW_GROUPS_PER_FILE) and PARTITION_BY for COPY");
+            }
+        }
+        if (not this.writeEmptyFile) {
+            if (this.perThreadOutput) {
+                throw NotImplementedException("Can't combine WRITE_EMPTY_FILE false with PER_THREAD_OUTPUT");
+            }
+            if (this.isPartitioned()) {
+                throw NotImplementedException("Can't combine WRITE_EMPTY_FILE false with PARTITION_BY");
+            }
+        }
+        if (this.returnType == COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS
+            and not function.body.hasWrittenStatistics()) {
+            throw NotImplementedException("RETURN_STATS is not supported for the \"" + this.format
+                + "\" copy format");
+        }
+    }
+
+    ## Whether to write to another file first.
+    pub func usesTmpFile(context: ClientContextBase, path: string): bool {
+        if (isRemoteFile(path)) {
+            return false;
+        }
+        let exists = context.fileExists(path);
+        if (this.setsUseTmpFile) {
+            return this.useTmpFile;
+        }
+        return exists and not this.perThreadOutput and not this.isPartitioned() and path != "/dev/stdout";
+    }
+}
+
+func readCopyToOptions(info: CopyInfo, function: CopyFunction, columns: list[string]): CopyToOptions {
+    let out = CopyToOptions(info.format, function, columns);
+    for (option in info.options) {
+        safe { out.read(option); }
+    }
+    out.check();
+    return out;
+}
+
+## The query with the projection that a format wants on top of it (copy_to_select).
+func withSelectOf(binder: BinderBase, function: CopyFunction, options: list[NamedValues], query: BoundStatement,
+    copyToType: int): BoundStatement {
+    let root = query.root();
+    var columns: list[Expression] = [];
+    let bindings = root.columnBindings();
+    for ((i, binding) in bindings.enumerate()) {
+        columns.push(BoundColumnRefExpression(query.names[i], query.types[i], binding));
+    }
+    let selected = function.body.select(binder.context, options, columns, copyToType);
+    if (selected.length() == 0) {
+        return query;
+    }
+    let projection = LogicalProjection(binder.generateTableIndex(), selected);
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (e in selected) {
+        let name = e.getName();
+        names.push(name);
+        types.push(e.returnType);
+    }
+    safe {
+        projection.addChild(root);
+        projection.resolveOperatorTypes();
+    }
+    return BoundStatement(Some(projection), types, names);
+}
+
+func setOptionsOf(info: CopyInfo, options: list[NamedValues]) {
+    let target = info;
+    let ordered = orderedValues(options);
+    safe { target.options = ordered; }
+}
+
+func copyOperator(binder: BinderBase, info: CopyInfo, function: CopyFunction, options: CopyToOptions,
+    query: BoundStatement): LogicalCopyToFile {
+    let context = binder.context;
+    let names = deduplicateColumns(query.names);
+    let input = CopyBindInput(info, function.functionInfo, options.fileExtension);
+    let writtenNames = namesWithoutPartitions(names, options.partitionColumns, options.writePartitionColumns);
+    let writtenTypes = typesWithoutPartitions(query.types, options.partitionColumns, options.writePartitionColumns);
+    let bindData = function.body.bind(context, input, writtenNames, writtenTypes);
+    let rotate = function.body.hasRotateFiles() and function.body.rotateFiles(bindData, options.fileSizeBytes);
+    options.checkBound(function, rotate);
+    let out = LogicalCopyToFile(function, bindData, info);
+    safe {
+        out.filePath = info.filePath;
+        out.useTmpFile = options.usesTmpFile(context, info.filePath);
+        out.overwriteMode = options.overwriteMode;
+        out.filenamePattern = options.pattern;
+        out.fileExtension = input.fileExtension;
+        out.perThreadOutput = options.perThreadOutput;
+        out.fileSizeBytes = options.fileSizeBytes;
+        out.rotate = rotate;
+        out.partitionOutput = options.isPartitioned();
+        out.writePartitionColumns = options.writePartitionColumns;
+        out.partitionColumns = options.partitionColumns;
+        out.writeEmptyFile = options.writeEmptyFile;
+        out.returnType = options.returnType;
+        out.preserveOrder = options.preserveOrder;
+        out.hiveFilePattern = options.hiveFilePattern;
+        out.names = names;
+        out.expectedTypes = query.types;
+        out.addChild(query.root());
+    }
+    return out;
+}
+
+## BindCopyTo
+func bindCopyTo(binder: BinderBase, info: CopyInfo, function: CopyFunction, copyToType: int): BoundStatement {
+    let query = match (info.selectStatement) {
+        Some(node) => { binder.bindNode(node.copy()) }
+        None => { throw InternalException("COPY TO has no query"); }
+    };
+    if (not function.body.hasBind()) {
+        throw NotImplementedException("COPY TO is not supported for FORMAT \"" + info.format + "\"");
+    }
+    let options = readCopyToOptions(info, function, query.names);
+    setOptionsOf(info, options.others);
+    let selected = withSelectOf(binder, function, info.options, query, copyToType);
+    let plan = copyOperator(binder, info, function, options, selected);
+    let returnsRows = plan.returnType != COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS;
+    binder.properties().setReturnType(if (returnsRows) {
+        STATEMENT_RETURN_TYPE_QUERY_RESULT
+    } else {
+        STATEMENT_RETURN_TYPE_CHANGED_ROWS
+    });
+    return BoundStatement(Some(plan), copyReturnTypes(plan.returnType), copyReturnNames(plan.returnType));
+}
+
+## The names of the columns that the file has, in its order.
+func columnsOfFile(table: TableCatalogEntry, insert: LogicalInsert): list[string] {
+    var names: list[string] = [];
+    for (_ in insert.expectedTypes) {
+        names.push("");
+    }
+    for (i in 0..table.columns.physicalColumnCount()) {
+        let place = if (insert.columnIndexMap.length() > 0) { insert.columnIndexMap[i] } else { i };
+        if (place >= 0) {
+            names[place] = table.columns.physicalNameAt(i);
+        }
+    }
+    return names;
+}
+
+## BindCopyFrom: an INSERT of what the format reads.
+func bindCopyFrom(binder: BinderBase, info: CopyInfo, function: CopyFunction): BoundStatement {
+    if (info.table == "") {
+        throw ParserException("COPY FROM requires a table name to be specified");
+    }
+    if (not function.body.hasFromBind()) {
+        throw NotImplementedException("COPY FROM is not supported for FORMAT \"" + info.format + "\"");
+    }
+    let statement = InsertStatement(info.catalog, info.schema, info.table);
+    safe { statement.columns = info.selectList; }
+    let bound = binder.bindStatement(statement);
+    let root = bound.root();
+    let insert: LogicalInsert = root as LogicalInsert;
+    let context = binder.context;
+    let place = bindSchemaOrCatalog(context, info.catalog, info.schema);
+    let entries = PlanContext(context);
+    let table = entries.findTable(place.catalog, place.schema, info.table);
+    let names = columnsOfFile(table, insert);
+    let scan = function.scanFunction();
+    let bindData = function.body.bindFrom(context, info, scan, names, insert.expectedTypes);
+    let get = LogicalGet(binder.generateTableIndex(), scan, bindData, insert.expectedTypes, names, VirtualColumns(),
+        Some(context));
+    for (i in 0..insert.expectedTypes.length()) {
+        get.addColumnId(i);
+    }
+    safe { insert.addChild(get); }
+    let count = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    return BoundStatement(Some(insert), [count], ["Count"]);
+}
+
+# ---- the format
+
+## IsFormatExtensionKnown: throws for a format that an extension has.
+func refuseFormatOfExtension(format: string) {
+    for (entry in EXTENSION_FILE_POSTFIXES) {
+        let words = entry.split(" ");
+        if ("." + format == words[0]) {
+            throw CatalogException("Copy Function with name \"" + format + "\" is not in the catalog, but it exists in "
+                + "the " + words[1] + " extension.");
+        }
+    }
+}
+
+func formatEntry(context: ClientContextBase, name: string, ifNotFound: int): CatalogEntry? {
+    let retriever = CatalogEntryRetriever(context);
+    let catalog = getCatalog(context, SYSTEM_CATALOG);
+    let lookup = EntryLookupInfo(CATALOG_TYPE_COPY_FUNCTION_ENTRY, name);
+    return getEntryIn(retriever, catalog, DEFAULT_SCHEMA, lookup, ifNotFound);
+}
+
+func formatFunctionOf(entry: CatalogEntry): CopyFunction {
+    let format: CopyFunctionCatalogEntry = entry as CopyFunctionCatalogEntry;
+    return format.function;
+}
+
+## The function of the format; CSV when the name of the file tells nothing that is known.
+func copyFormatOf(context: ClientContextBase, info: CopyInfo): CopyFunction {
+    let ifNotFound = if (info.isFormatAutoDetected) {
+        ON_ENTRY_NOT_FOUND_RETURN_NULL
+    } else {
+        ON_ENTRY_NOT_FOUND_THROW_EXCEPTION
+    };
+    match (formatEntry(context, info.format, ifNotFound)) {
+        Some(entry) => { return formatFunctionOf(entry); }
+        None => {}
+    }
+    refuseFormatOfExtension(info.format);
+    match (formatEntry(context, "csv", ON_ENTRY_NOT_FOUND_THROW_EXCEPTION)) {
+        Some(entry) => { return formatFunctionOf(entry); }
+        None => { throw InternalException("A lookup that throws found nothing"); }
+    }
+}
+
+## SELECT … FROM the table of COPY … TO.
+func queryOfTable(info: CopyInfo): SelectNode {
+    let out = SelectNode();
+    let table = BaseTableRef(info.catalog, info.schema, info.table);
+    safe {
+        out.fromTable = Some(table);
+        for (name in info.selectList) {
+            out.selectList.push(ColumnRefExpression([name]));
+        }
+        if (info.selectList.length() == 0) {
+            out.selectList.push(StarExpression());
+        }
+    }
+    return out;
+}
+
+func addQuery(info: CopyInfo) {
+    if (not info.isFrom and info.selectStatement == None) {
+        let target = info;
+        let query = queryOfTable(info);
+        safe { target.selectStatement = Some(query); }
+    }
+}
+
+## `copyToType`: COPY_TO_TYPE_*
+pub func bindCopy(binder: BinderBase, statement: CopyStatement, copyToType: int = COPY_TO_TYPE_COPY_TO_FILE):
+    BoundStatement {
+    let info = statement.info;
+    bindCopyOptions(binder, info);
+    addQuery(info);
+    let function = copyFormatOf(binder.context, info);
+    if (function.body.hasOptions()) {
+        checkCopyOptions(binder.context, info, function);
+    }
+    binder.properties().setOutputType(QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED);
+    binder.properties().setReturnType(STATEMENT_RETURN_TYPE_CHANGED_ROWS);
+    if (info.isFrom) {
+        return bindCopyFrom(binder, info, function);
+    }
+    return bindCopyTo(binder, info, function, copyToType);
+}

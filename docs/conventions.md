@@ -196,6 +196,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - A class with a method `sort` that returns something breaks `list.sort(f)` in the whole program natively
   (`E_OWN_UNKNOWN_TYPE` at a call of `sort`, E19.5). Take another name. The same error comes from a `match` that gives
   either of two parameters: write a function with two `return`s.
+- `f(x) != y` and `f(x) == y` with objects leak the result of the call natively: bind it first (small program, E07.40).
+  A list of objects from a call leaks as an argument of a method that can be overridden, not of a plain function.
+- `catch (E as error) { if (…) { throw error; } }` leaks the error natively when it is not thrown again: keep it in an
+  option and look at it after the `catch` (measured in a small program, E07.41).
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
   `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
   `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the

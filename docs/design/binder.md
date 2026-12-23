@@ -45,7 +45,8 @@ name with its table. If binding failed, that is what an outer query goes on with
 ## Values of constant expressions
 
 `source/execution/constant_evaluation.loup` stands for `ExpressionExecutor::EvaluateScalar` until expressions run (E10):
-it knows constants and casts of them. The binder needs it for the parameters of types and for NULL arguments.
+it knows constants, casts, comparisons, AND, OR, the
+operators and calls of functions with one row of constants, but no CASE and no lambdas. The binder needs it for the parameters of types and for NULL arguments.
 
 ## SELECT
 
@@ -96,6 +97,29 @@ binder makes a `PivotRef` of its own, which has the values already.
 
 `docs/design/table_functions.md`.
 
+## Other statements
+
+`source/planner/planner.loup` makes the plan of a statement; `Binder.bindStatement` hands each kind to its module in
+`source/planner/binder/statement/`. What is not plain from upstream's files:
+
+- **Preprocessor** (`source/planner/statement_preprocessor.loup`): before binding, a PRAGMA that stands for a query
+  becomes the statements of that query. The functions that write these queries are in
+  `source/function/pragma/pragma_query_functions.loup`; the pragmas that set a flag (`pragma_functions.loup`) call
+  `ClientContextBase.setFlag` with upstream's name of the field until the configuration is there (E24).
+- **What a statement needs and changes:** `noteRead` and `noteModification` (`bind_schema_or_catalog.loup`) keep the
+  databases with their kinds of change in the `StatementProperties`.
+- **Dependencies:** while a table, a view or a macro is bound, the `EntryListener` of the entry retriever hears of every
+  entry that is looked up. `DependencyCollector` keeps those that the new entry needs.
+- **Changes of rows:** `bind_insert`, `bind_update`, `bind_delete` and `bind_merge_into` share `bind_returning.loup`
+  (RETURNING, the count, the row ids) and `bind_update_constraints.loup` (the columns that an UPDATE needs beside those
+  that it sets). ON CONFLICT and OR REPLACE become a MERGE INTO (`generate_merge_into.loup`), whose two sides are bound
+  before the join; a `BoundRefWrapper` carries them into it.
+- **COPY:** a format is a `CopyFunction` (`source/function/copy_function.loup`), whose `CopyBody` has the functions that
+  upstream keeps as pointers, with a `has…` for each one that can be missing. `bind_copy_options.loup` binds the
+  options and compares them with those of the format. EXPORT is a COPY for each table below a `LogicalExport`, in an order in
+  which foreign keys find their tables (`source/execution/operator/persistent/export_entries.loup`). Formats themselves
+  come with E21; the tests have some of their own (`tests/harness/copy_formats.loup`).
+
 ## Errors
 
 An error that another scope may still repair comes back in a `BindResult`, or in a `BindError` that the caller passed
@@ -127,3 +151,7 @@ them: the bound tree, the correlated columns, or the error and its position.
 `select_binds.tsv` has random queries over VALUES, with aggregates, windows, subqueries, joins, set operations, CTEs,
 UNNEST, PIVOT and UNPIVOT, and over the tables, views and macros of `bind_entries.tsv` and table functions, with their
 columns and their serialized plans after decorrelation, or the error.
+`statement_binds.tsv` has the other statements, with what the reference plans for them: names, types, properties,
+parameters and the serialized plan, or the error (`tests/harness/bound_statements.loup`). `/*deps*/` in front of a line
+turns on the dependencies of views and macros. `other_entries.tsv` has the entries of a second database, for COPY FROM
+DATABASE and EXPORT. The test also reads each plan back and writes it again. `preprocessed_statements.tsv` has statements and what the preprocessor makes of them.

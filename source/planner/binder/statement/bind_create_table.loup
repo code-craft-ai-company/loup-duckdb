@@ -1,0 +1,492 @@
+@mode(host.dual)
+
+# CREATE TABLE, also with a query.
+# Upstream: src/planner/binder/statement/bind_create_table.cpp but for the constraints (bind_constraints.loup).
+# Not ported here yet: whether a foreign key finds its index in the storage of the other table (E13); the constraints
+# are bound for their errors only, as in upstream.
+
+from catalog.catalog_entry import (Catalog, SchemaCatalogEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from catalog.dependency_list import (LogicalDependencyList);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.engine_enums import (QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED, physicalTypeToChars);
+from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_VIEW_ENTRY, COMPRESSION_TYPE_COMPRESSION_AUTO,
+    CONSTRAINT_TYPE_CHECK, CONSTRAINT_TYPE_FOREIGN_KEY, CONSTRAINT_TYPE_NOT_NULL, CONSTRAINT_TYPE_UNIQUE,
+    FOREIGN_KEY_TYPE_FK_TYPE_FOREIGN_KEY_TABLE, FOREIGN_KEY_TYPE_FK_TYPE_SELF_REFERENCE_TABLE, LOGICAL_TYPE_ID_ANY,
+    LOGICAL_TYPE_ID_UNBOUND);
+from common.enums.compression_type import (COMPRESSION_AVAILABLE, COMPRESSION_DEPRECATED, compressionTypeIsAvailable,
+    compressionTypeToString);
+from common.exception import (BinderException);
+from common.index_map import (IndexSet);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (nullValue);
+from function.compression_types import (compressionSupportsType);
+from parser.column_definition import (ColumnDefinition);
+from parser.column_list import (ColumnList);
+from parser.constraint import (Constraint, ForeignKeyInfo);
+from parser.constraints.check_constraint import (CheckConstraint);
+from parser.constraints.foreign_key_constraint import (ForeignKeyConstraint);
+from parser.constraints.not_null_constraint import (NotNullConstraint);
+from parser.constraints.unique_constraint import (UniqueConstraint);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parsed_expression_iterator import (columnRefsOf);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from parser.query_node import (SelectStatement);
+from planner.bind_result import (BindError);
+from planner.binder.bind_logical_type import (bindLogicalType);
+from planner.binder.dependency_collector import (DependencyCollector);
+from planner.binder.statement.bind_constraints import (bindNewConstraints);
+from planner.binder.tableref.bind_basetableref import (viewSearchPath);
+from planner.binder_base import (ExpressionBinderBase, BinderBase);
+from planner.binding_alias import (BindingAlias);
+from planner.bound_statement import (BoundStatement);
+from planner.expression import (Expression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.parsed_data.bound_create_table_info import (BoundCreateTableInfo);
+
+func setType(column: ColumnDefinition, columnType: LogicalType) {
+    let target = column;
+    safe {
+        target.columnType = columnType;
+    }
+}
+
+func bindColumnTypes(binder: BinderBase, columns: ColumnList) {
+    for (i in 0..columns.physicalColumnCount()) {
+        let column = columns.physicalColumnAt(i);
+        setType(column, bindLogicalType(binder, column.columnType));
+    }
+}
+
+# ---- compression
+
+## VerifyCompressionType
+func verifyCompression(catalog: Catalog, columns: ColumnList) {
+    for (i in 0..columns.logicalColumnCount()) {
+        let column = columns.columnAt(i);
+        let kind = column.compressionType;
+        let available = compressionTypeIsAvailable(kind, catalog.storageVersion());
+        if (available != COMPRESSION_AVAILABLE) {
+            throw BinderException("Can't compress using user-provided compression type '"
+                + compressionTypeToString(kind) + (if (available == COMPRESSION_DEPRECATED) {
+                    "', that type is deprecated and only has decompress support"
+                } else { "', that type is not available yet" }));
+        }
+        if (kind == COMPRESSION_TYPE_COMPRESSION_AUTO) {
+            continue;
+        }
+        let physical = column.columnType.internalType();
+        if (not compressionSupportsType(kind, physical)) {
+            throw BinderException("Can't compress column \"" + column.name + "\" with type '"
+                + column.columnType.toString() + "' (physical: " + physicalTypeToChars(physical)
+                + ") using compression type '" + compressionTypeToString(kind) + "'");
+        }
+    }
+}
+
+# ---- generated columns
+
+## CreateColumnDependencyManager
+func findDependencies(info: BoundCreateTableInfo) {
+    let columns = info.base.columns;
+    for (i in 0..columns.logicalColumnCount()) {
+        let column = columns.columnAt(i);
+        if (column.isGenerated()) {
+            info.columnDependencies.addColumn(column, columns);
+        }
+    }
+}
+
+func generatedType(binder: BinderBase, column: ColumnDefinition, found: LogicalType) {
+    if (column.columnType.id == LOGICAL_TYPE_ID_ANY) {
+        let target = column;
+        safe {
+            target.changeGeneratedExpressionType(found);
+        }
+        setType(column, found);
+    } else if (column.columnType.id == LOGICAL_TYPE_ID_UNBOUND) {
+        setType(column, bindLogicalType(binder, column.columnType));
+    }
+}
+
+func bindGeneratedColumn(binder: BinderBase, clause: ExpressionBinderBase, column: ColumnDefinition) {
+    let written = column.generatedExpression();
+    let copied = written.copy();
+    let bound = clause.bind(copied);
+    if (bound.hasSubquery()) {
+        throw BinderException("Failed to bind generated column '" + column.name
+            + "' because the expression contains a subquery");
+    }
+    generatedType(binder, column, bound.returnType);
+}
+
+## With a binder that knows the table and nothing else.
+func bindGeneratedIn(binder: BinderBase, own: BinderBase, info: BoundCreateTableInfo) {
+    let columns = info.base.columns;
+    let ignored = BindError();
+    let table = own.bindContext.getBinding(BindingAlias(info.base.table), ignored)!;
+    let clause = own.plainBinder();
+    let done = IndexSet();
+    try {
+        for (place in info.columnDependencies.getBindOrder(columns)) {
+            # a column comes once for each one that reads it
+            if (done.contains(place)) {
+                continue;
+            }
+            let column = columns.columnAt(place);
+            bindGeneratedColumn(binder, clause, column);
+            table.setColumnType(place, column.columnType);
+            done.insert(place);
+        }
+    } finally {
+        clause.close();
+    }
+}
+
+## BindGeneratedColumns
+pub func bindGeneratedColumns(binder: BinderBase, info: BoundCreateTableInfo) {
+    let columns = info.base.columns;
+    let index = binder.generateTableIndex();
+    let own = binder.createUnrelated();
+    try {
+        own.setCatalogListener(binder.entryRetriever.listener);
+        own.bindContext.addGenericBinding(index, info.base.table, columns.getColumnNames(), columns.getColumnTypes());
+        bindGeneratedIn(binder, own, info);
+    } finally {
+        own.globalState.release();
+    }
+}
+
+func namesAny(expression: ParsedExpression, columns: ColumnList): bool {
+    let references = columnRefsOf(expression);
+    for (reference in references) {
+        let name = reference.columnName();
+        for (i in 0..columns.logicalColumnCount()) {
+            let column = columns.columnAt(i);
+            if (column.isGenerated() and column.name == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func isGeneratedName(columns: ColumnList, name: string): bool {
+    for (i in 0..columns.logicalColumnCount()) {
+        let column = columns.columnAt(i);
+        if (column.isGenerated() and column.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func readsGenerated(constraint: Constraint, columns: ColumnList): bool {
+    let kind = constraint.constraintType;
+    if (kind == CONSTRAINT_TYPE_CHECK) {
+        let check: CheckConstraint = constraint as CheckConstraint;
+        return namesAny(check.expression, columns);
+    }
+    if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+        let notNull: NotNullConstraint = constraint as NotNullConstraint;
+        return columns.columnAt(notNull.index).isGenerated();
+    }
+    if (kind == CONSTRAINT_TYPE_UNIQUE) {
+        let key: UniqueConstraint = constraint as UniqueConstraint;
+        if (key.hasIndex()) {
+            return columns.columnAt(key.getIndex()).isGenerated();
+        }
+        for (name in key.columns) {
+            if (isGeneratedName(columns, name)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+## AnyConstraintReferencesGeneratedColumn
+func refuseGeneratedInConstraints(info: CreateTableInfo) {
+    var hasGenerated = false;
+    for (i in 0..info.columns.logicalColumnCount()) {
+        hasGenerated = hasGenerated or info.columns.columnAt(i).isGenerated();
+    }
+    if (not hasGenerated) {
+        return;
+    }
+    for (constraint in info.constraints) {
+        if (readsGenerated(constraint, info.columns)) {
+            throw BinderException("Constraints on generated columns are not supported yet");
+        }
+    }
+}
+
+# ---- foreign keys
+
+## FindForeignKeyIndexes
+func foreignKeyIndexes(columns: ColumnList, names: list[string]): list[int] {
+    var out: list[int] = [];
+    for (name in names) {
+        if (not columns.columnExists(name)) {
+            throw BinderException("column \"" + name + "\" named in key does not exist");
+        }
+        let column = columns.columnByName(name);
+        if (column.isGenerated()) {
+            throw BinderException("Failed to create foreign key: referenced column \"" + column.name
+                + "\" is a generated column");
+        }
+        out.push(column.storageOid);
+    }
+    return out;
+}
+
+func namesOfKey(columns: ColumnList, key: UniqueConstraint): list[string] {
+    if (key.hasIndex()) {
+        return [columns.logicalNameAt(key.getIndex())];
+    }
+    return key.columns;
+}
+
+func sameNames(a: list[string], b: list[string]): bool {
+    for (i in 0..a.length()) {
+        if (not ciEquals(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func setPrimaryColumns(foreign: ForeignKeyConstraint, names: list[string]) {
+    let target = foreign;
+    safe {
+        target.pkColumns = names;
+    }
+}
+
+func whyNoKey(columns: ColumnList, foreign: ForeignKeyConstraint, hasConstraint: bool): BinderException {
+    let table = foreign.info.table;
+    if (not hasConstraint) {
+        let wanted = if (foreign.pkColumns.length() == 0) { "primary key" }
+            else { "primary key or unique constraint" };
+        return BinderException("Failed to create foreign key: there is no " + wanted + " for referenced table \""
+            + table + "\"");
+    }
+    for (name in foreign.pkColumns) {
+        if (not columns.columnExists(name)) {
+            return BinderException("Failed to create foreign key: referenced table \"" + table
+                + "\" does not have a column named \"" + name + "\"");
+        }
+    }
+    return BinderException("Failed to create foreign key: referenced table \"" + table
+        + "\" does not have a primary key or unique constraint on the columns " + foreign.pkColumns.join(","));
+}
+
+## FindMatchingPrimaryKeyColumns: without columns, those of the primary key.
+func findPrimaryKey(columns: ColumnList, constraints: list[Constraint], foreign: ForeignKeyConstraint) {
+    let anyPrimaryKey = foreign.pkColumns.length() == 0;
+    var hasConstraint = false;
+    for (constraint in constraints) {
+        if (constraint.constraintType != CONSTRAINT_TYPE_UNIQUE) {
+            continue;
+        }
+        let key: UniqueConstraint = constraint as UniqueConstraint;
+        if (anyPrimaryKey and not key.isPrimaryKey) {
+            continue;
+        }
+        hasConstraint = true;
+        let names = namesOfKey(columns, key);
+        let isSameCount = names.length() == foreign.fkColumns.length();
+        if (anyPrimaryKey) {
+            if (not isSameCount) {
+                throw BinderException("Failed to create foreign key: number of referencing ("
+                    + foreign.fkColumns.join(",") + ") and referenced columns (" + names.join(",") + ") differ");
+            }
+            setPrimaryColumns(foreign, names);
+            return;
+        }
+        if (isSameCount and sameNames(foreign.pkColumns, names)) {
+            return;
+        }
+    }
+    throw whyNoKey(columns, foreign, hasConstraint);
+}
+
+## CheckForeignKeyTypes
+func checkKeyTypes(primary: ColumnList, foreign: ColumnList, primaryKeys: list[int], foreignKeys: list[int]) {
+    for (i in 0..primaryKeys.length()) {
+        let a = primary.physicalColumnAt(primaryKeys[i]);
+        let b = foreign.physicalColumnAt(foreignKeys[i]);
+        if (not a.columnType.equals(b.columnType)) {
+            throw BinderException("Failed to create foreign key: incompatible types between column \"" + a.name
+                + "\" (\"" + a.columnType.toString() + "\") and column \"" + b.name + "\" (\""
+                + b.columnType.toString() + "\")");
+        }
+    }
+}
+
+## Whose columns the key names, and what is known then.
+func resolveKey(info: CreateTableInfo, foreign: ForeignKeyConstraint, columns: ColumnList,
+    constraints: list[Constraint], kind: int, schema: string) {
+    let foreignKeys = foreignKeyIndexes(info.columns, foreign.fkColumns);
+    findPrimaryKey(columns, constraints, foreign);
+    let primaryKeys = foreignKeyIndexes(columns, foreign.pkColumns);
+    checkKeyTypes(columns, info.columns, primaryKeys, foreignKeys);
+    let target = foreign;
+    safe {
+        target.info = ForeignKeyInfo(kind, schema, foreign.info.table, primaryKeys, foreignKeys);
+    }
+}
+
+func referencedTable(binder: BinderBase, foreign: ForeignKeyConstraint): TableCatalogEntry {
+    let lookup = EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, foreign.info.table);
+    let entry = binder.getCatalogEntry("", foreign.info.schema, lookup)!;
+    if (entry.entryType == CATALOG_TYPE_VIEW_ENTRY) {
+        throw BinderException("cannot reference a VIEW with a FOREIGN KEY");
+    }
+    return entry as TableCatalogEntry;
+}
+
+func resolveForeignKey(binder: BinderBase, info: CreateTableInfo, foreign: ForeignKeyConstraint,
+    schema: SchemaCatalogEntry) {
+    # before the other table is looked for
+    foreignKeyIndexes(info.columns, foreign.fkColumns);
+    if (ciEquals(info.table, foreign.info.table)) {
+        resolveKey(info, foreign, info.columns, info.constraints, FOREIGN_KEY_TYPE_FK_TYPE_SELF_REFERENCE_TABLE,
+            foreign.info.schema);
+        return;
+    }
+    let table = referencedTable(binder, foreign);
+    let owner = table.parentSchema();
+    if (owner != schema) {
+        throw BinderException("Creating foreign keys across different schemas or catalogs is not supported");
+    }
+    resolveKey(info, foreign, table.columns, table.constraints, foreign.info.foreignKeyType,
+        table.parentSchemaName());
+}
+
+## BindCreateTableConstraints
+func bindForeignKeys(binder: BinderBase, info: CreateTableInfo, schema: SchemaCatalogEntry) {
+    for (constraint in info.constraints) {
+        if (constraint.constraintType != CONSTRAINT_TYPE_FOREIGN_KEY) {
+            continue;
+        }
+        let foreign: ForeignKeyConstraint = constraint as ForeignKeyConstraint;
+        if (foreign.info.foreignKeyType != FOREIGN_KEY_TYPE_FK_TYPE_FOREIGN_KEY_TABLE) {
+            continue;
+        }
+        if (foreign.info.pkKeys.length() > 0 and foreign.info.fkKeys.length() > 0) {
+            return;
+        }
+        resolveForeignKey(binder, info, foreign, schema);
+    }
+}
+
+# ---- default values
+
+func bindDefault(binder: BinderBase, column: ColumnDefinition): Expression {
+    if (not column.hasDefaultValue()) {
+        return BoundConstantExpression(nullValue(column.columnType));
+    }
+    let written = column.defaultValue();
+    let copied = written.copy();
+    if (copied.hasParameter()) {
+        throw BinderException("DEFAULT values cannot contain parameters");
+    }
+    let clause = binder.constantBinder("DEFAULT value");
+    var bound: Expression? = None;
+    try {
+        clause.setTargetType(column.columnType);
+        bound = Some(clause.bind(copied));
+    } finally {
+        clause.close();
+    }
+    return bound!;
+}
+
+## BindDefaultValues: one for each stored column.
+pub func bindDefaultValues(binder: BinderBase, columns: ColumnList, catalog: string, schema: string):
+    list[Expression] {
+    let own = binder.createWithSearchPath(catalog, if (schema == "") { DEFAULT_SCHEMA } else { schema });
+    var out: list[Expression] = [];
+    for (i in 0..columns.physicalColumnCount()) {
+        let bound = bindDefault(own, columns.physicalColumnAt(i));
+        out.push(bound);
+    }
+    return out;
+}
+
+# ---- the table
+
+func columnsOfQuery(columns: ColumnList, query: BoundStatement): ColumnList {
+    var names = columns.getColumnNames();
+    let count = query.types.length();
+    # without names of its own the table renames what the query has twice
+    let isRenaming = names.length() == 0;
+    if (names.length() > count) {
+        throw BinderException("Target table has more colum names than query result.");
+    }
+    for (i in names.length()..count) {
+        names.push(query.names[i]);
+    }
+    let out = ColumnList(isRenaming);
+    safe {
+        for (i in 0..count) {
+            out.addColumn(ColumnDefinition(names[i], query.types[i]));
+        }
+    }
+    return out;
+}
+
+func bindTableOfQuery(binder: BinderBase, types: BinderBase, info: BoundCreateTableInfo, query: SelectStatement) {
+    let base = info.base;
+    let target = info;
+    let bound = binder.bindStatement(query);
+    safe {
+        base.query = None;
+        target.setQuery(bound.plan);
+        base.columns = columnsOfQuery(base.columns, bound);
+    }
+    bindColumnTypes(types, base.columns);
+}
+
+func bindTableOfColumns(binder: BinderBase, types: BinderBase, info: BoundCreateTableInfo) {
+    let base = info.base;
+    let schema = info.schema;
+    let catalog = schema.parentCatalog();
+    binder.setCatalogListener(Some(DependencyCollector(base.dependencies, catalog, false)));
+    bindColumnTypes(types, base.columns);
+    verifyCompression(catalog, base.columns);
+    findDependencies(info);
+    bindGeneratedColumns(binder, info);
+    bindForeignKeys(binder, base, schema);
+    refuseGeneratedInConstraints(base);
+    bindNewConstraints(binder, base);
+    bindDefaultValues(binder, base.columns, catalog.getName(), schema.name);
+}
+
+## BindCreateTableInfo
+pub func bindCreateTableInfo(binder: BinderBase, base: CreateTableInfo, schema: SchemaCatalogEntry):
+    BoundCreateTableInfo {
+    let info = BoundCreateTableInfo(schema, base);
+    let catalog = schema.parentCatalog();
+    let target = base;
+    safe {
+        target.dependencies = LogicalDependencyList();
+    }
+    # types are first looked up where the table will be
+    let types = binder.createChild();
+    let path = viewSearchPath(catalog, schema.name);
+    types.entryRetriever.setSearchPath(path);
+    match (base.query) {
+        Some(query) => { bindTableOfQuery(binder, types, info, query); }
+        None => { bindTableOfColumns(binder, types, info); }
+    }
+    if (base.columns.physicalColumnCount() == 0) {
+        throw BinderException("Creating a table without physical (non-generated) columns is not supported");
+    }
+    base.dependencies.verify(catalog.getName(), base.table);
+    binder.properties().setOutputType(QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED);
+    return info;
+}

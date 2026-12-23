@@ -1,0 +1,164 @@
+@mode(host.dual)
+
+# What happens to statements before they are bound: a PRAGMA that stands for a query becomes that query, a
+# MultiStatement its statements. Several statements in place of one run in one transaction.
+# Upstream: src/planner/statement_preprocessor.cpp, src/include/duckdb/planner/statement_preprocessor.hpp.
+# Not ported here yet: the transaction that a connection runs this in (`Preprocess`: E09).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (SET_SCOPE_GLOBAL, STATEMENT_TYPE_MULTI_STATEMENT, STATEMENT_TYPE_PRAGMA_STATEMENT,
+    STATEMENT_TYPE_SELECT_STATEMENT, STATEMENT_TYPE_TRANSACTION_STATEMENT,
+    TRANSACTION_INVALIDATION_POLICY_ALL_ERRORS_INVALIDATE_TRANSACTION,
+    TRANSACTION_MODIFIER_TYPE_TRANSACTION_DEFAULT_MODIFIER, TRANSACTION_TYPE_BEGIN_TRANSACTION, TRANSACTION_TYPE_COMMIT,
+    TRANSACTION_TYPE_ROLLBACK);
+from common.types.value import (varcharValue);
+from function.pragma_function import (BoundPragma);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.parsed_data.pragma_info import (PragmaInfo);
+from parser.parsed_data.transaction_info import (TransactionInfo);
+from parser.parser import (Parser);
+from parser.sql_statement import (SQLStatement);
+from parser.statement.multi_statement import (MultiStatement);
+from parser.statement.pragma_statement import (PragmaStatement);
+from parser.statement.set_statement import (SetVariableStatement);
+from parser.statement.transaction_statement import (TransactionStatement);
+from planner.binder import (Binder);
+from planner.binder.statement.bind_pragma import (bindPragmaInfo);
+
+# PreprocessingTransactionHandling
+const WRAP_IN_TRANSACTION: int = 0;
+const SET_INVALIDATION_POLICY: int = 1;
+const NO_HANDLING: int = 2;
+
+## Whether any of the statements needs `preprocessStatements`.
+pub func needsPreprocessing(statements: list[SQLStatement]): bool {
+    for (statement in statements) {
+        let kind = statement.statementType;
+        if (kind == STATEMENT_TYPE_PRAGMA_STATEMENT or kind == STATEMENT_TYPE_MULTI_STATEMENT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func withText(statement: SQLStatement): SQLStatement {
+    let text = statement.toString();
+    let out = statement;
+    safe {
+        out.query = text;
+    }
+    return out;
+}
+
+func transactionStep(kind: int): SQLStatement {
+    let info = TransactionInfo(kind, TRANSACTION_MODIFIER_TYPE_TRANSACTION_DEFAULT_MODIFIER,
+        TRANSACTION_INVALIDATION_POLICY_ALL_ERRORS_INVALIDATE_TRANSACTION, true);
+    let statement = TransactionStatement(info);
+    return withText(statement);
+}
+
+func policyStep(policy: string): SQLStatement {
+    let value = ConstantExpression(varcharValue(policy));
+    let statement = SetVariableStatement("current_transaction_invalidation_policy", value, SET_SCOPE_GLOBAL);
+    return withText(statement);
+}
+
+func handlingOf(count: int, inTransaction: bool): int {
+    if (count <= 1) {
+        return NO_HANDLING;
+    }
+    return if (inTransaction) { SET_INVALIDATION_POLICY } else { WRAP_IN_TRANSACTION };
+}
+
+## AddStatements: what replaces one statement.
+func enclosed(body: list[SQLStatement], handling: int): list[SQLStatement] {
+    var out: list[SQLStatement] = [];
+    if (handling == WRAP_IN_TRANSACTION) {
+        out.push(transactionStep(TRANSACTION_TYPE_BEGIN_TRANSACTION));
+    } else if (handling == SET_INVALIDATION_POLICY) {
+        # a user's transaction is then undone by any error, of the parser and the binder too
+        out.push(policyStep("ALL_ERRORS_INVALIDATE_TRANSACTION"));
+    }
+    for (statement in body) {
+        out.push(statement);
+    }
+    if (handling == WRAP_IN_TRANSACTION) {
+        out.push(transactionStep(TRANSACTION_TYPE_COMMIT));
+    } else if (handling == SET_INVALIDATION_POLICY) {
+        out.push(policyStep("STANDARD_POLICY"));
+    }
+    return out;
+}
+
+## UnpackMultiStatement
+func unpacked(statement: MultiStatement, inTransaction: bool): list[SQLStatement] {
+    # the statements of a PIVOT have a SELECT, and run without a transaction of their own
+    var handling = handlingOf(statement.statements.length(), inTransaction);
+    for (inner in statement.statements) {
+        if (inner.statementType == STATEMENT_TYPE_SELECT_STATEMENT) {
+            handling = NO_HANDLING;
+        }
+    }
+    return enclosed(statement.statements, handling);
+}
+
+func boundPragma(binder: Binder, info: PragmaInfo, position: int): BoundPragma {
+    try {
+        return bindPragmaInfo(binder, info, position);
+    } finally {
+        binder.globalState.release();
+    }
+}
+
+## TryReparsePragma: the statements that a pragma stands for, or the pragma itself.
+pub func statementsOfPragma(context: ClientContextBase, statement: PragmaStatement): list[SQLStatement] {
+    let info = statement.info.copy();
+    let binder = Binder(context);
+    let bound = boundPragma(binder, info, statement.stmtLocation);
+    let body = bound.function.body;
+    if (not body.hasQuery()) {
+        return [statement];
+    }
+    let query = body.query(context, bound.parameters, bound.namedParameters);
+    let grammar = context.parserMatcher();
+    let options = context.parserOptions();
+    let parser = Parser(grammar, options);
+    safe {
+        parser.parseQuery(query);
+    }
+    return parser.statements;
+}
+
+func replacementOf(context: ClientContextBase, statement: SQLStatement, inTransaction: bool): list[SQLStatement] {
+    if (statement.statementType == STATEMENT_TYPE_PRAGMA_STATEMENT) {
+        let body = statementsOfPragma(context, statement as PragmaStatement);
+        return enclosed(body, handlingOf(body.length(), inTransaction));
+    }
+    if (statement.statementType == STATEMENT_TYPE_MULTI_STATEMENT) {
+        return unpacked(statement as MultiStatement, inTransaction);
+    }
+    return [statement];
+}
+
+## PreprocessInternal. `inTransaction` tells whether the connection is in a transaction that a BEGIN started.
+pub func preprocessStatements(context: ClientContextBase, statements: list[SQLStatement],
+    inTransaction: bool): list[SQLStatement] {
+    var out: list[SQLStatement] = [];
+    var begun = false;
+    for (statement in statements) {
+        let replacement = replacementOf(context, statement, inTransaction or begun);
+        for (item in replacement) {
+            out.push(item);
+        }
+        if (statement.statementType == STATEMENT_TYPE_TRANSACTION_STATEMENT) {
+            let change: TransactionStatement = statement as TransactionStatement;
+            let kind = change.info.transactionType;
+            if (kind == TRANSACTION_TYPE_BEGIN_TRANSACTION) {
+                begun = true;
+            } else if (kind == TRANSACTION_TYPE_COMMIT or kind == TRANSACTION_TYPE_ROLLBACK) {
+                begun = false;
+            }
+        }
+    }
+    return out;
+}

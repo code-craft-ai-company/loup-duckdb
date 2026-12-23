@@ -1,0 +1,454 @@
+@mode(host.dual)
+
+# MERGE INTO.
+# Upstream: src/planner/binder/statement/bind_merge_into.cpp.
+
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.column_index import (VIRTUAL_COLUMN_START);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, INSERT_COLUMN_ORDER_INSERT_BY_NAME,
+    JOIN_REF_TYPE_REGULAR, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_VARCHAR, MERGE_ACTION_CONDITION_WHEN_MATCHED,
+    MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_SOURCE, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET,
+    MERGE_ACTION_TYPE_MERGE_DELETE, MERGE_ACTION_TYPE_MERGE_ERROR, MERGE_ACTION_TYPE_MERGE_INSERT,
+    MERGE_ACTION_TYPE_MERGE_UPDATE);
+from common.exception import (BinderException, InternalException, NotImplementedException, ParserException);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue);
+from parser.parsed_expression import (ParsedExpression);
+from parser.statement.merge_into_statement import (MergeIntoAction, MergeIntoStatement);
+from parser.statement.update_statement import (UpdateSetInfo);
+from parser.tableref.bound_ref_wrapper import (BoundRefWrapper);
+from parser.tableref.joinref import (JoinRef);
+from planner.binder.bind_returning import (bindReturning, countStatement, rowIdColumns, scannedTableOf);
+from planner.binder.bind_schema_or_catalog import (noteModification);
+from planner.binder.query_node.plan_subquery import (PlanRoot, planSubqueries);
+from planner.binder.statement.bind_constraints import (bindConstraints);
+from planner.binder.statement.bind_update import (bindUpdateSet, boundDefaultsOf);
+from planner.binder.statement.bind_update_constraints import (bindUpdateConstraints);
+from planner.binder.statement.insert_columns import (bindInsertColumns, checkInsertColumnCount, withDefault);
+from planner.binder.tableref.bind_joinref import (bindJoinRef);
+from planner.binder_base import (BinderBase);
+from planner.binding_alias import (BindingAlias);
+from planner.bound_statement import (BoundStatement);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression_binder.insert_binder import (InsertBinder);
+from planner.expression_binder.projection_binder import (ProjectionBinder);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_merge_into import (BoundMergeIntoAction, LogicalMergeInto, MergeActions);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_update import (LogicalUpdate);
+from planner.statement_properties import (DATABASE_DELETE_DATA, DATABASE_INSERT_DATA, DATABASE_UPDATE_DATA);
+
+const SOURCE_MARKER: string = "source_marker";
+
+## The columns of the source.
+class SourceColumns {
+    pub var aliases: list[BindingAlias] = [];
+    pub var names: list[string] = [];
+
+    pub func constructor(binder: BinderBase) {
+        for (i in 0..binder.bindContext.bindings.length()) {
+            let binding = binder.bindContext.bindings[i];
+            for (name in binding.names) {
+                this.aliases.push(binding.alias);
+                this.names.push(name);
+            }
+        }
+    }
+
+    pub func reference(binder: BinderBase, index: int): ParsedExpression {
+        return binder.bindContext.createColumnReference(this.aliases[index], this.names[index], false);
+    }
+
+    ## GenerateColumnReferences
+    pub func references(binder: BinderBase): list[ParsedExpression] {
+        var out: list[ParsedExpression] = [];
+        for (i in 0..this.names.length()) {
+            let reference = this.reference(binder, i);
+            out.push(reference);
+        }
+        return out;
+    }
+}
+
+## What all actions have in common: the plan, and the projection that has the columns which they need.
+class MergeBinding {
+    pub let merge: LogicalMergeInto;
+    pub let table: TableCatalogEntry;
+    pub let get: LogicalGet;
+    pub let projection: LogicalProjection;
+    pub let source: SourceColumns;
+
+    pub func constructor(merge: LogicalMergeInto, table: TableCatalogEntry, get: LogicalGet,
+        projection: LogicalProjection, source: SourceColumns) {
+        this.merge = merge;
+        this.table = table;
+        this.get = get;
+        this.projection = projection;
+        this.source = source;
+    }
+
+    ## Of an expression only the columns and subqueries go to the projection.
+    pub func bindProjected(binder: BinderBase, written: ParsedExpression, clauseName: string, target: LogicalType):
+        Expression {
+        let projection = this.projection;
+        let clause = ProjectionBinder(binder, projection.tableIndex, projection.expressions, clauseName);
+        var bound: Expression? = None;
+        try {
+            clause.setTargetType(target);
+            bound = Some(clause.bind(written));
+        } finally {
+            clause.close();
+        }
+        safe { projection.setExpressions(clause.projections); }
+        return bound!;
+    }
+}
+
+# ---- the actions
+
+## The assignments of UPDATE without SET: all columns, by the names of the source or by their places.
+func allAssignments(binder: BinderBase, work: MergeBinding, action: MergeIntoAction): UpdateSetInfo {
+    let source = work.source;
+    var names: list[string] = [];
+    var values: list[ParsedExpression] = [];
+    if (action.columnOrder == INSERT_COLUMN_ORDER_INSERT_BY_NAME) {
+        for (i in 0..source.names.length()) {
+            if (not action.excludeColumns.contains(source.names[i])) {
+                names.push(source.names[i]);
+                let value = source.reference(binder, i);
+                values.push(value);
+            }
+        }
+        return UpdateSetInfo(names, values);
+    }
+    let columns = work.table.columns;
+    for (i in 0..columns.physicalColumnCount()) {
+        names.push(columns.physicalNameAt(i));
+    }
+    if (source.names.length() != names.length()) {
+        throw BinderException("Data provided for UPDATE did not match column count in table - expected "
+            + names.length().to_string() + " columns but got " + source.names.length().to_string());
+    }
+    let all = source.references(binder);
+    return UpdateSetInfo(names, all);
+}
+
+func bindUpdateAction(binder: BinderBase, work: MergeBinding, action: MergeIntoAction, out: BoundMergeIntoAction) {
+    let sets = match (action.updateInfo) {
+        Some(written) => { written }
+        None => { allAssignments(binder, work, action) }
+    };
+    let update = LogicalUpdate(work.table);
+    safe { update.setReturnChunk(work.merge.returnChunk); }
+    bindUpdateSet(binder, work.projection, None, sets, work.table, update);
+    bindUpdateConstraints(binder, work.table, work.get, work.projection, update);
+    let result = out;
+    safe {
+        result.columns = update.columns;
+        result.expressions = update.expressions;
+        result.updateIsDelAndInsert = update.updateIsDelAndInsert;
+    }
+}
+
+func bindInsertedValue(binder: BinderBase, written: ParsedExpression, target: LogicalType): Expression {
+    let clause = InsertBinder(binder);
+    var bound: Expression? = None;
+    try {
+        clause.setTargetType(target);
+        bound = Some(clause.bind(written));
+    } finally {
+        clause.close();
+    }
+    return bound!;
+}
+
+func bindInsertAction(binder: BinderBase, work: MergeBinding, action: MergeIntoAction, out: BoundMergeIntoAction) {
+    let byName = action.columnOrder == INSERT_COLUMN_ORDER_INSERT_BY_NAME;
+    if (byName and action.insertColumns.length() > 0) {
+        throw InternalException("INSERT BY NAME cannot be combined with a column list");
+    }
+    let names = if (byName) { work.source.names } else { action.insertColumns };
+    let columns = bindInsertColumns(work.table, names, action.defaultValues);
+    let written = if (not action.defaultValues and action.expressions.length() == 0) {
+        work.source.references(binder)
+    } else { action.expressions };
+    checkInsertColumnCount(columns.types.length(), written.length(), names.length() > 0, work.table.name);
+    let values = LogicalProjection(0, []);
+    for (i in 0..written.length()) {
+        let column = columns.columns[i];
+        let expression = written[i];
+        let value = withDefault(expression, column);
+        let bound = bindInsertedValue(binder, value, column.columnType);
+        safe { values.addExpression(bound); }
+    }
+    let result = out;
+    let projection = work.projection;
+    safe {
+        result.columnIndexMap = columns.places;
+        for (i in 0..values.expressions.length()) {
+            let bound = values.expressions[i];
+            let place = ColumnBinding(projection.tableIndex, projection.expressions.length());
+            result.expressions.push(BoundColumnRefExpression("", bound.returnType, place));
+            projection.addExpression(bound);
+        }
+    }
+}
+
+## BindMergeAction
+func bindMergeAction(binder: BinderBase, work: MergeBinding, action: MergeIntoAction): BoundMergeIntoAction {
+    let out = BoundMergeIntoAction(action.actionType);
+    match (action.condition) {
+        Some(written) => {
+            let bound = work.bindProjected(binder, written, "WHERE clause", LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+            safe { out.condition = Some(bound); }
+        }
+        None => {}
+    }
+    if (action.actionType == MERGE_ACTION_TYPE_MERGE_UPDATE) {
+        bindUpdateAction(binder, work, action, out);
+    } else if (action.actionType == MERGE_ACTION_TYPE_MERGE_INSERT) {
+        bindInsertAction(binder, work, action, out);
+    } else if (action.actionType == MERGE_ACTION_TYPE_MERGE_ERROR) {
+        for (i in 0..action.expressions.length()) {
+            let written = action.expressions[i];
+            let bound = work.bindProjected(binder, written, "Error Message", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            safe { out.expressions.push(bound); }
+        }
+    }
+    return out;
+}
+
+## CheckMergeAction
+func checkMergeAction(action: MergeIntoAction) {
+    let kind = action.actionType;
+    if (action.actionCondition == MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET
+        and (kind == MERGE_ACTION_TYPE_MERGE_UPDATE or kind == MERGE_ACTION_TYPE_MERGE_DELETE)) {
+        throw ParserException("WHEN NOT MATCHED (BY TARGET) cannot be combined with UPDATE or DELETE actions - as "
+            + "there is no corresponding row in the target to update or delete.\nDid you mean to use WHEN MATCHED or "
+            + "WHEN NOT MATCHED BY SOURCE?");
+    }
+}
+
+func hasCondition(statement: MergeIntoStatement, condition: int): bool {
+    for (action in statement.actions) {
+        if (action.actionCondition == condition) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The actions for one condition, if there are any.
+func bindActions(binder: BinderBase, work: MergeBinding, statement: MergeIntoStatement, condition: int):
+    MergeActions? {
+    if (not hasCondition(statement, condition)) {
+        return None;
+    }
+    let out = MergeActions(condition, []);
+    for (i in 0..statement.actions.length()) {
+        let action = statement.actions[i];
+        if (action.actionCondition == condition) {
+            checkMergeAction(action);
+            let bound = bindMergeAction(binder, work, action);
+            safe { out.actions.push(bound); }
+        }
+    }
+    return Some(out);
+}
+
+# ---- the join
+
+func joinTypeOf(statement: MergeIntoStatement): int {
+    let bySource = hasCondition(statement, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_SOURCE);
+    if (hasCondition(statement, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET)) {
+        return if (bySource) { JOIN_TYPE_OUTER } else { JOIN_TYPE_LEFT };
+    }
+    return if (bySource) { JOIN_TYPE_RIGHT } else { JOIN_TYPE_INNER };
+}
+
+func planJoin(binder: BinderBase, statement: MergeIntoStatement, source: BoundRefWrapper, target: BoundRefWrapper):
+    LogicalOperator {
+    let join = JoinRef(JOIN_REF_TYPE_REGULAR, source, target, joinTypeOf(statement));
+    safe {
+        match (statement.joinCondition) {
+            Some(condition) => { join.condition = Some(condition); }
+            None => { join.usingColumns = statement.usingColumns; }
+        }
+    }
+    return bindJoinRef(binder, join).root();
+}
+
+func joinBelow(root: LogicalOperator): LogicalOperator {
+    var op = root;
+    while (op.children.length() == 1) {
+        op = op.children[0];
+    }
+    if (op.children.length() != 2) {
+        throw NotImplementedException("Expected a join after binding a join operator - but got a " + op.getName());
+    }
+    return op;
+}
+
+## RewriteMergeBindings of an expression
+func rewriteBindings(e: Expression, before: list[ColumnBinding], tableIndex: int) {
+    let tree = e;
+    if (tree.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let reference: BoundColumnRefExpression = tree as BoundColumnRefExpression;
+        for (i in 0..before.length()) {
+            if (reference.binding.equals(before[i])) {
+                safe { reference.setBinding(ColumnBinding(tableIndex, i)); }
+                return;
+            }
+        }
+        return;
+    }
+    for (i in 0..tree.childCount()) {
+        let child = tree.childAt(i);
+        rewriteBindings(child, before, tableIndex);
+    }
+}
+
+func rewriteBindingsOf(op: LogicalOperator, before: list[ColumnBinding], tableIndex: int) {
+    for (i in 0..op.expressionCount()) {
+        let expression = op.expressionAt(i);
+        rewriteBindings(expression, before, tableIndex);
+    }
+}
+
+## Above the source a column that is not NULL, which tells where a row of the target has a source.
+func addSourceMarker(binder: BinderBase, work: MergeBinding, root: LogicalOperator, join: LogicalOperator,
+    side: int) {
+    let index = binder.generateTableIndex();
+    let source = join.children[side];
+    safe { source.resolveOperatorTypes(); }
+    let before = source.columnBindings();
+    let marked = LogicalProjection(index, []);
+    let integer = LogicalType(LOGICAL_TYPE_ID_INTEGER);
+    let marker = BoundConstantExpression(integerValue(integer, 42));
+    let above = join;
+    safe {
+        for (i in 0..before.length()) {
+            marked.addExpression(BoundColumnRefExpression("", source.types[i], before[i]));
+        }
+        marker.setAlias(SOURCE_MARKER);
+        marked.addExpression(marker);
+        marked.addChild(source);
+        above.setChildAt(side, marked);
+    }
+    let projection = work.projection;
+    rewriteBindingsOf(projection, before, index);
+    rewriteBindingsOf(root, before, index);
+    rewriteBindingsOf(above, before, index);
+    rewriteBindingsOf(work.merge, before, index);
+    let merge = work.merge;
+    safe {
+        merge.setSourceMarker(projection.expressions.length());
+        projection.addExpression(BoundColumnRefExpression(SOURCE_MARKER, integer,
+            ColumnBinding(index, before.length())));
+    }
+}
+
+# ---- the statement
+
+func modificationOf(statement: MergeIntoStatement): int {
+    var changes = [false, false, false];
+    for (action in statement.actions) {
+        changes[0] = changes[0] or action.actionType == MERGE_ACTION_TYPE_MERGE_UPDATE;
+        changes[1] = changes[1] or action.actionType == MERGE_ACTION_TYPE_MERGE_DELETE;
+        changes[2] = changes[2] or action.actionType == MERGE_ACTION_TYPE_MERGE_INSERT;
+    }
+    return (if (changes[0]) { DATABASE_UPDATE_DATA } else { 0 }) + (if (changes[1]) { DATABASE_DELETE_DATA } else { 0 })
+        + (if (changes[2]) { DATABASE_INSERT_DATA } else { 0 });
+}
+
+func planSubqueriesOf(binder: BinderBase, projection: LogicalProjection, plan: LogicalOperator): LogicalOperator {
+    let root = PlanRoot(binder, plan);
+    let target = projection;
+    for (i in 0..target.expressions.length()) {
+        let expression = target.expressions[i];
+        let planned = planSubqueries(expression, root);
+        safe { target.setExpression(i, planned); }
+    }
+    return root.plan;
+}
+
+func addActionsTo(merge: LogicalMergeInto, actions: MergeActions?) {
+    let target = merge;
+    match (actions) {
+        Some(found) => { safe { target.actions.push(found); } }
+        None => {}
+    }
+}
+
+func planMerge(binder: BinderBase, statement: MergeIntoStatement, work: MergeBinding, source: BoundRefWrapper,
+    target: BoundRefWrapper) {
+    let merge = work.merge;
+    let table = work.table;
+    # these see one side only
+    let bySource = bindActions(target.binder, work, statement, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_SOURCE);
+    let byTarget = bindActions(source.binder, work, statement, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET);
+    let joined = planJoin(binder, statement, source, target);
+    let join = joinBelow(joined);
+    # the plan of a RIGHT join is a LEFT join of the other side
+    let side = if (joinTypeOf(statement) == JOIN_TYPE_RIGHT) { 1 } else { 0 };
+    let defaults = boundDefaultsOf(binder, table);
+    let constraints = bindConstraints(binder, table.constraints, table.name, table.columns);
+    safe {
+        merge.setReturnChunk(statement.returningList.length() > 0);
+        merge.setBoundDefaults(defaults);
+        merge.setBoundConstraints(constraints);
+    }
+    let matched = bindActions(binder, work, statement, MERGE_ACTION_CONDITION_WHEN_MATCHED);
+    addActionsTo(merge, matched);
+    addActionsTo(merge, bySource);
+    addActionsTo(merge, byTarget);
+    let projection = work.projection;
+    let root = planSubqueriesOf(binder, projection, joined);
+    if (bySource != None) {
+        addSourceMarker(binder, work, root, join, side);
+    }
+    safe { merge.setRowIdStart(projection.expressions.length()); }
+    let rowIds = rowIdColumns(table, work.get);
+    safe {
+        for (i in 0..rowIds.length()) {
+            projection.addExpression(rowIds[i]);
+        }
+        projection.addChild(root);
+        merge.addChild(projection);
+    }
+}
+
+pub func bindMergeInto(binder: BinderBase, statement: MergeIntoStatement): BoundStatement {
+    let targetBinder = binder.createChild();
+    let alias = statement.target.alias;
+    let target = BoundRefWrapper(targetBinder.bindTableRef(statement.target), targetBinder);
+    let root = target.bound.root();
+    match (scannedTableOf(root)) {
+        Some(table) => {
+            if (not table.temporary) {
+                noteModification(binder, table.parentCatalog(), modificationOf(statement));
+            }
+            let sourceBinder = binder.createChild();
+            let source = BoundRefWrapper(sourceBinder.bindTableRef(statement.source), sourceBinder);
+            let merge = LogicalMergeInto(table, binder.generateTableIndex());
+            let projection = LogicalProjection(binder.generateTableIndex(), []);
+            let get: LogicalGet = root as LogicalGet;
+            let columns = SourceColumns(sourceBinder);
+            let work = MergeBinding(merge, table, get, projection, columns);
+            planMerge(binder, statement, work, source, target);
+            if (not merge.returnChunk) {
+                return countStatement(binder, merge);
+            }
+            let extra = VirtualColumns();
+            extra.add(VIRTUAL_COLUMN_START, "merge_action", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            return bindReturning(binder, statement.returningList, table, alias, merge.tableIndex, merge, extra);
+        }
+        None => { throw BinderException("Can only merge into base tables!"); }
+    }
+}

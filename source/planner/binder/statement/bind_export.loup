@@ -1,0 +1,245 @@
+@mode(host.dual)
+
+# EXPORT DATABASE.
+# Upstream: src/planner/binder/statement/bind_export.cpp. ReorderTableEntries is in
+# execution/operator/persistent/export_entries.loup.
+
+from catalog.catalog import (CatalogEntryRetriever, getSchemas);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.engine_enums import (COPY_TO_TYPE_EXPORT_DATABASE, LOGICAL_OPERATOR_TYPE_LOGICAL_UNION,
+    QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED, STATEMENT_RETURN_TYPE_NOTHING);
+from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, CONSTRAINT_TYPE_NOT_NULL, LOGICAL_TYPE_ID_INTEGER);
+from common.exception import (NotImplementedException);
+from common.file_system import (joinPath);
+from common.string_util import (ciEquals, lower);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue, varcharValue);
+from execution.operator.persistent.export_entries import (orderedByForeignKeys);
+from function.copy_function import (COPY_OPTION_READ_ONLY, CopyFunction);
+from parser.constraints.not_null_constraint import (NotNullConstraint);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.named_expressions import (NamedValues, orderedValues);
+from parser.parsed_data.copy_info import (CopyInfo);
+from parser.parsed_data.exported_table_data import (BoundExportData, ExportedTableData);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from parser.query_node.select_node import (SelectNode);
+from parser.statement.copy_statement import (CopyStatement);
+from parser.statement.export_statement import (ExportStatement);
+from parser.tableref.basetableref import (BaseTableRef);
+from planner.binder.statement.bind_copy import (bindCopy);
+from planner.binder.statement.bind_copy_options import (bindCopyOptions, copyOptionNamed, fullCopyOptions, withValues);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement, successStatement);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_export import (LogicalExport);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+from storage.serialization.serialize_logical_copy import (copyFunctionOf);
+
+## SanitizeExportIdentifier: lowercase letters, and an underscore for every other byte.
+func sanitized(name: string): string {
+    var out = "";
+    for (c in name) {
+        if (c >= "a" and c <= "z") {
+            out = out + c;
+        } else if (c >= "A" and c <= "Z") {
+            out = out + lower(c);
+        } else {
+            out = out + "_".repeat(c.byteLength());
+        }
+    }
+    return out;
+}
+
+## CreateFileName
+func exportFileName(suffix: string, table: TableCatalogEntry, extension: string): string {
+    let name = sanitized(table.name) + suffix + "." + extension;
+    let schema = table.schema.name;
+    return if (schema == DEFAULT_SCHEMA) { name } else { sanitized(schema) + "_" + name };
+}
+
+## CreateSelectStatement: the columns that are stored.
+func exportQueryOf(catalog: string, table: TableCatalogEntry): SelectNode {
+    let out = SelectNode();
+    let from_ = BaseTableRef(catalog, table.schema.name, table.name);
+    safe {
+        out.fromTable = Some(from_);
+        for (i in 0..table.columns.physicalColumnCount()) {
+            out.selectList.push(ColumnRefExpression([table.columns.physicalNameAt(i)]));
+        }
+    }
+    return out;
+}
+
+func notNullColumns(table: TableCatalogEntry): list[string] {
+    var out: list[string] = [];
+    for (constraint in table.constraints) {
+        if (constraint.constraintType == CONSTRAINT_TYPE_NOT_NULL) {
+            let notNull: NotNullConstraint = constraint as NotNullConstraint;
+            out.push(table.columns.logicalNameAt(notNull.index));
+        }
+    }
+    return out;
+}
+
+## Binder::UnionOperators
+pub func unionOperators(binder: BinderBase, nodes: list[LogicalOperator]): LogicalOperator? {
+    if (nodes.length() == 0) {
+        return None;
+    }
+    if (nodes.length() == 1) {
+        return Some(nodes[0]);
+    }
+    let union: LogicalOperator = LogicalSetOperation(binder.generateTableIndex(), 1, nodes,
+        LOGICAL_OPERATOR_TYPE_LOGICAL_UNION, true, false);
+    return Some(union);
+}
+
+func tablesToExport(context: ClientContextBase, catalog: string): list[TableCatalogEntry] {
+    var out: list[TableCatalogEntry] = [];
+    let retriever = CatalogEntryRetriever(context);
+    let schemas = getSchemas(retriever, catalog);
+    for (schema in schemas) {
+        let transaction = context.catalogTransaction(schema.parentCatalog());
+        let entries = schema.scan(transaction, CATALOG_TYPE_TABLE_ENTRY);
+        for (entry in entries) {
+            if (entry.entryType == CATALOG_TYPE_TABLE_ENTRY) {
+                out.push(entry as TableCatalogEntry);
+            }
+        }
+    }
+    return orderedByForeignKeys(out);
+}
+
+## The COPY of each table, and what is noted of it.
+class Exports {
+    let binder: BinderBase;
+    let info: CopyInfo;
+    let catalog: string;
+    let extension: string;
+    var paths: list[string] = [];
+    pub var nodes: list[LogicalOperator] = [];
+    pub var data: list[ExportedTableData] = [];
+
+    pub func constructor(binder: BinderBase, info: CopyInfo, catalog: string, extension: string) {
+        this.binder = binder;
+        this.info = info;
+        this.catalog = catalog;
+        this.extension = extension;
+    }
+
+    ## A path that no other table has.
+    modifier func pathOf(table: TableCatalogEntry): string {
+        var id = 0;
+        while (true) {
+            let suffix = if (id == 0) { "" } else { "_" + id.to_string() };
+            let path = joinPath(this.info.filePath, exportFileName(suffix, table, this.extension));
+            if (not this.paths.contains(path)) {
+                this.paths.push(path);
+                return path;
+            }
+            id = id + 1;
+        }
+        return "";
+    }
+
+    pub modifier func add(table: TableCatalogEntry) {
+        let info = CopyInfo();
+        let path = this.pathOf(table);
+        let query = exportQueryOf(this.catalog, table);
+        safe {
+            info.format = this.info.format;
+            info.options = this.info.options;
+            info.filePath = path;
+            info.catalog = this.catalog;
+            info.schema = table.schema.name;
+            info.table = table.name;
+            info.selectStatement = Some(query);
+        }
+        this.data.push(ExportedTableData(info.table, info.schema, this.catalog, path, notNullColumns(table)));
+        let own = this.binder.createChild();
+        let bound = bindCopy(own, CopyStatement(info), COPY_TO_TYPE_EXPORT_DATABASE);
+        this.nodes.push(bound.root());
+    }
+}
+
+func hasOption(options: list[NamedValues], name: string): bool {
+    for (option in options) {
+        if (ciEquals(option.name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The options for reading CSV files, with the defaults for what is not said.
+func csvOptions(options: list[NamedValues]): list[NamedValues] {
+    var out: list[NamedValues] = [];
+    for (option in options) {
+        if (not ciEquals(option.name, "force_quote")) {
+            out.push(option);
+        }
+    }
+    if (not hasOption(options, "header")) {
+        let one = integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), 1);
+        out = withValues(out, NamedValues("header", [one]));
+    }
+    if (not hasOption(options, "delimiter") and not hasOption(options, "sep") and not hasOption(options, "delim")) {
+        out = withValues(out, NamedValues("delimiter", [varcharValue(",")]));
+    }
+    if (not hasOption(options, "quote")) {
+        out = withValues(out, NamedValues("quote", [varcharValue("\"")]));
+    }
+    return out;
+}
+
+## What load.sql gives to COPY … FROM: not the options that are only for writing.
+func optionsForReading(context: ClientContextBase, info: CopyInfo, function: CopyFunction): list[NamedValues] {
+    let given = if (info.format == "csv") { orderedValues(csvOptions(info.options)) } else { info.options };
+    if (not function.body.hasOptions()) {
+        return given;
+    }
+    let known = fullCopyOptions(context, function, COPY_OPTION_READ_ONLY);
+    var out: list[NamedValues] = [];
+    for (option in given) {
+        match (copyOptionNamed(known, option.name)) {
+            Some(_) => { out.push(option); }
+            None => {}
+        }
+    }
+    return out;
+}
+
+pub func bindExport(binder: BinderBase, statement: ExportStatement): BoundStatement {
+    let info = statement.info;
+    let context = binder.context;
+    bindCopyOptions(binder, info);
+    let function = copyFunctionOf(context, "", info.format);
+    if (not function.body.hasBind()) {
+        throw NotImplementedException("COPY TO is not supported for FORMAT \"" + info.format + "\"");
+    }
+    let exports = Exports(binder, info, statement.database, function.extension);
+    let tables = tablesToExport(context, statement.database);
+    for (table in tables) {
+        safe { exports.add(table); }
+    }
+    let child = unionOperators(binder, exports.nodes);
+    # the folder has to be there before the files are written
+    if (not context.directoryExists(info.filePath)) {
+        context.createDirectory(info.filePath);
+    }
+    let options = optionsForReading(context, info, function);
+    let target = info;
+    safe {
+        target.catalog = statement.database;
+        target.options = options;
+    }
+    let plan = LogicalExport(function, info, BoundExportData(exports.data));
+    match (child) {
+        Some(writes) => { safe { plan.addChild(writes); } }
+        None => {}
+    }
+    binder.properties().setOutputType(QUERY_RESULT_OUTPUT_TYPE_FORCE_MATERIALIZED);
+    binder.properties().setReturnType(STATEMENT_RETURN_TYPE_NOTHING);
+    return successStatement(plan);
+}

@@ -1,0 +1,271 @@
+@mode(host.dual)
+
+# CREATE MACRO: a definition is bound once, to find its mistakes.
+# Upstream: Binder::BindCreateFunctionInfo of src/planner/binder/statement/bind_create.cpp.
+
+from catalog.catalog import (EntryListener, getCatalog);
+from catalog.catalog_entry import (Catalog, SchemaCatalogEntry);
+from common.enum_util import (CATALOG_TYPE_MACRO_ENTRY, CATALOG_TYPE_TABLE_MACRO_ENTRY, EXPRESSION_TYPE_VALUE_CONSTANT,
+    LOGICAL_TYPE_ID_UNBOUND, LOGICAL_TYPE_ID_UNKNOWN);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, DuckDBException, EXCEPTION_PARAMETER_NOT_RESOLVED, InternalException);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from function.macro_function import (MacroFunction);
+from function.scalar_macro_function import (ScalarMacroFunction);
+from function.table_macro_function import (TableMacroFunction);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.named_expressions import (NamedExpression);
+from parser.parsed_data.create_macro_info import (CreateMacroInfo);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parsed_expression_iterator import (QueryWalk, walkQueryNode);
+from planner.bind_result import (BindError);
+from planner.binder.bind_logical_type import (bindLogicalType);
+from planner.binder.bind_schema_or_catalog import (bindCreateSchema, searchSchema);
+from planner.binder.dependency_collector import (DependencyCollector);
+from planner.binder.expression.bind_columnref_expression import (qualifyColumnNamesIn);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.expression_binder.select_binder import (SelectBinder);
+from planner.query_node.bound_select_node import (BoundGroupInformation, BoundSelectNode);
+from planner.table_binding import (DummyBinding);
+
+## The storage version of v1.4.0, the first one that keeps the types of parameters.
+const VERSION_WITH_TYPES: int = 6;
+
+func nameOfParameter(function: MacroFunction, place: int): string {
+    let parameter: ColumnRefExpression = function.parameters[place] as ColumnRefExpression;
+    return parameter.columnName();
+}
+
+class ParameterCheck : QueryWalk {
+    pub func constructor() { super(); }
+
+    pub override safe func expression(expression: ParsedExpression): ParsedExpression {
+        checkNoParameters(expression);
+        return expression;
+    }
+}
+
+func checkNoParameters(expression: ParsedExpression) {
+    if (expression.hasParameter()) {
+        throw BinderException("Parameter expressions within macro's are not supported!");
+    }
+}
+
+class NameQualifier : QueryWalk {
+    let binder: BinderBase;
+
+    pub func constructor(binder: BinderBase) {
+        super();
+        this.binder = binder;
+    }
+
+    pub override safe func expression(expression: ParsedExpression): ParsedExpression {
+        return qualifyColumnNamesIn(this.binder, expression);
+    }
+}
+
+func checkDefinition(function: MacroFunction, isTable: bool) {
+    if (isTable) {
+        let table: TableMacroFunction = function as TableMacroFunction;
+        walkQueryNode(ParameterCheck(), table.queryNode);
+    } else {
+        let scalar: ScalarMacroFunction = function as ScalarMacroFunction;
+        checkNoParameters(scalar.expression);
+    }
+}
+
+## The default value as a constant.
+func constantDefault(binder: BinderBase, name: string, expression: ParsedExpression): ParsedExpression {
+    if (expression.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+        return expression;
+    }
+    let clause = binder.constantBinder("Default value for parameter '" + name + "'");
+    var value: Value? = None;
+    try {
+        let copied = expression.copy();
+        let bound = clause.bind(copied);
+        if (not bound.isFoldable()) {
+            throw BinderException("Default value '" + expression.toString() + "' for parameter '" + name
+                + "' is not a constant expression.");
+        }
+        value = Some(binder.evaluateScalar(bound));
+    } finally {
+        clause.close();
+    }
+    let out = ConstantExpression(value!);
+    safe {
+        out.alias = name;
+    }
+    return out;
+}
+
+func foldDefaults(binder: BinderBase, function: MacroFunction) {
+    var defaults: list[NamedExpression] = [];
+    for (parameter in function.defaultParameters) {
+        match (parameter.expression) {
+            Some(expression) => {
+                let constant = constantDefault(binder, parameter.name, expression);
+                defaults.push(NamedExpression(parameter.name, Some(constant)));
+            }
+            None => { throw InternalException("A default value that is not there"); }
+        }
+    }
+    let target = function;
+    safe {
+        target.defaultParameters = defaults;
+    }
+}
+
+func checkDefaultType(binder: BinderBase, function: MacroFunction, name: string, wanted: LogicalType) {
+    for (parameter in function.defaultParameters) {
+        if (not ciEquals(parameter.name, name)) {
+            continue;
+        }
+        let constant: ConstantExpression = parameter.expression! as ConstantExpression;
+        let cost = binder.casts.implicitCost(constant.value.valueType, wanted, binder.context.oldImplicitCasting());
+        if (cost < 0) {
+            throw BinderException("Default value '" + constant.toString() + "' for parameter '" + name
+                + "' cannot be implicitly cast to '" + wanted.toString() + "'. Please add an explicit type cast.");
+        }
+        return;
+    }
+}
+
+func bindParameterTypes(binder: BinderBase, function: MacroFunction) {
+    var types: list[LogicalType] = [];
+    for (i in 0..function.types.length()) {
+        let written = function.types[i];
+        if (written.id == LOGICAL_TYPE_ID_UNKNOWN) {
+            types.push(written);
+            continue;
+        }
+        let bound = if (written.id == LOGICAL_TYPE_ID_UNBOUND) { bindLogicalType(binder, written) } else { written };
+        types.push(bound);
+        checkDefaultType(binder, function, nameOfParameter(function, i), bound);
+    }
+    let target = function;
+    safe {
+        target.types = types;
+    }
+}
+
+func overloadTypes(function: MacroFunction): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (i in 0..function.parameters.length()) {
+        out.push(if (function.types.length() == 0) { LogicalType(LOGICAL_TYPE_ID_UNKNOWN) } else { function.types[i] });
+    }
+    return out;
+}
+
+func sameTypes(a: list[LogicalType], b: list[LogicalType]): bool {
+    if (a.length() != b.length()) {
+        return false;
+    }
+    for (i in 0..a.length()) {
+        if (not a[i].equals(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func bindScalarDefinition(binder: BinderBase, function: ScalarMacroFunction) {
+    let node = BoundSelectNode(BoundStatement(), 0);
+    let clause = SelectBinder(binder, node, BoundGroupInformation());
+    try {
+        let copied = function.expression.copy();
+        let qualified = qualifyColumnNamesIn(binder, copied);
+        let failure = BindError();
+        clause.bindPart(qualified, 0, failure, false);
+        if (failure.hasError()) {
+            failure.raise();
+        }
+    } finally {
+        clause.close();
+    }
+}
+
+func bindTableDefinition(binder: BinderBase, function: TableMacroFunction) {
+    let node = function.queryNode.copy();
+    walkQueryNode(NameQualifier(binder), node);
+    binder.bindNode(node);
+}
+
+## What the definition needs from the catalog, when macros keep that.
+func collectorOf(binder: BinderBase, info: CreateMacroInfo, catalog: Catalog): EntryListener? {
+    if (not binder.context.enableMacroDependencies()) {
+        return None;
+    }
+    return Some(DependencyCollector(info.dependencies, catalog));
+}
+
+func tryDefinition(binder: BinderBase, info: CreateMacroInfo, function: MacroFunction, catalog: Catalog) {
+    let collector = collectorOf(binder, info, catalog);
+    try {
+        if (info.catalogType == CATALOG_TYPE_MACRO_ENTRY) {
+            if (collector != None) {
+                binder.setCatalogListener(collector);
+            }
+            bindScalarDefinition(binder, function as ScalarMacroFunction);
+        } else {
+            let child = binder.createChild();
+            if (collector != None) {
+                child.setCatalogListener(collector);
+            }
+            bindTableDefinition(child, function as TableMacroFunction);
+        }
+    } catch (DuckDBException as error) {
+        # a macro whose parameters have no types yet is bound where it is used
+        let data = errorOf(error);
+        if (data.kind != EXCEPTION_PARAMETER_NOT_RESOLVED) {
+            data.raise();
+        }
+    }
+}
+
+func checkTypesCanBeStored(info: CreateMacroInfo, function: MacroFunction, catalog: Catalog) {
+    let version = catalog.storageVersion();
+    if (info.temporary or version < 0 or version >= VERSION_WITH_TYPES) {
+        return;
+    }
+    for (t in function.types) {
+        if (t.id != LOGICAL_TYPE_ID_UNKNOWN) {
+            throw BinderException("Typed macro parameters are only supported for storage versions v1.4.0 and "
+                + "higher.\nUse an in-memory database, ATTACH with (STORAGE_VERSION v1.4.0), or create a TEMP macro");
+        }
+    }
+}
+
+## BindCreateFunctionInfo
+pub func bindCreateMacro(binder: BinderBase, info: CreateMacroInfo): SchemaCatalogEntry {
+    searchSchema(binder.context, info);
+    let catalog = getCatalog(binder.context, info.catalog);
+    let isTable = info.catalogType == CATALOG_TYPE_TABLE_MACRO_ENTRY;
+    var overloads: list[list[LogicalType]] = [];
+    for (function in info.macros) {
+        checkTypesCanBeStored(info, function, catalog);
+        checkDefinition(function, isTable);
+        foldDefaults(binder, function);
+        bindParameterTypes(binder, function);
+        let types = overloadTypes(function);
+        for (other in overloads) {
+            if (sameTypes(other, types)) {
+                throw BinderException("Ambiguity in macro overloads - macro " + info.name
+                    + "() has multiple definitions with the same parameters");
+            }
+        }
+        overloads.push(types);
+        var names: list[string] = [];
+        for (i in 0..function.parameters.length()) {
+            names.push(nameOfParameter(function, i));
+        }
+        binder.setMacroBinding(Some(DummyBinding(types, names, info.name)));
+        tryDefinition(binder, info, function, catalog);
+    }
+    binder.setMacroBinding(None);
+    return bindCreateSchema(binder, info);
+}

@@ -1,0 +1,451 @@
+@mode(host.dual)
+
+# INSERT … ON CONFLICT is a MERGE INTO whose source is called "excluded".
+# Upstream: Binder::GenerateMergeInto, CreateSetInfoForReplace, GetConflictColumnNames and DoUpdateSetQualify of
+# src/planner/binder/statement/bind_insert.cpp.
+
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.enum_util import (EXPRESSION_CLASS_COLUMN_REF, EXPRESSION_CLASS_FUNCTION, EXPRESSION_CLASS_LAMBDA,
+    EXPRESSION_CLASS_SUBQUERY, EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_CONJUNCTION_AND,
+    EXPRESSION_TYPE_CONJUNCTION_OR, INSERT_COLUMN_ORDER_INSERT_BY_NAME, INSERT_COLUMN_ORDER_INSERT_BY_POSITION,
+    MERGE_ACTION_CONDITION_WHEN_MATCHED, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET,
+    MERGE_ACTION_TYPE_MERGE_INSERT, MERGE_ACTION_TYPE_MERGE_UPDATE, ON_CONFLICT_ACTION_NOTHING,
+    ON_CONFLICT_ACTION_REPLACE, ON_CONFLICT_ACTION_UPDATE);
+from common.exception import (BinderException);
+from common.index_map import (IndexSet);
+from common.string_util import (ciEquals);
+from parser.column_definition import (ColumnDefinition);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.comparison_expression import (ComparisonExpression);
+from parser.expression.conjunction_expression import (ConjunctionExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.lambda_expression import (LambdaExpression);
+from parser.expression.star_expression import (StarExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.query_node import (SelectStatement);
+from parser.query_node.select_node import (SelectNode);
+from parser.result_modifier import (DistinctModifier);
+from parser.statement.insert_statement import (InsertStatement, OnConflictInfo);
+from parser.statement.merge_into_statement import (MergeIntoAction, MergeIntoStatement);
+from parser.statement.update_statement import (UpdateSetInfo);
+from parser.tableref import (TableRef);
+from parser.tableref.emptytableref import (EmptyTableRef);
+from parser.tableref.subqueryref import (SubqueryRef);
+from planner.binder.expression.bind_columnref_expression import (isLambdaParameter, lambdaNames);
+from planner.binder.statement.insert_columns import (defaultValueOf, spelledNames);
+from planner.binder.statement.insert_values import (expandDefaults);
+from storage.table_storage_info import (TableStorageInfo);
+
+const EXCLUDED: string = "excluded";
+
+# ---- the names in DO UPDATE SET
+
+func qualifyChildren(e: ParsedExpression, table: string, levels: list[list[string]]) {
+    var children = e.childList();
+    for (i in 0..children.length()) {
+        let child = children[i];
+        let qualified = qualifySet(child, table, levels);
+        children[i] = qualified;
+    }
+    e.setChildList(children);
+}
+
+## DoUpdateSetQualifyInLambda. As upstream, a body that is a column itself stays as it is.
+func qualifyLambdaCall(function: FunctionExpression, table: string, levels: list[list[string]]) {
+    var children = function.children;
+    for (i in 0..children.length()) {
+        let child = children[i];
+        if (child.exprClass != EXPRESSION_CLASS_LAMBDA) {
+            let qualified = qualifySet(child, table, levels);
+            children[i] = qualified;
+            continue;
+        }
+        let lambda: LambdaExpression = child as LambdaExpression;
+        match (lambdaNames(lambda)) {
+            Some(names) => {
+                var inner = levels;
+                inner.push(names);
+                qualifyChildren(lambda.expr, table, inner);
+            }
+            None => {
+                # possibly the operator of JSON
+                qualifyChildren(lambda.lhs, table, levels);
+                qualifyChildren(lambda.expr, table, levels);
+            }
+        }
+    }
+    let target = function;
+    safe { target.children = children; }
+}
+
+## DoUpdateSetQualify: a name without a table is a column of the target, not of the new row.
+func qualifySet(e: ParsedExpression, table: string, levels: list[list[string]]): ParsedExpression {
+    if (e.exprClass == EXPRESSION_CLASS_COLUMN_REF) {
+        let reference: ColumnRefExpression = e as ColumnRefExpression;
+        if (reference.isQualified() or isLambdaParameter(levels, reference.getName())) {
+            return e;
+        }
+        return ColumnRefExpression([table, reference.columnName()]);
+    }
+    if (e.exprClass == EXPRESSION_CLASS_SUBQUERY) {
+        throw BinderException("DO UPDATE SET clause cannot contain a subquery");
+    }
+    if (e.exprClass == EXPRESSION_CLASS_FUNCTION) {
+        let function: FunctionExpression = e as FunctionExpression;
+        match (function.lambdaArgument()) {
+            Some(_) => {
+                qualifyLambdaCall(function, table, levels);
+                return e;
+            }
+            None => {}
+        }
+    }
+    qualifyChildren(e, table, levels);
+    return e;
+}
+
+func qualifySets(sets: UpdateSetInfo, table: string) {
+    let none: list[list[string]] = [];
+    var expressions = sets.expressions;
+    for (i in 0..expressions.length()) {
+        let written = expressions[i];
+        let qualified = qualifySet(written, table, none);
+        expressions[i] = qualified;
+    }
+    let target = sets;
+    safe { target.expressions = expressions; }
+    match (sets.condition) {
+        Some(condition) => {
+            let qualified = qualifySet(condition, table, none);
+            safe { target.condition = Some(qualified); }
+        }
+        None => {}
+    }
+}
+
+# ---- the conflicts
+
+func conflictColumns(info: TableStorageInfo): IndexSet {
+    let out = IndexSet();
+    for (index in info.indexes) {
+        if (index.isUnique) {
+            for (column in index.columnSet.items()) {
+                out.insert(column);
+            }
+        }
+    }
+    return out;
+}
+
+## GetConflictColumnNames
+func conflictColumnNames(table: TableCatalogEntry, conflicts: IndexSet): list[string] {
+    var out: list[string] = [];
+    for (i in 0..table.columns.physicalColumnCount()) {
+        if (conflicts.contains(i)) {
+            out.push(table.columns.physicalNameAt(i));
+        }
+    }
+    return out;
+}
+
+## CreateSetInfoForReplace: OR REPLACE sets all columns that are in no key. As upstream, it takes the place of the
+## column in the table for the one in the storage.
+func setInfoForReplace(table: TableCatalogEntry, insert: InsertStatement, conflicts: IndexSet): UpdateSetInfo {
+    var names: list[string] = [];
+    if (insert.columns.length() == 0) {
+        for (i in 0..table.columns.physicalColumnCount()) {
+            let column = table.columns.physicalColumnAt(i);
+            if (not conflicts.contains(column.oid)) {
+                names.push(column.name);
+            }
+        }
+    } else {
+        for (name in insert.columns) {
+            let column = table.getColumn(name);
+            if (not conflicts.contains(column.oid)) {
+                names.push(name);
+            }
+        }
+    }
+    var values: list[ParsedExpression] = [];
+    for (name in names) {
+        values.push(ColumnRefExpression([EXCLUDED, name]));
+    }
+    return UpdateSetInfo(names, values);
+}
+
+func joined(exprType: int, parts: list[ParsedExpression]): ParsedExpression {
+    if (parts.length() == 1) {
+        return parts[0];
+    }
+    return ConjunctionExpression(exprType, parts);
+}
+
+class ConflictTarget {
+    ## For each index the columns of which the source keeps one row each.
+    pub var distinctColumns: list[list[string]] = [];
+    pub var conditions: list[ParsedExpression] = [];
+
+    pub func constructor() {}
+
+    ## Target and source agree in the columns of an index.
+    pub safe func addIndex(table: TableCatalogEntry, alias: string, columns: IndexSet) {
+        let me = this;
+        var names: list[string] = [];
+        var parts: list[ParsedExpression] = [];
+        for (i in 0..table.columns.physicalColumnCount()) {
+            if (not columns.contains(i)) {
+                continue;
+            }
+            let name = table.columns.physicalNameAt(i);
+            let left = ColumnRefExpression([alias, name]);
+            let right = ColumnRefExpression([EXCLUDED, name]);
+            parts.push(ComparisonExpression(EXPRESSION_TYPE_COMPARE_EQUAL, left, right));
+            names.push(name);
+        }
+        me.distinctColumns.push(names);
+        if (parts.length() > 0) {
+            me.conditions.push(joined(EXPRESSION_TYPE_CONJUNCTION_AND, parts));
+        }
+    }
+
+    pub safe func setColumns(names: list[string]) {
+        let me = this;
+        me.distinctColumns.push(names);
+    }
+}
+
+## ON CONFLICT without columns: any unique index.
+func anyConflict(table: TableCatalogEntry, alias: string, info: TableStorageInfo, actionType: int): ConflictTarget {
+    let out = ConflictTarget();
+    for (index in info.indexes) {
+        if (index.isUnique) {
+            out.addIndex(table, alias, index.columnSet);
+        }
+    }
+    if (out.conditions.length() == 0) {
+        throw BinderException("There are no UNIQUE/PRIMARY KEY constraints that refer to this table, specify ON "
+            + "CONFLICT columns manually");
+    }
+    if (out.conditions.length() != 1 and actionType != ON_CONFLICT_ACTION_NOTHING) {
+        throw BinderException("Conflict target has to be provided for a DO UPDATE operation when the table has "
+            + "multiple UNIQUE/PRIMARY KEY constraints");
+    }
+    return out;
+}
+
+func isSameSet(a: IndexSet, b: IndexSet): bool {
+    if (a.items().length() != b.items().length()) {
+        return false;
+    }
+    for (item in a.items()) {
+        if (not b.contains(item)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func columnsInStorage(table: TableCatalogEntry, names: list[string]): IndexSet {
+    let out = IndexSet();
+    for (i in 0..table.columns.physicalColumnCount()) {
+        let own = table.columns.physicalNameAt(i);
+        for (name in names) {
+            if (ciEquals(name, own)) {
+                out.insert(i);
+            }
+        }
+    }
+    return out;
+}
+
+## ON CONFLICT (…): there has to be an index of these columns.
+func namedConflict(table: TableCatalogEntry, info: TableStorageInfo, written: list[string]): ConflictTarget {
+    let names = spelledNames(table, written);
+    for (name in names) {
+        if (table.getColumn(name).isGenerated()) {
+            throw BinderException("Cannot specify a generated column as ON CONFLICT target");
+        }
+    }
+    let wanted = columnsInStorage(table, names);
+    for (index in info.indexes) {
+        if (index.isUnique and isSameSet(wanted, index.columnSet)) {
+            let out = ConflictTarget();
+            out.setColumns(names);
+            return out;
+        }
+    }
+    throw BinderException("The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY "
+        + "CONSTRAINT or INDEX");
+}
+
+# ---- the source
+
+func namedIn(names: list[string], name: string): bool {
+    for (one in names) {
+        if (ciEquals(one, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func queryOf(node: SelectNode): TableRef { return SubqueryRef(SelectStatement(node), EXCLUDED); }
+
+## Around the rows of an INSERT into some columns: the others with their defaults.
+func withOtherColumns(table: TableCatalogEntry, source: TableRef, names: list[string]): TableRef {
+    var columns: list[ParsedExpression] = [];
+    for (i in 0..table.columns.physicalColumnCount()) {
+        let column = table.columns.physicalColumnAt(i);
+        if (namedIn(names, column.name)) {
+            columns.push(ColumnRefExpression([column.name]));
+        } else {
+            let value = defaultValueOf(column);
+            columns.push(value);
+        }
+    }
+    let inner = source;
+    let node = SelectNode();
+    safe {
+        inner.columnNameAlias = names;
+        node.selectList = columns;
+        node.fromTable = Some(inner);
+    }
+    return queryOf(node);
+}
+
+## DISTINCT ON the columns of an index: a row cannot be in conflict with another new one.
+func distinctOn(source: TableRef, names: list[string]): TableRef {
+    var targets: list[ParsedExpression] = [];
+    for (name in names) {
+        targets.push(ColumnRefExpression([name]));
+    }
+    let node = SelectNode();
+    safe {
+        node.modifiers.push(DistinctModifier(targets));
+        node.selectList.push(StarExpression());
+        node.fromTable = Some(source);
+    }
+    return queryOf(node);
+}
+
+func columnsToInsert(table: TableCatalogEntry, names: list[string]): list[ColumnDefinition] {
+    var out: list[ColumnDefinition] = [];
+    if (names.length() == 0) {
+        for (i in 0..table.columns.physicalColumnCount()) {
+            out.push(table.columns.physicalColumnAt(i));
+        }
+    }
+    for (name in names) {
+        out.push(table.getColumn(name));
+    }
+    return out;
+}
+
+func expandValues(table: TableCatalogEntry, insert: InsertStatement) {
+    match (insert.getValuesList()) {
+        Some(values) => {
+            let names = spelledNames(table, insert.columns);
+            let target = insert;
+            safe { target.columns = names; }
+            let columns = columnsToInsert(table, names);
+            expandDefaults(table, values, columns, names.length() > 0);
+        }
+        None => {}
+    }
+}
+
+func sourceOf(table: TableCatalogEntry, insert: InsertStatement, conflict: ConflictTarget): TableRef {
+    expandValues(table, insert);
+    var source: TableRef = match (insert.selectStatement) {
+        Some(query) => { SubqueryRef(query, EXCLUDED) }
+        None => { EmptyTableRef() }
+    };
+    if (insert.columnOrder == INSERT_COLUMN_ORDER_INSERT_BY_POSITION) {
+        if (insert.columns.length() > 0 or insert.defaultValues) {
+            source = withOtherColumns(table, source, insert.columns);
+        }
+        let named = source;
+        safe {
+            for (i in 0..table.columns.physicalColumnCount()) {
+                named.columnNameAlias.push(table.columns.physicalNameAt(i));
+            }
+        }
+    }
+    for (names in conflict.distinctColumns) {
+        source = distinctOn(source, names);
+    }
+    return source;
+}
+
+# ---- the actions
+
+func insertAction(insert: InsertStatement): MergeIntoAction {
+    let out = MergeIntoAction(MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET, MERGE_ACTION_TYPE_MERGE_INSERT);
+    safe { out.columnOrder = insert.columnOrder; }
+    return out;
+}
+
+func updateAction(insert: InsertStatement, sets: UpdateSetInfo?, exclude: list[string], alias: string):
+    MergeIntoAction {
+    let out = MergeIntoAction(MERGE_ACTION_CONDITION_WHEN_MATCHED, MERGE_ACTION_TYPE_MERGE_UPDATE);
+    safe {
+        out.excludeColumns = exclude;
+        out.columnOrder = insert.columnOrder;
+    }
+    match (sets) {
+        Some(info) => {
+            qualifySets(info, alias);
+            safe {
+                out.condition = info.condition;
+                out.updateInfo = Some(UpdateSetInfo(info.columns, info.expressions));
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+
+func addActions(merge: MergeIntoStatement, table: TableCatalogEntry, insert: InsertStatement, info: OnConflictInfo,
+    conflicts: IndexSet, alias: string) {
+    let target = merge;
+    var sets = info.setInfo;
+    if (info.actionType == ON_CONFLICT_ACTION_REPLACE and insert.columnOrder != INSERT_COLUMN_ORDER_INSERT_BY_NAME) {
+        sets = Some(setInfoForReplace(table, insert, conflicts));
+    }
+    safe { target.actions.push(insertAction(insert)); }
+    match (info.condition) {
+        Some(_) => {
+            throw BinderException("ON CONFLICT WHERE clause is only supported in DO UPDATE SET ... WHERE ...\nThe "
+                + "WHERE clause after the conflict columns is used for partial indexes which are not supported.");
+        }
+        None => {}
+    }
+    if (info.actionType == ON_CONFLICT_ACTION_REPLACE or info.actionType == ON_CONFLICT_ACTION_UPDATE) {
+        let action = updateAction(insert, sets, conflictColumnNames(table, conflicts), alias);
+        safe { target.actions.push(action); }
+    }
+}
+
+## GenerateMergeInto
+pub func generateMergeInto(insert: InsertStatement, info: OnConflictInfo, table: TableCatalogEntry,
+    storage: TableStorageInfo): MergeIntoStatement {
+    let written = insert.tableRef!;
+    let alias = if (written.alias != "") { written.alias } else { insert.table };
+    let isNamed = info.indexedColumns.length() > 0;
+    let conflict = if (isNamed) { namedConflict(table, storage, info.indexedColumns) } else {
+        anyConflict(table, alias, storage, info.actionType)
+    };
+    let source = sourceOf(table, insert, conflict);
+    let merge = MergeIntoStatement(written, source);
+    safe {
+        if (isNamed) {
+            merge.usingColumns = conflict.distinctColumns[0];
+        } else {
+            merge.joinCondition = Some(joined(EXPRESSION_TYPE_CONJUNCTION_OR, conflict.conditions));
+        }
+        merge.returningList = insert.returningList;
+    }
+    addActions(merge, table, insert, info, conflictColumns(storage), alias);
+    return merge;
+}
