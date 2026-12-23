@@ -1,0 +1,878 @@
+@mode(host.dual)
+
+# Which overload a call means, and the call with it: casts, template types, collations.
+# Upstream: src/function/function_binder.cpp, src/include/duckdb/function/function_binder.hpp,
+# GetFunctionByArguments of src/function/function_set.cpp, src/planner/collation_binding.cpp (docs/design/functions.md).
+# Not ported here yet: aggregates (E19), table functions (E20) and pragmas (E25), which choose their overload with
+# `bindFunctionFromTypes` too; bind functions that need the binder, what a function modifies (E07.3); an argument that
+# is NULL only once it is computed (E09.3).
+
+from catalog.catalog import (CatalogEntryRetriever, getCatalog, getEntryIn);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.collate_catalog_entry import (CollateCatalogEntry);
+from catalog.catalog_entry.scalar_function_catalog_entry import (ScalarFunctionCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.constants import (SYSTEM_CATALOG);
+from common.engine_enums import (FUNCTION_COLLATION_HANDLING_PROPAGATE_COLLATIONS,
+    FUNCTION_COLLATION_HANDLING_PUSH_COMBINABLE_COLLATIONS, FUNCTION_NULL_HANDLING_DEFAULT_NULL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_INVALID, CATALOG_TYPE_COLLATION_ENTRY, CATALOG_TYPE_SCALAR_FUNCTION_ENTRY,
+    EXPRESSION_CLASS_BOUND_CONSTANT, LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_INTEGER_LITERAL,
+    LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_LAMBDA, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP,
+    LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_STRING_LITERAL, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TEMPLATE,
+    LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_UNION, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR,
+    LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (BinderException, InternalException, NotImplementedException,
+    ParameterNotResolvedException);
+from common.string_util import (ciEquals, lower);
+from common.types.logical_type import (AnyTypeInfo, collatedType, collationOf, listType, LogicalType, mapKeyType,
+    mapValueType, nestedChildType, replaceTypes, structInfo, TemplateTypeInfo, TypeReplacer);
+from common.types.max_logical_type import (forceMaxLogicalType, normalizeType, tryMaxLogicalType);
+from common.types.value import (nullValue);
+from function.function import (ArgumentList, BaseScalarFunction, callToString, SimpleFunction);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar_function import (ScalarFunction);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.expression.bound_constant_expression import (BoundConstantExpression, expressionReturnType);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+
+# CollationType
+pub const COLLATION_TYPE_ALL_COLLATIONS: int = 0;
+pub const COLLATION_TYPE_COMBINABLE_COLLATIONS: int = 1;
+
+## The place of an overload in its set, or why there is none.
+pub class FunctionChoice {
+    ## -1 when `error` says why.
+    pub let index: int;
+    pub let error: BinderException?;
+
+    pub func constructor(index: int, error: BinderException? = None) {
+        this.index = index;
+        this.error = error;
+    }
+
+    pub func isValid(): bool { return this.index >= 0; }
+}
+
+# ---- errors
+
+func candidateLines(functions: list[SimpleFunction]): string {
+    var out = "";
+    for (function in functions) {
+        let text = function.toString();
+        out = out + "\t" + text + "\n";
+    }
+    return out;
+}
+
+func noVarArgs(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_INVALID); }
+
+## BinderException::NoMatchingFunction
+func noMatchingFunction(name: string, functions: list[SimpleFunction], arguments: list[LogicalType]): BinderException {
+    var catalogName = "";
+    var schemaName = "";
+    var candidates: list[string] = [];
+    for (function in functions) {
+        if (catalogName == "") {
+            catalogName = function.catalogName;
+        }
+        if (schemaName == "") {
+            schemaName = function.schemaName;
+        }
+        let text = function.toString();
+        candidates.push(text);
+    }
+    let call = callToString(catalogName, schemaName, name, arguments, noVarArgs());
+    let error = BinderException("No function matches the given name and argument types '" + call
+        + "'. You might need to add explicit type casts.\n\tCandidate functions:\n" + candidateLines(functions));
+    safe {
+        error.describe("NO_MATCHING_FUNCTION");
+        error.detail("name", name);
+        if (catalogName != "") {
+            error.detail("catalog", catalogName);
+        }
+        if (schemaName != "") {
+            error.detail("schema", schemaName);
+        }
+        error.detail("call", call);
+        if (candidates.length() > 0) {
+            error.detail("candidates", candidates.join(","));
+        }
+    }
+    return error;
+}
+
+## MultipleCandidateException
+func multipleCandidates(name: string, functions: list[SimpleFunction], places: list[int],
+    arguments: list[LogicalType]): BinderException {
+    let call = callToString(functions[0].catalogName, functions[0].schemaName, name, arguments, noVarArgs());
+    var chosen: list[SimpleFunction] = [];
+    for (place in places) {
+        chosen.push(functions[place]);
+    }
+    return BinderException("Could not choose a best candidate function for the function call \"" + call
+        + "\". In order to select one, please add explicit type casts.\n\tCandidate functions:\n"
+        + candidateLines(chosen));
+}
+
+# ---- casts of arguments
+
+# LogicalTypeComparisonResult
+const IDENTICAL_TYPE: int = 0;
+const TARGET_IS_ANY: int = 1;
+const DIFFERENT_TYPES: int = 2;
+
+func requiresCast(source: LogicalType, target: LogicalType): int {
+    if (target.id == LOGICAL_TYPE_ID_ANY) {
+        return TARGET_IS_ANY;
+    }
+    if (source.equals(target)) {
+        return IDENTICAL_TYPE;
+    }
+    if (source.id == target.id and (source.id == LOGICAL_TYPE_ID_LIST or source.id == LOGICAL_TYPE_ID_ARRAY)) {
+        let from_ = nestedChildType(source, 0);
+        let to = nestedChildType(target, 0);
+        return requiresCast(from_, to);
+    }
+    return DIFFERENT_TYPES;
+}
+
+## AnyType::GetTargetType
+func targetOfAny(t: LogicalType): LogicalType {
+    match (t.typeInfo) {
+        Some(info) => {
+            let preferred: AnyTypeInfo = info as AnyTypeInfo;
+            return preferred.targetType;
+        }
+        None => { return LogicalType(LOGICAL_TYPE_ID_ANY); }
+    }
+}
+
+## TypeRequiresPrepare
+func hasAny(t: LogicalType): bool {
+    if (t.id == LOGICAL_TYPE_ID_LIST) {
+        let child = nestedChildType(t, 0);
+        return hasAny(child);
+    }
+    return t.id == LOGICAL_TYPE_ID_ANY;
+}
+
+## PrepareTypeForCast: an ANY that prefers a type becomes that type.
+func preparedForCast(t: LogicalType): LogicalType {
+    if (t.id == LOGICAL_TYPE_ID_ANY) {
+        return targetOfAny(t);
+    }
+    if (not hasAny(t)) {
+        return t;
+    }
+    let child = nestedChildType(t, 0);
+    let prepared = preparedForCast(child);
+    return listType(prepared);
+}
+
+# ---- template types
+
+## The types that a template name was found to be, each promotion with what led to it: first, other, promoted, ...
+class TemplateBinding {
+    pub let name: string;
+    pub var steps: list[LogicalType] = [];
+
+    pub func constructor(name: string) { this.name = name; }
+
+    pub modifier func addStep(t: LogicalType) { this.steps.push(t); }
+}
+
+class TemplateBindings {
+    pub var bindings: list[TemplateBinding] = [];
+
+    pub func constructor() {}
+
+    pub func placeOfName(name: string): int {
+        for (i in 0..this.bindings.length()) {
+            if (ciEquals(this.bindings[i].name, name)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    pub modifier func bindName(name: string, t: LogicalType) {
+        let binding = TemplateBinding(name);
+        safe {
+            binding.addStep(t);
+        }
+        this.bindings.push(binding);
+    }
+}
+
+func templateName(t: LogicalType): string {
+    match (t.typeInfo) {
+        Some(info) => {
+            let template_: TemplateTypeInfo = info as TemplateTypeInfo;
+            return template_.name;
+        }
+        None => { throw InternalException("A template type without a name"); }
+    }
+}
+
+func collectTemplateNames(t: LogicalType, names: list[string]): list[string] {
+    var out = names;
+    if (t.id == LOGICAL_TYPE_ID_TEMPLATE) {
+        let name = templateName(t);
+        out.push(name);
+    } else if (t.id == LOGICAL_TYPE_ID_LIST or t.id == LOGICAL_TYPE_ID_ARRAY) {
+        let child = nestedChildType(t, 0);
+        out = collectTemplateNames(child, out);
+    } else if (t.id == LOGICAL_TYPE_ID_MAP) {
+        let key = mapKeyType(t);
+        out = collectTemplateNames(key, out);
+        let value = mapValueType(t);
+        out = collectTemplateNames(value, out);
+    } else if (t.id == LOGICAL_TYPE_ID_STRUCT or t.id == LOGICAL_TYPE_ID_UNION) {
+        let info = structInfo(t);
+        for (i in 0..info.childTypes.length()) {
+            let child = info.childTypes[i];
+            out = collectTemplateNames(child, out);
+        }
+    }
+    return out;
+}
+
+func hasInfo(t: LogicalType): bool {
+    return match (t.typeInfo) {
+        Some(_) => { true }
+        None => { false }
+    };
+}
+
+func incompatibleTemplate(binding: TemplateBinding, name: string, t: LogicalType, location: int,
+    function: BaseScalarFunction): BinderException {
+    let signature = function.toString();
+    var message = "Cannot deduce template type '" + name + "' in function: '" + signature + "'\nType '" + name
+        + "' was inferred to be:\n";
+    var i = 0;
+    while (i < binding.steps.length()) {
+        let step = binding.steps[i].toString();
+        if (i == 0) {
+            message = message + " - '" + step + "', from first occurrence\n";
+        } else {
+            let before = binding.steps[i - 2].toString();
+            let other = binding.steps[i - 1].toString();
+            message = message + " - '" + step + "', by promoting '" + before + "' + '" + other + "'\n";
+        }
+        i = i + 2;
+    }
+    let last = t.toString();
+    return BinderException(message + " - '" + last + "', which is incompatible with previously inferred type!",
+        location);
+}
+
+## SubstituteTemplateType
+class TemplateReplacer : TypeReplacer {
+    pub let found: TemplateBindings;
+
+    pub func constructor(found: TemplateBindings) {
+        super();
+        this.found = found;
+    }
+
+    ## A name that no argument told stays: the bind function may know, else `checkResolved` throws.
+    pub override func replace(t: LogicalType): LogicalType {
+        if (t.id != LOGICAL_TYPE_ID_TEMPLATE) {
+            return t;
+        }
+        let place = this.found.placeOfName(templateName(t));
+        if (place < 0) {
+            return t;
+        }
+        let binding = this.found.bindings[place];
+        let last = binding.steps[binding.steps.length() - 1];
+        return normalizeType(last);
+    }
+}
+
+func replaceArguments(function: SimpleFunction, replacer: TemplateReplacer) {
+    let changed = function;
+    for (i in 0..function.arguments.length()) {
+        let replaced = replaceTypes(function.arguments[i], replacer);
+        safe {
+            changed.setArgument(i, replaced);
+        }
+    }
+}
+
+func hasTemplates(function: BaseScalarFunction): bool {
+    for (argument in function.arguments) {
+        if (argument.isTemplated()) {
+            return true;
+        }
+    }
+    return function.varargs.isTemplated() or function.returnType.isTemplated();
+}
+
+func parameterType(function: SimpleFunction, place: int): LogicalType {
+    if (place < function.arguments.length()) {
+        return function.arguments[place];
+    }
+    return function.varargs;
+}
+
+func checkResolved(t: LogicalType, functionName: string) {
+    let none: list[string] = [];
+    let names = collectTemplateNames(t, none);
+    if (names.length() > 0) {
+        throw BinderException("Function '" + functionName + "' has a template parameter type '" + names[0]
+            + "' that could not be resolved to a concrete type");
+    }
+}
+
+# ---- collations
+
+func takesCollation(t: LogicalType): bool { return t.id == LOGICAL_TYPE_ID_VARCHAR and t.alias() == ""; }
+
+## ExtractCollation
+func commonCollation(arguments: ArgumentList): string {
+    var out = "";
+    for (i in 0..arguments.count()) {
+        let argument = arguments.at(i);
+        if (takesCollation(argument.returnType)) {
+            let own = collationOf(argument.returnType);
+            if (out == "") {
+                out = own;
+            } else if (own != "" and own != out) {
+                throw BinderException("Cannot combine types with different collation!");
+            }
+        }
+    }
+    return out;
+}
+
+## GetLogicalTypesFromExpressions: literals have types of their own there.
+pub func argumentTypes(arguments: list[Expression]): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (i in 0..arguments.length()) {
+        out.push(expressionReturnType(arguments[i]));
+    }
+    return out;
+}
+
+pub class FunctionBinder {
+    pub let context: ClientContextBase;
+
+    pub func constructor(context: ClientContextBase) { this.context = context; }
+
+    # ---- choosing an overload
+
+    func castCost(source: LogicalType, target: LogicalType): int {
+        let casts = this.context.castFunctions();
+        return casts.implicitCost(source, target, this.context.oldImplicitCasting());
+    }
+
+    ## BindVarArgsFunctionCost: -1 for a function that cannot take the arguments.
+    func varArgsCost(function: SimpleFunction, arguments: list[LogicalType]): int {
+        let own = function.arguments.length();
+        if (arguments.length() < own) {
+            return -1;
+        }
+        var cost = 0;
+        for ((i, argument) in arguments.enumerate()) {
+            let target = parameterType(function, i);
+            if (not argument.equals(target)) {
+                let castCost = this.castCost(argument, target);
+                if (castCost < 0) {
+                    return -1;
+                }
+                cost = cost + castCost;
+            }
+        }
+        return cost;
+    }
+
+    ## BindFunctionCost
+    pub func functionCost(function: SimpleFunction, arguments: list[LogicalType]): int {
+        if (function.hasVarArgs()) {
+            return this.varArgsCost(function, arguments);
+        }
+        if (function.arguments.length() != arguments.length()) {
+            return -1;
+        }
+        var cost = 0;
+        var hasParameter = false;
+        for ((i, argument) in arguments.enumerate()) {
+            if (argument.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                hasParameter = true;
+            } else {
+                let castCost = this.castCost(argument, function.arguments[i]);
+                if (castCost < 0) {
+                    return -1;
+                }
+                cost = cost + castCost;
+            }
+        }
+        return if (hasParameter) { 0 } else { cost };
+    }
+
+    ## BindFunctionsFromArguments: the places of the cheapest overloads, the first of them last; empty for none.
+    pub func cheapestFunctions(functions: list[SimpleFunction], arguments: list[LogicalType]): list[int] {
+        var best = -1;
+        var lowest = -1;
+        var out: list[int] = [];
+        for (i in 0..functions.length()) {
+            let cost = this.functionCost(functions[i], arguments);
+            if (cost >= 0) {
+                if (cost == lowest) {
+                    out.push(i);
+                } else if (lowest < 0 or cost < lowest) {
+                    out = [];
+                    lowest = cost;
+                    best = i;
+                }
+            }
+        }
+        if (best >= 0) {
+            out.push(best);
+        }
+        return out;
+    }
+
+    ## BindFunctionFromArguments
+    pub func bindFunctionFromTypes(name: string, functions: list[SimpleFunction],
+        arguments: list[LogicalType]): FunctionChoice {
+        let places = this.cheapestFunctions(functions, arguments);
+        if (places.length() == 0) {
+            let error = noMatchingFunction(name, functions, arguments);
+            return FunctionChoice(-1, Some(error));
+        }
+        if (places.length() > 1) {
+            for (argument in arguments) {
+                if (argument.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                    throw ParameterNotResolvedException();
+                }
+            }
+            let error = multipleCandidates(name, functions, places, arguments);
+            return FunctionChoice(-1, Some(error));
+        }
+        return FunctionChoice(places[0]);
+    }
+
+    ## BindFunction
+    pub func bindFunction(name: string, functions: ScalarFunctionSet, arguments: list[Expression]): FunctionChoice {
+        let types = argumentTypes(arguments);
+        let overloads = functions.overloads();
+        return this.bindFunctionFromTypes(name, overloads, types);
+    }
+
+    ## ScalarFunctionSet::GetFunctionByArguments: the overload with those types, also when arguments are missing at the
+    ## end.
+    pub func functionByArguments(functions: ScalarFunctionSet, arguments: list[LogicalType]): ScalarFunction {
+        let overloads = functions.overloads();
+        let choice = this.bindFunctionFromTypes(functions.name, overloads, arguments);
+        if (choice.isValid()) {
+            return functions.functionAt(choice.index);
+        }
+        for ((place, overload) in overloads.enumerate()) {
+            if (arguments.length() < overload.arguments.length() and startsWithTypes(overload.arguments, arguments)) {
+                return functions.functionAt(place);
+            }
+        }
+        var texts: list[string] = [];
+        for (argument in arguments) {
+            texts.push(argument.toString());
+        }
+        throw InternalException("Failed to find function " + functions.name + "(" + texts.join(",") + ")\n"
+            + choiceMessage(choice));
+    }
+
+    # ---- casts
+
+    ## CastToFunctionArguments
+    pub func castToFunctionArguments(function: SimpleFunction, arguments: ArgumentList) {
+        let changed = function;
+        let given = arguments;
+        let casts = this.context.castFunctions();
+        for (i in 0..function.arguments.length()) {
+            let prepared = preparedForCast(function.arguments[i]);
+            safe {
+                changed.setArgument(i, prepared);
+            }
+        }
+        let more = preparedForCast(function.varargs);
+        safe {
+            changed.setVarArgs(more);
+        }
+        for (i in 0..arguments.count()) {
+            let target = parameterType(function, i);
+            if (target.id == LOGICAL_TYPE_ID_STRING_LITERAL or target.id == LOGICAL_TYPE_ID_INTEGER_LITERAL) {
+                throw InternalException("Function " + function.name
+                    + " returned a STRING_LITERAL or INTEGER_LITERAL type - return an explicit type instead");
+            }
+            let argument = arguments.at(i);
+            # lambdas are taken out before the function runs
+            if (argument.returnType.id != LOGICAL_TYPE_ID_LAMBDA
+                and requiresCast(argument.returnType, target) == DIFFERENT_TYPES) {
+                let cast = addCastToType(casts, argument, target);
+                safe {
+                    given.set(i, cast);
+                }
+            }
+        }
+    }
+
+    # ---- template types
+
+    func inferTemplate(name: string, t: LogicalType, found: TemplateBindings, location: int,
+        function: BaseScalarFunction) {
+        let known = found;
+        let place = found.placeOfName(name);
+        if (place < 0) {
+            safe {
+                known.bindName(name, t);
+            }
+            return;
+        }
+        let binding = found.bindings[place];
+        let last = binding.steps[binding.steps.length() - 1];
+        if (last.equals(t)) {
+            return;
+        }
+        let both = if (this.context.oldImplicitCasting()) { Some(forceMaxLogicalType(last, t)) } else {
+            tryMaxLogicalType(last, t) };
+        match (both) {
+            Some(wider) => {
+                if (not last.equals(wider)) {
+                    safe {
+                        binding.addStep(t);
+                        binding.addStep(wider);
+                    }
+                }
+            }
+            None => { throw incompatibleTemplate(binding, name, t, location, function); }
+        }
+    }
+
+    ## InferTemplateType: `source` is the type of the parameter, `target` that of the argument.
+    func inferTemplates(source: LogicalType, target: LogicalType, found: TemplateBindings, location: int,
+        function: BaseScalarFunction) {
+        if (target.id == LOGICAL_TYPE_ID_UNKNOWN or target.id == LOGICAL_TYPE_ID_SQLNULL) {
+            # nothing more can be known: all names inside get that type unless they have one
+            let known = found;
+            let unknown = LogicalType(target.id);
+            let none: list[string] = [];
+            for (name in collectTemplateNames(source, none)) {
+                if (found.placeOfName(name) < 0) {
+                    safe {
+                        known.bindName(name, unknown);
+                    }
+                }
+            }
+            return;
+        }
+        if (source.id == LOGICAL_TYPE_ID_TEMPLATE) {
+            this.inferTemplate(templateName(source), target, found, location, function);
+            return;
+        }
+        if (not source.isNested() or not target.isNested() or not hasInfo(source) or not hasInfo(target)) {
+            return;
+        }
+        if (source.id == LOGICAL_TYPE_ID_LIST or source.id == LOGICAL_TYPE_ID_ARRAY) {
+            if (target.id == LOGICAL_TYPE_ID_LIST or target.id == LOGICAL_TYPE_ID_ARRAY) {
+                let own = nestedChildType(source, 0);
+                let other = nestedChildType(target, 0);
+                this.inferTemplates(own, other, found, location, function);
+            }
+        } else if (source.id == LOGICAL_TYPE_ID_MAP) {
+            if (target.id == LOGICAL_TYPE_ID_MAP) {
+                let ownKey = mapKeyType(source);
+                let otherKey = mapKeyType(target);
+                this.inferTemplates(ownKey, otherKey, found, location, function);
+                let ownValue = mapValueType(source);
+                let otherValue = mapValueType(target);
+                this.inferTemplates(ownValue, otherValue, found, location, function);
+            }
+        } else if (source.id == LOGICAL_TYPE_ID_UNION) {
+            throw NotImplementedException("Union types cannot infer templated member types yet!");
+        } else if (source.id == LOGICAL_TYPE_ID_STRUCT) {
+            let own = structInfo(source);
+            if (target.id != LOGICAL_TYPE_ID_STRUCT or not own.isUnnamed()) {
+                throw NotImplementedException("Named structs cannot infer templated child types yet!");
+            }
+            let other = structInfo(target);
+            for ((i, child) in own.childTypes.enumerate()) {
+                if (i < other.childTypes.length()) {
+                    let otherChild = other.childTypes[i];
+                    this.inferTemplates(child, otherChild, found, location, function);
+                }
+            }
+        }
+    }
+
+    func inferFromArguments(function: BaseScalarFunction, arguments: ArgumentList): TemplateBindings {
+        let found = TemplateBindings();
+        for (i in 0..arguments.count()) {
+            let parameter = parameterType(function, i);
+            if (parameter.isTemplated()) {
+                let argument = arguments.at(i);
+                let actual = expressionReturnType(argument);
+                this.inferTemplates(parameter, actual, found, argument.queryLocation, function);
+            }
+        }
+        return found;
+    }
+
+    ## ResolveTemplateTypes
+    pub func resolveTemplateTypes(function: BaseScalarFunction, arguments: ArgumentList) {
+        if (not hasTemplates(function)) {
+            return;
+        }
+        let found = this.inferFromArguments(function, arguments);
+        let replacer = TemplateReplacer(found);
+        replaceArguments(function, replacer);
+        let more = replaceTypes(function.varargs, replacer);
+        let result = replaceTypes(function.returnType, replacer);
+        let changed = function;
+        safe {
+            changed.setVarArgs(more);
+            changed.setReturnType(result);
+        }
+    }
+
+    ## CheckTemplateTypesResolved
+    pub func checkTemplateTypesResolved(function: BaseScalarFunction) {
+        # a loop over the types themselves would keep the one that throws natively
+        for (i in 0..function.arguments.length()) {
+            let argument = function.arguments[i];
+            checkResolved(argument, function.name);
+        }
+        checkResolved(function.varargs, function.name);
+        checkResolved(function.returnType, function.name);
+    }
+
+    # ---- collations
+
+    func handleCollations(function: ScalarFunction, arguments: ArgumentList) {
+        let changed = function;
+        let given = arguments;
+        let handling = function.collationHandling;
+        let returnsText = takesCollation(function.returnType);
+        if (handling == FUNCTION_COLLATION_HANDLING_PROPAGATE_COLLATIONS) {
+            if (not returnsText) {
+                return;
+            }
+        } else if (handling != FUNCTION_COLLATION_HANDLING_PUSH_COMBINABLE_COLLATIONS) {
+            return;
+        }
+        let collation = commonCollation(arguments);
+        if (collation == "") {
+            return;
+        }
+        let collated = collatedType(collation);
+        if (returnsText) {
+            safe {
+                changed.setReturnType(collated);
+            }
+        }
+        if (handling == FUNCTION_COLLATION_HANDLING_PROPAGATE_COLLATIONS) {
+            return;
+        }
+        for (i in 0..arguments.count()) {
+            let argument = arguments.at(i);
+            if (takesCollation(argument.returnType)) {
+                safe {
+                    argument.setReturnType(collated);
+                }
+            }
+            let t = argument.returnType;
+            let pushed = this.pushCollation(argument, t, COLLATION_TYPE_COMBINABLE_COLLATIONS);
+            safe {
+                given.set(i, pushed);
+            }
+        }
+    }
+
+    func systemEntry(entryType: int, name: string): CatalogEntry {
+        let retriever = CatalogEntryRetriever(this.context);
+        let system = getCatalog(this.context, SYSTEM_CATALOG);
+        let lookup = EntryLookupInfo(entryType, name);
+        match (getEntryIn(retriever, system, DEFAULT_SCHEMA, lookup)) {
+            Some(entry) => { return entry; }
+            None => { throw InternalException("A lookup that throws found nothing"); }
+        }
+    }
+
+    func collationNamed(name: string): CollateCatalogEntry {
+        let entry = this.systemEntry(CATALOG_TYPE_COLLATION_ENTRY, name);
+        return entry as CollateCatalogEntry;
+    }
+
+    ## The names in NOCASE.NOACCENT and the like, those that combine first.
+    func orderedCollations(collation: string): list[string] {
+        var combinable: list[string] = [];
+        var other = "";
+        var seen: list[string] = [];
+        for (name in collation.split(".")) {
+            if (not seen.contains(name)) {
+                seen.push(name);
+                let entry = this.collationNamed(name);
+                if (entry.combinable) {
+                    combinable.push(name);
+                } else {
+                    if (other != "") {
+                        let first = this.collationNamed(other);
+                        throw BinderException("Cannot combine collation types \"" + first.name + "\" and \""
+                            + entry.name + "\"");
+                    }
+                    other = name;
+                }
+            }
+        }
+        # upstream puts each in front of all before it
+        var out: list[string] = [];
+        var i = combinable.length() - 1;
+        while (i >= 0) {
+            out.push(combinable[i]);
+            i = i - 1;
+        }
+        if (other != "") {
+            out.push(other);
+        }
+        return out;
+    }
+
+    ## PushVarcharCollation
+    func pushTextCollation(source: Expression, t: LogicalType, kind: int): Expression {
+        let own = collationOf(t);
+        let collation = lower(if (own == "") { this.context.defaultCollation() } else { own });
+        if (collation == "" or collation == "binary" or collation == "c" or collation == "posix") {
+            return source;
+        }
+        let names = this.orderedCollations(collation);
+        return this.withCollations(source, names, 0, kind);
+    }
+
+    ## The calls of the collations from `first` on, each around the one before. The combinable ones come first.
+    func withCollations(source: Expression, names: list[string], first: int, kind: int): Expression {
+        if (first == names.length()) {
+            return source;
+        }
+        let entry = this.collationNamed(names[first]);
+        if (not entry.combinable and kind == COLLATION_TYPE_COMBINABLE_COLLATIONS) {
+            return source;
+        }
+        let children: list[Expression] = [source];
+        let call = this.bindScalarFunction(entry.function, children);
+        return this.withCollations(call, names, first + 1, kind);
+    }
+
+    ## CollationBinding::PushCollation: the expression by which values of the type are compared, grouped and sorted.
+    pub func pushCollation(source: Expression, t: LogicalType, kind: int): Expression {
+        if (t.id == LOGICAL_TYPE_ID_VARCHAR) {
+            return this.pushTextCollation(source, t, kind);
+        }
+        var name = "";
+        if (t.id == LOGICAL_TYPE_ID_TIME_TZ) {
+            name = "timetz_byte_comparable";
+        } else if (t.id == LOGICAL_TYPE_ID_INTERVAL) {
+            name = "normalized_interval";
+        } else if (t.id == LOGICAL_TYPE_ID_VARIANT) {
+            name = "variant_normalize";
+        } else {
+            return source;
+        }
+        let entry = this.systemEntry(CATALOG_TYPE_SCALAR_FUNCTION_ENTRY, name);
+        let found: ScalarFunctionCatalogEntry = entry as ScalarFunctionCatalogEntry;
+        if (found.functions.size() != 1) {
+            throw InternalException(name + " should only have a single overload");
+        }
+        let alias = source.alias;
+        let children: list[Expression] = [source];
+        let function = found.functions.functionAt(0);
+        let out = this.bindScalarFunction(function, children);
+        if (t.id == LOGICAL_TYPE_ID_VARIANT) {
+            safe {
+                out.setAlias(alias);
+            }
+        }
+        return out;
+    }
+
+    # ---- calls
+
+    ## BindScalarFunction by name, in the system catalog.
+    pub func bindSystemFunction(schema: string, name: string, children: list[Expression],
+        isOperator: bool = false): Expression {
+        let retriever = CatalogEntryRetriever(this.context);
+        let system = getCatalog(this.context, SYSTEM_CATALOG);
+        let lookup = EntryLookupInfo(CATALOG_TYPE_SCALAR_FUNCTION_ENTRY, name);
+        match (getEntryIn(retriever, system, schema, lookup)) {
+            Some(entry) => { return this.bindFunctionEntry(entry as ScalarFunctionCatalogEntry, children, isOperator); }
+            None => { throw InternalException("A lookup that throws found nothing"); }
+        }
+    }
+
+    ## BindScalarFunction of a catalog entry. Throws what upstream gives back as an error.
+    pub func bindFunctionEntry(entry: ScalarFunctionCatalogEntry, children: list[Expression],
+        isOperator: bool = false): Expression {
+        let choice = this.bindFunction(entry.name, entry.functions, children);
+        match (choice.error) {
+            Some(error) => { throw error; }
+            None => {}
+        }
+        let function = entry.functions.functionAt(choice.index);
+        if (function.nullHandling == FUNCTION_NULL_HANDLING_DEFAULT_NULL_HANDLING) {
+            for (i in 0..children.length()) {
+                if (isNullArgument(children[i])) {
+                    let t = if (function.returnType.isComplete()) { function.returnType } else {
+                        LogicalType(LOGICAL_TYPE_ID_SQLNULL) };
+                    return BoundConstantExpression(nullValue(t));
+                }
+            }
+        }
+        return this.bindScalarFunction(function, children, isOperator);
+    }
+
+    ## BindScalarFunction of a function that was chosen.
+    pub func bindScalarFunction(function: ScalarFunction, children: list[Expression],
+        isOperator: bool = false): Expression {
+        let bound = function.copy();
+        let arguments = ArgumentList(children);
+        this.resolveTemplateTypes(bound, arguments);
+        let bindInfo = bound.binding.bind(this.context, bound, arguments);
+        this.checkTemplateTypesResolved(bound);
+        this.handleCollations(bound, arguments);
+        this.castToFunctionArguments(bound, arguments);
+        let items = arguments.items;
+        var out: Expression = BoundFunctionExpression(bound.returnType, bound, items, bindInfo, isOperator);
+        if (bound.binding.hasBindExpression()) {
+            out = bound.binding.bindExpression(this.context, bindInfo, out);
+        }
+        return out;
+    }
+}
+
+func isNullArgument(argument: Expression): bool {
+    if (argument.returnType.id == LOGICAL_TYPE_ID_SQLNULL) {
+        return true;
+    }
+    if (argument.exprClass != EXPRESSION_CLASS_BOUND_CONSTANT) {
+        return false;
+    }
+    let constant: BoundConstantExpression = argument as BoundConstantExpression;
+    return constant.value.isNull;
+}
+
+func startsWithTypes(types: list[LogicalType], first: list[LogicalType]): bool {
+    for ((i, t) in first.enumerate()) {
+        if (not types[i].equals(t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func choiceMessage(choice: FunctionChoice): string {
+    return match (choice.error) {
+        Some(error) => { error.message }
+        None => { "" }
+    };
+}

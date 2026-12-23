@@ -174,6 +174,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - `loup build` does not see changes in modules found through `LOUPPATH`, only in the package's own files: delete the
   output and its `.loupbuild.fp` before measuring anything again.
 
+- Natively, giving a field that is a list of objects a new list leaks its elements when the object is known by a base
+  class there (`let f: SimpleFunction = scalar; f.setArguments(types)`). Change the elements one by one, or take the
+  object by its own class. Lists of objects written in the arguments of a call (`f([e])`) leak too: bind them first.
+
 - Natively a method named `finalize` is the destructor of its class, whatever its parameters are: the program ends
   with a segmentation fault when an object goes. Take another name.
 - Interpreted (`loup run`, `loup test`), `out = out + x` in a method called through its base class can end the program

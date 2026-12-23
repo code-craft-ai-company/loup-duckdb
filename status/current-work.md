@@ -642,3 +642,19 @@
   no leaks natively. Statements that fail leave a few objects behind (6 of the 8,842).
 - Open in E07.9: PRAGMA, PREPARE, EXECUTE, CREATE SECRET, COPY TO, EXPORT (they need functions), the operators of
   extensions, `RewriteInPlaceUpdates`, `BindExtraColumns` and the table of VACUUM (the binder).
+
+## 2026-12-23: Scalar functions and how a call finds its overload (E18.1, E18.2, E18.3) (cloud session)
+
+- `docs/design/functions.md`: what stands for upstream's pointers to functions (`ScalarBody`, `ScalarBinding`), how a
+  call is bound, where a function goes.
+- `source/function/{function,scalar_function,function_set,function_binder}.loup`,
+  `source/execution/expression_executor_state.loup`, `source/planner/expression/bound_function_expression.loup`, and
+  the catalog entries and infos of scalar functions and collations. `CollationBinding::PushCollation` is part of the
+  function binder.
+- The first functions: the `length` family, `substring`, `substring_grapheme`, `list_extract`, `abs`.
+- Checked against the reference: 80,000 made-up calls of made-up overloads (choice, errors, casts, template types,
+  collations), 0 differ; 1,720 runs of the functions, 0 differ; no leaks natively.
+- `VARIANT(…)` and `GEOMETRY(a, b)` parse now: upstream's PEG grammar refuses them, its default parser does not.
+- Open: aggregates (E19) and table functions (E20) in the function binder, bind functions that need the binder
+  (E07.3), statistics (E08), the settings `old_implicit_casting` and `default_collation` (the session has fixed values
+  for them), registration in the system catalog (E18.4).
