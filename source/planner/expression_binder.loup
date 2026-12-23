@@ -1,0 +1,360 @@
+@mode(host.dual)
+
+# Binds expressions: names become columns, functions and types, and every part gets a type.
+# Upstream: src/planner/expression_binder.cpp, src/include/duckdb/planner/expression_binder.hpp. The state is in
+# binder_base.loup, each kind of expression has its module in binder/expression, and docs/design/binder.md says how they
+# go together. IsPotentialAlias, IsUnnestFunction and QualifyColumnNames are in those modules.
+
+from catalog.catalog_entry.function_entry import (FunctionEntry);
+from common.enum_util import (expressionClassToChars, EXPRESSION_CLASS_BETWEEN, EXPRESSION_CLASS_BOUND_EXPRESSION,
+    EXPRESSION_CLASS_CASE, EXPRESSION_CLASS_CAST, EXPRESSION_CLASS_COLLATE, EXPRESSION_CLASS_COLUMN_REF,
+    EXPRESSION_CLASS_COMPARISON, EXPRESSION_CLASS_CONJUNCTION, EXPRESSION_CLASS_CONSTANT, EXPRESSION_CLASS_FUNCTION,
+    EXPRESSION_CLASS_LAMBDA, EXPRESSION_CLASS_LAMBDA_REF, EXPRESSION_CLASS_OPERATOR, EXPRESSION_CLASS_PARAMETER,
+    EXPRESSION_CLASS_POSITIONAL_REFERENCE, EXPRESSION_CLASS_STAR, EXPRESSION_CLASS_SUBQUERY, EXPRESSION_CLASS_TYPE,
+    EXPRESSION_CLASS_WINDOW, EXPRESSION_TYPE_BOUND_COLUMN_REF, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_INVALID,
+    LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_UNKNOWN);
+from common.error_data import (ErrorData, errorOf);
+from common.exception import (NotImplementedException, ParameterNotResolvedException);
+from common.string_util import (similarityRating, topNRated);
+from common.types.logical_type import (containsType, LogicalType, replaceTypes, TypeReplacer);
+from parser.expression.between_expression import (BetweenExpression);
+from parser.expression.case_expression import (CaseExpression);
+from parser.expression.cast_expression import (CastExpression);
+from parser.expression.collate_expression import (CollateExpression);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.comparison_expression import (ComparisonExpression);
+from parser.expression.conjunction_expression import (ConjunctionExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.lambda_expression import (LambdaExpression);
+from parser.expression.lambdaref_expression import (LambdaRefExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.expression.parameter_expression import (ParameterExpression);
+from parser.expression.positional_reference_expression import (PositionalReferenceExpression);
+from parser.expression.subquery_expression import (SubqueryExpression);
+from parser.expression.type_expression import (TypeExpression);
+from parser.expression.window_expression import (WindowExpression);
+from parser.parsed_expression import (ParsedExpression);
+from planner.bind_result import (BindError, BindResult, boundResult, columnNotFound, failedBy, failedWith, unsupported);
+from planner.binder.expression.bind_between_expression import (bindBetweenExpression);
+from planner.binder.expression.bind_case_expression import (bindCaseExpression);
+from planner.binder.expression.bind_cast_expression import (bindCastExpression);
+from planner.binder.expression.bind_collate_expression import (bindCollateExpression);
+from planner.binder.expression.bind_columnref_expression import (bindColumnRefExpression, bindLambdaRefExpression,
+    qualifyColumnNames, qualifyReference, sqlValueFunctionOf);
+from planner.binder.expression.bind_comparison_expression import (bindComparisonExpression);
+from planner.binder.expression.bind_conjunction_expression import (bindConjunctionExpression);
+from planner.binder.expression.bind_function_expression import (bindFunctionExpression);
+from planner.binder.expression.bind_lambda import (bindLambdaExpression);
+from planner.binder.expression.bind_operator_expression import (bindOperatorExpression);
+from planner.binder.expression.bind_parameter_expression import (bindParameterExpression);
+from planner.binder.expression.bind_positional_reference_expression import (bindPositionalReference);
+from planner.binder.expression.bind_subquery_expression import (bindSubqueryExpression);
+from planner.binder.expression.bind_type_expression import (bindNamedType);
+from planner.binder.expression.qualify_function import (isUnnestFunction);
+from planner.binder_base import (BinderBase, ExpressionBinderBase);
+from planner.correlated_columns import (CorrelatedColumnInfo);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_expression import (BoundExpression, boundExpressionOf);
+
+# ---- errors
+
+## The candidates of both errors, the most similar ones.
+func commonCandidates(name: string, first: string, second: string): list[string] {
+    var texts: list[string] = [];
+    var ratings: list[float] = [];
+    for (candidate in (first + "," + second).split(",")) {
+        if (candidate != "" and not texts.contains(candidate)) {
+            let parts = candidate.split(".");
+            texts.push(candidate);
+            ratings.push(similarityRating(parts[parts.length() - 1], name));
+        }
+    }
+    return topNRated(texts, ratings);
+}
+
+func positionOf(error: ErrorData): int {
+    let text = error.extra("position");
+    return if (text == "") { -1 } else { text.to_int() };
+}
+
+## CombineErrors: the newer error counts, but if both miss the same column, their candidates are put together.
+pub func combineErrors(current: ErrorData, newer: ErrorData): ErrorData {
+    let missing = "COLUMN_NOT_FOUND";
+    let name = current.extra("name");
+    if (current.extra("error_subtype") != missing or newer.extra("error_subtype") != missing
+        or name != newer.extra("name")) {
+        return newer;
+    }
+    let first = current.extra("candidates");
+    let second = newer.extra("candidates");
+    if (first == "") {
+        return newer;
+    }
+    if (second == "") {
+        return current;
+    }
+    let position = positionOf(current);
+    let similar = commonCandidates(name, first, second);
+    let error = columnNotFound(name, similar, if (position >= 0) { position } else { positionOf(newer) });
+    return errorOf(error);
+}
+
+## One more query of those around: what it finds is bound with `depth`.
+func bindInQuery(outer: ExpressionBinderBase, tree: ParsedExpression, depth: int, failure: BindError):
+    ParsedExpression {
+    let qualified = qualifyColumnNames(outer, tree);
+    let next = BindError();
+    let out = outer.bindPart(qualified, depth, next);
+    noteOuterError(failure, next);
+    return out;
+}
+
+## What is wrong after binding in one more query; nothing when that worked.
+func noteOuterError(failure: BindError, next: BindError) {
+    match (next.error) {
+        Some(newer) => {
+            let current = failure.error!;
+            let error = combineErrors(current, newer);
+            failure.setError(Some(error));
+        }
+        None => { failure.setError(None); }
+    }
+}
+
+# ---- types
+
+func isNullType(t: LogicalType): bool { return t.id == LOGICAL_TYPE_ID_SQLNULL; }
+
+class NullTypeReplacer : TypeReplacer {
+    pub func constructor() { super(); }
+
+    pub override func replace(t: LogicalType): LogicalType {
+        return if (isNullType(t)) { LogicalType(LOGICAL_TYPE_ID_INTEGER) } else { t };
+    }
+}
+
+## ContainsNullType
+pub func containsNullType(t: LogicalType): bool { return containsType(t, isNullType); }
+
+## ExchangeNullType: the type of NULL is only used inside the binder; outside it is an INTEGER.
+pub func exchangeNullType(t: LogicalType): LogicalType {
+    let replacer = NullTypeReplacer();
+    return replaceTypes(t, replacer);
+}
+
+func requireResolved(e: Expression) {
+    if (e.returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+        throw ParameterNotResolvedException();
+    }
+}
+
+# ---- correlated columns
+
+## ExtractCorrelatedExpressions
+pub func extractCorrelatedExpressions(binder: BinderBase, e: Expression) {
+    if (e.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = e as BoundColumnRefExpression;
+        if (column.depth > 0) {
+            let name = column.getName();
+            let info = CorrelatedColumnInfo(column.binding, column.returnType, name, column.depth);
+            binder.addCorrelatedColumn(info);
+        }
+    }
+    for (i in 0..e.childCount()) {
+        let child = e.childAt(i);
+        extractCorrelatedExpressions(binder, child);
+    }
+}
+
+pub class ExpressionBinder : ExpressionBinderBase {
+    pub func constructor(binder: BinderBase, replaceBinder: bool = false) { super(binder, replaceBinder); }
+
+    # ---- whole expressions
+
+    ## BindCorrelatedColumns: tries the queries around this one, the nearest first.
+    safe func bindInOuterQueries(expression: ParsedExpression, failure: BindError): ParsedExpression {
+        let query = this.binder.queryState;
+        let saved = query.active;
+        var tree = expression;
+        try {
+            query.pop();
+            var depth = 1;
+            while (failure.hasError() and query.active.length() > 0) {
+                tree = bindInQuery(query.active[query.active.length() - 1], tree, depth, failure);
+                depth = depth + 1;
+                query.pop();
+            }
+        } finally {
+            query.setActive(saved);
+        }
+        return tree;
+    }
+
+    safe func bindCorrelated(tree: ParsedExpression, first: ErrorData): Expression {
+        let failure = BindError();
+        failure.setError(Some(first));
+        let outer = this.bindInOuterQueries(tree, failure);
+        if (failure.hasError()) {
+            let last = failure.error!;
+            let error = combineErrors(first, last);
+            error.raise();
+        }
+        let bound = boundExpressionOf(outer);
+        extractCorrelatedExpressions(this.binder, bound);
+        return bound;
+    }
+
+    safe func bindTree(expression: ParsedExpression, root: bool): Expression {
+        let failure = BindError();
+        let tree = this.bindPart(expression, 0, failure, root);
+        match (failure.error) {
+            Some(first) => { return this.bindCorrelated(tree, first); }
+            None => { return boundExpressionOf(tree); }
+        }
+    }
+
+    pub override safe func bind(expression: ParsedExpression, root: bool = true): Expression {
+        let bound = this.bindTree(expression, root);
+        if (this.targetType.id != LOGICAL_TYPE_ID_INVALID) {
+            return this.castTo(bound, this.targetType);
+        }
+        if (not this.binder.canContainNulls and containsNullType(bound.returnType)) {
+            let exchanged = exchangeNullType(bound.returnType);
+            let out = this.castTo(bound, exchanged);
+            requireResolved(out);
+            return out;
+        }
+        requireResolved(bound);
+        return bound;
+    }
+
+    # ---- parts
+
+    pub override safe func bindPart(expression: ParsedExpression, depth: int, failure: BindError, root: bool = false):
+        ParsedExpression {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_EXPRESSION) {
+            return expression;
+        }
+        if (expression.exprClass == EXPRESSION_CLASS_WINDOW) {
+            let window: WindowExpression = expression as WindowExpression;
+            if (window.hasBoundParts()) {
+                let error = errorOf(unsupported(expression, "window expression is not supported here"));
+                failure.keepFirst(Some(error));
+                return expression;
+            }
+        }
+        let location = expression.queryLocation;
+        let alias = expression.alias;
+        let result = this.bindExpression(expression, depth, root);
+        match (result.error) {
+            Some(error) => {
+                failure.keepFirst(Some(error));
+                return match (result.replacement) {
+                    Some(replaced) => { replaced }
+                    None => { expression }
+                };
+            }
+            None => {}
+        }
+        let bound = result.bound();
+        safe {
+            bound.setQueryLocation(location);
+            if (alias != "") {
+                bound.setAlias(alias);
+            }
+        }
+        let out = BoundExpression(bound);
+        out.alias = alias;
+        return out;
+    }
+
+    ## BindUnsupportedExpression: an error in a child says more, so that comes first.
+    pub safe func bindUnsupported(expression: ParsedExpression, depth: int, message: string): BindResult {
+        match (this.bindChildren(expression, depth)) {
+            Some(error) => { return failedWith(error); }
+            None => {}
+        }
+        return failedBy(unsupported(expression, message));
+    }
+
+    ## bind_constant_expression.cpp
+    func bindConstant(e: ConstantExpression): BindResult {
+        let out = BoundConstantExpression(e.value);
+        return boundResult(out);
+    }
+
+    safe func bindCall(e: FunctionExpression, depth: int, root: bool): BindResult {
+        if (isUnnestFunction(e.functionName)) {
+            # not in the catalog
+            return this.bindUnnest(e, depth, root);
+        }
+        return bindFunctionExpression(this, e, depth);
+    }
+
+    safe func bindClass(e: ParsedExpression, depth: int, root: bool): BindResult {
+        let kind = e.exprClass;
+        if (kind == EXPRESSION_CLASS_COLUMN_REF) {
+            return bindColumnRefExpression(this, e as ColumnRefExpression, depth, root);
+        }
+        if (kind == EXPRESSION_CLASS_CONSTANT) { return this.bindConstant(e as ConstantExpression); }
+        if (kind == EXPRESSION_CLASS_FUNCTION) { return this.bindCall(e as FunctionExpression, depth, root); }
+        if (kind == EXPRESSION_CLASS_COMPARISON) {
+            return bindComparisonExpression(this, e as ComparisonExpression, depth);
+        }
+        if (kind == EXPRESSION_CLASS_CONJUNCTION) {
+            return bindConjunctionExpression(this, e as ConjunctionExpression, depth);
+        }
+        if (kind == EXPRESSION_CLASS_OPERATOR) { return bindOperatorExpression(this, e as OperatorExpression, depth); }
+        if (kind == EXPRESSION_CLASS_CAST) { return bindCastExpression(this, e as CastExpression, depth); }
+        if (kind == EXPRESSION_CLASS_CASE) { return bindCaseExpression(this, e as CaseExpression, depth); }
+        if (kind == EXPRESSION_CLASS_BETWEEN) { return bindBetweenExpression(this, e as BetweenExpression, depth); }
+        if (kind == EXPRESSION_CLASS_SUBQUERY) { return bindSubqueryExpression(this, e as SubqueryExpression, depth); }
+        if (kind == EXPRESSION_CLASS_PARAMETER) { return bindParameterExpression(this, e as ParameterExpression); }
+        if (kind == EXPRESSION_CLASS_TYPE) { return bindNamedType(this, e as TypeExpression); }
+        if (kind == EXPRESSION_CLASS_COLLATE) { return bindCollateExpression(this, e as CollateExpression, depth); }
+        if (kind == EXPRESSION_CLASS_LAMBDA_REF) {
+            return bindLambdaRefExpression(this, e as LambdaRefExpression, depth);
+        }
+        if (kind == EXPRESSION_CLASS_LAMBDA) {
+            let none: list[LogicalType] = [];
+            return bindLambdaExpression(this, e as LambdaExpression, depth, none, None);
+        }
+        if (kind == EXPRESSION_CLASS_POSITIONAL_REFERENCE) {
+            return bindPositionalReference(this, e as PositionalReferenceExpression, depth, root);
+        }
+        if (kind == EXPRESSION_CLASS_STAR) {
+            return failedBy(unsupported(e, "STAR expression is not supported here"));
+        }
+        return failedBy(NotImplementedException("Unimplemented expression class in ExpressionBinder::BindExpression: "
+            + expressionClassToChars(kind)));
+    }
+
+    pub override safe func bindExpression(expression: ParsedExpression, depth: int, root: bool = false): BindResult {
+        this.enterStack();
+        # not returned from inside, which would leak natively
+        var out: BindResult? = None;
+        try {
+            out = Some(this.bindClass(expression, depth, root));
+        } finally {
+            this.leaveStack();
+        }
+        return out!;
+    }
+
+    pub override safe func bindAggregate(expression: FunctionExpression, entry: FunctionEntry, depth: int): BindResult {
+        return this.bindUnsupported(expression, depth, this.unsupportedAggregateMessage());
+    }
+
+    pub override safe func bindUnnest(expression: FunctionExpression, depth: int, root: bool): BindResult {
+        return this.bindUnsupported(expression, depth, this.unsupportedUnnestMessage());
+    }
+
+    pub override safe func qualifyColumnRef(colref: ColumnRefExpression, failure: BindError): ParsedExpression? {
+        return qualifyReference(this, colref, failure);
+    }
+
+    pub override func sqlValueFunction(name: string): ParsedExpression? { return sqlValueFunctionOf(name); }
+}

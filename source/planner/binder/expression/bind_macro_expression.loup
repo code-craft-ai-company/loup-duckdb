@@ -1,0 +1,168 @@
+@mode(host.dual)
+
+# A call of a macro: its body, with the arguments in the place of the parameters, takes the place of the call.
+# Upstream: src/planner/binder/expression/bind_macro_expression.cpp.
+
+from catalog.catalog_entry.macro_catalog_entry import (MacroCatalogEntry);
+from common.enum_util import (EXPRESSION_CLASS_COLUMN_REF, EXPRESSION_CLASS_FUNCTION, EXPRESSION_CLASS_LAMBDA,
+    EXPRESSION_CLASS_SUBQUERY, EXPRESSION_CLASS_WINDOW, EXPRESSION_TYPE_FUNCTION);
+from common.exception import (BinderException);
+from function.scalar_macro_function import (ScalarMacroFunction);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.lambda_expression import (LambdaExpression);
+from parser.expression.subquery_expression import (SubqueryExpression);
+from parser.expression.window_expression import (WindowExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parsed_expression_iterator import (QueryWalk, walkQueryNode);
+from planner.bind_macro_function import (bindMacroFunction, MacroArguments, macroBindingOf);
+from planner.bind_result import (BindResult);
+from planner.binder.expression.bind_columnref_expression import (isLambdaParameter, lambdaNames, qualifyColumnNamesIn);
+from planner.binder_base import (ExpressionBinderBase);
+from planner.table_binding import (DUMMY_NAME, DummyBinding);
+
+## ReplaceMacroParameters, with the names of the parameters of the lambdas around the place.
+class ParameterReplacer : QueryWalk {
+    let parameters: DummyBinding;
+    var levels: list[list[string]] = [];
+
+    pub func constructor(parameters: DummyBinding) {
+        super();
+        this.parameters = parameters;
+    }
+
+    func isParameter(colref: ColumnRefExpression): bool {
+        if (isLambdaParameter(this.levels, colref.getName())) {
+            return false;
+        }
+        if (colref.isQualified()) {
+            return colref.tableName().contains(DUMMY_NAME);
+        }
+        return this.parameters.hasMatchingBinding(colref.columnName());
+    }
+
+    safe func replaceInLambda(lambda: LambdaExpression) {
+        let me = this;
+        let target = lambda;
+        match (lambdaNames(lambda)) {
+            Some(names) => {
+                me.levels.push(names);
+                let body = me.expression(lambda.expr);
+                target.expr = body;
+                me.levels.pop();
+            }
+            None => {
+                # possibly the operator of JSON
+                let left = me.expression(lambda.lhs);
+                target.lhs = left;
+                let right = me.expression(lambda.expr);
+                target.expr = right;
+            }
+        }
+    }
+
+    safe func replaceInLambdaCall(function: FunctionExpression) {
+        var children = function.children;
+        for (i in 0..children.length()) {
+            let child = children[i];
+            if (child.exprClass == EXPRESSION_CLASS_LAMBDA) {
+                this.replaceInLambda(child as LambdaExpression);
+            } else {
+                let replaced = this.expression(child);
+                children[i] = replaced;
+            }
+        }
+        let target = function;
+        target.children = children;
+    }
+
+    pub override safe func expression(e: ParsedExpression): ParsedExpression {
+        if (e.exprClass == EXPRESSION_CLASS_COLUMN_REF) {
+            let colref: ColumnRefExpression = e as ColumnRefExpression;
+            if (this.isParameter(colref)) {
+                return this.parameters.paramToArg(colref);
+            }
+            return e;
+        }
+        if (e.exprClass == EXPRESSION_CLASS_FUNCTION) {
+            let function: FunctionExpression = e as FunctionExpression;
+            if (function.lambdaArgument() != None) {
+                this.replaceInLambdaCall(function);
+                return e;
+            }
+        } else if (e.exprClass == EXPRESSION_CLASS_SUBQUERY) {
+            let subquery: SubqueryExpression = e as SubqueryExpression;
+            walkQueryNode(this, subquery.subquery.node);
+        }
+        var children = e.childList();
+        for (i in 0..children.length()) {
+            let child = children[i];
+            let replaced = this.expression(child);
+            children[i] = replaced;
+        }
+        e.setChildList(children);
+        return e;
+    }
+}
+
+## A window function that is a macro stays a window function.
+func windowOf(window: WindowExpression, body: ParsedExpression): ParsedExpression {
+    if (body.exprType != EXPRESSION_TYPE_FUNCTION) {
+        throw BinderException("Window function macros must be functions");
+    }
+    let function: FunctionExpression = body as FunctionExpression;
+    let target = window;
+    safe {
+        target.catalog = function.catalog;
+        target.schema = function.schema;
+        target.functionName = function.functionName;
+        target.children = function.children;
+        target.distinct = function.distinct;
+        target.filterExpr = function.filter;
+    }
+    return window;
+}
+
+## UnfoldMacroExpression: what `expression` becomes. `function` is the call in it, which for a window function is a part
+## of `expression`.
+pub func unfoldMacroExpression(expressions: ExpressionBinderBase, function: FunctionExpression,
+    entry: MacroCatalogEntry, expression: ParsedExpression, depth: int): ParsedExpression {
+    let binder = expressions.binder;
+    binder.setLambdaBindings(expressions.lambdaBindings);
+    let arguments = MacroArguments();
+    let macros = entry.macros;
+    let choice = bindMacroFunction(binder, macros, entry.name, function, arguments, depth);
+    if (choice.error != "") {
+        throw BinderException(choice.error, expression.queryLocation);
+    }
+    let definition: ScalarMacroFunction = macros[choice.index] as ScalarMacroFunction;
+    let parameters = macroBindingOf(definition, entry.name, arguments);
+    var body = definition.expression.copy();
+    if (expression.exprClass == EXPRESSION_CLASS_WINDOW) {
+        body = windowOf(expression as WindowExpression, body);
+    }
+    # a binder that knows nothing but the parameters
+    let unrelated = binder.createUnrelated();
+    unrelated.setMacroBinding(Some(parameters));
+    let qualified = qualifyColumnNamesIn(unrelated, body);
+    unrelated.globalState.release();
+    let replacer = ParameterReplacer(parameters);
+    return replacer.expression(qualified);
+}
+
+## BindMacro
+pub func bindMacroExpression(binder: ExpressionBinderBase, function: FunctionExpression, entry: MacroCatalogEntry,
+    depth: int): BindResult {
+    # StackCheck(*expr, 3)
+    binder.enterStack(3);
+    var out: BindResult? = None;
+    try {
+        let unfolded = unfoldMacroExpression(binder, function, entry, function, depth);
+        let result = binder.bindExpression(unfolded, depth);
+        result.standFor(unfolded);
+        out = Some(result);
+    } finally {
+        binder.leaveStack(3);
+    }
+    return out!;
+}

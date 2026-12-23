@@ -16,7 +16,8 @@ is one module, and modules may not import each other in a circle. So:
   argument: `Binder::Bind(JoinRef &)` is `bindJoinRef(binder, ref)` in `source/planner/binder/tableref/`.
 - `Binder` (`source/planner/binder.loup`) extends `BinderBase`, imports all of them and answers the abstract methods.
 - `ExpressionBinderBase` and `ExpressionBinder` are made the same way; the binders of clauses extend
-  `ExpressionBinder`.
+  `ExpressionBinder`. The two base classes know each other, so both stand in `binder_base.loup`. A part that needs the
+  binder of a clause asks the binder for one (`whereBinder()`, `constantBinder(clause)`, `plainBinder()`).
 
 ## Who holds whom
 
@@ -37,6 +38,14 @@ Upstream passes `unique_ptr<ParsedExpression> &` and puts a `BoundExpression` wh
 it is, so when an outer query tries again, what the inner one has bound stays bound. Here a function that may replace
 an expression returns what belongs in its place, and the caller stores it, also after an error. Walks over all children
 take `childList()` and give the changed list to `setChildList()`.
+
+A `BindResult` can say what the syntax became while it was bound (`replacement`, set by `standFor`): a macro's body or a
+name with its table. If binding failed, that is what an outer query goes on with.
+
+## Values of constant expressions
+
+`source/execution/constant_evaluation.loup` stands for `ExpressionExecutor::EvaluateScalar` until expressions run (E10):
+it knows constants and casts of them. The binder needs it for the parameters of types and for NULL arguments.
 
 ## Errors
 
@@ -64,4 +73,5 @@ parser's own depth. Native stacks must hold what the limit allows (E07.51 measur
 ## Tests
 
 `tests/unit/planner/bind_contexts.tsv` has bind contexts that the reference filled with random tables and asked for
-names, with its answers and errors.
+names, with its answers and errors. `expression_binds.tsv` has random expressions with what each kind of binder made of
+them: the bound tree, the correlated columns, or the error and its position.

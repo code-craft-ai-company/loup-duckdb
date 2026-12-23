@@ -1,0 +1,295 @@
+@mode(host.scripted)
+
+# E07.3, E07.11: binding expressions. Each line of expression_binds.tsv is a kind of binder, an expression and what the
+# reference makes of it: W the binder of WHERE, P the plain one, C the one for constants, N the plain one without
+# tables, S that of WHERE in a subquery, whose correlated columns follow (C...). The result is the tree, for each part
+# its type, alias, place in the query and return type, for a column also its binding and depth. Behind it are the
+# columns that were found (B...), whether the statement has to be bound again (R) and how many parameters it has (P).
+# "!" starts an error with its position. The interpreter takes seconds for each text it parses: it reads the few lines
+# of few_expression_binds.tsv, in a session with less in it.
+
+import io.fs as fs;
+from catalog.catalog_entry import (systemCatalogTransaction);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from common.enum_util import (CATALOG_TYPE_MACRO_ENTRY, expressionTypeToChars, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_INVALID, LOGICAL_TYPE_ID_VARCHAR);
+from common.error_data import (errorOf);
+from common.exception import (DuckDBException, exceptionTypeToString);
+from common.types.logical_type import (collationOf, LogicalType);
+from common.types.value import (integerValue, varcharValue);
+from debug.assert import (expect, expectEq);
+from function.built_in_functions import (registerBuiltInFunctions);
+from parser.expression.cast_expression import (CastExpression);
+from parser.parsed_data.create_info import (CreateInfo);
+from parser.parsed_data.create_macro_info import (CreateMacroInfo);
+from parser.parsed_data.create_type_info import (CreateTypeInfo);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parser import (parseExpressionList, Parser);
+from parser.parser_options import (ParserOptions);
+from parser.peg.matcher import (loadPegMatcher, PegMatcher);
+from parser.statement.create_statement import (CreateStatement);
+from planner.binder import (Binder);
+from planner.binder.bind_logical_type import (bindLogicalType);
+from planner.binder_base import (BinderBase, ExpressionBinderBase);
+from planner.binding_alias import (BindingAlias);
+from planner.bound_parameter_map import (BoundParameterMap, NamedParameter);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_parameter_data import (parameterDataOf);
+from planner.table_binding import (Binding, BINDING_TYPE_BASE);
+from os.threads import (hasThreads);
+from session_tables import (TableSession);
+
+const TYPES: string = "CREATE TYPE mood AS ENUM('happy','sad'); CREATE TYPE num2 AS DECIMAL(5,2); "
+    + "CREATE TYPE s1.mood2 AS ENUM('x','y')";
+const MACROS: string = "CREATE MACRO big(x, y) AS x > y; "
+    + "CREATE MACRO pick(x, y := 1) AS CASE WHEN x IS NULL THEN y ELSE x END; "
+    + "CREATE MACRO ov(x) AS x, (x, y) AS coalesce(x, y); "
+    + "CREATE MACRO typed(x INTEGER) AS x, (x VARCHAR) AS strlen(x); "
+    + "CREATE MACRO typed2(x BIGINT, y INTEGER := 7) AS x = y; CREATE MACRO nest(z) AS big(z, pick(z, y := 3)); "
+    + "CREATE MACRO selfcol(x) AS (x = 1) IS NULL; CREATE MACRO s1.inner_m(x) AS strlen(x); "
+    + "CREATE MACRO named(a, b, c := 2) AS a IN (b, c); CREATE MACRO rec(x) AS NOT (x IS NULL OR strlen(x) = 3)";
+const FEW_MACROS: string = "CREATE MACRO typed(x INTEGER) AS x, (x VARCHAR) AS strlen(x)";
+const FILE: string = "tests/unit/planner/expression_binds.tsv";
+const FEW: string = "tests/unit/planner/few_expression_binds.tsv";
+const T_COLUMNS: string = "i INTEGER|b BIGINT|d DOUBLE|v VARCHAR|de DECIMAL(9,3)|dt DATE|ts TIMESTAMP|l INTEGER[]"
+    + "|m mood|bo BOOLEAN";
+const U_COLUMNS: string = "u UTINYINT|w VARCHAR|bb \"NULL\"";
+const O_COLUMNS: string = "z INTEGER|v VARCHAR|y DATE|nosuch2 BOOLEAN";
+
+func typeText(t: LogicalType): string {
+    let text = t.toString();
+    if (t.id != LOGICAL_TYPE_ID_VARCHAR or collationOf(t) == "") {
+        return text;
+    }
+    return text + "%" + collationOf(t);
+}
+
+func dump(e: Expression): string {
+    var out = expressionTypeToChars(e.exprType) + "/" + e.alias + "/" + e.queryLocation.to_string() + "/"
+        + typeText(e.returnType);
+    if (e.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = e as BoundColumnRefExpression;
+        out = out + "/" + column.binding.tableIndex.to_string() + "." + column.binding.columnIndex.to_string() + "^"
+            + column.depth.to_string();
+    }
+    if (e.childCount() == 0) {
+        return out;
+    }
+    var children: list[string] = [];
+    for (i in 0..e.childCount()) {
+        let child = e.childAt(i);
+        let text = dump(child);
+        children.push(text);
+    }
+    return out + "[" + children.join(", ") + "]";
+}
+
+## A session with macros and types, and a way to bind in it.
+class Samples {
+    let session: TableSession;
+    let matcher: PegMatcher;
+    var typeNames: list[string] = [];
+    var types: list[LogicalType] = [];
+
+    pub func constructor() {
+        this.matcher = loadPegMatcher();
+        this.session = TableSession();
+    }
+
+    ## Makes what the expressions name. Parse them before this: with all functions there, parsing takes the
+    ## interpreter much longer.
+    pub func open() {
+        let infos = this.parseCreates(if (hasThreads()) { TYPES + "; " + MACROS } else { FEW_MACROS });
+        this.session.setGrammar(this.matcher);
+        registerBuiltInFunctions(this.session.systemSchema(), systemCatalogTransaction());
+        this.session.createSchema("s1");
+        for (i in 0..infos.length()) {
+            this.add(infos[i]);
+        }
+    }
+
+    func add(info: CreateInfo) {
+        let transaction = systemCatalogTransaction();
+        let schema = this.session.schemaNamed(if (info.schema == "") { "main" } else { info.schema });
+        let binder = Binder(this.session);
+        if (info.catalogType != CATALOG_TYPE_MACRO_ENTRY) {
+            let created: CreateTypeInfo = info as CreateTypeInfo;
+            let t = bindLogicalType(binder, created.logicalType);
+            safe { created.logicalType = t; }
+            schema.createType(transaction, created);
+        } else {
+            let created: CreateMacroInfo = info as CreateMacroInfo;
+            for (i in 0..created.macros.length()) {
+                let overload = created.macros[i];
+                var types = overload.types;
+                for (k in 0..types.length()) {
+                    let t = bindLogicalType(binder, types[k]);
+                    types[k] = t;
+                }
+                safe { overload.types = types; }
+            }
+            schema.createMacro(transaction, created);
+        }
+        binder.globalState.release();
+    }
+
+    func parseCreates(text: string): list[CreateInfo] {
+        var infos: list[CreateInfo] = [];
+        let options = ParserOptions();
+        for (part in text.split("; ")) {
+            # each for itself, as its places in the query count from its start
+            let parser = Parser(this.matcher, options);
+            safe { parser.parseQuery(part); }
+            let statement: CreateStatement = parser.statements[0] as CreateStatement;
+            infos.push(statement.info);
+        }
+        let made: list[CreateInfo] = infos;
+        return made;
+    }
+
+    pub func parsed(text: string): ParsedExpression {
+        let options = ParserOptions();
+        let all = parseExpressionList(this.matcher, text, options);
+        return all[0];
+    }
+
+    ## The type that a text stands for.
+    safe func typeNamed(text: string): LogicalType {
+        let me = this;
+        for (i in 0..me.typeNames.length()) {
+            if (me.typeNames[i] == text) {
+                return me.types[i];
+            }
+        }
+        let e = me.parsed("CAST(1 AS " + text + ")");
+        let cast: CastExpression = e as CastExpression;
+        let binder = Binder(me.session);
+        let t = bindLogicalType(binder, cast.castType);
+        binder.globalState.release();
+        me.typeNames.push(text);
+        me.types.push(t);
+        return t;
+    }
+
+    func addTable(binder: BinderBase, name: string, index: int, columns: string) {
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        for (column in columns.split("|")) {
+            let at = column.indexOf(" ");
+            names.push(column.substring(0, at));
+            let t = this.typeNamed(column.substring(at + 1, column.length()));
+            types.push(t);
+        }
+        let alias = BindingAlias(name, "main", "memory");
+        let binding = Binding(BINDING_TYPE_BASE, alias, types, names, index);
+        binder.bindContext.addBinding(binding);
+    }
+
+    func addTables(binder: BinderBase) {
+        this.addTable(binder, "t", 0, T_COLUMNS);
+        this.addTable(binder, "u", 1, U_COLUMNS);
+    }
+
+    func boundInSubquery(top: BinderBase, e: ParsedExpression): string {
+        this.addTable(top, "o", 5, O_COLUMNS);
+        let outer = top.plainBinder();
+        let inner = top.createChild();
+        inner.setCanContainNulls(true);
+        this.addTables(inner);
+        let clause = inner.whereBinder();
+        clause.setTargetType(LogicalType(LOGICAL_TYPE_ID_INVALID));
+        let bound = clause.bind(e);
+        clause.close();
+        outer.close();
+        var out = dump(bound);
+        let columns = inner.correlatedColumns;
+        for (i in 0..columns.size()) {
+            let c = columns.columns[i];
+            out = out + " C" + c.name + ":" + c.binding.tableIndex.to_string() + "." + c.binding.columnIndex.to_string()
+                + ":" + c.depth.to_string();
+        }
+        return out;
+    }
+
+    func boundIn(top: BinderBase, kind: string, e: ParsedExpression): string {
+        if (kind == "S") {
+            return this.boundInSubquery(top, e);
+        }
+        if (kind != "N") {
+            this.addTables(top);
+        }
+        let expressions: ExpressionBinderBase = if (kind == "W") { top.whereBinder() } else if (kind == "C") {
+            top.constantBinder("LIMIT clause") } else { top.plainBinder() };
+        let bound = expressions.bind(e);
+        expressions.close();
+        var out = dump(bound);
+        for (i in 0..expressions.boundColumns.length()) {
+            out = out + " B" + expressions.boundColumns[i].name;
+        }
+        return out;
+    }
+
+    pub func answer(kind: string, text: string, e: ParsedExpression): string {
+        let binder = Binder(this.session);
+        let first = parameterDataOf(varcharValue("txt"));
+        let second = parameterDataOf(integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), 42));
+        let given: list[NamedParameter] = [NamedParameter("a", first), NamedParameter("2", second)];
+        let parameters = BoundParameterMap(given);
+        let hasParameters = text.byteLength() % 3 != 0;
+        if (hasParameters) {
+            binder.globalState.setParameters(parameters);
+        }
+        var out = "";
+        try {
+            out = this.boundIn(binder, kind, e);
+            if (hasParameters) {
+                out = out + (if (parameters.rebind) { " R" } else { "" }) + " P"
+                    + parameters.parameters.length().to_string();
+            }
+        } catch (DuckDBException as error) {
+            let data = errorOf(error);
+            let position = data.extra("position");
+            out = "!" + exceptionTypeToString(data.kind) + " " + (if (position == "") { "-" } else { position }) + ": "
+                + data.rawMessage;
+        }
+        binder.globalState.release();
+        return out.replace("\n", "\\n").replace("\t", "\\t");
+    }
+
+    pub func close() { this.session.close(); }
+}
+
+func test_expressions() {
+    let samples = Samples();
+    var count = 0;
+    var different = 0;
+    var wrong: list[string] = [];
+    let text = fs.readText(if (hasThreads()) { FILE } else { FEW });
+    var lines: list[string] = [];
+    var parsed: list[ParsedExpression] = [];
+    for (line in text.split("\n")) {
+        if (line != "") {
+            let fields = line.split("\t");
+            let e = samples.parsed(fields[1]);
+            lines.push(line);
+            parsed.push(e);
+        }
+    }
+    samples.open();
+    for (i in 0..lines.length()) {
+        let fields = lines[i].split("\t");
+        let got = samples.answer(fields[0], fields[1], parsed[i]);
+        count = count + 1;
+        if (got != fields[2]) {
+            different = different + 1;
+            if (wrong.length() < 40) {
+                wrong.push(fields[0] + " " + fields[1] + "\n  got  " + got + "\n  want " + fields[2]);
+            }
+        }
+    }
+    samples.close();
+    println(count.to_string() + " expressions, " + different.to_string() + " different");
+    expectEq(wrong.join("\n"), "", "expressions");
+    expect(count > 4, "too few");
+}

@@ -1,0 +1,584 @@
+@mode(host.dual)
+
+# The names of columns: which table they are of, or that they are fields of a STRUCT, whole tables, parameters of a
+# lambda or a macro, or calls without parentheses such as current_date.
+# Upstream: src/planner/binder/expression/bind_columnref_expression.cpp, LambdaRefExpression::FindMatchingBinding of
+# src/parser/expression/lambdaref_expression.cpp and LambdaExpression::IsLambdaParameter of
+# src/parser/expression/lambda_expression.cpp.
+
+from common.enum_util import (EXPRESSION_CLASS_LAMBDA, EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_FUNCTION,
+    EXPRESSION_TYPE_OPERATOR_COALESCE, EXPRESSION_TYPE_POSITIONAL_REFERENCE, EXPRESSION_TYPE_STRUCT_EXTRACT);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, InternalException);
+from common.string_util import (ciEquals, lower);
+from common.types.value import (sqlNull, varcharValue);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.lambda_expression import (LambdaExpression);
+from parser.expression.lambdaref_expression import (LambdaRefExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.expression.positional_reference_expression import (PositionalReferenceExpression);
+from parser.parsed_expression import (ParsedExpression);
+from planner.bind_context import (UsingColumnSet);
+from planner.bind_result import (BindError, BindResult, boundResult, columnNotFound, failedWith);
+from planner.binder.expression.qualify_function import (bindAndQualifyFunction, isUnnestFunction);
+from planner.binder_base import (BinderBase, ExpressionBinderBase, LambdaBindings);
+from planner.binding_alias import (BindingAlias, columnRefOf);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.table_binding import (Binding);
+
+## GetSQLValueFunctionName
+func valueFunctionName(column: string): string {
+    let name = lower(column);
+    if (name == "current_time" or name == "current_timestamp") {
+        return "get_" + name;
+    }
+    if (name == "localtime" or name == "localtimestamp") {
+        return "current_" + name;
+    }
+    if (name == "current_catalog" or name == "current_date" or name == "current_schema" or name == "current_role"
+        or name == "current_user" or name == "session_user" or name == "user") {
+        return name;
+    }
+    return "";
+}
+
+## ExpressionBinder::GetSQLValueFunction
+pub func sqlValueFunctionOf(column: string): ParsedExpression? {
+    let name = valueFunctionName(column);
+    if (name == "") {
+        return None;
+    }
+    let none: list[ParsedExpression] = [];
+    return Some(FunctionExpression("", "", name, none));
+}
+
+## IsPotentialAlias: whether the name can be the alias of an expression of the SELECT list, as it is or as alias.name.
+pub func isPotentialAlias(colref: ColumnRefExpression): bool {
+    let count = colref.columnNames.length();
+    return count == 1 or (count == 2 and ciEquals(colref.columnNames[0], "alias"));
+}
+
+## LambdaRefExpression::FindMatchingBinding: inner parameters hide outer ones, and all of them macros and columns.
+func lambdaParameter(bindings: LambdaBindings?, name: string): ParsedExpression? {
+    match (bindings) {
+        Some(known) => {
+            let place = known.placeOf(name);
+            if (place < 0) {
+                return None;
+            }
+            return Some(LambdaRefExpression(place, name));
+        }
+        None => { return None; }
+    }
+}
+
+# ---- one name
+
+## A column that several tables of a JOIN ... USING have.
+func usingColumn(binder: BinderBase, set: UsingColumnSet, name: string): ParsedExpression {
+    if (set.primaryBinding.isSet()) {
+        return binder.bindContext.createColumnReference(set.primaryBinding, name);
+    }
+    var children: list[ParsedExpression] = [];
+    for (i in 0..set.bindings.length()) {
+        let child = columnRefOf(set.bindings[i], name);
+        children.push(child);
+    }
+    return OperatorExpression(EXPRESSION_TYPE_OPERATOR_COALESCE, children);
+}
+
+func columnOf(binder: BinderBase, binding: Binding?, name: string): ParsedExpression? {
+    match (binding) {
+        Some(found) => { return Some(binder.bindContext.createColumnReference(found.alias, name)); }
+        None => { return None; }
+    }
+}
+
+## The column of a table or the parameter of a macro.
+func tableColumn(binder: BinderBase, name: string, position: int): ParsedExpression? {
+    let table = binder.bindContext.getMatchingBinding(name, position);
+    match (binder.macroBinding) {
+        Some(parameters) => {
+            if (parameters.hasMatchingBinding(name)) {
+                match (table) {
+                    Some(_) => {
+                        throw BinderException("Conflicting column names for column " + name + "!", position);
+                    }
+                    None => {}
+                }
+                return Some(binder.bindContext.createColumnReference(parameters.alias, name));
+            }
+        }
+        None => {}
+    }
+    return columnOf(binder, table, name);
+}
+
+## QualifyColumnName of a plain name: the reference with the table in it.
+pub func qualifyColumn(expressions: ExpressionBinderBase, name: string, position: int, failure: BindError):
+    ParsedExpression? {
+    let binder = expressions.binder;
+    match (binder.bindContext.getUsingBinding(name)) {
+        Some(set) => {
+            let out = usingColumn(binder, set, name);
+            return Some(out);
+        }
+        None => {}
+    }
+    match (lambdaParameter(expressions.lambdaBindings, name)) {
+        Some(parameter) => { return Some(parameter); }
+        None => {}
+    }
+    match (tableColumn(binder, name, position)) {
+        Some(column) => { return Some(column); }
+        None => {}
+    }
+    let similar = binder.bindContext.getSimilarBindings(name);
+    let missing = columnNotFound(name, similar);
+    let error = errorOf(missing);
+    failure.setError(Some(error));
+    return None;
+}
+
+# ---- names with dots
+
+## CreateStructExtract
+func fieldExpression(base: ParsedExpression, name: string): ParsedExpression {
+    let value = varcharValue(name);
+    let constant = ConstantExpression(value);
+    let children: list[ParsedExpression] = [base, constant];
+    return OperatorExpression(EXPRESSION_TYPE_STRUCT_EXTRACT, children);
+}
+
+## The table that a whole reference names.
+func namedTable(binder: BinderBase, names: list[string]): Binding? {
+    let context = binder.bindContext;
+    let ignored = BindError();
+    if (names.length() == 1) {
+        let alias = BindingAlias(names[0]);
+        return context.getBinding(alias, ignored);
+    }
+    if (names.length() == 3) {
+        let alias = BindingAlias(names[2], names[1], names[0]);
+        return context.getBinding(alias, ignored);
+    }
+    let inSchema = BindingAlias(names[1], names[0]);
+    match (context.getBinding(inSchema, ignored)) {
+        Some(found) => { return Some(found); }
+        None => {}
+    }
+    let inCatalog = BindingAlias(names[1], "", names[0]);
+    return context.getBinding(inCatalog, ignored);
+}
+
+## CreateStructPack: the name of a table stands for all its columns as a STRUCT.
+func rowReference(binder: BinderBase, names: list[string]): ParsedExpression? {
+    if (names.length() > 3) {
+        return None;
+    }
+    match (namedTable(binder, names)) {
+        Some(table) => {
+            var children: list[ParsedExpression] = [];
+            for (i in 0..table.names.length()) {
+                let child = binder.bindContext.createColumnReference(table.alias, table.names[i], false);
+                children.push(child);
+            }
+            return Some(FunctionExpression("", "", "struct_pack", children));
+        }
+        None => { return None; }
+    }
+}
+
+# How a reference with two or more dots can be read.
+const FULLY_QUALIFIED: int = 0;
+const CATALOG_AND_TABLE: int = 1;
+const SCHEMA_AND_TABLE: int = 2;
+const TABLE_ONLY: int = 3;
+
+func tableAs(binder: BinderBase, names: list[string], reading: int, failure: BindError): Binding? {
+    if (reading == FULLY_QUALIFIED) {
+        return binder.getMatchingBinding(names[0], names[1], names[2], names[3], failure);
+    }
+    if (reading == CATALOG_AND_TABLE) {
+        return binder.getMatchingBinding(names[0], "", names[1], names[2], failure);
+    }
+    if (reading == SCHEMA_AND_TABLE) {
+        return binder.getMatchingBinding("", names[0], names[1], names[2], failure);
+    }
+    return binder.getMatchingBinding("", "", names[0], names[1], failure);
+}
+
+## Which reading to report as the error, by the names that some table has.
+func likelyReading(binder: BinderBase, names: list[string]): int {
+    var catalogAt = -1;
+    var schemaAt = -1;
+    var tableAt = -1;
+    let context = binder.bindContext;
+    for (k in 0..context.bindings.length()) {
+        let binding = context.bindings[k];
+        var catalog = binding.alias.catalog;
+        var schema = binding.alias.schema;
+        match (binding.standardEntry()) {
+            Some(entry) => {
+                catalog = entry.catalog.getName();
+                schema = entry.schema.name;
+            }
+            None => {}
+        }
+        for (i in 0..3) {
+            if (catalog == names[i]) { catalogAt = i; }
+            if (schema == names[i]) { schemaAt = i; }
+            if (binding.alias.name() == names[i]) { tableAt = i; }
+        }
+    }
+    let isLong = names.length() > 3;
+    if (tableAt >= 0) {
+        if (tableAt == 1) {
+            return if (catalogAt >= 0) { CATALOG_AND_TABLE } else { SCHEMA_AND_TABLE };
+        }
+        return if (tableAt == 2 and isLong) { FULLY_QUALIFIED } else { TABLE_ONLY };
+    }
+    if (catalogAt >= 0) {
+        return if (schemaAt >= 0 and isLong) { FULLY_QUALIFIED } else { CATALOG_AND_TABLE };
+    }
+    if (schemaAt == 0) {
+        return SCHEMA_AND_TABLE;
+    }
+    return if (schemaAt == 1 and isLong) { FULLY_QUALIFIED } else { TABLE_ONLY };
+}
+
+func withFields(base: ParsedExpression, names: list[string], first: int): ParsedExpression {
+    var out = base;
+    for (i in first..names.length()) {
+        let field = fieldExpression(out, names[i]);
+        out = field;
+    }
+    return out;
+}
+
+## QualifyColumnNameWithManyDots: the first name is a catalog, else a schema, else a table, else a column.
+func qualifyLongName(expressions: ExpressionBinderBase, colref: ColumnRefExpression, failure: BindError):
+    ParsedExpression? {
+    let binder = expressions.binder;
+    let names = colref.columnNames;
+    var errors: list[BindError] = [];
+    for (reading in 0..4) {
+        let error = BindError();
+        errors.push(error);
+        if (reading == FULLY_QUALIFIED and names.length() <= 3) {
+            continue;
+        }
+        # where the column's name stands
+        let place = if (reading == FULLY_QUALIFIED) { 3 } else if (reading == TABLE_ONLY) { 1 } else { 2 };
+        match (columnOf(binder, tableAs(binder, names, reading, error), names[place])) {
+            Some(column) => {
+                let out = withFields(column, names, place + 1);
+                return Some(out);
+            }
+            None => {}
+        }
+    }
+    let ignored = BindError();
+    match (qualifyColumn(expressions, names[0], colref.queryLocation, ignored)) {
+        Some(column) => {
+            let out = withFields(column, names, 1);
+            return Some(out);
+        }
+        None => {}
+    }
+    match (rowReference(binder, names)) {
+        Some(row) => { return Some(row); }
+        None => {}
+    }
+    let reading = likelyReading(binder, names);
+    failure.setError(errors[reading].error);
+    return None;
+}
+
+func qualifyShortName(expressions: ExpressionBinderBase, colref: ColumnRefExpression, failure: BindError):
+    ParsedExpression? {
+    let binder = expressions.binder;
+    let names = colref.columnNames;
+    match (columnOf(binder, tableAs(binder, names, TABLE_ONLY, failure), names[1])) {
+        Some(column) => { return Some(column); }
+        None => {}
+    }
+    let ignored = BindError();
+    match (qualifyColumn(expressions, names[0], colref.queryLocation, ignored)) {
+        Some(column) => {
+            let field = fieldExpression(column, names[1]);
+            return Some(field);
+        }
+        None => {}
+    }
+    return rowReference(binder, names);
+}
+
+## QualifyColumnName of a reference
+pub func qualifyReference(expressions: ExpressionBinderBase, colref: ColumnRefExpression, failure: BindError):
+    ParsedExpression? {
+    let count = colref.columnNames.length();
+    if (count == 2) {
+        return qualifyShortName(expressions, colref, failure);
+    }
+    if (count > 2) {
+        return qualifyLongName(expressions, colref, failure);
+    }
+    let name = colref.columnNames[0];
+    match (lambdaParameter(expressions.lambdaBindings, name)) {
+        Some(parameter) => { return Some(parameter); }
+        None => {}
+    }
+    match (qualifyColumn(expressions, name, colref.queryLocation, failure)) {
+        Some(column) => { return Some(column); }
+        None => {}
+    }
+    return rowReference(expressions.binder, colref.columnNames);
+}
+
+# ---- all names in an expression
+
+## The names of a lambda's parameters, by the lambdas around the place.
+pub func isLambdaParameter(levels: list[list[string]], name: string): bool {
+    for (level in levels) {
+        if (level.contains(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The names of the parameters of a lambda; None for what may be the JSON operator.
+pub func lambdaNames(lambda: LambdaExpression): list[string]? {
+    let parameters = lambda.parameters();
+    if (parameters.length() == 0) {
+        return None;
+    }
+    var out: list[string] = [];
+    for (i in 0..parameters.length()) {
+        let name = parameters[i].getName();
+        out.push(name);
+    }
+    return Some(out);
+}
+
+func qualifiedReference(expressions: ExpressionBinderBase, colref: ColumnRefExpression, levels: list[list[string]],
+    isArgument: bool): ParsedExpression {
+    let name = colref.getName();
+    if (isLambdaParameter(levels, name)) {
+        return colref;
+    }
+    let ignored = BindError();
+    match (expressions.qualifyColumnRef(colref, ignored)) {
+        Some(column) => {
+            safe {
+                if (colref.alias != "") {
+                    column.alias = colref.alias;
+                } else if (isArgument) {
+                    # the alias of an argument is the name of a parameter
+                    column.alias = "";
+                }
+                column.queryLocation = colref.queryLocation;
+            }
+            return column;
+        }
+        None => { return colref; }
+    }
+}
+
+## QualifyColumnNamesInLambda, for one lambda: its parameters stay as they are.
+func qualifyLambda(expressions: ExpressionBinderBase, lambda: LambdaExpression, levels: list[list[string]]) {
+    let target = lambda;
+    match (lambdaNames(lambda)) {
+        Some(names) => {
+            var inner = levels;
+            inner.push(names);
+            let body = qualifyNames(expressions, lambda.expr, inner, true);
+            safe { target.expr = body; }
+        }
+        None => {
+            let left = qualifyNames(expressions, lambda.lhs, levels, true);
+            safe { target.lhs = left; }
+            let right = qualifyNames(expressions, lambda.expr, levels, true);
+            safe { target.expr = right; }
+        }
+    }
+}
+
+func qualifyLambdaCall(expressions: ExpressionBinderBase, function: FunctionExpression, levels: list[list[string]]) {
+    var children = function.children;
+    for (i in 0..children.length()) {
+        let child = children[i];
+        if (child.exprClass == EXPRESSION_CLASS_LAMBDA) {
+            qualifyLambda(expressions, child as LambdaExpression, levels);
+        } else {
+            let qualified = qualifyNames(expressions, child, levels, true);
+            children[i] = qualified;
+        }
+    }
+    let target = function;
+    safe { target.children = children; }
+}
+
+func nameReference(binder: BinderBase, reference: PositionalReferenceExpression) {
+    if (reference.alias != "") {
+        return;
+    }
+    let found = binder.bindContext.bindPosition(reference);
+    if (found.error == "") {
+        let target = reference;
+        safe { target.alias = found.column; }
+    }
+}
+
+## QualifyColumnNames: the expression with the tables in its references, as far as they are found.
+pub func qualifyNames(expressions: ExpressionBinderBase, e: ParsedExpression, levels: list[list[string]],
+    isArgument: bool = false): ParsedExpression {
+    var isCall = false;
+    if (e.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+        return qualifiedReference(expressions, e as ColumnRefExpression, levels, isArgument);
+    }
+    if (e.exprType == EXPRESSION_TYPE_POSITIONAL_REFERENCE) {
+        nameReference(expressions.binder, e as PositionalReferenceExpression);
+    } else if (e.exprType == EXPRESSION_TYPE_FUNCTION) {
+        let function: FunctionExpression = e as FunctionExpression;
+        if (not isUnnestFunction(function.functionName)) {
+            bindAndQualifyFunction(expressions, function, false);
+        }
+        match (function.lambdaArgument()) {
+            Some(_) => {
+                qualifyLambdaCall(expressions, function, levels);
+                return e;
+            }
+            None => {}
+        }
+        isCall = true;
+    }
+    var children = e.childList();
+    for (i in 0..children.length()) {
+        let child = children[i];
+        let qualified = qualifyNames(expressions, child, levels, isCall);
+        children[i] = qualified;
+    }
+    e.setChildList(children);
+    return e;
+}
+
+## QualifyColumnNames(ExpressionBinder &, ...)
+pub func qualifyColumnNames(expressions: ExpressionBinderBase, e: ParsedExpression): ParsedExpression {
+    let none: list[list[string]] = [];
+    return qualifyNames(expressions, e, none);
+}
+
+## QualifyColumnNames(Binder &, ...)
+pub func qualifyColumnNamesIn(binder: BinderBase, e: ParsedExpression): ParsedExpression {
+    let clause = binder.whereBinder();
+    var out: ParsedExpression? = None;
+    try {
+        out = Some(qualifyColumnNames(clause, e));
+    } finally {
+        clause.close();
+    }
+    return out!;
+}
+
+# ---- binding
+
+pub func bindLambdaRefExpression(binder: ExpressionBinderBase, e: LambdaRefExpression, depth: int): BindResult {
+    match (binder.lambdaBindings) {
+        Some(lambdas) => {
+            let lambda = lambdas.bindings[e.lambdaIdx];
+            return lambda.bindLambda(e, depth);
+        }
+        None => { throw InternalException("A parameter of a lambda outside of it"); }
+    }
+}
+
+## What the name is when no table has it.
+func bindOtherName(binder: ExpressionBinderBase, e: ColumnRefExpression, depth: int, root: bool): BindResult? {
+    if (not isPotentialAlias(e)) {
+        return None;
+    }
+    match (binder.tryResolveAlias(e, depth, root)) {
+        Some(result) => { return Some(result); }
+        None => {}
+    }
+    match (binder.sqlValueFunction(e.columnName())) {
+        Some(call) => {
+            let result = binder.bindExpression(call, depth, false);
+            return Some(result.ofItsOwn());
+        }
+        None => { return None; }
+    }
+}
+
+func bindQualified(binder: ExpressionBinderBase, colref: ColumnRefExpression, depth: int): BindResult {
+    match (binder.binder.macroBinding) {
+        Some(parameters) => {
+            if (colref.tableName() == parameters.name()) {
+                return parameters.bind(colref, depth);
+            }
+        }
+        None => {}
+    }
+    return binder.binder.bindContext.bindColumn(colref, depth);
+}
+
+func bindFoundColumn(binder: ExpressionBinderBase, colref: ColumnRefExpression, depth: int): BindResult {
+    let result = bindQualified(binder, colref, depth);
+    match (result.error) {
+        Some(error) => {
+            safe { error.addQueryLocation(colref.queryLocation); }
+        }
+        None => {
+            let name = colref.columnName();
+            binder.noteBoundColumn(name, colref.queryLocation);
+        }
+    }
+    return result;
+}
+
+## A field, a generated column or the parameter of a lambda.
+func bindFoundExpression(binder: ExpressionBinderBase, found: ParsedExpression, depth: int): BindResult {
+    let alias = found.alias;
+    let result = binder.bindExpression(found, depth, false);
+    match (result.expression) {
+        Some(expression) => {
+            safe { expression.setAlias(alias); }
+        }
+        None => {}
+    }
+    return result.ofItsOwn();
+}
+
+pub func bindColumnRefExpression(binder: ExpressionBinderBase, e: ColumnRefExpression, depth: int, root: bool):
+    BindResult {
+    if (binder.binder.extractsNames()) {
+        let nothing = BoundConstantExpression(sqlNull());
+        return boundResult(nothing);
+    }
+    let failure = BindError();
+    match (binder.qualifyColumnRef(e, failure)) {
+        Some(found) => {
+            safe { found.queryLocation = e.queryLocation; }
+            if (found.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+                return bindFoundColumn(binder, found as ColumnRefExpression, depth);
+            }
+            return bindFoundExpression(binder, found, depth);
+        }
+        None => {}
+    }
+    match (bindOtherName(binder, e, depth, root)) {
+        Some(result) => { return result; }
+        None => {}
+    }
+    match (failure.error) {
+        Some(error) => {
+            safe { error.addQueryLocation(e.queryLocation); }
+            return failedWith(error);
+        }
+        None => { throw InternalException("A column that was not found without an error"); }
+    }
+}

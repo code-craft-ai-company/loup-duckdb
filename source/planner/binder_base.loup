@@ -1,0 +1,627 @@
+@mode(host.dual)
+
+# What the parts of the binder share: the state of a Binder and of an ExpressionBinder, and the entries through which
+# the parts call each other (docs/design/binder.md). `Binder` (planner/binder.loup) and `ExpressionBinder`
+# (planner/expression_binder.loup) extend these two and answer the abstract methods.
+# Upstream: src/planner/binder.cpp, src/include/duckdb/planner/binder.hpp, and of src/planner/expression_binder.cpp and
+# src/include/duckdb/planner/expression_binder.hpp the state, the constructor and the destructor.
+# Not ported here yet: recursive_ctes (E07.33) and BindReturning (E07.36).
+
+from catalog.catalog import (CatalogEntryRetriever, EntryListener);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.function_entry import (FunctionEntry);
+from catalog.catalog_search_path import (CatalogSearchEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.engine_enums import (BINDING_MODE_EXTRACT_NAMES, BINDING_MODE_EXTRACT_QUALIFIED_NAMES,
+    BINDING_MODE_STANDARD_BINDING);
+from common.enum_util import (LOGICAL_TYPE_ID_INVALID, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+from common.exception import (BinderException);
+from common.error_data import (ErrorData);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from function.cast.cast_function_set import (CastFunctionSet);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.operator_expression import (OperatorExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.query_node import (QueryNode);
+from parser.tableref import (TableRef);
+from planner.bind_context import (BindContext);
+from planner.bind_result import (BindError, bindFailure, BindResult);
+from planner.binding_alias import (BindingAlias);
+from planner.bound_parameter_map import (BoundParameterMap);
+from planner.bound_statement import (BoundStatement);
+from planner.column_binding import (ColumnBinding);
+from planner.correlated_columns import (CorrelatedColumnInfo, CorrelatedColumns);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.statement_properties import (StatementProperties);
+from planner.table_binding import (Binding, CTEBinding, DummyBinding);
+
+# BinderType
+pub const REGULAR_BINDER: int = 0;
+pub const VIEW_BINDER: int = 1;
+
+## How much deeper a new expression binder starts than the one that is at work.
+const INITIAL_DEPTH: int = 5;
+
+pub const DEFAULT_SCHEMA_NAME: string = "main";
+
+pub func maxDepthExceeded(limit: int): BinderException {
+    return BinderException("Max expression depth limit of " + limit.to_string()
+        + " exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.");
+}
+
+pub class ReplacementScan {
+    pub let name: string;
+    pub let ref: TableRef;
+
+    pub func constructor(name: string, ref: TableRef) {
+        this.name = name;
+        this.ref = ref;
+    }
+}
+
+## GlobalBinderState: shared by all binders of a statement, those of its subqueries and views included.
+pub class GlobalBinderState {
+    pub var boundTables: int = 0;
+    pub let properties: StatementProperties;
+    ## BINDING_MODE_... of common/engine_enums.loup
+    pub var mode: int = BINDING_MODE_STANDARD_BINDING;
+    ## Of BINDING_MODE_EXTRACT_NAMES and BINDING_MODE_EXTRACT_QUALIFIED_NAMES, in the order they were found.
+    pub var tableNames: list[string] = [];
+    ## Of BINDING_MODE_EXTRACT_REPLACEMENT_SCANS
+    pub var replacementScans: list[ReplacementScan] = [];
+    pub var parameters: BoundParameterMap? = None;
+    var cteBindings: list[CTEBinding] = [];
+    var queries: list[QueryBinderState] = [];
+
+    pub func constructor() { this.properties = StatementProperties(); }
+
+    pub safe func nextTableIndex(): int {
+        let me = this;
+        let index = me.boundTables;
+        me.boundTables = index + 1;
+        return index;
+    }
+
+    pub safe func setMode(mode: int) {
+        let me = this;
+        me.mode = mode;
+    }
+
+    pub safe func setParameters(parameters: BoundParameterMap) {
+        let me = this;
+        me.parameters = Some(parameters);
+    }
+
+    pub safe func addTableName(name: string) {
+        let me = this;
+        if (not me.tableNames.contains(name)) {
+            me.tableNames.push(name);
+        }
+    }
+
+    ## AddReplacementScan: the first one of a name counts.
+    pub safe func addReplacementScan(name: string, ref: TableRef) {
+        let me = this;
+        let plain = ref;
+        plain.columnNameAlias = [];
+        plain.alias = "";
+        for (i in 0..me.replacementScans.length()) {
+            if (ciEquals(me.replacementScans[i].name, name)) {
+                return;
+            }
+        }
+        me.replacementScans.push(ReplacementScan(name, ref));
+    }
+
+    pub safe func knowCTE(binding: CTEBinding) {
+        let me = this;
+        me.cteBindings.push(binding);
+    }
+
+    safe func knowQuery(query: QueryBinderState) {
+        let me = this;
+        me.queries.push(query);
+    }
+
+    ## Has to be called when the statement is bound, or failed: cuts the circles among binders, bindings and expression
+    ## binders.
+    pub safe func release() {
+        let me = this;
+        for (i in 0..me.cteBindings.length()) {
+            let binding = me.cteBindings[i];
+            binding.dropBindState();
+        }
+        me.cteBindings = [];
+        for (i in 0..me.queries.length()) {
+            let query = me.queries[i];
+            query.setActive([]);
+        }
+        me.queries = [];
+    }
+}
+
+## QueryBinderState: shared within a query; binding a view starts a new one. The expression binders at work, the
+## innermost last.
+pub class QueryBinderState {
+    pub var active: list[ExpressionBinderBase] = [];
+
+    pub func constructor() {}
+
+    pub safe func setActive(active: list[ExpressionBinderBase]) {
+        let me = this;
+        me.active = active;
+    }
+
+    pub safe func push(binder: ExpressionBinderBase) {
+        let me = this;
+        me.active.push(binder);
+    }
+
+    pub safe func pop() {
+        let me = this;
+        me.active.pop();
+    }
+
+    pub safe func replaceLast(binder: ExpressionBinderBase) {
+        let me = this;
+        me.active[me.active.length() - 1] = binder;
+    }
+
+    pub func innermost(): ExpressionBinderBase? {
+        let count = this.active.length();
+        if (count == 0) {
+            return None;
+        }
+        return Some(this.active[count - 1]);
+    }
+}
+
+## The parameters of the lambdas around an expression, the outermost first. Binders share it, as upstream shares a
+## pointer to the vector.
+pub class LambdaBindings {
+    pub var bindings: list[DummyBinding] = [];
+
+    pub func constructor() {}
+
+    pub func count(): int { return this.bindings.length(); }
+
+    pub safe func push(binding: DummyBinding) {
+        let me = this;
+        me.bindings.push(binding);
+    }
+
+    pub safe func pop() {
+        let me = this;
+        me.bindings.pop();
+    }
+
+    ## GetLambdaParamCount
+    pub func parameterCount(): int {
+        var out = 0;
+        for (i in 0..this.bindings.length()) {
+            out = out + this.bindings[i].names.length();
+        }
+        return out;
+    }
+
+    ## The place of the innermost lambda with such a parameter, or -1.
+    pub func placeOf(name: string): int {
+        var i = this.bindings.length() - 1;
+        while (i >= 0) {
+            if (this.bindings[i].hasMatchingBinding(name)) {
+                return i;
+            }
+            i = i - 1;
+        }
+        return -1;
+    }
+}
+
+pub abstract class BinderBase {
+    pub let context: ClientContextBase;
+    pub let bindContext: BindContext;
+    pub let correlatedColumns: CorrelatedColumns;
+    ## The alias of the subquery that is being bound.
+    pub var alias: string = "";
+    pub var macroBinding: DummyBinding? = None;
+    pub var lambdaBindings: LambdaBindings? = None;
+    pub let parent: BinderBase?;
+    pub let binderType: int;
+    pub let globalState: GlobalBinderState;
+    pub let queryState: QueryBinderState;
+    pub let entryRetriever: CatalogEntryRetriever;
+    ## DBConfig::GetCastFunctions
+    pub let casts: CastFunctionSet;
+    pub var hasUnplannedDependentJoins: bool = false;
+    pub var isOutsideFlattened: bool = true;
+    ## Whether expressions may have the type of NULL.
+    pub var canContainNulls: bool = false;
+    pub var unnamedSubqueryIndex: int = 1;
+    pub let depth: int;
+    var boundViews: list[CatalogEntry] = [];
+
+    pub func constructor(context: ClientContextBase, parent: BinderBase? = None, binderType: int = REGULAR_BINDER) {
+        this.context = context;
+        this.bindContext = BindContext();
+        this.correlatedColumns = CorrelatedColumns();
+        this.parent = parent;
+        this.binderType = binderType;
+        this.entryRetriever = CatalogEntryRetriever(context);
+        match (parent) {
+            Some(outer) => {
+                this.globalState = outer.globalState;
+                this.queryState = if (binderType == REGULAR_BINDER) { outer.queryState } else { QueryBinderState() };
+                this.casts = outer.casts;
+                this.depth = outer.depth + 1;
+                this.macroBinding = outer.macroBinding;
+                this.lambdaBindings = outer.lambdaBindings;
+                this.entryRetriever.inherit(outer.entryRetriever);
+            }
+            None => {
+                this.globalState = GlobalBinderState();
+                this.queryState = QueryBinderState();
+                this.casts = context.castFunctions();
+                this.depth = 2;
+            }
+        }
+        this.globalState.knowQuery(this.queryState);
+        # IncreaseDepth
+        let limit = context.maxExpressionDepth();
+        if (this.depth > limit) {
+            throw maxDepthExceeded(limit);
+        }
+    }
+
+    # ---- what the parts of the binder call in each other
+
+    ## CreateBinder with this one as the parent.
+    pub abstract func createChild(binderType: int = REGULAR_BINDER): BinderBase;
+
+    ## CreateBinder without a parent: a binder that knows nothing of this statement.
+    pub abstract func createUnrelated(): BinderBase;
+
+    ## BindNode
+    pub abstract safe func bindNode(node: QueryNode): BoundStatement;
+
+    ## Bind(TableRef &)
+    pub abstract safe func bindTableRef(ref: TableRef): BoundStatement;
+
+    ## An ExpressionBinder that is none of the subclasses.
+    pub abstract func plainBinder(): ExpressionBinderBase;
+
+    pub abstract func constantBinder(clause: string): ExpressionBinderBase;
+
+    ## Without the aliases of the SELECT list.
+    pub abstract func whereBinder(): ExpressionBinderBase;
+
+    ## Takes the place of the binder at work instead of standing on it.
+    pub abstract func tryOperatorBinder(): ExpressionBinderBase;
+
+    ## ExpressionExecutor::EvaluateScalar
+    pub abstract func evaluateScalar(expression: Expression): Value;
+
+    # ---- state
+
+    pub safe func setAlias(alias: string) {
+        let me = this;
+        me.alias = alias;
+    }
+
+    pub safe func setMacroBinding(binding: DummyBinding?) {
+        let me = this;
+        me.macroBinding = binding;
+    }
+
+    pub safe func setLambdaBindings(bindings: LambdaBindings?) {
+        let me = this;
+        me.lambdaBindings = bindings;
+    }
+
+    pub safe func setCanContainNulls(can: bool) {
+        let me = this;
+        me.canContainNulls = can;
+    }
+
+    pub safe func setUnplannedDependentJoins(has: bool) {
+        let me = this;
+        me.hasUnplannedDependentJoins = has;
+    }
+
+    pub safe func setOutsideFlattened(flattened: bool) {
+        let me = this;
+        me.isOutsideFlattened = flattened;
+    }
+
+    pub safe func nextUnnamedSubquery(): int {
+        let me = this;
+        let index = me.unnamedSubqueryIndex;
+        me.unnamedSubqueryIndex = index + 1;
+        return index;
+    }
+
+    pub func generateTableIndex(): int { return this.globalState.nextTableIndex(); }
+
+    pub func properties(): StatementProperties { return this.globalState.properties; }
+
+    ## Whether only the names of tables are wanted, so that expressions are not bound.
+    pub func extractsNames(): bool {
+        let mode = this.globalState.mode;
+        return mode == BINDING_MODE_EXTRACT_NAMES or mode == BINDING_MODE_EXTRACT_QUALIFIED_NAMES;
+    }
+
+    ## GetCTEBinding: the innermost CTE of this name that can be referenced, else the outermost of those that cannot.
+    pub func getCTEBinding(name: BindingAlias): CTEBinding? {
+        var found: CTEBinding? = None;
+        var current: BinderBase = this;
+        while (true) {
+            match (current.bindContext.getCTEBinding(name)) {
+                Some(binding) => {
+                    found = Some(binding);
+                    if (binding.canBeReferenced) {
+                        break;
+                    }
+                }
+                None => {}
+            }
+            if (current.binderType != REGULAR_BINDER) {
+                break;
+            }
+            match (current.parent) {
+                Some(outer) => { current = outer; }
+                None => { break; }
+            }
+        }
+        return found;
+    }
+
+    func isBound(view: CatalogEntry): bool {
+        for (i in 0..this.boundViews.length()) {
+            if (this.boundViews[i] == view) {
+                return true;
+            }
+        }
+        match (this.parent) {
+            Some(outer) => {
+                let known = outer.isBound(view);
+                return known;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## AddBoundView
+    pub safe func addBoundView(view: CatalogEntry) {
+        let me = this;
+        if (me.isBound(view)) {
+            throw BinderException("infinite recursion detected: attempting to recursively bind view \"" + view.name
+                + "\"");
+        }
+        me.boundViews.push(view);
+    }
+
+    # ---- correlated columns
+
+    ## AddCorrelatedColumn
+    pub safe func addCorrelatedColumn(info: CorrelatedColumnInfo) {
+        let columns = this.correlatedColumns;
+        if (columns.find(info.binding) < 0) {
+            columns.addColumn(info);
+        }
+    }
+
+    pub func mergeCorrelatedColumns(other: CorrelatedColumns) {
+        for (i in 0..other.size()) {
+            let info = other.columns[i];
+            this.addCorrelatedColumn(info);
+        }
+    }
+
+    pub safe func moveCorrelatedExpressions(other: BinderBase) {
+        let columns = other.correlatedColumns;
+        this.mergeCorrelatedColumns(columns);
+        columns.clear();
+    }
+
+    # ---- names
+
+    ## GetMatchingBinding: the table of a qualified column.
+    pub func getMatchingBinding(catalog: string, schema: string, table: string, column: string, failure: BindError):
+        Binding? {
+        match (this.macroBinding) {
+            Some(binding) => {
+                if (table == binding.name()) {
+                    return Some(binding);
+                }
+            }
+            None => {}
+        }
+        let alias = BindingAlias(table, schema, catalog);
+        return this.bindContext.getBindingWith(alias, column, failure);
+    }
+
+    pub func getCatalogEntry(catalog: string, schema: string, lookup: EntryLookupInfo,
+        ifNotFound: int = ON_ENTRY_NOT_FOUND_THROW_EXCEPTION): CatalogEntry? {
+        return this.entryRetriever.getEntry(catalog, schema, lookup, ifNotFound);
+    }
+
+    ## SetCatalogLookupCallback
+    pub func setCatalogListener(listener: EntryListener?) { this.entryRetriever.setListener(listener); }
+
+    ## CreateBinderWithSearchPath: a child that looks in the schema of a table first.
+    pub func createWithSearchPath(catalog: string, schema: string): BinderBase {
+        let binder = this.createChild();
+        var path: list[CatalogSearchEntry] = [CatalogSearchEntry(catalog, schema)];
+        if (schema != DEFAULT_SCHEMA_NAME) {
+            path.push(CatalogSearchEntry(catalog, DEFAULT_SCHEMA_NAME));
+        }
+        binder.entryRetriever.setSearchPath(path);
+        return binder;
+    }
+}
+
+pub class BoundColumnReferenceInfo {
+    pub let name: string;
+    pub let queryLocation: int;
+
+    pub func constructor(name: string, queryLocation: int) {
+        this.name = name;
+        this.queryLocation = queryLocation;
+    }
+}
+
+## The state of an ExpressionBinder. Whoever makes one closes it in a `finally`: that stands for the destructor.
+pub abstract class ExpressionBinderBase {
+    pub let binder: BinderBase;
+    pub let context: ClientContextBase;
+    ## What the result is cast to; INVALID for no cast.
+    pub var targetType: LogicalType;
+    pub var macroBinding: DummyBinding? = None;
+    pub var lambdaBindings: LambdaBindings? = None;
+    pub var boundColumns: list[BoundColumnReferenceInfo] = [];
+    pub var stackDepth: int;
+    # whose place this one took
+    var storedBinder: ExpressionBinderBase? = None;
+
+    pub func constructor(binder: BinderBase, replaceBinder: bool = false) {
+        this.binder = binder;
+        this.context = binder.context;
+        this.targetType = LogicalType(LOGICAL_TYPE_ID_INVALID);
+        this.stackDepth = INITIAL_DEPTH;
+        let query = binder.queryState;
+        match (query.innermost()) {
+            Some(active) => {
+                this.stackDepth = active.stackDepth + INITIAL_DEPTH;
+                if (replaceBinder) {
+                    this.storedBinder = Some(active);
+                }
+            }
+            None => {}
+        }
+        if (replaceBinder) {
+            query.replaceLast(this);
+        } else {
+            query.push(this);
+        }
+    }
+
+    pub safe func close() {
+        let me = this;
+        let query = me.binder.queryState;
+        if (query.active.length() == 0) {
+            return;
+        }
+        match (me.storedBinder) {
+            Some(before) => { query.replaceLast(before); }
+            None => { query.pop(); }
+        }
+        me.storedBinder = None;
+    }
+
+    pub safe func setLambdaBindings(bindings: LambdaBindings?) {
+        let me = this;
+        me.lambdaBindings = bindings;
+    }
+
+    pub safe func setMacroBinding(binding: DummyBinding?) {
+        let me = this;
+        me.macroBinding = binding;
+    }
+
+    pub safe func setTargetType(target: LogicalType) {
+        let me = this;
+        me.targetType = target;
+    }
+
+    pub safe func noteBoundColumn(name: string, queryLocation: int) {
+        let me = this;
+        me.boundColumns.push(BoundColumnReferenceInfo(name, queryLocation));
+    }
+
+    pub func hasBoundColumns(): bool { return this.boundColumns.length() > 0; }
+
+    ## StackCheck: counts `extra` more levels, to be given back with leaveStack in a `finally`.
+    pub safe func enterStack(extra: int = 1) {
+        let me = this;
+        let limit = me.context.maxExpressionDepth();
+        if (me.stackDepth + extra >= limit) {
+            throw maxDepthExceeded(limit);
+        }
+        me.stackDepth = me.stackDepth + extra;
+    }
+
+    pub safe func leaveStack(extra: int = 1) {
+        let me = this;
+        me.stackDepth = me.stackDepth - extra;
+    }
+
+    # ---- what the parts call in each other
+
+    ## BindExpression: binds by the class of the expression.
+    pub abstract safe func bindExpression(expression: ParsedExpression, depth: int, root: bool = false): BindResult;
+
+    ## Bind of a part of an expression: what belongs in the place of it, a BoundExpression when nothing went wrong. An
+    ## error is noted in `failure` unless there is one already.
+    pub abstract safe func bindPart(expression: ParsedExpression, depth: int, failure: BindError, root: bool = false):
+        ParsedExpression;
+
+    ## Bind of a whole expression: throws what is wrong with it.
+    pub abstract safe func bind(expression: ParsedExpression, root: bool = true): Expression;
+
+    ## BindChild of all children: the first error, or none.
+    pub safe func bindChildren(expression: ParsedExpression, depth: int): ErrorData? {
+        let failure = BindError();
+        var children = expression.childList();
+        for (i in 0..children.length()) {
+            let child = children[i];
+            let bound = this.bindPart(child, depth, failure);
+            children[i] = bound;
+        }
+        expression.setChildList(children);
+        return failure.error;
+    }
+
+    ## BoundCastExpression::AddCastToType
+    pub func castTo(expression: Expression, target: LogicalType, tryCast: bool = false): Expression {
+        return addCastToType(this.binder.casts, expression, target, tryCast);
+    }
+
+    ## PushCollation
+    pub func pushCollation(source: Expression, t: LogicalType): Expression {
+        let functions = FunctionBinder(this.context);
+        return functions.pushCollation(source, t, COLLATION_TYPE_ALL_COLLATIONS);
+    }
+
+    # ---- what binders of clauses change
+
+    ## TryResolveAliasReference: None when the reference is no alias.
+    pub safe func tryResolveAlias(colref: ColumnRefExpression, depth: int, root: bool): BindResult? { return None; }
+
+    pub func doesColumnAliasExist(colref: ColumnRefExpression): bool { return false; }
+
+    pub func unsupportedAggregateMessage(): string { return "Aggregate functions are not supported here"; }
+
+    pub func unsupportedUnnestMessage(): string { return "UNNEST not supported here"; }
+
+    pub safe func bindGroupingFunction(expression: OperatorExpression, depth: int): BindResult {
+        return bindFailure("GROUPING function is not supported here");
+    }
+
+    ## BindAggregate; `entry` is an AggregateFunctionCatalogEntry.
+    pub abstract safe func bindAggregate(expression: FunctionExpression, entry: FunctionEntry, depth: int): BindResult;
+
+    pub abstract safe func bindUnnest(expression: FunctionExpression, depth: int, root: bool): BindResult;
+
+    ## ThrowIfUnnestInLambda
+    pub func checkUnnestInLambda(binding: ColumnBinding) {}
+
+    ## QualifyColumnName of a column reference: None with the error in `failure`.
+    pub abstract safe func qualifyColumnRef(colref: ColumnRefExpression, failure: BindError): ParsedExpression?;
+
+    ## GetSQLValueFunction: the call that a name without parentheses such as current_date stands for.
+    pub abstract func sqlValueFunction(name: string): ParsedExpression?;
+}

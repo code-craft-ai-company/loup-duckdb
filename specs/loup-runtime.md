@@ -18,6 +18,8 @@ serve.
 | `system.regex` (RE2-style: linear time, no backreferences) | E28: `regexp_*`, `SIMILAR TO`, the optimizer's regex range filter | Does it lower natively on libOS and freestanding? Does it accept RE2's syntax and give RE2's capture-group semantics? If so, E28 becomes an adapter, not a regex engine |
 | `loup.crypto.hash` (SHA-2, SHA-3, BLAKE2/3) | E33: `sha256()`, `sha1()`, checksums | MD5 and SHA-1 are not in Lite; AES-GCM and RSA verification are only in the full edition |
 | `system.json` (parse and stringify to Loup values) | not enough for E22 as it stands; see the JSON ask | |
+| `data.xml` (a small XML reader and writer) | none: DuckDB v1.5.6 has no XML; do not write another here | |
+| HTML: only templates with escaping in the compiler, no library | none needed: `EXPLAIN (FORMAT html)` is `source/common/tree_renderer/html_tree_renderer.loup` and the shell's html mode is E25.7, both in upstream's own bytes | |
 
 ## Asks
 

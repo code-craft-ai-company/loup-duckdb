@@ -682,3 +682,17 @@
 - Checked against the reference: 20,000 bind contexts with 162,877 answers (names, errors, candidates, `*`, USING,
   positions), 0 differ, no leaks natively.
 - Open in E07.4: the binding of a CTE that is bound late (E07.32); generated columns are tested with whole queries.
+
+## 2026-12-23: The core of the binder, and binding expressions (E07.3, E07.11, E07.13) (cloud session)
+
+- `source/planner/{binder_base,binder,expression_binder,bound_parameter_map,bind_macro_function}.loup`, the functions of
+  `source/planner/binder/expression/`, the binders of WHERE, of constants and of TRY in
+  `source/planner/expression_binder/`, and types as they were written (`source/planner/binder/bind_logical_type.loup`).
+- Checked against the reference: 20,000 random expressions with macros, typed macros, parameters, collations, casts,
+  function chains and correlated columns, through five kinds of binder. What still differs are NULLs
+  that a cast to ENUM or to a list gives in `TRY_CAST` (E18.8); no leaks natively but for a rare one of 23 objects.
+- `source/execution/constant_evaluation.loup` evaluates constants and casts of them until E10.
+- XML and HTML: the Loup runtime has `data.xml`, DuckDB has no XML; see `specs/loup-runtime.md`.
+- Open: `planner.loup` (CreatePlan, PrepareSQLStatement), the binders of select lists (E07.12, E07.16), queries,
+  tables, statements, the binders of CHECK, ALTER, INSERT, UPDATE, RETURNING and indexes, unnesting, bind functions of
+  extensions' types.
