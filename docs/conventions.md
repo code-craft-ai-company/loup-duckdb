@@ -121,6 +121,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     exists: that list stays. Handle such a case before the list is made, or in a function of its own;
   - a `toString` that an abstract class only inherits from two levels up (`AlterInfo`): give it one of its own;
   - a field's list or string as a direct argument (`f(tree, self.g.actions)`) of a call that throws: bind it first.
+  - an object read from a list (`let v = xs[i];`, `for (v in o.xs)`) when a later call in its scope throws: give the
+    part that can throw a function of its own with `v` as a parameter;
+  - an object made in the arguments of `super(...)`: bind it to a `let` before `super`;
+  - an optional object that a constructor passes on to another constructor: set it with a method afterwards;
+  - `return Some(list);` inside a `try`: return after it.
   Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
   toolchain whose exit report also counts strings, lists and tuples.
 - Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its

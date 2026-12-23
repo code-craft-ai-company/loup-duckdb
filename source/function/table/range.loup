@@ -1,0 +1,458 @@
+@mode(host.dual)
+
+# range and generate_series: numbers or timestamps with the same distance between them.
+# Upstream: src/function/table/range.cpp. generate_series has its end among the rows.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_TIMESTAMP);
+from common.exception import (BinderException);
+from common.types.data_chunk import (DataChunk);
+from common.types.datetime import (isFiniteTimestamp);
+from common.types.hugeint import (hugeintLess, isZero, multiply128, negate128, add128, Hugeint, hugeintDivMod,
+    hugeintOf, subtract128);
+from common.types.interval import (interval, tryIntervalMicros, Interval, timestampAdd);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.function import (FunctionData, NoFunctionData, TableFunctionData);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionBindInput,
+    TableFunctionBinding, TableFunctionInitInput, TableFunctionInput, TableFunction, TableFunctionBody);
+from os.memory import (store64);
+from storage.statistics.node_statistics import (NodeStatistics, exactCardinality);
+
+
+## The arguments of one row, read at once: a value that lives while a function throws leaks natively.
+class ArgumentRow {
+    pub var hasNull: bool = false;
+    pub let numbers: list[int] = [];
+    ## The third argument, if it is an INTERVAL.
+    pub var step: Interval;
+
+    pub func constructor(input: DataChunk, row: int) {
+        this.step = interval(0, 0, 0);
+        for (i in 0..input.columnCount()) {
+            let value = input.getValue(i, row);
+            if (value.isNull) {
+                this.hasNull = true;
+            }
+            this.numbers.push(value.number);
+            if (value.valueType.id == LOGICAL_TYPE_ID_INTERVAL and not value.isNull) {
+                this.step = value.interval();
+            }
+        }
+    }
+}
+
+# ---- numbers
+
+## Hugeint::Cast<idx_t>, which is 0 for what does not fit.
+func unsignedOrZero(a: Hugeint): int { return if (a.upper == 0) { a.lower } else { 0 }; }
+
+## The parameters of one call: start, end and increment.
+class NumberRange {
+    pub let start: Hugeint;
+    pub let end: Hugeint;
+    pub let increment: Hugeint;
+
+    ## GetParameters
+    pub func constructor(values: list[int]) {
+        let isShort = values.length() < 2;
+        this.start = hugeintOf(if (isShort) { 0 } else { values[0] });
+        this.end = hugeintOf(if (isShort) { values[0] } else { values[1] });
+        this.increment = hugeintOf(if (values.length() < 3) { 1 } else { values[2] });
+    }
+}
+
+## RangeFunctionBindData and RangeDateTimeBindData
+class RangeBindData : TableFunctionData {
+    ## Unsigned.
+    pub let cardinality: int;
+
+    pub func constructor(cardinality: int) {
+        super();
+        this.cardinality = cardinality;
+    }
+}
+
+func numberCardinality(inputs: list[Value], isSeries: bool): int {
+    var values: list[int] = [];
+    for (i in 0..inputs.length()) {
+        if (inputs[i].isNull) {
+            return 0;
+        }
+        values.push(inputs[i].number);
+    }
+    let range = NumberRange(values);
+    let end = if (isSeries) { add128(range.end, hugeintOf(1)) } else { range.end };
+    let distance = subtract128(end, range.start);
+    if (isZero(range.increment)) {
+        # upstream's division by zero gives 0 and leaves everything over
+        return if (isZero(distance)) { 0 } else { 1 };
+    }
+    let division = hugeintDivMod(distance, range.increment);
+    let whole = unsignedOrZero(division.quotient);
+    return if (isZero(division.remainder)) { whole } else { whole + 1 };
+}
+
+class RangeState : LocalTableFunctionState {
+    pub var isRowReady: bool = false;
+    pub var row: int = 0;
+    ## Of the next row that is returned.
+    pub var index: int = 0;
+    pub var start: Hugeint;
+    pub var end: Hugeint;
+    pub var increment: Hugeint;
+    pub var isEmpty: bool = false;
+
+    pub func constructor() {
+        super();
+        this.start = hugeintOf(0);
+        this.end = hugeintOf(0);
+        this.increment = hugeintOf(0);
+    }
+
+    ## GenerateRangeParameters
+    pub safe func prepare(input: DataChunk, isSeries: bool) {
+        let me = this;
+        me.isRowReady = true;
+        me.index = 0;
+        let row = ArgumentRow(input, me.row);
+        if (row.hasNull) {
+            # as upstream, without a word about `isEmpty`
+            me.start = hugeintOf(if (isSeries) { 1 } else { 0 });
+            me.end = hugeintOf(0);
+            me.increment = hugeintOf(1);
+            return;
+        }
+        let range = NumberRange(row.numbers);
+        if (isZero(range.increment)) {
+            throw BinderException("interval cannot be 0!");
+        }
+        let goesDown = range.increment.upper < 0;
+        me.start = range.start;
+        me.increment = range.increment;
+        me.isEmpty = if (goesDown) { hugeintLess(range.start, range.end) } else { hugeintLess(range.end, range.start) };
+        me.end = range.end;
+        if (isSeries) {
+            me.end = add128(range.end, hugeintOf(if (goesDown) { -1 } else { 1 }));
+        }
+    }
+
+    pub safe func nextRow() {
+        let me = this;
+        me.row = me.row + 1;
+        me.isRowReady = false;
+    }
+
+    pub safe func startOver() {
+        let me = this;
+        me.row = 0;
+        me.isRowReady = false;
+    }
+
+    pub safe func advance(count: int) {
+        let me = this;
+        me.index = me.index + count;
+    }
+
+    ## The number at `index`; None when it is no BIGINT.
+    pub func current(): int? {
+        let index = hugeintOf(this.index);
+        let offset = multiply128(this.increment, index);
+        let value = add128(this.start, offset);
+        if (value.upper != value.lower >> 63) {
+            return None;
+        }
+        return Some(value.lower);
+    }
+
+    ## How many of the numbers from `value` on go into the next chunk.
+    pub func remaining(value: int): int {
+        let left = subtract128(this.end, hugeintOf(value));
+        let rounding = add128(this.increment, hugeintOf(if (this.increment.upper < 0) { 1 } else { -1 }));
+        let division = hugeintDivMod(add128(left, rounding), this.increment);
+        let count = unsignedOrZero(division.quotient);
+        return if (count < 0 or count > STANDARD_VECTOR_SIZE) { STANDARD_VECTOR_SIZE } else { count };
+    }
+}
+
+class RangeBody : TableFunctionBody {
+    let isSeries: bool;
+
+    pub func constructor(isSeries: bool) {
+        super();
+        this.isSeries = isSeries;
+    }
+
+    pub override func hasFunction(): bool { return false; }
+
+    pub override func hasInOut(): bool { return true; }
+
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        return RangeState();
+    }
+
+    ## RangeFunction
+    pub override func inOut(context: ClientContextBase, input: TableFunctionInput, rows: DataChunk,
+        output: DataChunk): int {
+        let state: RangeState = input.localState as RangeState;
+        while (true) {
+            if (not state.isRowReady) {
+                if (state.row >= rows.count) {
+                    state.startOver();
+                    return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+                }
+                state.prepare(rows, this.isSeries);
+            }
+            if (state.isEmpty) {
+                output.setCardinality(0);
+                state.nextRow();
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            match (state.current()) {
+                Some(value) => {
+                    let count = state.remaining(value);
+                    if (count > 0) {
+                        output.data[0].sequence(value, state.increment.lower, count);
+                        output.setCardinality(count);
+                        state.advance(count);
+                        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+                    }
+                }
+                None => {}
+            }
+            state.nextRow();
+        }
+    }
+}
+
+class RangeBinding : TableFunctionBinding {
+    let isSeries: bool;
+
+    pub func constructor(isSeries: bool) {
+        super(if (isSeries) { "RangeFunctionBind<true>" } else { "RangeFunctionBind<false>" });
+        this.isSeries = isSeries;
+    }
+
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        input.addColumn(if (this.isSeries) { "generate_series" } else { "range" }, LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        if (input.inputs.length() == 0 or input.inputs.length() > 3) {
+            return NoFunctionData();
+        }
+        return RangeBindData(numberCardinality(input.inputs, this.isSeries));
+    }
+
+    pub override func hasCardinality(): bool { return true; }
+
+    pub override func cardinality(context: ClientContextBase, bindData: FunctionData): NodeStatistics {
+        return rangeCardinality(bindData);
+    }
+}
+
+func rangeCardinality(bindData: FunctionData): NodeStatistics {
+    if (bindData.isNone()) {
+        return NodeStatistics();
+    }
+    let data: RangeBindData = bindData as RangeBindData;
+    return exactCardinality(data.cardinality);
+}
+
+# ---- timestamps
+
+func timestampCardinality(inputs: list[Value]): int {
+    for (i in 0..inputs.length()) {
+        if (inputs[i].isNull) {
+            return 0;
+        }
+    }
+    match (tryIntervalMicros(inputs[2].interval())) {
+        Some(increment) => {
+            let distance = subtract128(hugeintOf(inputs[1].number), hugeintOf(inputs[0].number));
+            if (increment == 0 or distance.upper != distance.lower >> 63) {
+                return 0;
+            }
+            # two numbers of which the smallest cannot be divided by -1; upstream does not look out for it either
+            return if (increment == -1) { negate128(distance).lower } else { distance.lower / increment };
+        }
+        None => { return 0; }
+    }
+}
+
+class TimestampRangeState : LocalTableFunctionState {
+    pub var isRowReady: bool = false;
+    pub var row: int = 0;
+    pub var current: int = 0;
+    pub var end: int = 0;
+    pub var increment: Interval;
+    pub var goesUp: bool = true;
+    pub var hasEnd: bool = false;
+    pub var isEmpty: bool = false;
+
+    pub func constructor() {
+        super();
+        this.increment = interval(0, 0, 0);
+    }
+
+    ## GenerateRangeDateTimeParameters
+    pub safe func prepare(input: DataChunk, isSeries: bool) {
+        let me = this;
+        me.isRowReady = true;
+        me.isEmpty = false;
+        let row = ArgumentRow(input, me.row);
+        if (row.hasNull) {
+            me.current = 0;
+            me.end = 0;
+            me.goesUp = true;
+            me.hasEnd = false;
+            return;
+        }
+        me.current = row.numbers[0];
+        me.end = row.numbers[1];
+        me.increment = row.step;
+        if (not isFiniteTimestamp(me.current) or not isFiniteTimestamp(me.end)) {
+            throw BinderException("RANGE with infinite bounds is not supported");
+        }
+        let step = me.increment;
+        if (step.months == 0 and step.days == 0 and step.micros == 0) {
+            throw BinderException("interval cannot be 0!");
+        }
+        me.goesUp = step.months > 0 or step.days > 0 or step.micros > 0;
+        if (me.goesUp and (step.months < 0 or step.days < 0 or step.micros < 0)) {
+            throw BinderException("RANGE with composite interval that has mixed signs is not supported");
+        }
+        me.isEmpty = if (me.goesUp) { me.current > me.end } else { me.current < me.end };
+        me.hasEnd = isSeries;
+    }
+
+    ## Finished
+    func isFinished(): bool {
+        if (this.hasEnd) {
+            return if (this.goesUp) { this.current > this.end } else { this.current < this.end };
+        }
+        return if (this.goesUp) { this.current >= this.end } else { this.current <= this.end };
+    }
+
+    ## Fills the vector; gives the number of rows.
+    pub safe func fill(output: Vector): int {
+        let me = this;
+        var count = 0;
+        while (count < STANDARD_VECTOR_SIZE and not me.isFinished()) {
+            store64(output.data + count * 8, me.current);
+            count = count + 1;
+            me.current = timestampAdd(me.current, me.increment);
+        }
+        return count;
+    }
+
+    pub safe func nextRow() {
+        let me = this;
+        me.row = me.row + 1;
+        me.isRowReady = false;
+    }
+
+    pub safe func startOver() {
+        let me = this;
+        me.row = 0;
+        me.isRowReady = false;
+    }
+}
+
+class TimestampRangeBody : TableFunctionBody {
+    let isSeries: bool;
+
+    pub func constructor(isSeries: bool) {
+        super();
+        this.isSeries = isSeries;
+    }
+
+    pub override func hasFunction(): bool { return false; }
+
+    pub override func hasInOut(): bool { return true; }
+
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        return TimestampRangeState();
+    }
+
+    ## RangeDateTimeFunction
+    pub override func inOut(context: ClientContextBase, input: TableFunctionInput, rows: DataChunk,
+        output: DataChunk): int {
+        let state: TimestampRangeState = input.localState as TimestampRangeState;
+        while (true) {
+            if (not state.isRowReady) {
+                if (state.row >= rows.count) {
+                    state.startOver();
+                    return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+                }
+                state.prepare(rows, this.isSeries);
+            }
+            if (state.isEmpty) {
+                output.setCardinality(0);
+                state.nextRow();
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            let count = state.fill(output.data[0]);
+            if (count > 0) {
+                output.setCardinality(count);
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            state.nextRow();
+        }
+    }
+}
+
+class TimestampRangeBinding : TableFunctionBinding {
+    let isSeries: bool;
+
+    pub func constructor(isSeries: bool) {
+        super(if (isSeries) { "RangeDateTimeBind<true>" } else { "RangeDateTimeBind<false>" });
+        this.isSeries = isSeries;
+    }
+
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        input.addColumn(if (this.isSeries) { "generate_series" } else { "range" },
+            LogicalType(LOGICAL_TYPE_ID_TIMESTAMP));
+        if (input.inputs.length() != 3) {
+            return NoFunctionData();
+        }
+        return RangeBindData(timestampCardinality(input.inputs));
+    }
+
+    ## Upstream has none for generate_series.
+    pub override func hasCardinality(): bool { return not this.isSeries; }
+
+    pub override func cardinality(context: ClientContextBase, bindData: FunctionData): NodeStatistics {
+        return rangeCardinality(bindData);
+    }
+}
+
+## The overloads of range, or those of generate_series.
+pub func rangeFunctions(isSeries: bool): TableFunctionSet {
+    let name = if (isSeries) { "generate_series" } else { "range" };
+    let out = TableFunctionSet(name);
+    let body = RangeBody(isSeries);
+    let binding = RangeBinding(isSeries);
+    for (count in 1..4) {
+        var arguments: list[LogicalType] = [];
+        for (i in 0..count) {
+            arguments.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        }
+        let function = TableFunction(name, arguments, body, binding);
+        safe {
+            out.addFunction(function);
+        }
+    }
+    let types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_TIMESTAMP), LogicalType(LOGICAL_TYPE_ID_TIMESTAMP),
+        LogicalType(LOGICAL_TYPE_ID_INTERVAL)];
+    let timestampBody = TimestampRangeBody(isSeries);
+    let timestampBinding = TimestampRangeBinding(isSeries);
+    let function = TableFunction(name, types, timestampBody, timestampBinding);
+    safe {
+        out.addFunction(function);
+    }
+    return out;
+}

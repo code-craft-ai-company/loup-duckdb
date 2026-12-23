@@ -743,3 +743,24 @@
 - Checked against the reference with random queries: names, types, serialized plans and errors are the same, but for
   functions that are not ported and the names that "Did you mean" gives from them.
 - Next: base tables, views and table functions (E07.22, E07.23).
+
+## 2026-12-23: Tables, views and table functions (E07.22, E07.23, E20.1-E20.4) (cloud session)
+
+- `bind_basetableref.loup` (tables, views, replacement scans, AT), `bind_table_function.loup`,
+  `bind_named_parameters.loup`, `bind_table_macro_node.loup`; `logical_get.loup` with its serialization.
+- `docs/design/table_functions.md`: a table function is an object that binds and one that gives rows. `range`,
+  `generate_series`, `repeat`, `repeat_row`, `summary`, `unnest`, `query`, `query_table`, `seq_scan` (its binding).
+- `table_function_test.lpscr`: 269 calls against the rows of the reference; `select_binder_test.lpscr` has 329 more
+  queries and reads each plan back. Every plan of 955 random queries is the reference's, but for known gaps.
+- Open: DuckTableEntry with storage (E06.9, E13), filters in scans (E10), statistics (E08).
+
+## 2026-12-23: DESCRIBE, SHOW, SUMMARIZE, PREPARE, EXECUTE and small statements (E07.24, part of E07.3, E07.21, E07.41)
+
+- `bind_showref.loup`, `bind_summarize.loup`, `pragma_queries.loup`, `pragma_table_info.loup` (with `pragma_show`).
+  SHOW TABLES and the like bind once the `duckdb_*()` functions are there (E25), SUMMARIZE once its functions are.
+- `planner/planner.loup`, `main/prepared_statement_data.loup`, `bind_prepare.loup`, `bind_execute.loup`, and in
+  `binder/statement/` EXPLAIN, SET, RESET, CALL, VACUUM, ANALYZE, LOAD, INSTALL, ATTACH, DETACH, UPDATE EXTENSIONS and
+  the statements of transactions. `statement_binder_test.lpscr` compares them with the reference's plans.
+- Not yet run: the native tests of these. Our largest test programs now meet loup#2607 (ask A13), and need a toolchain
+  with its fix, from Loup's main.
+- Next: DROP, ALTER, CREATE (E07.38, E07.39, E07.41), then what changes data (E07.35 to E07.37).

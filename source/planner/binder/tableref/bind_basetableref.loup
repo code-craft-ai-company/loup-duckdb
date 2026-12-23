@@ -1,26 +1,353 @@
 @mode(host.dual)
 
-# A name in FROM.
-# Upstream: src/planner/binder/tableref/bind_basetableref.cpp.
-# Not ported here yet: everything but CTEs: tables, views and replacement scans (E07.22, E07.24).
+# A name in FROM: a CTE, a table, a view, or what a replacement scan makes of it.
+# Upstream: src/planner/binder/tableref/bind_basetableref.cpp, and ReplacementScan::GetFullPath of
+# src/include/duckdb/function/replacement_scan.hpp.
 
-from common.exception import (NotImplementedException);
+from catalog.catalog_search_path import (CatalogSearchEntry);
+from catalog.catalog_entry import (Catalog, CatalogEntry, ClientContextBase, StandardEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry, TableScan);
+from catalog.catalog_entry.view_catalog_entry import (ViewCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.engine_enums import (BINDING_MODE_EXTRACT_REPLACEMENT_SCANS, BINDING_MODE_EXTRACT_QUALIFIED_NAMES);
+from common.enum_util import (CATALOG_TYPE_VIEW_ENTRY, LOGICAL_TYPE_ID_INTEGER, ON_ENTRY_NOT_FOUND_RETURN_NULL,
+    ON_ENTRY_NOT_FOUND_THROW_EXCEPTION, TABLE_REFERENCE_TYPE_SUBQUERY, TABLE_REFERENCE_TYPE_TABLE_FUNCTION,
+    CATALOG_TYPE_TABLE_ENTRY);
+from common.exception import (InternalException, BinderException);
+from common.string_util import (lower);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType);
+from main.extension.extension_entries import (EXTENSION_FILE_CONTAINS, EXTENSION_FILE_POSTFIXES);
+from parser.expression.star_expression import (StarExpression);
+from parser.query_node import (SelectStatement);
+from parser.query_node.select_node import (SelectNode);
+from parser.tableref import (TableRef);
 from parser.tableref.basetableref import (BaseTableRef);
+from parser.tableref.subqueryref import (SubqueryRef);
 from planner.bind_context import (aliasColumnNames);
-from planner.binder_base import (BinderBase);
+from planner.binder.bind_schema_or_catalog import (bindSchemaOrCatalogOf);
+from planner.binder_base import (VIEW_BINDER, BinderBase);
 from planner.binding_alias import (BindingAlias);
 from planner.bound_statement import (BoundStatement);
 from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_dummy_scan import (LogicalDummyScan);
+from planner.operator.logical_get import (LogicalGet);
 from planner.table_binding import (CTEBinding);
+from planner.tableref.bound_at_clause import (BoundAtClause);
+
+func aliasOf(ref: BaseTableRef): string { return if (ref.alias == "") { ref.tableName } else { ref.alias }; }
 
 func bindCTE(binder: BinderBase, ref: BaseTableRef, cte: CTEBinding): BoundStatement {
     cte.reference();
     let index = binder.generateTableIndex();
-    let alias = if (ref.alias == "") { ref.tableName } else { ref.alias };
+    let alias = aliasOf(ref);
     let names = aliasColumnNames(alias, cte.names, ref.columnNameAlias);
     binder.bindContext.addGenericBinding(index, alias, names, cte.types);
     let scan = LogicalCTERef(index, cte.index, cte.types, names, ref.schemaName == "recurring");
     return BoundStatement(Some(scan), cte.types, names);
+}
+
+# ---- replacement scans
+
+## GetFullPath
+func fullPath(ref: BaseTableRef): string {
+    var out = ref.catalogName;
+    if (ref.schemaName != "") {
+        out = if (out == "") { ref.schemaName } else { out + "." + ref.schemaName };
+    }
+    return if (out == "") { ref.tableName } else { out + "." + ref.tableName };
+}
+
+## TryLoadExtensionForReplacementScan
+func tryLoadExtension(context: ClientContextBase, path: string): bool {
+    let name = lower(path);
+    if (not context.autoloadKnownExtensions()) {
+        return false;
+    }
+    for (entry in EXTENSION_FILE_POSTFIXES) {
+        let words = entry.split(" ");
+        if (name.ends_with(words[0])) {
+            context.autoLoadExtension(words[1]);
+            return true;
+        }
+    }
+    for (entry in EXTENSION_FILE_CONTAINS) {
+        let words = entry.split(" ");
+        if (name.contains(words[0])) {
+            context.autoLoadExtension(words[1]);
+            return true;
+        }
+    }
+    return false;
+}
+
+## A subquery with the alias of the table, so that names such as d.x of FROM t AS d find it.
+func wrapped(found: TableRef, ref: BaseTableRef): TableRef {
+    let node = SelectNode();
+    let star = StarExpression();
+    safe {
+        node.selectList.push(star);
+        node.fromTable = Some(found);
+    }
+    let query = SelectStatement(node);
+    let out = SubqueryRef(query);
+    safe {
+        out.alias = found.alias;
+        out.columnNameAlias = ref.columnNameAlias;
+    }
+    return out;
+}
+
+## The table that a replacement scan gives, with the aliases of the query.
+func namedReplacement(found: TableRef, ref: BaseTableRef): TableRef {
+    let out = found;
+    safe {
+        if (ref.alias != "") {
+            out.alias = ref.alias;
+        } else if (out.alias == "") {
+            out.alias = ref.tableName;
+        }
+    }
+    let kind = out.tableRefType;
+    if (kind != TABLE_REFERENCE_TYPE_TABLE_FUNCTION and kind != TABLE_REFERENCE_TYPE_SUBQUERY) {
+        return wrapped(out, ref);
+    }
+    safe {
+        out.columnNameAlias = ref.columnNameAlias;
+    }
+    return out;
+}
+
+## BindWithReplacementScan
+func bindReplacement(binder: BinderBase, ref: BaseTableRef): BoundStatement? {
+    match (binder.context.replacementScan(ref.catalogName, ref.schemaName, ref.tableName)) {
+        Some(found) => {
+            let table = namedReplacement(found, ref);
+            let state = binder.globalState;
+            if (state.mode == BINDING_MODE_EXTRACT_REPLACEMENT_SCANS) {
+                let copied = table.copy();
+                state.addReplacementScan(ref.tableName, copied);
+            }
+            let bound = binder.bindTableRef(table);
+            return Some(bound);
+        }
+        None => { return None; }
+    }
+}
+
+## What a name stands for that is not in the catalog. None when nothing is known about it.
+func bindUnknownName(binder: BinderBase, ref: BaseTableRef): BoundStatement? {
+    let first = bindReplacement(binder, ref);
+    if (first != None) {
+        return first;
+    }
+    let context = binder.context;
+    let path = fullPath(ref);
+    if (tryLoadExtension(context, path)) {
+        let second = bindReplacement(binder, ref);
+        if (second != None) {
+            return second;
+        }
+    }
+    let isPath = path.contains(".") or path.contains("/") or path.contains("\\");
+    if (isPath and context.useReplacementScans() and context.canReadFile(path)) {
+        throw BinderException("No extension found that is capable of reading the file \"" + path
+            + "\"\n* If this file is a supported file format you can explicitly use the reader functions, such as "
+            + "read_csv, read_json or read_parquet");
+    }
+    return None;
+}
+
+# ---- the catalog
+
+## BindAtClause
+func bindAtClause(binder: BinderBase, ref: BaseTableRef): BoundAtClause? {
+    match (ref.atClause) {
+        Some(at) => {
+            let constants = binder.constantBinder("AT clause");
+            try {
+                let bound = constants.bind(at.expr);
+                let value = binder.evaluateScalar(bound);
+                let out = BoundAtClause(at.unit, value);
+                return Some(out);
+            } finally {
+                constants.close();
+            }
+        }
+        None => { return None; }
+    }
+}
+
+## For the modes that only want to know the names of the tables.
+func bindNameOnly(binder: BinderBase, ref: BaseTableRef): BoundStatement {
+    let state = binder.globalState;
+    if (state.mode == BINDING_MODE_EXTRACT_QUALIFIED_NAMES) {
+        let text = ref.toString();
+        state.addTableName(text);
+    } else {
+        state.addTableName(ref.tableName);
+    }
+    let index = binder.generateTableIndex();
+    let types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_INTEGER)];
+    let names = ["__dummy_col" + index.to_string()];
+    binder.bindContext.addGenericBinding(index, aliasOf(ref), names, types);
+    let scan = LogicalDummyScan(index);
+    return BoundStatement(Some(scan), types, names);
+}
+
+## GetSearchPath: where a view looks for its tables.
+pub func viewSearchPath(catalog: Catalog, schema: string, defaultSchemaPrecedence: bool = false):
+    list[CatalogSearchEntry] {
+    var out: list[CatalogSearchEntry] = [];
+    let name = catalog.getName();
+    if (schema != "") {
+        out.push(CatalogSearchEntry(name, schema));
+    }
+    let defaultSchema = catalog.getDefaultSchema();
+    if (schema == "" and schema != defaultSchema) {
+        out.push(CatalogSearchEntry(name, defaultSchema));
+    }
+    # an entry without a schema: this catalog is searched whatever the schema in the reference
+    out.push(CatalogSearchEntry(name, "", defaultSchemaPrecedence));
+    return out;
+}
+
+## Those of the function, if it tells, else those of the table.
+func virtualColumnsOfScan(context: ClientContextBase, table: TableCatalogEntry, scan: TableScan): VirtualColumns {
+    if (not scan.function.binding.hasVirtualColumns()) {
+        return table.getVirtualColumns();
+    }
+    let out = VirtualColumns();
+    scan.function.binding.addVirtualColumns(context, scan.bindData, out);
+    return out;
+}
+
+func bindTableEntry(binder: BinderBase, ref: BaseTableRef, table: TableCatalogEntry, lookup: EntryLookupInfo):
+    BoundStatement {
+    let index = binder.generateTableIndex();
+    let context = binder.context;
+    let catalog = table.parentCatalog();
+    let properties = binder.properties();
+    properties.registerRead(catalog.getName(), catalog.databaseOid(), catalog.catalogVersion(context));
+    let scan = table.getScan(context, lookup);
+    if (not scan.bindData.supportStatementCache()) {
+        properties.requireRebind();
+    }
+    var types: list[LogicalType] = [];
+    var ownNames: list[string] = [];
+    for (i in 0..table.columns.logicalColumnCount()) {
+        let column = table.columns.columnAt(i);
+        types.push(column.columnType);
+        ownNames.push(column.name);
+    }
+    let names = aliasColumnNames(ref.tableName, ownNames, ref.columnNameAlias);
+    let virtualColumns = virtualColumnsOfScan(context, table, scan);
+    let get = LogicalGet(index, scan.function, scan.bindData, types, ownNames, virtualColumns, Some(context));
+    match (get.getTable()) {
+        Some(entry) => {
+            let own = entry.getVirtualColumns();
+            let standard: StandardEntry = entry;
+            binder.bindContext.addTable(index, ref.alias, names, types, get.columnIds, Some(standard), own.items);
+        }
+        None => { binder.bindContext.addTable(index, aliasOf(ref), names, types, get.columnIds, None, []); }
+    }
+    return BoundStatement(Some(get), types, names);
+}
+
+## The names of the view, with those of the query in front.
+func viewAliases(view: ViewCatalogEntry, ref: BaseTableRef): list[string] {
+    var out = view.aliases;
+    for (i in 0..ref.columnNameAlias.length()) {
+        if (i < out.length()) {
+            out[i] = ref.columnNameAlias[i];
+        } else {
+            out.push(ref.columnNameAlias[i]);
+        }
+    }
+    return out;
+}
+
+func bindViewEntry(binder: BinderBase, ref: BaseTableRef, view: ViewCatalogEntry, atClause: BoundAtClause?):
+    BoundStatement {
+    # the CTEs of the query are not there for the view
+    let inner = binder.createChild(VIEW_BINDER);
+    inner.setCanContainNulls(true);
+    let statement = view.getQuery();
+    let query = statement.copy();
+    let subquery = SubqueryRef(query);
+    let aliases = viewAliases(view, ref);
+    safe {
+        subquery.alias = ref.alias;
+        subquery.columnNameAlias = aliases;
+    }
+    # what a view names is looked up where the view is, before anything else
+    let path = viewSearchPath(view.parentCatalog(), view.parentSchema().name, true);
+    inner.entryRetriever.setSearchPath(path);
+    inner.entryRetriever.setAtClause(atClause);
+    inner.addBoundView(view);
+    let bound = inner.bindTableRef(subquery);
+    if (inner.correlatedColumns.size() > 0) {
+        throw BinderException("Contents of view were altered - view bound correlated columns");
+    }
+    view.updateBinding(bound.types, bound.names);
+    let names = aliasColumnNames(ref.alias, bound.names, aliases);
+    binder.bindContext.addEntryBinding(bound.root().rootIndex(), ref.alias, names, bound.types, view);
+    return bound;
+}
+
+func bindCatalogEntry(binder: BinderBase, ref: BaseTableRef, entry: CatalogEntry, lookup: EntryLookupInfo):
+    BoundStatement {
+    if (entry.entryType == CATALOG_TYPE_TABLE_ENTRY) {
+        return bindTableEntry(binder, ref, entry as TableCatalogEntry, lookup);
+    }
+    if (entry.entryType == CATALOG_TYPE_VIEW_ENTRY) {
+        return bindViewEntry(binder, ref, entry as ViewCatalogEntry, lookup.atClause);
+    }
+    throw InternalException("Catalog entry type");
+}
+
+func isNameOnly(binder: BinderBase, entry: CatalogEntry?): bool {
+    if (not binder.extractsNames()) {
+        return false;
+    }
+    return match (entry) {
+        Some(found) => { found.entryType == CATALOG_TYPE_TABLE_ENTRY }
+        None => { true }
+    };
+}
+
+func bindCatalogName(binder: BinderBase, ref: BaseTableRef, isCTE: bool): BoundStatement {
+    let retriever = binder.entryRetriever;
+    let own = bindAtClause(binder, ref);
+    let atClause = if (own == None) { retriever.atClause } else { own };
+    let lookup = EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, ref.tableName, ref.queryLocation, atClause);
+    let place = bindSchemaOrCatalogOf(retriever, ref.catalogName, ref.schemaName);
+    let target = ref;
+    safe {
+        target.catalogName = place.catalog;
+        target.schemaName = place.schema;
+    }
+    let entry = retriever.getEntry(place.catalog, place.schema, lookup, ON_ENTRY_NOT_FOUND_RETURN_NULL);
+    if (isNameOnly(binder, entry)) {
+        return bindNameOnly(binder, ref);
+    }
+    match (entry) {
+        Some(found) => { return bindCatalogEntry(binder, ref, found, lookup); }
+        None => {}
+    }
+    match (bindUnknownName(binder, ref)) {
+        Some(bound) => { return bound; }
+        None => {}
+    }
+    if (isCTE) {
+        throw BinderException("Circular reference to CTE \"" + ref.tableName + "\", use WITH RECURSIVE to use "
+            + "recursive CTEs.", ref.queryLocation);
+    }
+    # once more, for the error
+    match (retriever.getEntry(place.catalog, place.schema, lookup, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION)) {
+        Some(found) => { return bindCatalogEntry(binder, ref, found, lookup); }
+        None => { throw InternalException("A lookup that throws found nothing"); }
+    }
 }
 
 ## Bind(BaseTableRef &). A CTE has no schema, except "recurring", the table of all rows of a CTE with USING KEY.
@@ -30,8 +357,8 @@ pub func bindBaseTableRef(binder: BinderBase, ref: BaseTableRef): BoundStatement
             if (cte.canBeReferenced) {
                 return bindCTE(binder, ref, cte);
             }
+            return bindCatalogName(binder, ref, true);
         }
-        None => {}
+        None => { return bindCatalogName(binder, ref, false); }
     }
-    throw NotImplementedException("Binding tables of the catalog is not ported yet");
 }

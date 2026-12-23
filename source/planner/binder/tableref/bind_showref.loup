@@ -1,0 +1,236 @@
+@mode(host.dual)
+
+# SHOW, DESCRIBE and SUMMARIZE.
+# Upstream: src/planner/binder/tableref/bind_showref.cpp.
+
+from catalog.catalog import (CatalogEntryRetriever, getSchema);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT, LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.enum_util import (CATALOG_TYPE_SCHEMA_ENTRY, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    ON_ENTRY_NOT_FOUND_RETURN_NULL, SHOW_TYPE_SHOW_FROM, SHOW_TYPE_SUMMARY);
+from common.exception import (CatalogException, InternalException);
+from common.string_util import (lower);
+from common.types.column.column_data_collection import (inMemoryCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.value import (varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.pragma.pragma_queries import (pragmaShow, pragmaShowDatabases, pragmaShowTables, pragmaShowTablesExpanded,
+    pragmaShowVariables);
+from function.table.system.pragma_table_info import (showNames, showRow, showTableColumn, showTypes);
+from parser.create_view import (parseSelect);
+from parser.query_node import (QueryNode);
+from parser.tableref.showref import (ShowRef);
+from parser.tableref.subqueryref import (SubqueryRef);
+from planner.binder.bind_schema_or_catalog import (bindSchemaOrCatalog);
+from planner.binder.statement.bind_summarize import (bindSummarize);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.column_binding import (ColumnBinding);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_column_data_get import (LogicalColumnDataGet);
+from planner.operator.logical_get import (LogicalGet);
+
+func pragmaShowSchemas(): string {
+    return "SELECT  schema.database_name,  schema.schema_name, "
+        + " ((select current_schema() = schema.schema_name)   and (select current_database() = schema.database_name)) "
+        + "\"current\" FROM duckdb_schemas() schema JOIN duckdb_databases dbs USING (database_oid) "
+        + "WHERE dbs.internal = false ORDER BY all;";
+}
+
+## BaseTableColumnInfo: a column of a query that is one of a table.
+class BaseColumn {
+    pub var table: TableCatalogEntry? = None;
+    pub var column: int = -1;
+
+    pub func constructor() {}
+
+    pub safe func set(table: TableCatalogEntry, column: int) {
+        let me = this;
+        me.table = Some(table);
+        me.column = column;
+    }
+
+    pub func found(): bool { return this.column >= 0; }
+}
+
+func findInGet(get: LogicalGet, binding: ColumnBinding, out: BaseColumn) {
+    if (get.tableIndex != binding.tableIndex) {
+        return;
+    }
+    match (get.getTable()) {
+        Some(table) => {
+            if (get.projectionIds.length() > 0) {
+                throw InternalException("Projection ids should not exist here");
+            }
+            let column = get.columnIds.ids[binding.columnIndex];
+            # a virtual column (rowid) has no definition
+            if (not column.isVirtualColumn()) {
+                out.set(table, column.primaryIndex());
+            }
+        }
+        None => {}
+    }
+}
+
+## Operators that hand on the columns of their children.
+func passesColumns(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT;
+}
+
+## FindBaseTableColumn
+func findBaseColumn(op: LogicalOperator, binding: ColumnBinding, out: BaseColumn) {
+    let kind = op.operatorType;
+    if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        findInGet(op as LogicalGet, binding, out);
+        return;
+    }
+    if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        if (binding.tableIndex != op.rootIndex()) {
+            return;
+        }
+        let expression = op.expressions[binding.columnIndex];
+        if (expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+            let reference: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            let child = op.children[0];
+            findBaseColumn(child, reference.binding, out);
+        }
+        return;
+    }
+    if (not passesColumns(kind)) {
+        return;
+    }
+    for (i in 0..op.children.length()) {
+        if (not out.found()) {
+            let child = op.children[i];
+            findBaseColumn(child, binding, out);
+        }
+    }
+}
+
+func describeColumn(query: BoundStatement, index: int, output: DataChunk, row: int) {
+    let op = query.root();
+    let bindings = op.columnBindings();
+    let source = BaseColumn();
+    findBaseColumn(op, bindings[index], source);
+    let alias = query.names[index];
+    match (source.table) {
+        Some(table) => {
+            let column = table.columns.columnAt(source.column);
+            showTableColumn(table, column, output, row);
+            if (alias != column.name) {
+                let name = varcharValue(alias);
+                output.setValue(0, row, name);
+            }
+        }
+        None => {
+            let shown = query.types[index].toString();
+            showRow(alias, shown, output, row);
+        }
+    }
+}
+
+## BindShowQuery: DESCRIBE of a query.
+func bindShowQuery(binder: BinderBase, node: QueryNode): BoundStatement {
+    let inner = binder.createChild();
+    let query = inner.bindNode(node);
+    let names = showNames();
+    let types = showTypes();
+    let output = DataChunk();
+    output.initialize(types);
+    let collection = inMemoryCollection(types);
+    let state = ColumnDataAppendState();
+    collection.initializeAppend(state);
+    for (i in 0..query.types.length()) {
+        describeColumn(query, i, output, output.count);
+        output.setCardinality(output.count + 1);
+        if (output.count == STANDARD_VECTOR_SIZE) {
+            collection.appendTo(state, output);
+            output.reset();
+        }
+    }
+    collection.appendTo(state, output);
+    let index = binder.generateTableIndex();
+    let scan = LogicalColumnDataGet(index, types, collection);
+    binder.bindContext.addGenericBinding(index, "__show_select", names, types);
+    return BoundStatement(Some(scan), types, names);
+}
+
+func expectSchema(context: ClientContextBase, catalog: string, schema: string) {
+    let retriever = CatalogEntryRetriever(context);
+    let lookup = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, schema);
+    match (getSchema(retriever, catalog, lookup, ON_ENTRY_NOT_FOUND_RETURN_NULL)) {
+        Some(_) => {}
+        None => {
+            throw CatalogException("SHOW TABLES FROM: No catalog + schema named \"" + catalog + "." + schema
+                + "\" found.");
+        }
+    }
+}
+
+func showFromQuery(context: ClientContextBase, ref: ShowRef): string {
+    let place = bindSchemaOrCatalog(context, ref.catalogName, ref.schemaName);
+    var catalog = place.catalog;
+    if (place.schema != "") {
+        if (catalog == "") {
+            catalog = context.searchPath().getDefault().catalog;
+        }
+        expectSchema(context, catalog, place.schema);
+    }
+    return pragmaShowTables(catalog, place.schema);
+}
+
+func showQuery(context: ClientContextBase, ref: ShowRef): string {
+    let name = lower(ref.tableName);
+    if (name == "\"databases\"") {
+        return pragmaShowDatabases();
+    }
+    if (name == "\"schemas\"") {
+        return pragmaShowSchemas();
+    }
+    if (name == "\"tables\"") {
+        return pragmaShowTables("", "");
+    }
+    if (ref.showType == SHOW_TYPE_SHOW_FROM) {
+        return showFromQuery(context, ref);
+    }
+    if (name == "\"variables\"") {
+        return pragmaShowVariables();
+    }
+    if (name == "__show_tables_expanded") {
+        return pragmaShowTablesExpanded();
+    }
+    return pragmaShow(ref.tableName);
+}
+
+## BindShowTable: everything else becomes a query of the system's tables.
+func bindShowTable(binder: BinderBase, ref: ShowRef): BoundStatement {
+    let sql = showQuery(binder.context, ref);
+    let matcher = binder.context.parserMatcher();
+    let select = parseSelect(matcher, sql);
+    let subquery = SubqueryRef(select);
+    return binder.bindTableRef(subquery);
+}
+
+pub func bindShowRef(binder: BinderBase, ref: ShowRef): BoundStatement {
+    if (ref.showType == SHOW_TYPE_SUMMARY) {
+        return bindSummarize(binder, ref);
+    }
+    match (ref.query) {
+        Some(node) => { return bindShowQuery(binder, node); }
+        None => { return bindShowTable(binder, ref); }
+    }
+}

@@ -1,0 +1,619 @@
+@mode(host.dual)
+
+# The call of a function in FROM: a table function, or a macro that stands for a query.
+# Upstream: src/planner/binder/tableref/bind_table_function.cpp.
+
+from catalog.catalog_entry import (StandardEntry);
+from catalog.catalog_entry.macro_catalog_entry import (MacroCatalogEntry);
+from catalog.catalog_entry.table_function_catalog_entry import (TableFunctionCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.enum_util import (CATALOG_TYPE_TABLE_MACRO_ENTRY, EXPRESSION_TYPE_COLUMN_REF, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_FUNCTION, EXPRESSION_TYPE_SUBQUERY, EXPRESSION_TYPE_WINDOW_ROW_NUMBER, LOGICAL_TYPE_ID_ANY,
+    LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_POINTER, LOGICAL_TYPE_ID_SQLNULL,
+    LOGICAL_TYPE_ID_TABLE, ORDINALITY_TYPE_WITH_ORDINALITY, WINDOW_BOUNDARY_CURRENT_ROW_ROWS,
+    WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_EXCLUDE_MODE_NO_OTHER, CATALOG_TYPE_TABLE_FUNCTION_ENTRY);
+from common.error_data import (ErrorData, errorOf);
+from common.exception import (BinderException, DuckDBException, EXCEPTION_INVALID, InvalidInputException,
+    ParameterNotResolvedException, InternalException);
+from common.named_parameter_map import (NamedParameterMap);
+from common.string_util import (lower);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, sqlNull);
+from function.cast.value_cast import (castValueAs);
+from function.function import (FunctionData, NoFunctionData);
+from function.function_binder import (FunctionBinder);
+from function.table_function import (TableFunction, TableFunctionBindInput);
+from parser.expression.columnref_expression import (ColumnRefExpression);
+from parser.expression.comparison_expression import (ComparisonExpression);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.expression.subquery_expression import (SubqueryExpression);
+from parser.parsed_expression import (ParsedExpression);
+from parser.query_node import (QueryNode);
+from parser.query_node.select_node import (SelectNode);
+from parser.tableref import (TableRef);
+from parser.tableref.emptytableref import (EmptyTableRef);
+from parser.tableref.table_function_ref import (TableFunctionRef);
+from planner.bind_context import (aliasColumnNames);
+from planner.binder.bind_schema_or_catalog import (bindSchemaOrCatalog);
+from planner.binder.query_node.bind_table_macro_node import (bindTableMacro);
+from planner.binder.tableref.bind_named_parameters import (bindNamedParameters);
+from planner.binder_base import (BinderBase);
+from planner.bound_statement import (BoundStatement);
+from planner.expression import (Expression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from planner.expression_binder.table_function_binder import (TableFunctionBinder);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_window import (LogicalWindow);
+
+# TableFunctionBindType
+const STANDARD_TABLE_FUNCTION: int = 0;
+const TABLE_IN_OUT_FUNCTION: int = 1;
+const TABLE_PARAMETER_FUNCTION: int = 2;
+
+## The arguments of the call, evaluated, or the query that has them.
+class CallArguments {
+    pub var types: list[LogicalType] = [];
+    pub var values: list[Value] = [];
+    pub let named: NamedParameterMap;
+    pub var subquery: BoundStatement? = None;
+
+    pub func constructor() { this.named = NamedParameterMap(); }
+
+    pub func hasSubquery(): bool { return this.subquery != None; }
+
+    pub safe func add(argumentType: LogicalType, value: Value) {
+        let me = this;
+        me.types.push(argumentType);
+        me.values.push(value);
+    }
+
+    pub safe func setValue(index: int, value: Value) {
+        let me = this;
+        me.values[index] = value;
+    }
+
+    pub safe func setSubquery(query: BoundStatement) {
+        let me = this;
+        me.subquery = Some(query);
+    }
+
+    pub safe func setTypes(types: list[LogicalType]) {
+        let me = this;
+        me.types = types;
+    }
+}
+
+# ---- the arguments
+
+func isAllScalar(expressions: list[ParsedExpression]): bool {
+    for (i in 0..expressions.length()) {
+        let expression = expressions[i];
+        if (not expression.isScalar()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func hasTableArgument(function: TableFunction): bool {
+    for (argument in function.arguments) {
+        if (argument.id == LOGICAL_TYPE_ID_TABLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## GetTableFunctionBindType
+func bindTypeOf(entry: TableFunctionCatalogEntry, expressions: list[ParsedExpression]): int {
+    if (isAllScalar(expressions)) {
+        return STANDARD_TABLE_FUNCTION;
+    }
+    let functions = entry.functions;
+    var hasInOut = false;
+    var hasStandard = false;
+    var hasTable = false;
+    for (i in 0..functions.size()) {
+        let function = functions.functionAt(i);
+        if (hasTableArgument(function)) {
+            hasTable = true;
+        }
+        if (function.body.hasInOut()) {
+            hasInOut = true;
+        } else if (function.body.hasFunction() or function.binding.hasBindReplace()
+            or function.binding.hasBindOperator()) {
+            hasStandard = true;
+        } else {
+            throw InternalException("Function \"" + entry.name + "\" has neither in_out_function nor function defined");
+        }
+    }
+    if (hasTable) {
+        if (functions.size() != 1) {
+            throw InternalException("Function \"" + entry.name + "\" has a TABLE parameter, and multiple function "
+                + "overloads - this is not supported");
+        }
+        return TABLE_PARAMETER_FUNCTION;
+    }
+    if (hasInOut and hasStandard) {
+        throw InternalException("Function \"" + entry.name + "\" is both an in_out_function and a table function");
+    }
+    return if (hasInOut) { TABLE_IN_OUT_FUNCTION } else { STANDARD_TABLE_FUNCTION };
+}
+
+func bindChildQuery(binder: BinderBase, node: QueryNode): BoundStatement {
+    let inner = binder.createChild();
+    inner.setCanContainNulls(true);
+    let query = inner.bindNode(node);
+    binder.moveCorrelatedExpressions(inner);
+    return query;
+}
+
+## BindTableInTableOutFunction: UNNEST([1, 2, 3]) becomes UNNEST((SELECT [1, 2, 3])).
+func bindInOutArguments(binder: BinderBase, expressions: list[ParsedExpression], out: CallArguments) {
+    let node = SelectNode();
+    let nothing = EmptyTableRef();
+    safe {
+        node.selectList = expressions;
+        node.fromTable = Some(nothing);
+    }
+    let query = bindChildQuery(binder, node);
+    out.setSubquery(query);
+    out.setTypes(query.types);
+}
+
+## An argument with its name, "" for none: a = 3 or a := 3.
+class NamedPart {
+    pub let name: string;
+    pub let expression: ParsedExpression;
+
+    pub func constructor(name: string, expression: ParsedExpression) {
+        this.name = name;
+        this.expression = expression;
+    }
+}
+
+func namedPart(child: ParsedExpression): NamedPart {
+    if (child.exprType == EXPRESSION_TYPE_COMPARE_EQUAL) {
+        let comparison: ComparisonExpression = child as ComparisonExpression;
+        let left = comparison.left;
+        if (left.exprType == EXPRESSION_TYPE_COLUMN_REF) {
+            let colref: ColumnRefExpression = left as ColumnRefExpression;
+            if (not colref.isQualified()) {
+                return NamedPart(colref.columnName(), comparison.right);
+            }
+        }
+        return NamedPart("", child);
+    }
+    return NamedPart(child.alias, child);
+}
+
+func callError(ref: TableFunctionRef, message: string) {
+    let error = ErrorData(EXCEPTION_INVALID, message);
+    error.addQueryLocation(ref.queryLocation);
+    error.raise();
+}
+
+func addScalarArgument(binder: BinderBase, functionName: string, part: NamedPart, ref: TableFunctionRef,
+    out: CallArguments) {
+    let expressions = TableFunctionBinder(binder, functionName);
+    var bound: Expression? = None;
+    try {
+        bound = Some(expressions.bind(part.expression));
+    } finally {
+        expressions.close();
+    }
+    let argument = bound!;
+    if (argument.hasParameter()) {
+        throw ParameterNotResolvedException();
+    }
+    if (not argument.isScalar()) {
+        throw InternalException("Table function requires a constant parameter");
+    }
+    let value = binder.evaluateScalar(argument);
+    if (part.name != "") {
+        out.named.put(part.name, value);
+        return;
+    }
+    if (out.named.count() > 0) {
+        callError(ref, "Unnamed parameters cannot come after named parameters");
+    }
+    let argumentType = if (value.isNull) { LogicalType(LOGICAL_TYPE_ID_SQLNULL) } else { argument.returnType };
+    out.add(argumentType, value);
+}
+
+## BindTableFunctionParameters
+func bindArguments(binder: BinderBase, entry: TableFunctionCatalogEntry, ref: TableFunctionRef,
+    expressions: list[ParsedExpression]): CallArguments {
+    let out = CallArguments();
+    let kind = bindTypeOf(entry, expressions);
+    if (kind == TABLE_IN_OUT_FUNCTION) {
+        bindInOutArguments(binder, expressions, out);
+        return out;
+    }
+    for (i in 0..expressions.length()) {
+        let child = expressions[i];
+        let part = namedPart(child);
+        if (kind == TABLE_PARAMETER_FUNCTION and part.expression.exprType == EXPRESSION_TYPE_SUBQUERY) {
+            if (out.hasSubquery()) {
+                callError(ref, "Table function can have at most one subquery parameter");
+            }
+            let subquery: SubqueryExpression = part.expression as SubqueryExpression;
+            let node = subquery.subquery.node;
+            let query = bindChildQuery(binder, node);
+            out.setSubquery(query);
+            out.add(LogicalType(LOGICAL_TYPE_ID_TABLE), sqlNull());
+        } else {
+            addScalarArgument(binder, entry.name, part, ref, out);
+        }
+    }
+    return out;
+}
+
+# ---- the call
+
+## GetAlias
+func aliasOf(ref: TableFunctionRef): string {
+    if (ref.alias != "" or ref.function.exprType != EXPRESSION_TYPE_FUNCTION) {
+        return ref.alias;
+    }
+    let call: FunctionExpression = ref.function as FunctionExpression;
+    return call.functionName;
+}
+
+func internalFailure(function: TableFunction, message: string): InternalException {
+    return InternalException("Failed to bind \"" + function.name + "\": " + message);
+}
+
+## The plan that a function with bind_operator gives.
+func bindGivenPlan(binder: BinderBase, function: TableFunction, ref: TableFunctionRef, input: TableFunctionBindInput,
+    plan: LogicalOperator, index: int): BoundStatement {
+    safe {
+        let op = plan;
+        op.resolveOperatorTypes();
+    }
+    if (plan.types.length() != input.names.length()) {
+        throw internalFailure(function, "return_types/names must have same size");
+    }
+    let bindings = plan.columnBindings();
+    for (binding in bindings) {
+        if (binding.tableIndex != index) {
+            throw internalFailure(function, "root bind index must be the passed in bind index");
+        }
+    }
+    binder.bindContext.addGenericBinding(index, aliasOf(ref), input.names, plan.types);
+    return BoundStatement(Some(plan), plan.types, input.names);
+}
+
+func bindGivenTable(binder: BinderBase, ref: TableFunctionRef, replacement: TableRef): BoundStatement {
+    let table = replacement;
+    safe {
+        if (ref.alias != "") {
+            table.alias = ref.alias;
+        }
+        if (ref.columnNameAlias.length() > 0) {
+            table.columnNameAlias = ref.columnNameAlias;
+        }
+    }
+    return binder.bindTableRef(table);
+}
+
+## The name of the column of WITH ORDINALITY: one that no other column has.
+func freeOrdinalityName(names: list[string], aliases: list[string]): string {
+    var taken: list[string] = [];
+    for (name in names) {
+        taken.push(lower(name));
+    }
+    for (name in aliases) {
+        taken.push(lower(name));
+    }
+    var out = "ordinality";
+    var suffix = 0;
+    while (taken.contains(out)) {
+        out = "ordinality" + suffix.to_string();
+        suffix = suffix + 1;
+    }
+    return out;
+}
+
+## The names of the result, with those of AS t(a, b) in front.
+func namesOf(given: list[string], aliases: list[string]): list[string] {
+    var out = given;
+    for (i in 0..out.length()) {
+        if (i < aliases.length()) {
+            out[i] = aliases[i];
+        }
+        if (out[i] == "") {
+            out[i] = "C" + i.to_string();
+        }
+    }
+    return out;
+}
+
+## A window over the call that counts its rows.
+func addOrdinality(binder: BinderBase, ref: TableFunctionRef, get: LogicalGet, name: string): BoundStatement {
+    let index = binder.generateTableIndex();
+    let count = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    var names = get.names;
+    var types = get.returnedTypes;
+    let aliases = ref.columnNameAlias;
+    let own = if (names.length() < aliases.length()) { aliases[names.length()] } else { name };
+    let noData = NoFunctionData();
+    let rowNumber = BoundWindowExpression(EXPRESSION_TYPE_WINDOW_ROW_NUMBER, count, None, noData);
+    safe {
+        rowNumber.setFrame(WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_BOUNDARY_CURRENT_ROW_ROWS,
+            WINDOW_EXCLUDE_MODE_NO_OTHER);
+        rowNumber.setAlias(own);
+    }
+    names.push(own);
+    types.push(count);
+    let window = LogicalWindow(index);
+    safe {
+        window.expressions.push(rowNumber);
+        window.addChild(get);
+    }
+    let ownNames = [own];
+    let ownTypes: list[LogicalType] = [count];
+    binder.bindContext.addGenericBinding(index, aliasOf(ref), ownNames, ownTypes);
+    return BoundStatement(Some(window), types, names);
+}
+
+func checkColumns(function: TableFunction, input: TableFunctionBindInput) {
+    if (input.returnTypes.length() != input.names.length()) {
+        throw internalFailure(function, "return_types/names must have same size");
+    }
+    if (input.returnTypes.length() == 0) {
+        throw internalFailure(function, "Table function must return at least one column");
+    }
+}
+
+func scanOfCall(binder: BinderBase, function: TableFunction, ref: TableFunctionRef, input: TableFunctionBindInput,
+    bindData: FunctionData, index: int): LogicalGet {
+    let context = binder.context;
+    let names = namesOf(input.names, ref.columnNameAlias);
+    let types = input.returnTypes;
+    let virtualColumns = VirtualColumns();
+    function.binding.addVirtualColumns(context, bindData, virtualColumns);
+    let get = LogicalGet(index, function, bindData, types, names, virtualColumns, Some(context));
+    safe {
+        get.setInput(input.inputs, input.namedParameters, input.inputTableTypes, input.inputTableNames);
+    }
+    if (function.body.hasInOut()) {
+        for (i in 0..types.length()) {
+            get.addColumnId(i);
+        }
+    }
+    let entry: StandardEntry? = match (get.getTable()) {
+        Some(table) => { Some(table) }
+        None => { None }
+    };
+    binder.bindContext.addTable(index, aliasOf(ref), names, types, get.columnIds, entry, virtualColumns.items);
+    return get;
+}
+
+## BindTableFunctionInternal
+func bindCall(binder: BinderBase, function: TableFunction, ref: TableFunctionRef, arguments: CallArguments,
+    tableTypes: list[LogicalType], tableNames: list[string]): BoundStatement {
+    let context = binder.context;
+    let binding = function.binding;
+    let index = binder.generateTableIndex();
+    if (not binding.hasBind() and not binding.hasBindReplace() and not binding.hasBindOperator()) {
+        throw InvalidInputException("Cannot call function \"" + function.name
+            + "\" directly - it has no bind function");
+    }
+    let input = TableFunctionBindInput(arguments.values, arguments.named, tableTypes, tableNames, function, ref,
+        Some(binder.properties()));
+    if (binding.hasBindOperator()) {
+        binding.bindOperator(context, input, index);
+        match (input.plan) {
+            Some(plan) => { return bindGivenPlan(binder, function, ref, input, plan, index); }
+            None => {}
+        }
+    }
+    if (binding.hasBindReplace()) {
+        binding.bindReplace(context, input);
+        match (input.replacement) {
+            Some(table) => { return bindGivenTable(binder, ref, table); }
+            None => {}
+        }
+    }
+    if (not binding.hasBind()) {
+        throw BinderException("Failed to bind \"" + function.name
+            + "\": nullptr returned from bind_replace without bind function");
+    }
+    let bindData = binding.bind(context, input);
+    let wantsOrdinality = ref.withOrdinality == ORDINALITY_TYPE_WITH_ORDINALITY;
+    let isCorrelated = binder.correlatedColumns.size() > 0;
+    let ordinality = if (wantsOrdinality) { freeOrdinalityName(input.names, ref.columnNameAlias) } else { "" };
+    if (wantsOrdinality and isCorrelated) {
+        input.addColumn(ordinality, LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    }
+    if (not bindData.supportStatementCache()) {
+        binder.properties().requireRebind();
+    }
+    checkColumns(function, input);
+    let get = scanOfCall(binder, function, ref, input, bindData, index);
+    if (wantsOrdinality) {
+        if (not isCorrelated) {
+            return addOrdinality(binder, ref, get, ordinality);
+        }
+        safe {
+            get.setOrdinalityIndex(get.names.length() - 1);
+        }
+    }
+    return BoundStatement(Some(get), get.returnedTypes, get.names);
+}
+
+## An error of what is bound here points at the call.
+func bindCallAt(binder: BinderBase, function: TableFunction, ref: TableFunctionRef, arguments: CallArguments,
+    tableTypes: list[LogicalType], tableNames: list[string]): BoundStatement {
+    var out: BoundStatement? = None;
+    try {
+        out = Some(bindCall(binder, function, ref, arguments, tableTypes, tableNames));
+    } catch (DuckDBException as error) {
+        raiseAt(error, ref.queryLocation);
+    }
+    return out!;
+}
+
+func raiseAt(error: DuckDBException, position: int) {
+    let data = errorOf(error);
+    data.addQueryLocation(position);
+    data.raise();
+}
+
+func targetType(function: TableFunction, index: int): LogicalType {
+    return if (index < function.arguments.length()) { function.arguments[index] } else { function.varargs };
+}
+
+func isCast(t: LogicalType): bool {
+    return t.id != LOGICAL_TYPE_ID_ANY and t.id != LOGICAL_TYPE_ID_POINTER and t.id != LOGICAL_TYPE_ID_LIST;
+}
+
+## Casts the arguments to the types of the function.
+func castArguments(function: TableFunction, arguments: CallArguments) {
+    for (i in 0..arguments.values.length()) {
+        let target = targetType(function, i);
+        if (isCast(target) and target.id != LOGICAL_TYPE_ID_TABLE) {
+            let value = arguments.values[i];
+            let cast = castValueAs(value, target);
+            arguments.setValue(i, cast);
+        }
+    }
+}
+
+## What the function gets to know about its table.
+func tableTypesOf(function: TableFunction, arguments: CallArguments): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    match (arguments.subquery) {
+        Some(query) => {
+            out = query.types;
+            if (arguments.values.length() == 0) {
+                for (i in 0..arguments.types.length()) {
+                    let target = targetType(function, i);
+                    if (isCast(target)) {
+                        out[i] = target;
+                    }
+                }
+            }
+        }
+        None => {
+            if (function.body.hasInOut()) {
+                for (i in 0..arguments.values.length()) {
+                    out.push(arguments.values[i].valueType);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+func tableNamesOf(count: int, arguments: CallArguments): list[string] {
+    match (arguments.subquery) {
+        Some(query) => { return query.names; }
+        None => {
+            var out: list[string] = [];
+            for (i in 0..count) {
+                out.push("");
+            }
+            return out;
+        }
+    }
+}
+
+## Puts the query with the arguments under the scan, which is the lowest operator.
+func addInput(plan: LogicalOperator, input: LogicalOperator) {
+    var node = plan;
+    while (node.children.length() > 0) {
+        if (node.children.length() != 1) {
+            throw InternalException("Binder::CreatePlan<BoundTableFunction>: linear path expected, but found node with "
+                + node.children.length().to_string() + " children");
+        }
+        let child = node.children[0];
+        node = child;
+    }
+    let lowest = node;
+    safe {
+        lowest.addChild(input);
+    }
+}
+
+func bindFunctionEntry(binder: BinderBase, ref: TableFunctionRef, entry: TableFunctionCatalogEntry,
+    expressions: list[ParsedExpression]): BoundStatement {
+    let arguments = bindArguments(binder, entry, ref, expressions);
+    let chooser = FunctionBinder(binder.context);
+    let overloads = entry.functions.overloads();
+    let choice = chooser.bindFunctionFromTypes(entry.name, overloads, arguments.types);
+    match (choice.error) {
+        Some(error) => { raiseAt(error, ref.queryLocation); }
+        None => {}
+    }
+    let function = entry.functions.functionAt(choice.index);
+    bindNamedParameters(function.namedParameters, arguments.named, ref.queryLocation, function.name);
+    # the types before the arguments are cast
+    let tableTypes = tableTypesOf(function, arguments);
+    let tableNames = tableNamesOf(tableTypes.length(), arguments);
+    castArguments(function, arguments);
+    let out = bindCallAt(binder, function, ref, arguments, tableTypes, tableNames);
+    match (arguments.subquery) {
+        Some(query) => { addInput(out.root(), query.root()); }
+        None => {}
+    }
+    return out;
+}
+
+func bindMacroCall(binder: BinderBase, ref: TableFunctionRef, call: FunctionExpression,
+    entry: MacroCatalogEntry): BoundStatement {
+    let node = bindTableMacro(binder, call, entry, 0);
+    let inner = binder.createChild();
+    inner.setCanContainNulls(true);
+    inner.setAlias(if (ref.alias == "") { "unnamed_query" } else { ref.alias });
+    var bound: BoundStatement? = None;
+    try {
+        bound = Some(inner.bindNode(node));
+    } catch (DuckDBException as error) {
+        raiseAt(error, ref.queryLocation);
+    }
+    let query = bound!;
+    let index = query.root().rootIndex();
+    let alias = if (ref.alias == "") { "unnamed_query" + index.to_string() } else { ref.alias };
+    let names = aliasColumnNames(alias, query.names, ref.columnNameAlias);
+    binder.bindContext.addGenericBinding(index, alias, names, query.types);
+    binder.moveCorrelatedExpressions(inner);
+    return query;
+}
+
+## BindTableFunction: the call of a function that is not in the catalog.
+pub func bindTableFunctionWith(binder: BinderBase, function: TableFunction, values: list[Value]): BoundStatement {
+    let arguments = CallArguments();
+    for (i in 0..values.length()) {
+        let value = values[i];
+        arguments.add(value.valueType, value);
+    }
+    let nothing = sqlNull();
+    let ref = TableFunctionRef(ConstantExpression(nothing));
+    safe {
+        ref.alias = function.name;
+    }
+    return bindCall(binder, function, ref, arguments, [], []);
+}
+
+## Bind(TableFunctionRef &)
+pub func bindTableFunctionRef(binder: BinderBase, ref: TableFunctionRef): BoundStatement {
+    let call: FunctionExpression = ref.function as FunctionExpression;
+    let place = bindSchemaOrCatalog(binder.context, call.catalog, call.schema);
+    let lookup = EntryLookupInfo(CATALOG_TYPE_TABLE_FUNCTION_ENTRY, call.functionName, ref.queryLocation);
+    match (binder.getCatalogEntry(place.catalog, place.schema, lookup)) {
+        Some(entry) => {
+            if (entry.entryType == CATALOG_TYPE_TABLE_MACRO_ENTRY) {
+                return bindMacroCall(binder, ref, call, entry as MacroCatalogEntry);
+            }
+            let function: TableFunctionCatalogEntry = entry as TableFunctionCatalogEntry;
+            let expressions = call.children;
+            return bindFunctionEntry(binder, ref, function, expressions);
+        }
+        None => { throw InternalException("A lookup that throws found nothing"); }
+    }
+}

@@ -14,4 +14,10 @@ loup#2622), after 1.36.1.
 **What we did.** The interpreter's lane no longer imports `system.text`, so these tests compile again; the next module
 in line is `system.env`. That gains little. We need a release with the fix before the engine's own size gets there.
 
+**2026-12-23: we are there.** The native test of the SELECT binder has 6 million syntax nodes. Its own ids now reach
+those of the built-in module of `Regex` (11,000,000 on), and the build says nothing: it gives `pc * width` in
+`Regex.search` the type marks of a node of ours, so an integer is counted as a string. Each regex then ends in a crash or in
+"arithmetic overflow: result does not fit uint64", in some builds and not in others, since every change moves the ids.
+So a program of this size can be wrong anywhere, and from here on we need a toolchain with the fix.
+
 This probably explains the second problem of A12, too.
