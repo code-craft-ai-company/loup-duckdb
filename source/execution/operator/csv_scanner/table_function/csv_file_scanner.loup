@@ -1,0 +1,260 @@
+@mode(host.dual)
+
+# Reading one CSV file of a scan.
+# Upstream: src/execution/operator/csv_scanner/table_function/csv_file_scanner.cpp,
+# src/include/duckdb/execution/operator/csv_scanner/csv_file_scanner.hpp and the CSVFileScan functions of
+# csv_multi_file_info.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_compression_type import (FILE_COMPRESSION_GZIP, FILE_COMPRESSION_ZSTD);
+from common.exception import (InternalException);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseUnionData);
+from common.multi_file.multi_file_data import (columnDefinitionsOf);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.open_file_info import (OpenFileInfo);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer_manager import (CsvBufferManager);
+from execution.operator.csv_scanner.csv_option import (NEW_LINE_NOT_SET);
+from execution.operator.csv_scanner.scanner.csv_schema import (CsvSchema);
+from execution.operator.csv_scanner.scanner.scanned_file import (CsvScannedFile);
+from execution.operator.csv_scanner.scanner.scanner_boundary import (CsvIterator);
+from execution.operator.csv_scanner.scanner.skip_scanner import (SkipScanner);
+from execution.operator.csv_scanner.sniffer.csv_sniffer import (CsvSniffer);
+from execution.operator.csv_scanner.sniffer.dialect_detection import (newLineOf);
+from execution.operator.csv_scanner.state_machine.csv_state_machine import (CsvStateMachine);
+from execution.operator.csv_scanner.table_function.global_csv_state import (CsvGlobalState, CsvLocalState, CsvTasks);
+from execution.operator.csv_scanner.util.csv_error import (CsvErrorHandler);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState);
+
+pub class CsvUnionData : BaseUnionData {
+    pub let options: CsvReaderOptions;
+
+    pub func constructor(file: OpenFileInfo, options: CsvReaderOptions) {
+        super(file);
+        this.options = options;
+    }
+}
+
+## CSVFileScan
+pub class CsvFileScan : BaseFileReader {
+    pub let options: CsvReaderOptions;
+    let errors: CsvErrorHandler;
+    let isCompressed: bool;
+    ## None once the file is read.
+    var buffers: CsvBufferManager?;
+    let fileSize: int;
+    let machine: CsvStateMachine;
+    let scanned: CsvScannedFile;
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    let tasks: CsvTasks;
+
+    pub func constructor(file: OpenFileInfo, options: CsvReaderOptions, buffers: CsvBufferManager,
+        names: list[string], types: list[LogicalType]) {
+        super(file);
+        this.options = options;
+        this.errors = CsvErrorHandler(options.ignoreErrors.isTrue());
+        this.buffers = Some(buffers);
+        let handle = buffers.file;
+        this.fileSize = handle.size;
+        this.isCompressed = handle.compression == FILE_COMPRESSION_GZIP or handle.compression == FILE_COMPRESSION_ZSTD;
+        this.names = names;
+        this.types = types;
+        let dialect = options.dialect;
+        this.machine = CsvStateMachine(buffers.machines.tableOf(dialect.machine), dialect.machine, options, false);
+        this.scanned = CsvScannedFile(names, []);
+        this.tasks = CsvTasks(options, this.errors, this.machine, buffers, this.scanned, file.path, types);
+        this.setColumns(columnDefinitionsOf(names, types));
+    }
+
+    pub override func readerType(): string { return "CSV"; }
+
+    pub override func castsColumns(): bool { return true; }
+
+    ## GetUnionData
+    pub override func unionData(fileIndex: int): BaseUnionData {
+        let out = CsvUnionData(this.file, if (fileIndex == 0) { this.options.copy() } else { this.options });
+        safe {
+            out.names = this.names;
+            out.types = this.types;
+            out.options.autoDetect = false;
+            if (fileIndex == 0) {
+                out.reader = Some(this);
+            }
+        }
+        return out;
+    }
+
+    ## SetStart: where the first row begins.
+    func findStart(): CsvIterator {
+        let rows = this.options.dialect.skipRows.number + this.machine.dialect.header.number;
+        if (rows == 0) {
+            return CsvIterator();
+        }
+        let scanner = SkipScanner(this.buffers!, this.machine, rows);
+        scanner.skip();
+        let scanned = this.scanned;
+        safe {
+            scanned.skippedRows = scanner.linesRead() - rows;
+        }
+        return scanner.iterator.copy();
+    }
+
+    ## InitializeFileNamesTypes: which columns the scanners read. They are in the order of the file there.
+    func chooseColumns() {
+        let scanned = this.scanned;
+        var isProjected: list[bool] = [];
+        for (_ in this.names) {
+            isProjected.push(false);
+        }
+        var types: list[LogicalType] = [];
+        var ids: list[int] = [];
+        var places: list[int] = [];
+        if (this.columnIds.length() == 0) {
+            # none of them matters, but the rows do: the first one is read
+            types.push(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            if (isProjected.length() > 0) {
+                isProjected[0] = true;
+            }
+        } else {
+            for (id in this.columnIds) {
+                isProjected[id] = true;
+            }
+            for (id in 0..isProjected.length()) {
+                if (isProjected[id]) {
+                    ids.push(id);
+                    places.push(placeOf(this.columnIds, id));
+                    types.push(this.castOf(id) ?? this.types[id]);
+                }
+            }
+        }
+        safe {
+            scanned.types = types;
+            scanned.columnIds = ids;
+            scanned.resultPlaces = places;
+            scanned.isProjected = isProjected;
+        }
+    }
+
+    pub override func prepareReader(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        this.chooseColumns();
+        this.tasks.setStart(this.findStart());
+    }
+
+    pub override func startScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState): bool {
+        let state: CsvGlobalState = globalState as CsvGlobalState;
+        let local: CsvLocalState = localState as CsvLocalState;
+        state.finishScan(context, local);
+        return state.next(this.tasks, local);
+    }
+
+    pub override func scan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState, chunk: DataChunk): bool {
+        let local: CsvLocalState = localState as CsvLocalState;
+        let scanner = local.scanner!;
+        if (scanner.isFinished()) {
+            return false;
+        }
+        scanner.flush(chunk);
+        return chunk.count > 0;
+    }
+
+    pub override func finishFile(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        let state: CsvGlobalState = globalState as CsvGlobalState;
+        this.tasks.setNumber(this.fileIndex);
+        state.finishLaunching(context, this.tasks);
+        this.dropBuffers();
+    }
+
+    ## The tasks have them until the last scanner is done.
+    safe func dropBuffers() { let me = this; me.buffers = None; }
+
+    pub override func progressInFile(context: ClientContextBase): float {
+        match (this.tasks.fileBuffers()) {
+            Some(buffers) => {
+                if (this.fileSize == 0) {
+                    return 100.0;
+                }
+                # of a compressed file: how much of the file itself was read
+                let done = if (this.isCompressed) { buffers.file.progress() } else { this.scanned.bytesRead.load() };
+                return 100.0 * (done as float) / (this.fileSize as float);
+            }
+            None => { return 100.0; }
+        }
+    }
+}
+
+func placeOf(ids: list[int], id: int): int {
+    for ((i, other) in ids.enumerate()) {
+        if (other == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## What the options say when nothing was sniffed.
+func completeOptions(options: CsvReaderOptions) {
+    let dialect = options.dialect;
+    safe {
+        if (dialect.columnCount == 0) {
+            dialect.columnCount = options.typeList.length();
+        }
+    }
+}
+
+## CSVFileScan, for a scan. The options are changed.
+pub func csvFileScan(context: ClientContextBase, file: OpenFileInfo, given: CsvReaderOptions, files: MultiFileOptions,
+    names: list[string], types: list[LogicalType], schema: CsvSchema, isSingleThreaded: bool,
+    known: CsvBufferManager?): CsvFileScan {
+    let options = given;
+    let buffers: CsvBufferManager = match (known) {
+        Some(own) => { own }
+        None => { CsvBufferManager(context, options, file.path, isSingleThreaded) }
+    };
+    var ownNames = names;
+    var ownTypes = types;
+    if (options.autoDetect) {
+        if (schema.hasNoColumns()) {
+            throw InternalException("CSV File Scanner cannot be created without a schema");
+        }
+        if (buffers.file.size > 0) {
+            safe {
+                options.filePath = file.path;
+            }
+            let sniffer = CsvSniffer(options, files, buffers, false);
+            let result = sniffer.sniffFor(schema);
+            ownNames = result.names;
+            ownTypes = result.types;
+        }
+    }
+    completeOptions(options);
+    let newLine = options.dialect.machine.newLine;
+    safe {
+        if (newLine.number == NEW_LINE_NOT_SET) {
+            newLine.number = newLineOf(buffers);
+        }
+    }
+    return CsvFileScan(file, options, buffers, ownNames, ownTypes);
+}
+
+## CSVFileScan, to bind with union_by_name.
+pub func csvFileToBind(context: ClientContextBase, file: OpenFileInfo, given: CsvReaderOptions,
+    files: MultiFileOptions): CsvFileScan {
+    let options = given.copy();
+    let buffers = CsvBufferManager(context, options, file.path);
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    if ((options.autoDetect or files.unionByName) and options.dialect.columnCount == 0) {
+        let sniffer = CsvSniffer(options, files, buffers);
+        let result = sniffer.sniff();
+        names = result.names;
+        types = result.types;
+    }
+    completeOptions(options);
+    return CsvFileScan(file, options, buffers, names, types);
+}

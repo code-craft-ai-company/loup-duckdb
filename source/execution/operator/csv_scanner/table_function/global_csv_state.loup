@@ -1,0 +1,179 @@
+@mode(host.dual)
+
+# Gives the threads the parts of the CSV files.
+# Upstream: src/execution/operator/csv_scanner/table_function/global_csv_state.cpp, CSVLocalState of
+# csv_multi_file_info.cpp and the tasks of CSVFileScan. The rejects tables are in csv_rejects_table.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.exception import (InternalException);
+from common.types.logical_type import (LogicalType);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer_manager import (CsvBufferManager);
+from execution.operator.csv_scanner.scanner.scanned_file import (CsvScannedFile);
+from execution.operator.csv_scanner.scanner.scanner_boundary import (CsvIterator);
+from execution.operator.csv_scanner.scanner.string_value_scanner import (BufferUse, StringValueScanner);
+from execution.operator.csv_scanner.state_machine.csv_state_machine import (CsvStateMachine);
+from execution.operator.csv_scanner.util.csv_error import (CsvErrorHandler);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from execution.operator.csv_scanner.util.csv_validator import (CsvValidator);
+from execution.operator.persistent.csv_rejects_table import (RejectingFile, RejectsWriter);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState);
+from platform.thread import (AtomicWord);
+
+## What a file scan has to do with its scanners. They do not know the file scan itself.
+pub class CsvTasks {
+    pub let options: CsvReaderOptions;
+    pub let errors: CsvErrorHandler;
+    pub let machine: CsvStateMachine;
+    pub let scanned: CsvScannedFile;
+    pub let path: string;
+    ## Of all columns of the file.
+    pub let fileTypes: list[LogicalType];
+    pub let validator: CsvValidator;
+    var buffers: CsvBufferManager?;
+    pub var start: CsvIterator;
+    pub var fileNumber: int = 0;
+    ## One is there from the beginning, until all parts are given to scanners.
+    pub let started: AtomicWord;
+    pub let finished: AtomicWord;
+
+    pub func constructor(options: CsvReaderOptions, errors: CsvErrorHandler, machine: CsvStateMachine,
+        buffers: CsvBufferManager, scanned: CsvScannedFile, path: string, fileTypes: list[LogicalType]) {
+        this.options = options;
+        this.errors = errors;
+        this.machine = machine;
+        this.buffers = Some(buffers);
+        this.scanned = scanned;
+        this.path = path;
+        this.fileTypes = fileTypes;
+        this.validator = CsvValidator();
+        this.start = CsvIterator();
+        this.started = AtomicWord(1);
+        this.finished = AtomicWord(0);
+    }
+
+    pub func fileBuffers(): CsvBufferManager? { return this.buffers; }
+
+    pub safe func setStart(start: CsvIterator) { let me = this; me.start = start; }
+
+    pub safe func setNumber(number: int) { let me = this; me.fileNumber = number; }
+
+    pub safe func dropBuffers() { let me = this; me.buffers = None; }
+}
+
+pub class CsvLocalState : LocalTableFunctionState {
+    pub var scanner: StringValueScanner? = None;
+    pub var tasks: CsvTasks? = None;
+
+    pub func constructor() { super(); }
+
+    pub safe func start(scanner: StringValueScanner, tasks: CsvTasks) {
+        let me = this;
+        me.scanner = Some(scanner);
+        me.tasks = Some(tasks);
+    }
+
+    pub safe func stop() {
+        let me = this;
+        me.scanner = None;
+        me.tasks = None;
+    }
+}
+
+pub class CsvGlobalState : GlobalTableFunctionState {
+    let options: CsvReaderOptions;
+    ## The names of the columns of the scan.
+    let names: list[string];
+    pub let isSingleThreaded: bool;
+    let rejects: RejectsWriter;
+    var scanners: int = 0;
+    ## The part of the current file that was given away last.
+    var boundary: CsvIterator? = None;
+    var used: BufferUse? = None;
+
+    pub func constructor(context: ClientContextBase, options: CsvReaderOptions, names: list[string], files: int) {
+        super();
+        this.options = options;
+        this.names = names;
+        let threads = context.taskScheduler().numberOfThreads();
+        # with many files each thread has its own
+        this.isSingleThreaded = (files > 1 and files > threads * 2) or not options.parallel;
+        this.rejects = RejectsWriter(options, names);
+    }
+
+    ## Next: gives the thread the next part of the file; false when there is none.
+    pub safe func next(tasks: CsvTasks, local: CsvLocalState): bool {
+        let me = this;
+        let buffers = tasks.fileBuffers()!;
+        match (me.boundary) {
+            Some(boundary) => {
+                if (boundary.isDone or not boundary.next(buffers, tasks.options)) {
+                    return false;
+                }
+            }
+            None => {
+                let first = tasks.start.copy();
+                first.setBoundary(me.isSingleThreaded, tasks.options);
+                me.boundary = Some(first);
+            }
+        }
+        let boundary = me.boundary!;
+        let isUsed: bool = match (me.used) { Some(use) => { use.index == boundary.bufferIndex } None => { false } };
+        if (not isUsed) {
+            me.used = Some(BufferUse(buffers, boundary.bufferIndex));
+        }
+        tasks.started.add(1);
+        let scanner = StringValueScanner(me.scanners, buffers, tasks.machine, tasks.errors, Some(tasks.scanned), false,
+            boundary.copy());
+        me.scanners = me.scanners + 1;
+        scanner.trackBuffer(me.used!);
+        local.start(scanner, tasks);
+        return true;
+    }
+
+    ## FinishScan
+    pub func finishScan(context: ClientContextBase, local: CsvLocalState) {
+        if (local.scanner.is_none()) {
+            return;
+        }
+        let tasks = local.tasks!;
+        let scanner = local.scanner!;
+        tasks.validator.add(scanner.index, scanner.start, scanner.iterator.globalPosition());
+        let result = scanner.result;
+        result.close();
+        local.stop();
+        this.finishTask(context, tasks);
+    }
+
+    ## FinishTask
+    func finishTask(context: ClientContextBase, tasks: CsvTasks) {
+        let started = tasks.started.load();
+        let finished = tasks.finished.add(1) + 1;
+        if (finished == started) {
+            this.finishFile(context, tasks);
+        } else if (finished > tasks.started.load()) {
+            throw InternalException("Finished more tasks than were started for this file");
+        }
+    }
+
+    ## FinishLaunchingTasks
+    pub safe func finishLaunching(context: ClientContextBase, tasks: CsvTasks) {
+        let me = this;
+        me.boundary = None;
+        me.used = None;
+        me.finishTask(context, tasks);
+    }
+
+    ## FinishFile
+    func finishFile(context: ClientContextBase, tasks: CsvTasks) {
+        tasks.dropBuffers();
+        let options = this.options;
+        if (not this.isSingleThreaded and not options.ignoreErrors.isTrue() and not options.storeRejects.isTrue()) {
+            tasks.validator.verify();
+        }
+        tasks.errors.throwIfAny();
+        if (options.storeRejects.isTrue()) {
+            this.rejects.write(context, RejectingFile(tasks.options, tasks.errors, tasks.path, tasks.fileNumber,
+                tasks.scanned.names, tasks.fileTypes));
+        }
+    }
+}

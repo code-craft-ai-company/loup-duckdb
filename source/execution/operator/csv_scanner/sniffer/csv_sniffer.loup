@@ -1,0 +1,297 @@
+@mode(host.dual)
+
+# Finds out how a CSV file is written, and its columns.
+# Upstream: src/execution/operator/csv_scanner/sniffer/csv_sniffer.cpp and type_replacement.cpp,
+# src/include/duckdb/execution/operator/csv_scanner/csv_sniffer.hpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_TIMESTAMP,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_compression_type import (FILE_COMPRESSION_UNCOMPRESSED);
+from common.exception import (BinderException, InvalidInputException);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.types.logical_type import (LogicalType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer_manager import (CsvBufferManager);
+from execution.operator.csv_scanner.csv_option import (CsvOption, NEW_LINE_NOT_SET);
+from execution.operator.csv_scanner.scanner.column_count_scanner import (ColumnCountScanner);
+from execution.operator.csv_scanner.scanner.csv_schema import (CsvSchema, SnifferResult);
+from execution.operator.csv_scanner.scanner.string_value_scanner import (upgradedScanner);
+from execution.operator.csv_scanner.sniffer.dialect_detection import (DialectCandidates, DialectDetector);
+from execution.operator.csv_scanner.sniffer.header_detection import (HeaderDetector);
+from execution.operator.csv_scanner.sniffer.set_columns import (HeaderValue, SetColumns);
+from execution.operator.csv_scanner.sniffer.type_detection import (headerOf, TypeDetector);
+from execution.operator.csv_scanner.state_machine.csv_state_machine import (CsvStateMachine);
+from execution.operator.csv_scanner.util.csv_error import (columnTypesError, CSV_ERROR_MAXIMUM_LINE_SIZE,
+    CsvErrorHandler, sniffingError);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions, DialectOptions);
+
+## MatchAndReplace: takes what was sniffed, unless the user has set it; the message if that is something else.
+func takeSniffed(own: CsvOption, sniffed: CsvOption, name: string): string {
+    if (own.isSetByUser) {
+        if (own.isSame(sniffed)) {
+            return "";
+        }
+        return "CSV Sniffer: Sniffer detected value different than the user input for the " + name
+            + " options \n Set: " + own.toString() + ", Sniffed: " + sniffed.toString() + "\n";
+    }
+    own.take(sniffed, false);
+    return "";
+}
+
+pub class CsvSniffer {
+    let options: CsvReaderOptions;
+    let files: MultiFileOptions;
+    let buffers: CsvBufferManager;
+    let columns: SetColumns;
+    let errors: CsvErrorHandler;
+    let detectionErrors: CsvErrorHandler;
+    ## Whether a column of NULLs is one of texts when the file has more rows.
+    let defaultsToVarchar: bool;
+    let types: TypeDetector;
+    ## The dialect of the best candidate.
+    var dialect: DialectOptions;
+    var names: list[string] = [];
+    var detected: list[LogicalType] = [];
+    var setByUser: list[bool] = [];
+    pub var linesSniffed: int = 0;
+
+    pub func constructor(options: CsvReaderOptions, files: MultiFileOptions, buffers: CsvBufferManager,
+        defaultsToVarchar: bool = true) {
+        this.options = options;
+        this.files = files;
+        this.buffers = buffers;
+        this.defaultsToVarchar = defaultsToVarchar;
+        this.columns = if (options.columnsSet) { SetColumns(options.typeList, options.nameList) } else { SetColumns() };
+        this.errors = CsvErrorHandler(options.ignoreErrors.isTrue());
+        this.detectionErrors = CsvErrorHandler(true);
+        this.types = TypeDetector(options);
+        this.dialect = options.dialect;
+    }
+
+    ## EmptyOrOnlyHeader
+    pub func hasNoRows(): bool {
+        return (this.types.hasOneRow and this.dialect.header.isTrue()) or this.linesSniffed == 0;
+    }
+
+    safe func findHeader(header: list[HeaderValue]) {
+        let me = this;
+        let detector = HeaderDetector(me.options, me.files, me.columns, me.errors, header, me.types.candidates);
+        detector.run(me.dialect);
+        me.names = detector.names;
+        me.types.setCandidates(detector.candidates);
+    }
+
+    ## MinimalSniff: with the first two rows only.
+    safe func sniffMinimally(): SnifferResult {
+        let me = this;
+        let options = me.options;
+        if (me.columns.isSet()) {
+            return SnifferResult(me.columns.types, me.columns.names, true, true);
+        }
+        me.buffers.setSniffing(true);
+        let known = options.dialect.machine;
+        let machine = CsvStateMachine(me.buffers.machines.tableOf(known), known, options, true);
+        let counter = ColumnCountScanner(me.buffers, machine, me.errors, STANDARD_VECTOR_SIZE);
+        let counts = counter.parseChunk();
+        if (counts.count == 0) {
+            return SnifferResult([], [], true, false);
+        }
+        let columns = counts.lines[0].columns;
+        me.dialect = machine.dialect;
+        me.dialect.columnCount = columns;
+        options.dialect.columnCount = columns;
+        let scanner = upgradedScanner(counter);
+        scanner.errors.setIgnoresErrors(true);
+        let chunk = scanner.parseChunk().toChunk();
+        let candidates = me.types.candidatesFor(columns);
+        # with two rows only the second one tells the types
+        me.types.sniff(chunk, me.dialect, candidates, if (counts.count == 2) { 1 } else { 0 });
+        me.types.setCandidates(candidates);
+        me.findHeader(headerOf(chunk));
+        for (column in me.types.candidates) {
+            me.detected.push(if (column.count() == options.typeCandidates.length()) {
+                LogicalType(LOGICAL_TYPE_ID_VARCHAR) } else { column.best() });
+        }
+        return SnifferResult(me.detected, me.names, true, counts.count > 1);
+    }
+
+    ## AdaptiveSniff: whether the file has the columns of the schema; only when it seems not is all of it sniffed.
+    pub safe func sniffFor(schema: CsvSchema): SnifferResult {
+        let me = this;
+        let minimal = me.sniffMinimally();
+        let comparesSchema = not me.columns.isSet() and not me.files.anySet();
+        if (not me.errors.hasErrors() and not me.detectionErrors.hasErrors()
+            and (not comparesSchema or schema.mismatchOf(minimal, me.options.filePath) == "")) {
+            return minimal;
+        }
+        let full = me.sniff();
+        if (comparesSchema) {
+            let mismatch = schema.mismatchOf(full, me.options.filePath);
+            if (mismatch != "" and not me.options.ignoreErrors.isTrue()) {
+                throw InvalidInputException(mismatch);
+            }
+        }
+        return full;
+    }
+
+    ## SniffCSV: what was found is in the options then. With `forcesMatch` what the user has set must be the same.
+    pub safe func sniff(forcesMatch: bool = false): SnifferResult {
+        let me = this;
+        let options = me.options;
+        let buffers = me.buffers;
+        let isCompressed = buffers.file.compression != FILE_COMPRESSION_UNCOMPRESSED;
+        buffers.setSniffing(true);
+        let dialects = DialectDetector(options, buffers, me.columns, me.errors, me.detectionErrors);
+        dialects.run();
+        me.linesSniffed = dialects.linesSniffed;
+        if (isCompressed and buffers.isUnloaded(0)) {
+            buffers.reset();
+        }
+        if (not me.types.run(dialects.candidates, dialects.mostColumns)) {
+            let candidates = DialectCandidates(options.dialect.machine);
+            me.errors.add(sniffingError(options, candidates.toString(), dialects.mostColumns, me.columns, true), true);
+        }
+        let best = me.types.best!;
+        me.dialect = best.machine.dialect;
+        me.detected = me.types.refine(me.defaultsToVarchar);
+        me.findHeader(me.types.header);
+        if (me.hasNoRows()) {
+            me.detected = [];
+            for (name in me.names) {
+                me.detected.push(LogicalType(LOGICAL_TYPE_ID_SQLNULL));
+            }
+        }
+        while (me.detected.length() < me.names.length()) {
+            me.detected.push(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        }
+        me.replaceTypes();
+        if (isCompressed) {
+            # one cannot go back in such a file
+            buffers.reset();
+        }
+        buffers.setSniffing(false);
+        if (best.errors.hasErrors() and not options.ignoreErrors.isTrue()
+            and me.dialect.machine.strictMode.isTrue()) {
+            best.errors.throwIfKind(CSV_ERROR_MAXIMUM_LINE_SIZE);
+        }
+        me.setOptions();
+        me.compareSetColumns();
+        if (options.mismatchError != "" and forcesMatch) {
+            throw InvalidInputException(options.mismatchError);
+        }
+        options.typesSetByUser = me.setByUser;
+        if (me.columns.isSet()) {
+            return SnifferResult(me.columns.types, me.columns.names);
+        }
+        return SnifferResult(me.detected, me.names);
+    }
+
+    ## SetResultOptions
+    safe func setOptions() {
+        let me = this;
+        let own = me.options.dialect;
+        let sniffed = me.dialect;
+        var error = me.options.mismatchError + takeSniffed(own.header, sniffed.header, "Header");
+        if (sniffed.machine.newLine.number != NEW_LINE_NOT_SET) {
+            error = error + takeSniffed(own.machine.newLine, sniffed.machine.newLine, "New Line");
+        }
+        error = error + takeSniffed(own.skipRows, sniffed.skipRows, "Skip Rows")
+            + takeSniffed(own.machine.delimiter, sniffed.machine.delimiter, "Delimiter")
+            + takeSniffed(own.machine.quote, sniffed.machine.quote, "Quote")
+            + takeSniffed(own.machine.escape, sniffed.machine.escape, "Escape")
+            + takeSniffed(own.machine.comment, sniffed.machine.comment, "Comment");
+        var hasDate = false;
+        var hasTimestamp = false;
+        for (t in me.detected) {
+            hasDate = hasDate or t.id == LOGICAL_TYPE_ID_DATE;
+            hasTimestamp = hasTimestamp or t.id == LOGICAL_TYPE_ID_TIMESTAMP;
+        }
+        if (hasDate) {
+            error = error + takeSniffed(own.dateFormat, sniffed.dateFormat, "Date Format");
+        }
+        if (hasTimestamp) {
+            error = error + takeSniffed(own.timestampFormat, sniffed.timestampFormat, "Timestamp Format");
+        }
+        me.options.mismatchError = error;
+        own.columnCount = sniffed.columnCount;
+        own.rowsUntilHeader = sniffed.rowsUntilHeader;
+        me.options.autoDetect = true;
+    }
+
+    ## Tells where the columns that the user has given are not those of the file.
+    safe func compareSetColumns() {
+        let me = this;
+        let set_ = me.columns;
+        if (not set_.isSet()) {
+            return;
+        }
+        let options = me.options;
+        var error = options.mismatchError;
+        if (options.dialect.header.isTrue() and set_.names.length() == me.names.length()) {
+            var problems = "";
+            for ((i, name) in set_.names.enumerate()) {
+                if (name != me.names[i]) {
+                    problems = problems + "Column at position: " + i.to_string() + ", Set name: " + name
+                        + ", Sniffed Name: " + me.names[i] + "\n";
+                }
+            }
+            if (problems != "") {
+                error = error + "The Column names set by the user do not match the ones found by the sniffer. \n"
+                    + problems;
+            }
+        }
+        if (me.detected.length() == set_.size()) {
+            var problems = "";
+            for ((i, t) in set_.types.enumerate()) {
+                let found = me.detected[i];
+                if (not t.equals(found)) {
+                    problems = problems + "Column at position: " + i.to_string() + " Set type: " + t.toString()
+                        + " Sniffed type: " + found.toString() + "\n";
+                    me.detected[i] = t;
+                    me.setByUser[i] = true;
+                }
+            }
+            if (problems != "") {
+                error = error + "The Column types set by the user do not match the ones found by the sniffer. \n"
+                    + problems;
+            }
+        }
+        options.mismatchError = error;
+    }
+
+    ## ReplaceTypes: with the types that the user has given for some of the columns.
+    safe func replaceTypes() {
+        let me = this;
+        let options = me.options;
+        me.setByUser = [];
+        for (t in me.detected) {
+            me.setByUser.push(false);
+        }
+        if (options.typeList.length() == 0 or options.columnsSet) {
+            return;
+        }
+        if (options.typedColumns.length() > 0) {
+            var found = 0;
+            for ((i, name) in me.names.enumerate()) {
+                let place = options.typePlaceOf(name);
+                if (place >= 0) {
+                    me.detected[i] = options.typeList[place];
+                    me.setByUser[i] = true;
+                    found = found + 1;
+                }
+            }
+            if (not me.files.unionByName and found < options.typedColumns.length()) {
+                me.errors.add(columnTypesError(options.typedColumns, me.names));
+            }
+            return;
+        }
+        if (me.names.length() < options.typeList.length()) {
+            throw BinderException("read_csv: " + options.typeList.length().to_string()
+                + " types were provided, but CSV file only has " + me.names.length().to_string() + " columns");
+        }
+        for ((i, t) in options.typeList.enumerate()) {
+            me.detected[i] = t;
+            me.setByUser[i] = true;
+        }
+    }
+}

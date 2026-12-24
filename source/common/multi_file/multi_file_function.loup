@@ -1,0 +1,705 @@
+@mode(host.dual)
+
+# Table functions that read files: read_csv and those like it.
+# Upstream: src/include/duckdb/common/multi_file/multi_file_function.hpp, and FinalizeBind, FinalizeChunk and
+# PruneReaders of src/common/multi_file/multi_file_reader.cpp.
+# Not ported here yet: statistics of columns, for parquet (E22); partitions of the output, for GROUP BY on partitions
+# and the order of rows with several threads (E13); what EXPLAIN ANALYZE shows (E03); pushing filters into the readers
+# (E21.19).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.exception import (ConversionException, DuckDBException, EXCEPTION_INTERNAL, InternalException,
+    NotImplementedException);
+from common.engine_enums import (ASYNC_RESULTS_EXECUTION_MODE_SYNCHRONOUS, ASYNC_RESULT_TYPE_FINISHED,
+    ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (EXPRESSION_TYPE_BOUND_REF, EXPRESSION_TYPE_OPERATOR_CAST, LOGICAL_TYPE_ID_ANY,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.column_index import (isVirtualColumn);
+from common.hive_partitioning import (hivePartitionsOf, hiveValueOf);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions);
+from common.multi_file.multi_file_column_mapper import (mapColumns);
+from common.multi_file.multi_file_data import (columnDefinitionsOf, COLUMN_IDENTIFIER_FILE_INDEX,
+    COLUMN_IDENTIFIER_FILENAME, FILE_STATE_CLOSED, FILE_STATE_OPEN, FILE_STATE_OPENING, FILE_STATE_UNOPENED);
+from common.multi_file.multi_file_list import (allFiles, ALL_FILES_EXPANDED, MultiFileList, scanFileList);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_pushdown import (pushFiltersIntoFiles);
+from common.multi_file.multi_file_reader import (addFileColumns, detectHivePartitioning, fileListOf, parseFileOption,
+    parsePaths);
+from common.multi_file.multi_file_states import (MultiFileBindData, MultiFileFormat, MultiFileGlobalState,
+    MultiFileLocalState, MultiFileReaderData, readerDataOf);
+from common.string_util import (lower);
+from common.table_column import (VirtualColumns);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType);
+from common.types.value import (integerValue, nullValue, varcharValue);
+from function.function import (FunctionData);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (ComplexFilterInput, GlobalTableFunctionState, LocalTableFunctionState,
+    TableFunction, TableFunctionBinding, TableFunctionBindInput, TableFunctionBody, TableFunctionInitInput,
+    TableFunctionInput);
+from parser.parsed_data.copy_info import (CopyInfo);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (BoundCastExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+# ---- binding
+
+func describeColumns(names: list[string], types: list[LogicalType]): string {
+    var parts: list[string] = [];
+    for ((i, columnType) in types.enumerate()) {
+        parts.push(names[i] + " " + columnType.toString());
+    }
+    return parts.join(", ");
+}
+
+## MultiFileBindInternal. With `types` for COPY FROM: the columns must be as many, and are read with these types.
+func bindFiles(context: ClientContextBase, functionName: string, format: MultiFileFormat, files: MultiFileList,
+    fileOptions: MultiFileOptions, options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]):
+    MultiFileBindData {
+    let data = MultiFileBindData(functionName, format, files, fileOptions);
+    data.setFormatData(format.makeBindData(data, options));
+    detectHivePartitioning(files, fileOptions);
+    format.bindReader(context, data);
+    format.finishBindData(data);
+    if (types.length() > 0) {
+        if (types.length() != data.types.length()) {
+            var paths: list[string] = [];
+            if (fileOptions.unionByName) {
+                for (file in allFiles(files)) {
+                    paths.push(file.path);
+                }
+            } else {
+                paths.push(files.getFirstFile().path);
+            }
+            throw ConversionException("Failed to read file(s) \"" + paths.join(",")
+                + "\" - column count mismatch: expected " + types.length().to_string() + " columns but found "
+                + data.types.length().to_string() + "\nTable schema: " + describeColumns(names, types)
+                + "\nParquet schema: " + describeColumns(data.names, data.types)
+                + "\n\nPossible solutions:\n* Manually specify which columns to insert using \"INSERT INTO tbl "
+                + "SELECT ... FROM read_parquet(...)\"");
+        }
+        data.setColumns(data.names, types);
+        let own = data;
+        safe {
+            own.tableColumns = names;
+        }
+    }
+    let bound = data;
+    safe {
+        bound.columns = columnDefinitionsOf(data.names, data.types);
+    }
+    return data;
+}
+
+## MultiFileBindCopy
+pub func bindFilesOfCopy(context: ClientContextBase, format: MultiFileFormat, info: CopyInfo, names: list[string],
+    types: list[LogicalType]): FunctionData {
+    let files = fileListOf(context, "COPY", [info.filePath], format.globInput());
+    let options = format.makeOptions(context, None);
+    let fileOptions = MultiFileOptions();
+    safe {
+        fileOptions.autoDetectHivePartitioning = false;
+    }
+    for (option in info.options) {
+        if (not format.parseCopyOption(context, lower(option.name), option.values, options, names, types)) {
+            throw NotImplementedException("Unsupported option for COPY FROM: " + option.name);
+        }
+    }
+    format.finishCopyOptions(context, options, names, types);
+    return bindFiles(context, "COPY", format, files, fileOptions, options, names, types);
+}
+
+pub class MultiFileBinding : TableFunctionBinding {
+    pub let format: MultiFileFormat;
+
+    pub func constructor(key: string, format: MultiFileFormat) {
+        super(key);
+        this.format = format;
+    }
+
+    ## MultiFileBind
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        let functionName = input.tableFunction.name;
+        let format = this.format;
+        let paths = parsePaths(functionName, input.inputs[0]);
+        let files = fileListOf(context, functionName, paths, format.globInput());
+        let fileOptions = MultiFileOptions();
+        let options = format.makeOptions(context, input.info);
+        let given = input.namedParameters;
+        for (place in given.order()) {
+            let option = given.items[place];
+            if (not parseFileOption(context, option.name, option.value, fileOptions)
+                and not format.parseOption(context, option.name, option.value, fileOptions, options)) {
+                throw NotImplementedException("Unimplemented option " + option.name);
+            }
+        }
+        let data = bindFiles(context, functionName, format, files, fileOptions, options, [], []);
+        for ((i, name) in data.names.enumerate()) {
+            input.addColumn(name, data.types[i]);
+        }
+        return data;
+    }
+
+    pub override func hasCardinality(): bool { return true; }
+
+    ## MultiFileCardinality
+    pub override func cardinality(context: ClientContextBase, bindData: FunctionData): NodeStatistics {
+        let data: MultiFileBindData = bindData as MultiFileBindData;
+        if (data.options.unionByName) {
+            var total = 0;
+            var isKnown = true;
+            for (union in data.unionReaders) {
+                let estimate = union.cardinalityEstimate();
+                if (estimate < 0) {
+                    isKnown = false;
+                    break;
+                }
+                total = total + estimate;
+            }
+            if (isKnown) {
+                return NodeStatistics(true, total);
+            }
+        }
+        let known = data.files.getFileCount(500);
+        # with files that are not known yet there are probably twice as many
+        let count = if (known.kind == ALL_FILES_EXPANDED) { known.count } else { known.count * 2 };
+        return this.format.cardinality(context, data, count);
+    }
+
+    pub override func hasVirtualColumns(): bool { return true; }
+
+    ## MultiFileGetVirtualColumns
+    pub override func addVirtualColumns(context: ClientContextBase, bindData: FunctionData, out: VirtualColumns) {
+        let data: MultiFileBindData = bindData as MultiFileBindData;
+        addFileColumns(data, out);
+        this.format.addVirtualColumns(context, data, out);
+        let own = data;
+        safe {
+            own.virtualColumns = out;
+        }
+    }
+
+    pub override func hasComplexFilterPushdown(): bool { return true; }
+
+    ## MultiFileComplexFilterPushdown
+    pub override func pushComplexFilters(context: ClientContextBase, bindData: FunctionData,
+        input: ComplexFilterInput) {
+        let data: MultiFileBindData = bindData as MultiFileBindData;
+        match (pushFiltersIntoFiles(context, data.files, data.options, input)) {
+            Some(files) => { useFiles(data, files); }
+            None => {}
+        }
+    }
+
+    pub override func hasTypePushdown(): bool { return true; }
+
+    ## PushdownType
+    pub override func pushType(bindData: FunctionData, column: int, columnType: LogicalType) {
+        let data: MultiFileBindData = bindData as MultiFileBindData;
+        var types = data.types;
+        types[column] = columnType;
+        data.setColumns(data.names, types);
+        let own = data;
+        safe {
+            own.columns = columnDefinitionsOf(data.names, types);
+        }
+    }
+}
+
+## PruneReaders: `files` are those that are still read.
+func useFiles(given: MultiFileBindData, files: MultiFileList) {
+    let data = given;
+    safe {
+        data.files = files;
+    }
+    if (data.initialReader.is_none() and data.unionReaders.length() == 0) {
+        return;
+    }
+    var paths: dict[string, bool] = {};
+    for (file in allFiles(files)) {
+        paths[file.path] = true;
+    }
+    match (data.initialReader) {
+        Some(reader) => {
+            if (not paths.containsKey(reader.fileName())) {
+                data.setInitialReader(None);
+            }
+        }
+        None => {}
+    }
+    let known = data.unionReaders;
+    let left = known.filter(func(union): bool { return paths.containsKey(union.file.path); });
+    safe {
+        data.unionReaders = left;
+    }
+}
+
+# ---- the scan
+
+## FinalizeBind: what every row of the file has the same.
+func addConstants(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    data: MultiFileReaderData) {
+    let reader = data.reader!;
+    let path = reader.fileName();
+    let binding = bound.reader;
+    var own: dict[string, bool] = {};
+    if (bound.options.unionByName) {
+        for (column in reader.columns) {
+            own[lower(column.name)] = true;
+        }
+    }
+    let partitions = if (binding.hivePartitions.length() > 0) { hivePartitionsOf(path) } else { [] };
+    for ((i, index) in state.columnIndexes.enumerate()) {
+        let column = index.primaryIndex();
+        if (column == COLUMN_IDENTIFIER_FILENAME or column == binding.filenameColumn and column >= 0) {
+            data.addConstant(i, varcharValue(path));
+            continue;
+        }
+        if (column == COLUMN_IDENTIFIER_FILE_INDEX) {
+            data.addConstant(i, integerValue(LogicalType(LOGICAL_TYPE_ID_UBIGINT), reader.fileIndex));
+            continue;
+        }
+        if (isVirtualColumn(column)) {
+            continue;
+        }
+        var isDone = false;
+        for (hive in binding.hivePartitions) {
+            if (hive.index == column) {
+                let columnType: LogicalType = bound.options.hiveTypeOf(hive.value)
+                    ?? LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+                var text = "";
+                for (partition in partitions) {
+                    if (partition.key == hive.value) {
+                        text = partition.value;
+                    }
+                }
+                data.addConstant(i, hiveValueOf(context, hive.value, text, columnType));
+                isDone = true;
+                break;
+            }
+        }
+        if (not isDone and bound.options.unionByName) {
+            let definition = bound.columns[column];
+            if (not own.containsKey(lower(definition.name))) {
+                # another file has it
+                data.addConstant(i, nullValue(definition.columnType));
+            }
+        }
+    }
+}
+
+## InitializeReader
+func initializeReader(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    data: MultiFileReaderData, fileIndex: int) {
+    let reader = data.reader!;
+    reader.setFileIndex(fileIndex);
+    addConstants(context, bound, state, data);
+    mapColumns(context.castFunctions(), data, bound.columns, state.columnIndexes, state.files, bound.virtualColumns);
+}
+
+## TryGetNextFile
+func addNextFile(state: MultiFileGlobalState): bool {
+    return match (scanFileList(state.files, state.fileScan)) {
+        Some(file) => {
+            state.addReader(MultiFileReaderData(file, None, None));
+            true
+        }
+        None => { false }
+    };
+}
+
+## The file is OPENING, and only its lock is held.
+func openFile(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    data: MultiFileReaderData, fileIndex: int) {
+    let format = bound.format;
+    let reader: BaseFileReader = match (data.unionData) {
+        Some(union) => { format.readerOfUnion(context, state.formatState, union, bound) }
+        None => { format.readerOfFile(context, state.formatState, data.file, fileIndex, bound) }
+    };
+    data.setReader(Some(reader));
+    initializeReader(context, bound, state, data, fileIndex);
+    reader.prepareReader(context, state.formatState);
+}
+
+## Opens a file that nobody has opened, as a thread that got it; the lock of the scan is held before and after.
+func openForAll(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    data: MultiFileReaderData, fileIndex: int) {
+    data.setState(FILE_STATE_OPENING);
+    state.lock.release();
+    data.lock.acquire();
+    var isOpen = false;
+    try {
+        openFile(context, bound, state, data, fileIndex);
+        isOpen = true;
+    } finally {
+        state.lock.acquire();
+        if (isOpen) {
+            data.setState(FILE_STATE_OPEN);
+        } else {
+            state.setOpenError();
+        }
+        data.lock.release();
+    }
+}
+
+## TryOpenNextFile: looks ahead as many files as there are threads.
+func openNextFile(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState): bool {
+    let limit = context.taskScheduler().numberOfThreads();
+    let first = state.fileIndex.load();
+    for (at in first..first + limit) {
+        if (at >= state.readers.length() and not addNextFile(state)) {
+            return false;
+        }
+        let data = state.readers[at];
+        if (data.state == FILE_STATE_UNOPENED) {
+            openForAll(context, bound, state, data, at);
+            return true;
+        }
+    }
+    return false;
+}
+
+## WaitForFile, which another thread opens.
+func waitForFile(state: MultiFileGlobalState, fileIndex: int) {
+    while (true) {
+        let data = state.readers[fileIndex];
+        # not both at once, or two threads could wait for each other
+        state.lock.release();
+        data.lock.acquire();
+        state.lock.acquire();
+        data.lock.release();
+        if (not state.hasFileToRead() or state.hasOpenError
+            or state.readers[state.fileIndex.load()].state != FILE_STATE_OPENING) {
+            return;
+        }
+    }
+}
+
+## InitializeFileScanState
+func useFile(state: MultiFileGlobalState, local: MultiFileLocalState, data: MultiFileReaderData) {
+    let reader = local.reader!;
+    var types: list[LogicalType] = [];
+    for (column in reader.columnIds) {
+        types.push(reader.castOf(column) ?? reader.columns[column].columnType);
+    }
+    local.useReaderData(data, types);
+    let executor = local.executor;
+    executor.clearExpressions();
+    if (state.projectionIds.length() > 0) {
+        for (place in state.projectionIds) {
+            let expression = data.expressions[place];
+            executor.addExpression(expression);
+        }
+    } else {
+        for (expression in data.expressions) {
+            executor.addExpression(expression);
+        }
+    }
+}
+
+## TryInitializeNextBatch, with the lock held; the file to read then, None at the end.
+func nextBatchLocked(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    local: MultiFileLocalState): MultiFileReaderData? {
+    while (not state.hasOpenError) {
+        if (not state.hasFileToRead() and not addNextFile(state)) {
+            bound.format.finishReading(context, state.formatState, local.formatState);
+            return None;
+        }
+        let index = state.fileIndex.load();
+        let data = state.readers[index];
+        if (data.state == FILE_STATE_OPEN) {
+            let reader = data.reader!;
+            if (reader.startScan(context, state.formatState, local.formatState)) {
+                return Some(data);
+            }
+            # all parts of it are given to threads
+            state.fileIndex.store(index + 1);
+            data.setState(FILE_STATE_CLOSED);
+            reader.finishFile(context, state.formatState);
+            data.close();
+            continue;
+        }
+        if (not openNextFile(context, bound, state) and data.state == FILE_STATE_OPENING) {
+            waitForFile(state, state.fileIndex.load());
+        }
+    }
+    return None;
+}
+
+func startNextBatch(context: ClientContextBase, bound: MultiFileBindData, state: MultiFileGlobalState,
+    local: MultiFileLocalState): bool {
+    var found: MultiFileReaderData? = None;
+    let lastFile = local.fileIndex;
+    state.lock.acquire();
+    try {
+        found = nextBatchLocked(context, bound, state, local);
+        match (found) {
+            Some(data) => { local.startFile(data.reader, state.nextBatchIndex(), state.fileIndex.load()); }
+            None => {}
+        }
+    } finally {
+        state.lock.release();
+    }
+    match (found) {
+        Some(data) => {
+            let reader = local.reader!;
+            reader.prepareScan(context, state.formatState, local.formatState);
+            if (local.fileIndex != lastFile) {
+                useFile(state, local, data);
+            }
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+## GetExtendedMultiFileError, for a column whose value could not be cast; "" for other expressions.
+class CastProblem {
+    pub var first: string = "";
+    pub var extended: string = "";
+
+    pub func constructor(bound: MultiFileBindData, expression: Expression, reader: BaseFileReader, place: int) {
+        if (expression.exprType != EXPRESSION_TYPE_OPERATOR_CAST) {
+            return;
+        }
+        let cast: BoundCastExpression = expression as BoundCastExpression;
+        if (cast.child.exprType != EXPRESSION_TYPE_BOUND_REF) {
+            return;
+        }
+        let reference: BoundReferenceExpression = cast.child as BoundReferenceExpression;
+        let source = reference.returnType.toString();
+        let target = cast.returnType.toString();
+        let column = reader.columns[reader.columnIndexes[reference.index].primaryIndex()].name;
+        let kind = reader.readerType();
+        let start = "In file \"" + reader.fileName() + "\" the column \"" + column + "\" has type " + source;
+        if (bound.tableColumns.length() > 0) {
+            let function = "read_" + lower(kind);
+            var name = "";
+            if (place < bound.tableColumns.length()) {
+                name = "\"" + bound.tableColumns[place] + "\" ";
+            }
+            this.extended = start + ", but we are trying to load it into column " + name + "with type " + target
+                + ".\nThis means the " + kind + " schema does not match the schema of the table.\nPossible solutions:\n"
+                + "* Insert by name instead of by position using \"INSERT INTO tbl BY NAME SELECT * FROM " + function
+                + "(...)\"\n* Manually specify which columns to insert using \"INSERT INTO tbl SELECT ... FROM "
+                + function + "(...)\"";
+        } else {
+            this.extended = start + ", but we are trying to read it as type " + target
+                + ".\nThis can happen when reading multiple " + kind + " files. The schema information is taken from "
+                + "the first " + kind + " file by default. Possible solutions:\n"
+                + "* Enable the union_by_name=True option to combine the schema of all " + kind + " files "
+                + "(https://duckdb.org/docs/stable/data/multiple_files/combining_schemas)\n"
+                + "* Use a COPY statement to automatically derive types from an existing table.";
+        }
+        this.first = "failed to cast column \"" + column + "\" from type " + source + " to " + target + ": ";
+    }
+}
+
+## FinalizeChunk
+func finishChunk(bound: MultiFileBindData, state: MultiFileGlobalState, local: MultiFileLocalState, output: DataChunk) {
+    let count = local.chunk.count;
+    let expressions = local.readerData!.expressions;
+    let executor = local.executor;
+    executor.setChunk(local.chunk);
+    let isProjected = state.projectionIds.length() > 0;
+    let columns = if (isProjected) { state.projectionIds.length() } else { expressions.length() };
+    for (i in 0..columns) {
+        try {
+            executor.executeExpression(i, count, output.data[i]);
+        } catch (DuckDBException as e) {
+            if (e.kind == EXCEPTION_INTERNAL) {
+                throw e;
+            }
+            let expression = expressions[if (isProjected) { state.projectionIds[i] } else { i }];
+            let reader = local.reader!;
+            let problem = CastProblem(bound, expression, reader, i);
+            throw ConversionException("Error while reading file \"" + reader.fileName() + "\": " + problem.first + ": "
+                + e.message + "\n\n" + problem.extended);
+        }
+    }
+    output.setCardinality(count);
+}
+
+pub class MultiFileBody : TableFunctionBody {
+    pub func constructor() { super(); }
+
+    pub override func hasInitGlobal(): bool { return true; }
+
+    ## MultiFileInitGlobal
+    pub override func initGlobal(context: ClientContextBase, input: TableFunctionInitInput): GlobalTableFunctionState {
+        let bound: MultiFileBindData = input.bindData as MultiFileBindData;
+        let files = bound.files;
+        let projection: list[int] = if (input.canRemoveFilterColumns()) { input.projectionIds } else { [] };
+        let state = MultiFileGlobalState(files, input.columnIndexes, projection);
+        if (not files.isEmpty()) {
+            if (bound.unionReaders.length() > 0) {
+                for (union in bound.unionReaders) {
+                    state.addReader(readerDataOf(union));
+                }
+                if (state.readers.length() != files.getTotalFileCount()) {
+                    state.clearReaders();
+                }
+            } else {
+                match (bound.initialReader) {
+                    Some(reader) => {
+                        let first = files.getFirstFile();
+                        if (reader.fileName() == first.path) {
+                            state.addReader(MultiFileReaderData(first, Some(reader), None));
+                            bound.setInitialReader(None);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let own = state;
+        safe {
+            own.formatState = bound.format.makeGlobalState(context, bound, state);
+        }
+        for ((i, data) in state.readers.enumerate()) {
+            let file = scanFileList(files, state.fileScan);
+            if (file.is_none() or file!.path != data.file.path) {
+                throw InternalException("Mismatch in filename order and reader order in multi file scan");
+            }
+            if (data.reader.is_some()) {
+                initializeReader(context, bound, state, data, i);
+            }
+        }
+        let limit = bound.format.threadLimit(bound, state, files.getExpandResult());
+        let threads = context.taskScheduler().numberOfThreads();
+        safe {
+            own.threads = if (limit >= 0 and limit < threads) { limit } else { threads };
+        }
+        return state;
+    }
+
+    ## MultiFileInitLocal
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        let bound: MultiFileBindData = input.bindData as MultiFileBindData;
+        let state: MultiFileGlobalState = globalState as MultiFileGlobalState;
+        let local = MultiFileLocalState(context, bound.format.makeLocalState(context, state.formatState));
+        if (startNextBatch(context, bound, state, local)) {
+            local.setHasWork();
+        }
+        return local;
+    }
+
+    ## MultiFileScan
+    pub override func execute(context: ClientContextBase, input: TableFunctionInput, output: DataChunk) {
+        let bound: MultiFileBindData = input.bindData as MultiFileBindData;
+        let state: MultiFileGlobalState = input.globalState as MultiFileGlobalState;
+        let local: MultiFileLocalState = input.localState as MultiFileLocalState;
+        let isSynchronous = input.executionMode == ASYNC_RESULTS_EXECUTION_MODE_SYNCHRONOUS;
+        if (not local.hasWork or state.isFinished.load() != 0) {
+            input.asyncResult.setResult(ASYNC_RESULT_TYPE_FINISHED);
+            return;
+        }
+        while (true) {
+            let chunk = local.chunk;
+            chunk.reset();
+            let reader = local.reader!;
+            let hasMore = reader.scan(context, state.formatState, local.formatState, chunk);
+            output.setCardinality(chunk.count);
+            if (chunk.count > 0) {
+                finishChunk(bound, state, local, output);
+            }
+            if (not hasMore and not startNextBatch(context, bound, state, local)) {
+                if (output.count > 0 and isSynchronous) {
+                    state.isFinished.store(1);
+                    input.asyncResult.setResult(ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT);
+                } else {
+                    input.asyncResult.setResult(ASYNC_RESULT_TYPE_FINISHED);
+                }
+                return;
+            }
+            if (output.count > 0 or not isSynchronous) {
+                input.asyncResult.setResult(ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT);
+                return;
+            }
+        }
+    }
+
+    ## MultiFileProgress
+    pub override func progress(context: ClientContextBase, bindData: FunctionData,
+        globalState: GlobalTableFunctionState): float {
+        let state: MultiFileGlobalState = globalState as MultiFileGlobalState;
+        var known = state.files.getFileCount(100);
+        while (known.kind != ALL_FILES_EXPANDED) {
+            # files are only looked for once 1% of those that are known is read
+            if (state.completedFiles < known.count / 100) {
+                return 0.0;
+            }
+            known = state.files.getFileCount(known.count + 1);
+        }
+        if (known.count == 0) {
+            return 100.0;
+        }
+        state.lock.acquire();
+        let first = state.completedFiles;
+        var total = 100.0 * (first as float);
+        let last = state.fileIndex.load();
+        for (i in first..state.readers.length()) {
+            if (i > last) {
+                break;
+            }
+            let done = progressOfFile(context, state.readers[i]);
+            total = total + done;
+            if (i == state.completedFiles and done >= 100.0) {
+                state.completeFile();
+            }
+        }
+        state.lock.release();
+        return total / (known.count as float);
+    }
+}
+
+func progressOfFile(context: ClientContextBase, data: MultiFileReaderData): float {
+    var reader: BaseFileReader? = None;
+    if (data.state == FILE_STATE_OPEN) {
+        reader = data.reader;
+    } else if (data.state == FILE_STATE_CLOSED) {
+        reader = data.closedReader;
+    }
+    let done = match (reader) { Some(own) => { own.progressInFile(context) } None => { 0.0 } };
+    return if (done < 0.0) { 0.0 } else if (done > 100.0) { 100.0 } else { done };
+}
+
+# ---- the functions
+
+## AddParameters
+pub func addFileParameters(function: TableFunction) {
+    let flag = LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let own = function;
+    safe {
+        own.addNamedParameter("filename", any);
+        own.addNamedParameter("hive_partitioning", flag);
+        own.addNamedParameter("union_by_name", flag);
+        own.addNamedParameter("hive_types", any);
+        own.addNamedParameter("hive_types_autocast", flag);
+    }
+}
+
+pub func multiFileFunction(name: string, binding: MultiFileBinding): TableFunction {
+    let out = TableFunction(name, [LogicalType(LOGICAL_TYPE_ID_VARCHAR)], MultiFileBody(), binding);
+    safe {
+        out.projectionPushdown = true;
+    }
+    addFileParameters(out);
+    return out;
+}
+
+## CreateFunctionSet: for one file and for a list.
+pub func fileFunctionSet(function: TableFunction): TableFunctionSet {
+    let out = TableFunctionSet(function.name);
+    let ofList = function.copy();
+    safe {
+        out.addFunction(function);
+        ofList.arguments = [listType(LogicalType(LOGICAL_TYPE_ID_VARCHAR))];
+        ofList.originalArguments = ofList.arguments;
+        out.addFunction(ofList);
+    }
+    return out;
+}

@@ -1,0 +1,804 @@
+@mode(host.dual)
+
+# Reads the values of a CSV file into chunks, all of the file or one part of it.
+# Upstream: src/execution/operator/csv_scanner/scanner/string_value_scanner.cpp,
+# src/include/duckdb/execution/operator/csv_scanner/string_value_scanner.hpp; the values are in
+# string_value_result.loup. ColumnCountScanner::UpgradeToStringValueScanner is upgradedScanner.
+# Not ported here yet: GetCSVScanner.
+
+from common.enum_util import (LOGICAL_TYPE_ID_VARCHAR, logicalTypeIdToChars);
+from common.exception import (DuckDBException, InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer import (CsvBufferHandle);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer_manager import (CsvBufferManager);
+from execution.operator.csv_scanner.csv_option import (NEW_LINE_CARRY_ON);
+from execution.operator.csv_scanner.scanner.base_scanner import (BaseScanner, containsZeroByte);
+from execution.operator.csv_scanner.scanner.column_count_scanner import (ColumnCountScanner);
+from execution.operator.csv_scanner.scanner.line_position import (lineBetween, validText);
+from execution.operator.csv_scanner.scanner.scanned_file import (CsvScannedFile);
+from execution.operator.csv_scanner.scanner.scanner_boundary import (CsvIterator);
+from execution.operator.csv_scanner.scanner.skip_scanner import (skipCsvRows);
+from execution.operator.csv_scanner.scanner.string_value_result import (LINE_FINDER_ID, StringValueResult);
+from execution.operator.csv_scanner.state_machine.csv_state import (CSV_STATE_CARRIAGE_RETURN, CSV_STATE_COMMENT,
+    CSV_STATE_DELIMITER, CSV_STATE_ESCAPE, CSV_STATE_ESCAPED_RETURN, CSV_STATE_INVALID, CSV_STATE_NOT_SET,
+    CSV_STATE_QUOTED, CSV_STATE_QUOTED_NEW_LINE, CSV_STATE_RECORD_SEPARATOR, CSV_STATE_STANDARD,
+    CSV_STATE_STANDARD_NEWLINE, CSV_STATE_UNQUOTED, CSV_STATE_UNQUOTED_ESCAPE, CsvStates);
+from execution.operator.csv_scanner.state_machine.csv_state_machine import (CsvStateMachine);
+from execution.operator.csv_scanner.util.csv_error import (CSV_ERROR_INVALID_STATE, CSV_ERROR_UNTERMINATED_QUOTES,
+    csvCastError, CsvErrorHandler, CsvErrorPlace);
+from function.cast.default_casts import (CastParameters);
+from function.cast.value_cast import (castVector);
+from lib.fmt.text_buffer import (TextBuffer);
+from os.memory import (load64, load8);
+
+const LF: int = 10;
+const CR: int = 13;
+const SPACE: int = 32;
+
+## CSVBufferUsage: the buffer can go when the last scanner that has this one is gone.
+pub class BufferUse implements Finalizable {
+    let buffers: CsvBufferManager;
+    pub let index: int;
+
+    pub func constructor(buffers: CsvBufferManager, index: int) {
+        this.buffers = buffers;
+        this.index = index;
+    }
+
+    pub modifier func finalize() { this.buffers.release(this.index); }
+}
+
+## ValidRowInfo
+class FoundRow {
+    pub let isValid: bool;
+    pub let start: int;
+    pub let endBuffer: int;
+    pub let end: int;
+    ## Whether the first value ends with a quote.
+    pub let endsQuoted: bool;
+
+    pub func constructor(isValid: bool, start: int, endBuffer: int, end: int, endsQuoted: bool) {
+        this.isValid = isValid;
+        this.start = start;
+        this.endBuffer = endBuffer;
+        this.end = end;
+        this.endsQuoted = endsQuoted;
+    }
+}
+
+## StringValueScanner
+pub class StringValueScanner : BaseScanner {
+    ## LINE_FINDER_ID for one that only looks for a line.
+    pub let index: int;
+    pub let result: StringValueResult;
+    pub let file: CsvScannedFile?;
+    let isSniffing: bool;
+    let hasIcu: bool;
+    ## Where it began to read, once a line begins there; in the file.
+    pub var start: int = 0;
+    var previous: CsvBufferHandle? = None;
+    ## The state machine that finds lines, in strict mode.
+    var strict: CsvStateMachine? = None;
+    var used: BufferUse? = None;
+
+    pub func constructor(index: int, buffers: CsvBufferManager, machine: CsvStateMachine, errors: CsvErrorHandler,
+        file: CsvScannedFile?, isSniffing: bool, iterator: CsvIterator, capacity: int = STANDARD_VECTOR_SIZE) {
+        super(buffers, machine, errors, iterator);
+        this.index = index;
+        this.file = file;
+        this.isSniffing = isSniffing;
+        # the extension icu does not exist here yet
+        this.hasIcu = false;
+        this.result = StringValueResult(this.states, machine, this.buffer, capacity, errors, this.iterator, file,
+            this.status, isSniffing, buffers.path, index, this.hasIcu);
+        if (index == 0) {
+            match (file) {
+                Some(scanned) => { this.status.addLines(scanned.skippedRows); }
+                None => {}
+            }
+        }
+        this.setBufferSize();
+    }
+
+    func setBufferSize() {
+        let it = this.iterator;
+        safe {
+            it.bufferSize = this.machine.options.bufferSize.number;
+        }
+    }
+
+    ## buffer_tracker
+    pub safe func trackBuffer(used: BufferUse) { let me = this; me.used = Some(used); }
+
+    ## ParseChunk
+    pub func parseChunk(): StringValueResult {
+        this.result.reset();
+        this.parseInto(this.result);
+        return this.result;
+    }
+
+    pub func isFinished(): bool { return this.iterator.isDone; }
+
+    # ---- the chunk of the table
+
+    ## Flush
+    pub func flush(out: DataChunk) {
+        while (true) {
+            let result = this.parseChunk();
+            let chunk = result.toChunk();
+            out.reset();
+            this.errors.throwIfKnown();
+            if (chunk.count == 0) {
+                return;
+            }
+            out.setCardinality(chunk.count);
+            this.castColumns(result, chunk, out);
+            let broken = result.brokenRows;
+            if (not broken.isEmpty()) {
+                let kept = selectionWithRoom(chunk.count);
+                var n = 0;
+                for (row in 0..chunk.count) {
+                    if (not broken.contains(row)) {
+                        kept.set(n, row);
+                        n = n + 1;
+                    }
+                }
+                out.slice(kept, n);
+            }
+            if (out.count != 0 or not this.hasBuffer() or this.iterator.position >= this.endPosition()) {
+                return;
+            }
+            # there were only errors, and there is more to read
+        }
+    }
+
+    func castColumns(result: StringValueResult, chunk: DataChunk, out: DataChunk) {
+        let file = this.file!;
+        for (i in 0..file.columnIds.length()) {
+            let place = if (file.resultPlaces.length() > 0) { file.resultPlaces[i] } else { i };
+            if (i >= chunk.columnCount()) {
+                throw InvalidInputException("Mismatch between the schema of different files");
+            }
+            let parsed = chunk.data[i];
+            let target = out.data[place];
+            let t = target.valueType;
+            if (not t.isJson() and (isText(t) or not isText(parsed.valueType))) {
+                target.reinterpret(parsed);
+            } else if (not castVector(parsed, target, chunk.count, CastParameters(false, true, -1, true))) {
+                this.reportCasts(result, chunk, i, target);
+            }
+        }
+    }
+
+    ## The values of the column that could not be cast: errors, or rows that go.
+    func reportCasts(result: StringValueResult, chunk: DataChunk, column: int, target: Vector) {
+        let parsed = chunk.data[column];
+        let options = this.machine.options;
+        let before = parsed.toUnifiedFormat(chunk.count);
+        let after = target.toUnifiedFormat(chunk.count);
+        var isFirst = true;
+        for (row in 0..chunk.count) {
+            if (after.isValid(row) or not before.isValid(row)) {
+                continue;
+            }
+            if (not options.ignoresErrors()) {
+                let begin = result.lineBeginOf(row);
+                let end = result.lineEndOf(row);
+                let line = lineBetween(begin, end, result.buffers, result.printsLines());
+                let value = parsed.getValue(row);
+                let typeName = logicalTypeIdToChars(target.valueType.id);
+                let text = TextBuffer();
+                text.addText("Could not convert string \"" + value.toString() + "\" to '"
+                    + (if (isFirst) { target.valueType.toString() } else { typeName }) + "'");
+                let position = if (isFirst and begin.isSame(end)) { 0 } else {
+                    begin.inFile(result.capacity, line.hasNewLine) };
+                let place = CsvErrorPlace(this.iterator.boundaryIndex, this.status.linesRead - chunk.count + row,
+                    line.text, position, -1);
+                let names = this.file!.names;
+                let error = csvCastError(options, names[column], validText(text), column, place, typeName,
+                    this.buffers.path);
+                this.errors.add(error);
+            }
+            isFirst = false;
+            result.addBrokenRow(row);
+        }
+    }
+
+    # ---- the end of a buffer
+
+    ## ProcessExtraRow: the line that goes on behind the end of the part.
+    safe func processExtraRow() {
+        let me = this;
+        let it = me.iterator;
+        let states = me.states;
+        let result = me.result;
+        let status = me.status;
+        let table = me.machine.table;
+        result.checkPaddedNewLine();
+        let end = me.bufferSize();
+        while (it.position < end) {
+            let pos = it.position;
+            me.enterState(pos);
+            let now = states.now;
+            if (now == CSV_STATE_RECORD_SEPARATOR or now == CSV_STATE_CARRIAGE_RETURN) {
+                let isReturn = now == CSV_STATE_CARRIAGE_RETURN;
+                if (isReturn or states.before != CSV_STATE_CARRIAGE_RETURN) {
+                    if (states.before == CSV_STATE_RECORD_SEPARATOR) {
+                        result.emptyLine(pos);
+                    } else if (result.isComment) {
+                        result.unsetComment(pos);
+                    } else {
+                        result.addRow(pos);
+                    }
+                    it.moveTo(it.bufferIndex, pos + 1);
+                    status.addLines(1);
+                    return;
+                }
+                status.addLines(1);
+            } else if (now == CSV_STATE_INVALID) {
+                result.invalidState();
+                it.moveTo(it.bufferIndex, pos + 1);
+                return;
+            } else if (now == CSV_STATE_DELIMITER) {
+                result.addValue(pos);
+            } else if (now == CSV_STATE_QUOTED) {
+                if (states.before == CSV_STATE_UNQUOTED) {
+                    result.setEscaped();
+                }
+                result.setQuoted(pos);
+                it.moveTo(it.bufferIndex, me.skipWhile(table.skipQuoted, pos + 1, end));
+                continue;
+            } else if (now == CSV_STATE_ESCAPE or now == CSV_STATE_UNQUOTED_ESCAPE
+                or now == CSV_STATE_ESCAPED_RETURN) {
+                result.setEscaped();
+            } else if (now == CSV_STATE_STANDARD) {
+                it.moveTo(it.bufferIndex, me.skipWhile(table.skipStandard, pos + 1, end));
+                continue;
+            } else if (now == CSV_STATE_UNQUOTED) {
+                result.setUnquoted();
+            } else if (now == CSV_STATE_COMMENT) {
+                result.setComment(pos);
+                it.moveTo(it.bufferIndex, me.skipWhile(table.skipComment, pos + 1, end));
+                continue;
+            } else if (now == CSV_STATE_QUOTED_NEW_LINE) {
+                result.quotedNewLine();
+                result.checkPaddedNewLine();
+            }
+            it.moveTo(it.bufferIndex, pos + 1);
+        }
+    }
+
+    ## The first place from `position` on, before the last one, whose byte is not in the table.
+    func skipWhile(table: int, position: int, end: int): int {
+        var pos = position;
+        while (pos < end - 1 and load8(table + this.byteAt(pos)) != 0) {
+            pos = pos + 1;
+        }
+        return pos;
+    }
+
+    ## ProcessOverBufferValue: the value that begins in the buffer before and ends in this one.
+    safe func processOverBufferValue() {
+        let me = this;
+        let it = me.iterator;
+        let states = me.states;
+        let result = me.result;
+        let dialect = me.machine.dialect;
+        let previous = me.previous!;
+        let hasEscape = dialect.machine.escape.number != 0;
+        if (result.last.position != previous.size) {
+            states.initialize();
+        }
+        let whole = TextBuffer();
+        var count = 0;
+        result.clearQuoted();
+        for (i in result.last.position..previous.size) {
+            let byte = load8(previous.address + i);
+            me.machine.transition(states, byte);
+            if (states.isEmptyLine() or states.isCurrentNewRow()) {
+                continue;
+            }
+            if (states.isNewValue()) {
+                break;
+            }
+            if (not result.isComment) {
+                whole.addByte(byte);
+            }
+            if (states.before == CSV_STATE_QUOTED) {
+                result.setQuoted(count);
+            }
+            if (states.before == CSV_STATE_UNQUOTED) {
+                result.setUnquoted();
+            }
+            if (states.isEscaped() and hasEscape) {
+                result.setEscaped();
+            }
+            if (states.now == CSV_STATE_COMMENT) {
+                result.setComment(count);
+            }
+            if (states.now == CSV_STATE_INVALID) {
+                result.invalidState();
+            }
+            count = count + 1;
+        }
+        let size = me.bufferSize();
+        if (whole.size == 0 and dialect.machine.newLine.number == NEW_LINE_CARRY_ON
+            and me.skipNewLine(previous)) {
+            return;
+        }
+        var pos = it.position;
+        while (pos < size) {
+            let byte = me.byteAt(pos);
+            me.enterState(pos);
+            if (states.isEmptyLine()) {
+                if (dialect.columnCount == 1) {
+                    break;
+                }
+                pos = pos + 1;
+                continue;
+            }
+            if (states.isNewRow() or states.isNewValue()) {
+                break;
+            }
+            it.moveTo(it.bufferIndex, pos);
+            if (not result.isComment and states.now != CSV_STATE_COMMENT) {
+                whole.addByte(byte);
+            }
+            if (states.before == CSV_STATE_QUOTED) {
+                result.setQuoted(count);
+            }
+            if (states.now == CSV_STATE_COMMENT) {
+                result.setComment(count);
+            }
+            if (states.isEscaped() and hasEscape) {
+                result.setEscaped();
+            }
+            if (states.now == CSV_STATE_INVALID) {
+                result.invalidState();
+            }
+            count = count + 1;
+            pos = pos + 1;
+        }
+        it.moveTo(it.bufferIndex, pos);
+        let isEmptyLine = states.isEmptyLine() and dialect.columnCount == 1;
+        if (result.skipsColumn()) {
+            if (isEmptyLine) {
+                result.emptyLine(pos);
+            }
+        } else if (not me.addWhole(whole, isEmptyLine)) {
+            return;
+        }
+        if (states.isNewRow()) {
+            if (result.isComment) {
+                result.unsetComment(pos);
+            } else {
+                result.endRow();
+            }
+            me.status.addLines(1);
+        }
+        if (pos >= size and me.isLastBuffer()) {
+            result.setAddedLastLine();
+        }
+        let isDouble = states.now == CSV_STATE_CARRIAGE_RETURN and dialect.machine.newLine.number == NEW_LINE_CARRY_ON;
+        it.moveTo(it.bufferIndex, pos + 1);
+        result.setLast(it.bufferIndex, pos + (if (isDouble) { 2 } else { 1 }));
+        result.clearQuoted();
+        result.clearEscaped();
+    }
+
+    ## The new line of two bytes, one of which may be in the buffer before; true when that was the end of the line.
+    func skipNewLine(previous: CsvBufferHandle): bool {
+        let it = this.iterator;
+        let result = this.result;
+        let size = this.bufferSize();
+        if (not it.hasBoundary) {
+            if (it.position < size and this.byteAt(it.position) == LF) {
+                it.moveTo(it.bufferIndex, it.position + 1);
+            }
+            return false;
+        }
+        while (it.position < size and isNewLineByte(this.byteAt(it.position))) {
+            if (this.byteAt(it.position) == CR) {
+                if (result.last.position <= previous.size) {
+                    result.addValue(previous.size);
+                    if (result.isComment) {
+                        result.unsetComment(it.position);
+                    } else {
+                        result.addRow(previous.size);
+                    }
+                    this.enterState(it.position);
+                    it.moveTo(it.bufferIndex, it.position + 1);
+                    while (it.position < size and isNewLineByte(this.byteAt(it.position))) {
+                        this.enterState(it.position);
+                        it.moveTo(it.bufferIndex, it.position + 1);
+                    }
+                    return true;
+                }
+            } else if (it.position + 1 == size) {
+                return true;
+            }
+            this.enterState(it.position);
+            it.moveTo(it.bufferIndex, it.position + 1);
+        }
+        return false;
+    }
+
+    ## Adds the value of the bytes of both buffers; false when it cannot be one of its column.
+    func addWhole(whole: TextBuffer, isEmptyLine: bool): bool {
+        let result = this.result;
+        let states = this.states;
+        let dialect = this.machine.dialect.machine;
+        var data = whole.address;
+        var n = whole.size;
+        let unescaped = TextBuffer();
+        let isInQuotes = result.isQuoted and not result.isComment;
+        if (isInQuotes) {
+            data = whole.address + result.quotedPosition;
+            n = whole.size - 1 - result.quotedPosition;
+            n = if (n < 0) { 0 } else { n };
+            while (n > 0 and result.ignoresEmptyValues and load8(data + n) == SPACE) {
+                n = n - 1;
+            }
+        }
+        if (result.isEscaped) {
+            if (not isInQuotes and result.column >= result.columnCount and not result.isStrict) {
+                this.status.setUnstrict();
+            } else if (not result.hasTooManyColumns(whole.address, whole.size)) {
+                if (not result.isTextColumn()) {
+                    result.addCastProblem(whole.address, whole.size);
+                    return false;
+                }
+                result.unescapeInto(data, if (isInQuotes) { whole.size - 2 } else { n }, unescaped);
+                data = unescaped.address;
+                n = unescaped.size;
+            }
+        }
+        if (isEmptyLine) {
+            result.emptyLine(this.iterator.position);
+        } else if (states.now != CSV_STATE_NOT_SET and (not result.isComment or n > 0)) {
+            if (states.isNewValue() and dialect.delimiter.text != "") {
+                let extra = dialect.delimiter.text.byteLength() - 1;
+                if (extra > n) {
+                    throw InternalException("Value size is lower than the number of extra delimiter bytes in the "
+                        + "ProcessOverBufferValue()");
+                }
+                n = n - extra;
+            }
+            result.addText(data, n, true);
+        }
+        return true;
+    }
+
+    ## MoveToNextBuffer: goes on in the next buffer; false at the end of the file or when this one is not read yet.
+    safe func moveToNextBuffer(): bool {
+        let me = this;
+        let it = me.iterator;
+        let result = me.result;
+        if (it.position < me.bufferSize()) {
+            return false;
+        }
+        let previous = me.buffer!;
+        me.previous = Some(previous);
+        if (not me.moveBuffer()) {
+            it.moveTo(it.bufferIndex - 1, it.position);
+            result.forgetQuotedNewLine();
+            me.endFile(previous);
+            return false;
+        }
+        result.buffers.put(me.buffer!);
+        it.moveTo(it.bufferIndex, 0);
+        me.processOverBufferValue();
+        result.useBuffer(me.byteAddress(), me.bufferSize());
+        return true;
+    }
+
+    ## Adds the last line of the file, if nothing has ended it.
+    func endFile(previous: CsvBufferHandle) {
+        let it = this.iterator;
+        let states = this.states;
+        let result = this.result;
+        let isStrict = this.machine.dialect.machine.strictMode.isTrue();
+        if (result.addedLastLine or states.isCurrentNewRow() or states.now == CSV_STATE_NOT_SET) {
+            if (result.column == result.columnCount and states.now != CSV_STATE_INVALID) {
+                result.addEmptyRow();
+            }
+            result.clearColumns();
+            return;
+        }
+        if (states.isNewValue()) {
+            result.addValue(previous.size);
+        } else if (states.isInQuotes() and isStrict) {
+            result.moveLine();
+            result.invalidState();
+            return;
+        } else if (not result.isComment and result.isQuoted and states.wasDelimiterByte() and isStrict) {
+            result.addProblem(CSV_ERROR_UNTERMINATED_QUOTES);
+        }
+        if (result.isComment) {
+            result.unsetComment(it.position);
+        } else {
+            result.addRow(previous.size);
+        }
+        this.status.addLines(1);
+    }
+
+    # ---- where a line begins
+
+    pub override safe func initialize() {
+        let me = this;
+        let it = me.iterator;
+        let options = me.machine.options;
+        me.states.initialize();
+        if (me.result.capacity != 1
+            and not (me.isSniffing and options.nullPadding and not options.dialect.skipRows.isSetByUser)) {
+            me.findStart();
+        } else {
+            me.start = it.globalPosition();
+        }
+        me.result.beginLine(me.bufferSize());
+    }
+
+    ## SetStart
+    safe func findStart() {
+        let me = this;
+        let it = me.iterator;
+        let size = me.bufferSize();
+        me.start = it.globalPosition();
+        if (it.isFirst) {
+            return;
+        }
+        if (it.end > size) {
+            it.setEnd(size);
+        }
+        if (me.strict.is_none()) {
+            let machine = me.machine.machine.copy();
+            if (not machine.strictMode.isSetByUser) {
+                machine.strictMode.setFlag(true, false);
+            }
+            let options = me.machine.options;
+            me.strict = Some(CsvStateMachine(me.buffers.machines.tableOf(machine), options.dialect.machine, options,
+                false));
+        }
+        let hasQuote = me.machine.dialect.machine.quote.number != 0;
+        # the place is in a plain value, in a quoted one, or behind an escape
+        var best = me.tryRow(CSV_STATE_STANDARD_NEWLINE, it.position, it.end);
+        if (hasQuote) {
+            let end = if (best.isValid and best.endBuffer == it.bufferIndex) { best.end } else { it.end };
+            let quoted = me.tryRow(CSV_STATE_QUOTED, it.position, end);
+            if (quoted.isValid and (not best.isValid or best.endsQuoted)) {
+                best = quoted;
+            }
+            if (not best.isValid and not quoted.isValid and best.start < quoted.start) {
+                best = quoted;
+            }
+            if (quoted.isValid and quoted.start < best.start) {
+                best = quoted;
+            }
+            if (not best.isValid) {
+                let escaped = me.tryRow(CSV_STATE_ESCAPE, it.position, it.end);
+                if (escaped.isValid or best.start < escaped.start) {
+                    best = escaped;
+                }
+            }
+        }
+        let isEnd = best.start >= size and me.isLastBuffer();
+        if (best.isValid or isEnd) {
+            it.moveTo(it.bufferIndex, best.start);
+            if (isEnd) {
+                it.isDone = true;
+            }
+        } else if (not me.skipToLine(CSV_STATE_STANDARD_NEWLINE, it).isFound) {
+            it.checkIfDone();
+        }
+        me.result.setLast(it.bufferIndex, it.position);
+        me.start = it.globalPosition();
+    }
+
+    ## TryRow: the first line that begins behind `start`, if that is in this state.
+    func tryRow(state: int, start: int, end: int): FoundRow {
+        let it = this.iterator.copy();
+        it.setStart(start);
+        it.setEnd(end);
+        let skipped = this.skipToLine(state, it);
+        if (skipped.isFound) {
+            let first = it.copy();
+            let from_ = it.position;
+            it.setEnd(this.iterator.end);
+            if (this.isRowValid(it)) {
+                let endsQuoted = skipped.isQuoted or this.firstValueEndsQuoted(first);
+                return FoundRow(true, from_, it.bufferIndex, it.position, endsQuoted);
+            }
+        }
+        return FoundRow(false, it.position, it.bufferIndex, it.position, skipped.isQuoted);
+    }
+
+    ## SkipUntilState, until the end of a line.
+    func skipToLine(state: int, it: CsvIterator): SkippedLine {
+        let states = CsvStates();
+        states.initialize(state);
+        let machine = this.strict!;
+        let table = machine.table;
+        let quote = machine.dialect.machine.quote.number;
+        let bytes = this.byteAddress();
+        let end = it.end;
+        var isFirstColumn = true;
+        var isQuoted = false;
+        var pos = it.position;
+        while (pos < end) {
+            machine.transition(states, load8(bytes + pos));
+            pos = pos + 1;
+            let now = states.now;
+            if (now == CSV_STATE_STANDARD or now == CSV_STATE_STANDARD_NEWLINE) {
+                while (pos + 8 < end) {
+                    let word = load64(bytes + pos);
+                    if (containsZeroByte((word ^ table.delimiters) & (word ^ table.newLines)
+                        & (word ^ table.carriageReturns) & (word ^ table.comments))) {
+                        break;
+                    }
+                    pos = pos + 8;
+                }
+                pos = this.skipWhile(table.skipStandard, pos, end);
+            } else if (now == CSV_STATE_QUOTED) {
+                while (pos + 8 < end) {
+                    let word = load64(bytes + pos);
+                    if (containsZeroByte((word ^ table.quotes) & (word ^ table.escapes))) {
+                        break;
+                    }
+                    pos = pos + 8;
+                }
+                pos = this.skipWhile(table.skipQuoted, pos, end);
+            }
+            if (isFirstColumn and (now == CSV_STATE_DELIMITER or states.isCurrentNewRow())
+                and load8(bytes + pos - 1) == quote) {
+                isQuoted = true;
+            }
+            if (states.before == CSV_STATE_DELIMITER) {
+                isFirstColumn = false;
+            }
+            if (now == CSV_STATE_RECORD_SEPARATOR or now == CSV_STATE_INVALID) {
+                it.moveTo(it.bufferIndex, pos);
+                return SkippedLine(now == CSV_STATE_RECORD_SEPARATOR, isQuoted);
+            }
+        }
+        it.moveTo(it.bufferIndex, pos);
+        return SkippedLine(false, isQuoted);
+    }
+
+    ## IsRowValid: whether the line at the place can be read; moves behind it.
+    func isRowValid(it: CsvIterator): bool {
+        if (this.iterator.position == this.bufferSize()) {
+            return false;
+        }
+        let finder = StringValueScanner(LINE_FINDER_ID, this.buffers, this.strict!, CsvErrorHandler(), this.file,
+            false, it, 1);
+        try {
+            let result = finder.parseChunk();
+            it.moveTo(finder.iterator.bufferIndex, finder.iterator.position);
+            return (result.rows == 1 or result.firstLineIsComment) and not result.hasOtherProblem()
+                and result.brokenRows.isEmpty();
+        } catch (DuckDBException as e) {
+            return false;
+        }
+    }
+
+    ## FirstValueEndsOnQuote
+    func firstValueEndsQuoted(it: CsvIterator): bool {
+        let states = CsvStates();
+        states.initialize(CSV_STATE_STANDARD);
+        let size = this.bufferSize();
+        let end = if (it.end < size) { it.end } else { size };
+        var pos = it.position;
+        while (pos < end) {
+            this.machine.transition(states, this.byteAt(pos));
+            pos = pos + 1;
+            if (states.isNewValue() or states.isCurrentNewRow()) {
+                return pos >= 2 and this.byteAt(pos - 2) == this.machine.dialect.machine.quote.number;
+            }
+        }
+        return false;
+    }
+
+    # ---- the end of a chunk
+
+    pub override safe func finalizeChunk() {
+        let me = this;
+        let it = me.iterator;
+        let result = me.result;
+        if (result.rows >= result.capacity or it.isDone) {
+            if (not me.isSniffing) {
+                match (me.file) {
+                    Some(file) => { file.bytesRead.add(me.takeBytesRead()); }
+                    None => {}
+                }
+            }
+            return;
+        }
+        if (it.hasBoundary) {
+            me.finishPart();
+            return;
+        }
+        while (not me.finishedFile() and result.rows < result.capacity) {
+            me.moveToNextBuffer();
+            if (result.rows >= result.capacity) {
+                return;
+            }
+            if (me.hasBuffer()) {
+                me.process(result);
+            }
+        }
+        it.isDone = me.finishedFile();
+        if (me.machine.options.nullPadding and result.rows < STANDARD_VECTOR_SIZE and result.chunkColumn > 0) {
+            result.padLastRow();
+        }
+    }
+
+    ## Reads the last line of the part, which can end in the next one.
+    safe func finishPart() {
+        let me = this;
+        let it = me.iterator;
+        let result = me.result;
+        var hasError = result.hasProblemOf(CSV_ERROR_UNTERMINATED_QUOTES)
+            or result.hasProblemOf(CSV_ERROR_INVALID_STATE);
+        if (not hasError) {
+            it.isDone = true;
+        }
+        if (not me.hasBuffer()) {
+            return;
+        }
+        let hasMoved = me.moveToNextBuffer();
+        if (me.hasBuffer()) {
+            if (not hasMoved or result.column > 0) {
+                me.processExtraRow();
+            }
+            if (me.isLastBuffer() and it.position >= me.bufferSize()) {
+                me.moveToNextBuffer();
+            }
+        }
+        if (result.hasProblemOf(CSV_ERROR_UNTERMINATED_QUOTES) or result.hasProblemOf(CSV_ERROR_INVALID_STATE)) {
+            hasError = true;
+        }
+        if (result.handleProblems()) {
+            result.addEmptyRow();
+        }
+        if (me.states.isInQuotes() and not hasError) {
+            if (me.machine.dialect.machine.strictMode.isTrue()) {
+                result.addProblem(CSV_ERROR_UNTERMINATED_QUOTES);
+                if (result.handleProblems()) {
+                    result.addEmptyRow();
+                }
+            } else {
+                me.status.setUnstrict();
+            }
+        }
+        if (not it.isDone and (it.position >= it.end or me.finishedFile())) {
+            it.isDone = true;
+        }
+    }
+}
+
+## What skipToLine found.
+class SkippedLine {
+    pub let isFound: bool;
+    pub let isQuoted: bool;
+
+    pub func constructor(isFound: bool, isQuoted: bool) {
+        this.isFound = isFound;
+        this.isQuoted = isQuoted;
+    }
+}
+
+func isNewLineByte(c: int): bool { return c == LF or c == CR; }
+
+func isText(t: LogicalType): bool { return t.equals(LogicalType(LOGICAL_TYPE_ID_VARCHAR)); }
+
+## ColumnCountScanner::UpgradeToStringValueScanner
+pub func upgradedScanner(scanner: ColumnCountScanner): StringValueScanner {
+    let machine = scanner.machine;
+    let skipped = skipCsvRows(scanner.buffers, machine, machine.dialect.skipRows.number);
+    let from_ = if (skipped.isDone) { CsvIterator() } else { skipped };
+    return StringValueScanner(0, scanner.buffers, machine, scanner.errors, None, true, from_, scanner.capacity);
+}

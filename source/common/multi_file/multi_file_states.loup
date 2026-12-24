@@ -1,0 +1,324 @@
+@mode(host.dual)
+
+# What a function that reads files knows once it is bound, and the states of its scans; and MultiFileReaderInterface,
+# what each format does.
+# Upstream: src/include/duckdb/common/multi_file/multi_file_states.hpp, MultiFileReaderInterface of
+# src/include/duckdb/common/multi_file/multi_file_function.hpp and src/common/multi_file/multi_file_function.cpp. Not
+# ported: the mode that maps columns by identifiers, a schema that the reader sets and columns that it adds, which only
+# the lakehouse extensions have (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.enums.file_glob_options import (FileGlobInput, FILE_GLOB_DISALLOW_EMPTY);
+from common.exception import (InternalException);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_data import (FILE_STATE_OPEN, FILE_STATE_UNOPENED, HivePartitioningIndex,
+    MultiFileColumnDefinition, MultiFileConstant);
+from common.multi_file.multi_file_list import (MultiFileList, MultiFileListScanData);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.open_file_info import (OpenFileInfo);
+from common.table_column import (VirtualColumns);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from execution.expression_executor import (ExpressionExecutor);
+from function.function import (FunctionData);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInfo);
+from planner.expression import (Expression);
+from platform.thread import (AtomicWord, Lock);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+## MultiFileReaderBindData
+pub class MultiFileReaderBindData {
+    ## The global column of the name of the file; -1 for none.
+    pub var filenameColumn: int = -1;
+    pub var hivePartitions: list[HivePartitioningIndex] = [];
+
+    pub func constructor() {}
+
+    pub safe func setFilenameColumn(column: int) { let me = this; me.filenameColumn = column; }
+
+    pub safe func addHivePartition(key: string, column: int) {
+        let me = this;
+        me.hivePartitions.push(HivePartitioningIndex(key, column));
+    }
+}
+
+## TableFunctionData: neither copied nor compared.
+pub class FormatBindData : FunctionData {
+    pub func constructor() { super(); }
+
+    pub override func copy(): FunctionData { throw InternalException("Copy not supported for TableFunctionData"); }
+
+    pub override func equals(other: FunctionData): bool { return false; }
+}
+
+pub class MultiFileBindData : FormatBindData {
+    pub var formatData: FormatBindData;
+    pub var files: MultiFileList;
+    ## function_name of MultiFileReader
+    pub let functionName: string;
+    pub let format: MultiFileFormat;
+    pub var columns: list[MultiFileColumnDefinition] = [];
+    pub var reader: MultiFileReaderBindData;
+    pub let options: MultiFileOptions;
+    pub var types: list[LogicalType] = [];
+    pub var names: list[string] = [];
+    pub var virtualColumns: VirtualColumns;
+    ## The columns of the table that COPY FROM writes.
+    pub var tableColumns: list[string] = [];
+    pub var initialReader: BaseFileReader? = None;
+    pub var unionReaders: list[BaseUnionData] = [];
+
+    pub func constructor(functionName: string, format: MultiFileFormat, files: MultiFileList,
+        options: MultiFileOptions) {
+        super();
+        this.functionName = functionName;
+        this.format = format;
+        this.files = files;
+        this.options = options;
+        this.formatData = FormatBindData();
+        this.reader = MultiFileReaderBindData();
+        this.virtualColumns = VirtualColumns();
+    }
+
+    pub safe func setFormatData(data: FormatBindData) { let me = this; me.formatData = data; }
+
+    pub safe func setColumns(names: list[string], types: list[LogicalType]) {
+        let me = this;
+        me.names = names;
+        me.types = types;
+    }
+
+    pub safe func setInitialReader(reader: BaseFileReader?) { let me = this; me.initialReader = reader; }
+}
+
+## MultiFileReaderData: one file of a scan.
+pub class MultiFileReaderData {
+    pub var reader: BaseFileReader?;
+    ## How far a file is whose reader the scan has let go.
+    pub var closedReader: BaseFileReader? = None;
+    pub var state: int;
+    ## Held while the file is opened.
+    pub let lock: Lock;
+    pub let unionData: BaseUnionData?;
+    pub var constants: list[MultiFileConstant] = [];
+    ## For each column of the scan what makes it of those that the reader gives.
+    pub var expressions: list[Expression] = [];
+    pub let file: OpenFileInfo;
+
+    pub func constructor(file: OpenFileInfo, reader: BaseFileReader?, unionData: BaseUnionData?) {
+        this.file = file;
+        this.reader = reader;
+        this.unionData = unionData;
+        this.state = if (reader.is_some()) { FILE_STATE_OPEN } else { FILE_STATE_UNOPENED };
+        this.lock = Lock();
+    }
+
+    pub safe func setState(state: int) { let me = this; me.state = state; }
+
+    pub safe func setReader(reader: BaseFileReader?) { let me = this; me.reader = reader; }
+
+    pub safe func close() {
+        let me = this;
+        me.closedReader = me.reader;
+        me.reader = None;
+    }
+
+    pub safe func addConstant(column: int, value: Value) {
+        let me = this;
+        me.constants.push(MultiFileConstant(column, value));
+    }
+
+    pub func constantOf(column: int): Value? {
+        for (constant in this.constants) {
+            if (constant.column == column) {
+                return Some(constant.value);
+            }
+        }
+        return None;
+    }
+
+    pub safe func addExpression(expression: Expression) { let me = this; me.expressions.push(expression); }
+}
+
+pub func readerDataOf(union: BaseUnionData): MultiFileReaderData {
+    return match (union.reader) {
+        Some(_) => { MultiFileReaderData(union.file, union.reader, None) }
+        None => { MultiFileReaderData(union.file, None, Some(union)) }
+    };
+}
+
+pub class MultiFileGlobalState : GlobalTableFunctionState {
+    pub let files: MultiFileList;
+    pub let fileScan: MultiFileListScanData;
+    pub let lock: Lock;
+    ## Whether a file could not be opened: all threads stop.
+    pub var hasOpenError: bool = false;
+    ## The file whose parts are given to threads now.
+    pub let fileIndex: AtomicWord;
+    ## All files before it are read.
+    pub var completedFiles: int = 0;
+    pub var readers: list[MultiFileReaderData] = [];
+    pub var batchIndex: int = 0;
+    pub var threads: int = 1;
+    pub let projectionIds: list[int];
+    pub let columnIndexes: list[ColumnIndex];
+    pub let isFinished: AtomicWord;
+    ## Of the format.
+    pub var formatState: GlobalTableFunctionState;
+
+    pub func constructor(files: MultiFileList, columnIndexes: list[ColumnIndex], projectionIds: list[int]) {
+        super();
+        this.files = files;
+        this.fileScan = MultiFileListScanData();
+        this.lock = Lock();
+        this.fileIndex = AtomicWord(0);
+        this.isFinished = AtomicWord(0);
+        this.columnIndexes = columnIndexes;
+        this.projectionIds = projectionIds;
+        this.formatState = GlobalTableFunctionState();
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub safe func addReader(data: MultiFileReaderData) { let me = this; me.readers.push(data); }
+
+    pub safe func clearReaders() { let me = this; me.readers = []; }
+
+    pub safe func setOpenError() { let me = this; me.hasOpenError = true; }
+
+    pub safe func nextBatchIndex(): int {
+        let me = this;
+        let index = me.batchIndex;
+        me.batchIndex = index + 1;
+        return index;
+    }
+
+    pub safe func completeFile() { let me = this; me.completedFiles = me.completedFiles + 1; }
+
+    ## HasFilesToRead
+    pub func hasFileToRead(): bool { return this.fileIndex.load() < this.readers.length(); }
+}
+
+pub class MultiFileLocalState : LocalTableFunctionState {
+    pub var reader: BaseFileReader? = None;
+    pub var readerData: MultiFileReaderData? = None;
+    ## Whether there is anything to read (upstream has no state when there is not).
+    pub var hasWork: bool = false;
+    pub var batchIndex: int = 0;
+    pub var fileIndex: int = -1;
+    ## Of the format.
+    pub let formatState: LocalTableFunctionState;
+    ## What the reader fills.
+    pub var chunk: DataChunk;
+    pub let executor: ExpressionExecutor;
+
+    pub func constructor(context: ClientContextBase, formatState: LocalTableFunctionState) {
+        super();
+        this.formatState = formatState;
+        this.chunk = DataChunk();
+        this.executor = ExpressionExecutor(Some(context));
+    }
+
+    pub safe func startFile(reader: BaseFileReader?, batchIndex: int, fileIndex: int) {
+        let me = this;
+        me.reader = reader;
+        me.batchIndex = batchIndex;
+        me.fileIndex = fileIndex;
+    }
+
+    pub safe func useReaderData(data: MultiFileReaderData, types: list[LogicalType]) {
+        let me = this;
+        me.readerData = Some(data);
+        me.chunk = DataChunk();
+        me.chunk.initialize(types);
+    }
+
+    pub safe func setHasWork() { let me = this; me.hasWork = true; }
+}
+
+## MultiFileReaderInterface: a format that several files can be read of. One object serves all scans.
+pub abstract class MultiFileFormat {
+    pub func constructor() {}
+
+    ## InitializeOptions
+    pub func makeOptions(context: ClientContextBase, info: TableFunctionInfo?): BaseFileReaderOptions {
+        return BaseFileReaderOptions();
+    }
+
+    ## ParseCopyOption: false for an option that the format does not have.
+    pub func parseCopyOption(context: ClientContextBase, key: string, values: list[Value],
+        options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]): bool {
+        return false;
+    }
+
+    ## ParseOption
+    pub func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        return false;
+    }
+
+    ## FinalizeCopyBind
+    pub func finishCopyOptions(context: ClientContextBase, options: BaseFileReaderOptions, names: list[string],
+        types: list[LogicalType]) {}
+
+    ## InitializeBindData
+    pub func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        return FormatBindData();
+    }
+
+    ## BindReader: finds the columns and sets them.
+    pub func bindReader(context: ClientContextBase, data: MultiFileBindData) {}
+
+    ## FinalizeBindData
+    pub func finishBindData(data: MultiFileBindData) {}
+
+    ## MaxThreads: -1 for as many as there are.
+    pub func threadLimit(data: MultiFileBindData, state: MultiFileGlobalState, expandResult: int): int { return -1; }
+
+    ## InitializeGlobalState
+    pub func makeGlobalState(context: ClientContextBase, data: MultiFileBindData,
+        state: MultiFileGlobalState): GlobalTableFunctionState {
+        return GlobalTableFunctionState();
+    }
+
+    ## InitializeLocalState
+    pub func makeLocalState(context: ClientContextBase, globalState: GlobalTableFunctionState):
+        LocalTableFunctionState {
+        return LocalTableFunctionState();
+    }
+
+    ## CreateReader, with what union_by_name has kept.
+    pub func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState, union: BaseUnionData,
+        data: MultiFileBindData): BaseFileReader {
+        throw InternalException("MultiFileReaderInterface::CreateReader is not implemented for this file interface");
+    }
+
+    ## CreateReader, for a scan.
+    pub func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState, file: OpenFileInfo,
+        fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        throw InternalException("MultiFileReaderInterface::CreateReader is not implemented for this file interface");
+    }
+
+    ## CreateReader, to bind.
+    pub func readerToBind(context: ClientContextBase, file: OpenFileInfo, options: BaseFileReaderOptions,
+        files: MultiFileOptions): BaseFileReader {
+        throw InternalException("MultiFileReaderInterface::CreateReader is not implemented for this file interface");
+    }
+
+    ## FinishReading: this thread finds no more files.
+    pub func finishReading(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState) {}
+
+    ## GetCardinality
+    pub func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int): NodeStatistics {
+        return NodeStatistics();
+    }
+
+    ## GetVirtualColumns
+    pub func addVirtualColumns(context: ClientContextBase, data: MultiFileBindData, out: VirtualColumns) {}
+
+    ## GetGlobInput
+    pub func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_DISALLOW_EMPTY); }
+}

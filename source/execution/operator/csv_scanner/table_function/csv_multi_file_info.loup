@@ -1,0 +1,337 @@
+@mode(host.dual)
+
+# CSV as one of the formats that several files can be read of.
+# Upstream: src/execution/operator/csv_scanner/table_function/csv_multi_file_info.cpp,
+# src/include/duckdb/execution/operator/csv_scanner/csv_multi_file_info.hpp, ReadCSVData of
+# src/include/duckdb/function/table/read_csv.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.bind_helpers import (convertVectorToValue);
+from common.enum_util import (LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FileGlobInput, FILE_GLOB_FALLBACK);
+from common.exception import (BinderException);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_list import (allFiles, FILE_EXPAND_MULTIPLE_FILES, FILE_EXPAND_SINGLE_FILE);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_reader import (bindFileOptions, bindUnionReader);
+from common.multi_file.multi_file_states import (FormatBindData, MultiFileBindData, MultiFileFormat,
+    MultiFileGlobalState);
+from common.open_file_info import (OpenFileInfo);
+from common.string_util import (lower);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer_manager import (CsvBufferManager);
+from execution.operator.csv_scanner.scanner.csv_schema import (CsvSchema);
+from execution.operator.csv_scanner.scanner.scanner_boundary import (bytesPerThread);
+from execution.operator.csv_scanner.sniffer.csv_sniffer import (CsvSniffer);
+from execution.operator.csv_scanner.table_function.csv_file_scanner import (csvFileScan, csvFileToBind, CsvUnionData);
+from execution.operator.csv_scanner.table_function.global_csv_state import (CsvGlobalState, CsvLocalState);
+from execution.operator.csv_scanner.util.csv_error import (columnTypesError);
+from execution.operator.csv_scanner.util.csv_reader_options import (checkCsvOptions, CsvReaderOptions, CSV_SNIFF_SIZE);
+from execution.operator.persistent.csv_rejects_table import (createRejectsTables);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInfo);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+class CsvFileReaderOptions : BaseFileReaderOptions {
+    pub let options: CsvReaderOptions;
+
+    pub func constructor(options: CsvReaderOptions) {
+        super();
+        this.options = options;
+    }
+}
+
+## ReadCSVData
+class CsvReadData : FormatBindData {
+    pub let options: CsvReaderOptions;
+    pub var schema: CsvSchema;
+    ## Of the first file, which the sniffer has begun to read.
+    pub var buffers: CsvBufferManager? = None;
+
+    pub func constructor(options: CsvReaderOptions) {
+        super();
+        this.options = options;
+        this.schema = CsvSchema();
+    }
+
+    pub safe func setBuffers(buffers: CsvBufferManager) { let me = this; me.buffers = Some(buffers); }
+
+    pub safe func setSchema(schema: CsvSchema) { let me = this; me.schema = schema; }
+}
+
+func csvDataOf(data: MultiFileBindData): CsvReadData {
+    let formatData = data.formatData;
+    return formatData as CsvReadData;
+}
+
+func isEmptyFile(buffers: CsvBufferManager): bool {
+    return match (buffers.buffer(0)) { Some(buffer) => { buffer.size == 0 } None => { true } };
+}
+
+## The rows that were read, without those that are no data; not 0 when there are fewer lines than those.
+func rowsRead(sniffer: CsvSniffer, options: CsvReaderOptions): int {
+    return sniffer.linesSniffed - options.dialect.skipRows.number - options.dialect.header.number;
+}
+
+## CSVSchemaDiscovery::SchemaDiscovery: from the first file, and from more until enough rows were seen.
+func discoverSchema(context: ClientContextBase, data: MultiFileBindData, csv: CsvReadData): CsvSchema {
+    let options = csv.options;
+    let original = options.copy();
+    let files = allFiles(data.files);
+    let wantedRows = CSV_SNIFF_SIZE * options.sampleSizeChunks;
+    var schemas: list[CsvSchema] = [];
+    var totalRows = 0;
+    var filesWithoutRows = 0;
+    let limit = if (options.filesToSniff == -1 or options.filesToSniff > files.length()) { files.length() } else {
+        options.filesToSniff };
+    var i = 0;
+    while (i == 0 or (totalRows < wantedRows and i < limit)) {
+        # what is found out about the first file is what the scan begins with
+        let own = if (i == 0) { options } else { original.copy() };
+        let path = files[i].path;
+        safe {
+            own.filePath = path;
+        }
+        let buffers = CsvBufferManager(context, own, path);
+        if (i == 0) {
+            csv.setBuffers(buffers);
+        }
+        let sniffer = CsvSniffer(own, data.options, buffers);
+        let result = sniffer.sniff();
+        let isEmpty = isEmptyFile(buffers);
+        if (i > 0 and isEmpty) {
+            schemas.push(CsvSchema([], [], "", 0, true));
+        } else {
+            schemas.push(CsvSchema(result.names, result.types, path, rowsRead(sniffer, own), isEmpty));
+        }
+        totalRows = totalRows + sniffer.linesSniffed;
+        if (sniffer.hasNoRows()) {
+            filesWithoutRows = filesWithoutRows + 1;
+        }
+        i = i + 1;
+    }
+    var best = CsvSchema();
+    for (schema in schemas) {
+        if (best.hasNoColumns() or best.rowsRead == 0) {
+            best = schema;
+        } else if (schema.rowsRead != 0) {
+            best.merge(schema, options.nullPadding);
+        }
+    }
+    best.replaceNulls();
+    var types = best.types;
+    if (filesWithoutRows == i and not options.columnsSet) {
+        # nothing tells the types
+        for ((column, name) in best.names.enumerate()) {
+            let isGiven = if (options.typedColumns.length() > 0) { options.typePlaceOf(name) >= 0 } else {
+                column < options.typeList.length() };
+            if (not isGiven) {
+                types[column] = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+            }
+        }
+    }
+    data.setColumns(best.names, types);
+    return best;
+}
+
+## CSVMultiFileInfo
+pub class CsvFormat : MultiFileFormat {
+    pub func constructor() { super(); }
+
+    pub override func makeOptions(context: ClientContextBase, info: TableFunctionInfo?): BaseFileReaderOptions {
+        return CsvFileReaderOptions(CsvReaderOptions());
+    }
+
+    pub override func parseCopyOption(context: ClientContextBase, key: string, values: list[Value],
+        options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]): bool {
+        let own: CsvFileReaderOptions = options as CsvFileReaderOptions;
+        own.options.setReadOption(lower(key), convertVectorToValue(values), names);
+        return true;
+    }
+
+    pub override func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        let own: CsvFileReaderOptions = options as CsvFileReaderOptions;
+        own.options.parseOption(context, key, value);
+        return true;
+    }
+
+    pub override func finishCopyOptions(context: ClientContextBase, options: BaseFileReaderOptions,
+        names: list[string], types: list[LogicalType]) {
+        let own: CsvFileReaderOptions = options as CsvFileReaderOptions;
+        let csv = own.options;
+        safe {
+            csv.nameList = names;
+            csv.typeList = types;
+            csv.columnsSet = true;
+            csv.typedColumns = names;
+        }
+    }
+
+    pub override func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        let given: CsvFileReaderOptions = options as CsvFileReaderOptions;
+        let csv = given.options;
+        if (data.files.getExpandResult() == FILE_EXPAND_MULTIPLE_FILES) {
+            safe {
+                csv.multiFileReader = true;
+            }
+        }
+        csv.verify(data.options);
+        return CsvReadData(csv);
+    }
+
+    pub override func bindReader(context: ClientContextBase, data: MultiFileBindData) {
+        let csv = csvDataOf(data);
+        let options = csv.options;
+        if (data.options.unionByName) {
+            bindUnionReader(context, data, CsvFileReaderOptions(options));
+            if (options.typedColumns.length() > 0) {
+                let error = columnTypesError(options.typedColumns, data.names);
+                if (error.message != "") {
+                    throw BinderException(error.message);
+                }
+                var types = data.types;
+                for ((i, name) in data.names.enumerate()) {
+                    let place = options.typePlaceOf(name);
+                    if (place >= 0) {
+                        types[i] = options.typeList[place];
+                    }
+                }
+                data.setColumns(data.names, types);
+            }
+            data.setInitialReader(None);
+            return;
+        }
+        if (options.autoDetect) {
+            csv.setSchema(discoverSchema(context, data, csv));
+        } else {
+            if (not options.columnsSet) {
+                throw BinderException("read_csv requires columns to be specified through the 'columns' option. Use "
+                    + "read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.");
+            }
+            data.setColumns(options.nameList, options.typeList);
+        }
+        let dialect = options.dialect;
+        safe {
+            dialect.columnCount = data.names.length();
+        }
+        bindFileOptions(data, data.names, data.types);
+    }
+
+    pub override func finishBindData(data: MultiFileBindData) {
+        let csv = csvDataOf(data);
+        let options = csv.options;
+        if (options.forceNotNullNames.length() > 0) {
+            for (name in options.forceNotNullNames) {
+                if (not data.names.contains(name)) {
+                    throw BinderException("\"force_not_null\" expected to find " + name
+                        + ", but it was not found in the table");
+                }
+            }
+            var flags: list[bool] = [];
+            for (name in data.names) {
+                flags.push(options.forceNotNullNames.contains(name));
+            }
+            safe {
+                options.forceNotNull = flags;
+            }
+        }
+        var types = data.types;
+        for (i in 0..types.length()) {
+            if (types[i].id == LOGICAL_TYPE_ID_SQLNULL) {
+                types[i] = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+            }
+        }
+        data.setColumns(data.names, types);
+        checkCsvOptions(options);
+    }
+
+    pub override func threadLimit(data: MultiFileBindData, state: MultiFileGlobalState, expandResult: int): int {
+        let csv = csvDataOf(data);
+        if (expandResult == FILE_EXPAND_MULTIPLE_FILES) {
+            return -1;
+        }
+        return match (csv.buffers) {
+            Some(buffers) => { buffers.file.size / bytesPerThread(csv.options) + 1 }
+            None => { -1 }
+        };
+    }
+
+    pub override func makeGlobalState(context: ClientContextBase, data: MultiFileBindData,
+        state: MultiFileGlobalState): GlobalTableFunctionState {
+        let csv = csvDataOf(data);
+        if (csv.options.storeRejects.isTrue()) {
+            createRejectsTables(context, csv.options);
+        }
+        return CsvGlobalState(context, csv.options, data.names, data.files.getTotalFileCount());
+    }
+
+    pub override func makeLocalState(context: ClientContextBase, globalState: GlobalTableFunctionState):
+        LocalTableFunctionState {
+        return CsvLocalState();
+    }
+
+    pub override func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        union: BaseUnionData, data: MultiFileBindData): BaseFileReader {
+        let own: CsvUnionData = union as CsvUnionData;
+        let state: CsvGlobalState = globalState as CsvGlobalState;
+        let csv = csvDataOf(data);
+        let options = own.options.copy();
+        safe {
+            options.autoDetect = false;
+        }
+        return csvFileScan(context, own.file, options, data.options, own.names, own.types, csv.schema,
+            state.isSingleThreaded, None);
+    }
+
+    pub override func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        file: OpenFileInfo, fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        let state: CsvGlobalState = globalState as CsvGlobalState;
+        let csv = csvDataOf(data);
+        let options = csv.options.copy();
+        if (data.files.getExpandResult() == FILE_EXPAND_SINGLE_FILE) {
+            safe {
+                options.autoDetect = false;
+            }
+        }
+        var buffers: CsvBufferManager? = None;
+        if (fileIndex == 0) {
+            match (csv.buffers) {
+                Some(known) => {
+                    if (known.path == file.path) {
+                        buffers = Some(known);
+                    }
+                }
+                None => {}
+            }
+        }
+        return csvFileScan(context, file, options, data.options, data.names, data.types, csv.schema,
+            state.isSingleThreaded, buffers);
+    }
+
+    pub override func readerToBind(context: ClientContextBase, file: OpenFileInfo, options: BaseFileReaderOptions,
+        files: MultiFileOptions): BaseFileReader {
+        let own: CsvFileReaderOptions = options as CsvFileReaderOptions;
+        return csvFileToBind(context, file, own.options, files);
+    }
+
+    pub override func finishReading(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState) {
+        let state: CsvGlobalState = globalState as CsvGlobalState;
+        let local: CsvLocalState = localState as CsvLocalState;
+        state.finishScan(context, local);
+    }
+
+    ## The average number of rows of a CSV file is 42, upstream has found; or from the size of the first one.
+    pub override func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int):
+        NodeStatistics {
+        let csv = csvDataOf(data);
+        let rows: int = match (csv.buffers) {
+            Some(buffers) => { buffers.file.size / (data.types.length() * 5) }
+            None => { 42 }
+        };
+        return NodeStatistics(true, fileCount * rows);
+    }
+
+    pub override func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_FALLBACK, "csv"); }
+}

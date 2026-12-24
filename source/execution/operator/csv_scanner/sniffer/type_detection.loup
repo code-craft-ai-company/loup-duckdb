@@ -1,0 +1,365 @@
+@mode(host.dual)
+
+# Finds the types of the columns of a CSV file, and with them the best of the dialects.
+# Upstream: src/execution/operator/csv_scanner/sniffer/type_detection.cpp and type_refinement.cpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIME,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_VARCHAR);
+from common.numeric import (INT64_MAX);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.string_type import (stringData, stringSize);
+from execution.operator.csv_scanner.scanner.column_count_scanner import (ColumnCountScanner);
+from execution.operator.csv_scanner.scanner.string_value_scanner import (StringValueScanner, upgradedScanner);
+from execution.operator.csv_scanner.sniffer.cast_trial import (canCastAll, CastTrial, dateSeparatorOf);
+from execution.operator.csv_scanner.sniffer.set_columns import (HeaderValue);
+from execution.operator.csv_scanner.util.csv_error import (CSV_ERROR_MAXIMUM_LINE_SIZE);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions, DialectOptions);
+from function.scalar.strftime_format import (ParsedTime, StrTimeFormat);
+from os.memory import (loadString);
+
+const STRING_SIZE: int = 16;
+
+func dateFormats(): list[string] {
+    return ["%m-%d-%Y", "%m-%d-%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%y-%m-%d"];
+}
+
+func timestampFormats(): list[string] {
+    return ["%Y-%m-%d %H:%M:%S.%f", "%m-%d-%Y %I:%M:%S %p", "%m-%d-%y %I:%M:%S %p", "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%y-%m-%d %H:%M:%S"];
+}
+
+func isVarchar(t: LogicalType): bool { return t.equals(LogicalType(LOGICAL_TYPE_ID_VARCHAR)); }
+
+## The types that a column can still have, the likeliest last.
+pub class ColumnCandidates {
+    pub var types: list[LogicalType];
+
+    pub func constructor(types: list[LogicalType]) { this.types = types; }
+
+    pub func count(): int { return this.types.length(); }
+
+    pub func best(): LogicalType { return this.types[this.types.length() - 1]; }
+
+    pub safe func drop() {
+        let me = this;
+        me.types.pop();
+    }
+
+    pub safe func dropToVarchar() {
+        let me = this;
+        while (not isVarchar(me.best())) {
+            me.types.pop();
+        }
+    }
+}
+
+## DateTimestampSniffing: the formats that dates or timestamps can still have, the likeliest last.
+class FormatCandidates {
+    pub let typeId: int;
+    pub var isInitialized: bool = false;
+    pub var hadMatch: bool = false;
+    pub var formats: list[string] = [];
+    ## How many there were at first.
+    pub var firstCount: int = 0;
+
+    pub func constructor(typeId: int) { this.typeId = typeId; }
+}
+
+## SetDateFormat
+func setFormat(dialect: DialectOptions, format: string, typeId: int) {
+    let parsed = StrTimeFormat(format);
+    safe {
+        parsed.parse();
+    }
+    dialect.formatOf(typeId).setFormat(parsed, false);
+}
+
+pub class TypeDetector {
+    let options: CsvReaderOptions;
+    let dates: FormatCandidates;
+    let timestamps: FormatCandidates;
+    # of the best dialect
+    pub var best: StringValueScanner? = None;
+    pub var candidates: list[ColumnCandidates] = [];
+    pub var header: list[HeaderValue] = [];
+    pub var hasOneRow: bool = false;
+
+    pub func constructor(options: CsvReaderOptions) {
+        this.options = options;
+        this.dates = FormatCandidates(LOGICAL_TYPE_ID_DATE);
+        this.timestamps = FormatCandidates(LOGICAL_TYPE_ID_TIMESTAMP);
+    }
+
+    ## A new set of candidates for so many columns.
+    pub func candidatesFor(columns: int): list[ColumnCandidates] {
+        var out: list[ColumnCandidates] = [];
+        for (i in 0..columns) {
+            out.push(ColumnCandidates(this.options.typeCandidates));
+        }
+        return out;
+    }
+
+    pub safe func setCandidates(candidates: list[ColumnCandidates]) {
+        let me = this;
+        me.candidates = candidates;
+    }
+
+    # ---- formats
+
+    ## InitializeDateAndTimeStampDetection
+    safe func beginFormats(dialect: DialectOptions, given: FormatCandidates, separator: string) {
+        let me = this;
+        let formats = given;
+        if (not formats.isInitialized) {
+            formats.isInitialized = true;
+            let user = me.options.dialect.formatOf(formats.typeId);
+            var known: list[string] = formats.formats;
+            if (user.isSetByUser) {
+                known.push(user.text);
+            } else {
+                let templates = if (formats.typeId == LOGICAL_TYPE_ID_DATE) { dateFormats() } else {
+                    timestampFormats() };
+                for (template_ in templates) {
+                    let format = template_.replace("-", separator);
+                    # ISO 8601 needs no format
+                    if (not format.contains("%Y-%m-%d")) {
+                        known.push(format);
+                    }
+                }
+            }
+            formats.formats = known;
+            me.dates.firstCount = me.dates.formats.length();
+            me.timestamps.firstCount = me.timestamps.formats.length();
+        }
+        setFormat(dialect, formats.formats[formats.formats.length() - 1], formats.typeId);
+    }
+
+    ## DetectDateAndTimeStampFormats: finds the format of the text.
+    safe func findFormat(dialect: DialectOptions, typeId: int, separator: string, data: int, n: int) {
+        let me = this;
+        if (separator != "-" and separator != "." and separator != "/" and separator != " ") {
+            return;
+        }
+        let formats = if (typeId == LOGICAL_TYPE_ID_DATE) { me.dates } else { me.timestamps };
+        me.beginFormats(dialect, formats, separator);
+        let saved = formats.formats;
+        let areAll = saved.length() == formats.firstCount;
+        if (me.options.dialect.formatOf(typeId).isSetByUser) {
+            return;
+        }
+        let parsed = ParsedTime();
+        while (formats.formats.length() > 0) {
+            let current = dialect.formatOf(typeId).format!;
+            if (parsed.parse(current, data, n, true)) {
+                formats.hadMatch = true;
+                break;
+            }
+            formats.formats.pop();
+            if (formats.formats.length() > 0) {
+                setFormat(dialect, formats.formats[formats.formats.length() - 1], typeId);
+            }
+        }
+        if (formats.formats.length() == 0) {
+            # the text is no such value
+            if (areAll and not formats.hadMatch) {
+                formats.isInitialized = false;
+                setFormat(dialect, "", typeId);
+                return;
+            }
+            formats.formats = saved;
+            setFormat(dialect, saved[saved.length() - 1], typeId);
+        }
+    }
+
+    # ---- types
+
+    ## SniffTypes, from the row `first` on.
+    pub safe func sniff(chunk: DataChunk, dialect: DialectOptions, candidates: list[ColumnCandidates], first: int) {
+        let me = this;
+        var hasDate = false;
+        var hasTimestamp = false;
+        for (i in 0..chunk.columnCount()) {
+            if (i >= candidates.length()) {
+                break;
+            }
+            let column = candidates[i];
+            let texts = chunk.data[i];
+            var trial = CastTrial(column.best(), dialect, me.options);
+            for (row in first..chunk.count) {
+                if (column.count() <= 1) {
+                    break;
+                }
+                let isValid = texts.validity.rowIsValid(row);
+                if (not isValid) {
+                    continue;
+                }
+                let top = column.best();
+                let a = texts.data + row * STRING_SIZE;
+                let data = stringData(a);
+                let n = stringSize(a);
+                while (column.count() > 1) {
+                    let t = column.best();
+                    if ((t.id == LOGICAL_TYPE_ID_TIMESTAMP and not hasTimestamp)
+                        or (t.id == LOGICAL_TYPE_ID_DATE and not hasDate)) {
+                        let separator = dateSeparatorOf(data, n);
+                        if (separator != "") {
+                            me.findFormat(dialect, t.id, separator, data, n);
+                        }
+                    }
+                    if (not trial.valueType.equals(t)) {
+                        trial = CastTrial(t, dialect, me.options);
+                    }
+                    if (trial.accepts(data, n)) {
+                        break;
+                    }
+                    if (row != first and isSettled(top, column)) {
+                        # it was thought to be one of these, and is not: then it is a text
+                        column.dropToVarchar();
+                        break;
+                    }
+                    column.drop();
+                }
+            }
+            let found = column.best().id;
+            hasDate = hasDate or found == LOGICAL_TYPE_ID_DATE;
+            hasTimestamp = hasTimestamp or found == LOGICAL_TYPE_ID_TIMESTAMP;
+        }
+    }
+
+    ## DetectTypes: chooses the dialect with the fewest texts; false when none is good.
+    pub safe func run(scanners: list[ColumnCountScanner], columns: int): bool {
+        let me = this;
+        let options = me.options;
+        var fewestTexts = columns + 1;
+        var fewestErrors = INT64_MAX;
+        var isBestStrict = false;
+        for (scanner in scanners) {
+            let machine = scanner.machine;
+            let dialect = machine.dialect;
+            let candidates = me.candidatesFor(columns);
+            let candidate = upgradedScanner(scanner);
+            me.setUserFormats(dialect);
+            let chunk = candidate.parseChunk().toChunk();
+            let errors = candidate.errors;
+            if (errors.hasErrors() and errors.firstOfKind(CSV_ERROR_MAXIMUM_LINE_SIZE).is_none()
+                and not options.ignoreErrors.isTrue()) {
+                continue;
+            }
+            # the first row may be the header
+            let hasFirst = chunk.count > 1
+                and (not options.dialect.header.isSetByUser or options.dialect.header.isTrue());
+            me.sniff(chunk, dialect, candidates, if (hasFirst) { 1 } else { 0 });
+            var texts = 0;
+            for (column in candidates) {
+                if (isVarchar(column.best())) {
+                    texts = texts + 1;
+                }
+            }
+            let errorCount = errors.errors.length();
+            let isStrictEnough = not isBestStrict or not candidate.status.usedUnstrictness;
+            if (me.best.is_none() or (texts < fewestTexts and columns > 0 and isStrictEnough
+                and (not options.ignoreErrors.isTrue() or errorCount < fewestErrors))) {
+                fewestErrors = errorCount;
+                fewestTexts = texts;
+                isBestStrict = not candidate.status.usedUnstrictness;
+                me.best = Some(candidate);
+                me.candidates = candidates;
+                me.header = [];
+                if (chunk.count > 0) {
+                    me.hasOneRow = chunk.count == 1;
+                    me.header = headerOf(chunk);
+                }
+            }
+        }
+        return me.best.is_some();
+    }
+
+    ## SetUserDefinedDateTimeFormat
+    func setUserFormats(dialect: DialectOptions) {
+        for (typeId in [LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP]) {
+            let given = this.options.dialect.formatOf(typeId);
+            if (given.isSetByUser) {
+                setFormat(dialect, given.text, typeId);
+            }
+        }
+    }
+
+    ## RefineTypes: goes on with the rest of the sample; the types of the columns.
+    pub safe func refine(defaultsToVarchar: bool): list[LogicalType] {
+        let me = this;
+        let options = me.options;
+        let best = me.best!;
+        let dialect = best.machine.dialect;
+        var out: list[LogicalType] = [];
+        if (options.allVarchar) {
+            for (i in 0..dialect.columnCount) {
+                out.push(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            }
+            return out;
+        }
+        var i = 1;
+        while (i < options.sampleSizeChunks) {
+            if (best.finishedFile()) {
+                for (column in me.candidates) {
+                    out.push(column.best());
+                }
+                return out;
+            }
+            let chunk = best.parseChunk().toChunk();
+            for (k in 0..chunk.columnCount()) {
+                if (k < me.candidates.length()) {
+                    refineColumn(chunk, k, me.candidates[k], dialect, options);
+                }
+            }
+            i = i + 1;
+        }
+        for (column in me.candidates) {
+            if (column.count() == options.typeCandidates.length() and defaultsToVarchar and not best.finishedFile()) {
+                # only NULLs so far
+                out.push(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            } else {
+                out.push(column.best());
+            }
+        }
+        return out;
+    }
+}
+
+func refineColumn(chunk: DataChunk, i: int, column: ColumnCandidates, dialect: DialectOptions,
+    options: CsvReaderOptions) {
+    let wasBoolean = column.best().id == LOGICAL_TYPE_ID_BOOLEAN;
+    while (column.count() > 1) {
+        let t = column.best();
+        if (canCastAll(chunk.data[i], chunk.count, t, dialect, options)) {
+            break;
+        }
+        if (wasBoolean and t.id == LOGICAL_TYPE_ID_BOOLEAN) {
+            column.dropToVarchar();
+            break;
+        }
+        column.drop();
+    }
+}
+
+## Whether a column of the type becomes one of texts at once when a value is not of the type.
+func isSettled(t: LogicalType, column: ColumnCandidates): bool {
+    if (t.id == LOGICAL_TYPE_ID_TIMESTAMP) {
+        return column.types[column.types.length() - 2].id != LOGICAL_TYPE_ID_TIMESTAMP_TZ;
+    }
+    return t.id == LOGICAL_TYPE_ID_BOOLEAN or t.id == LOGICAL_TYPE_ID_DATE or t.id == LOGICAL_TYPE_ID_TIME
+        or t.id == LOGICAL_TYPE_ID_TIMESTAMP_TZ;
+}
+
+## The first row of a chunk of texts.
+pub func headerOf(chunk: DataChunk): list[HeaderValue] {
+    var out: list[HeaderValue] = [];
+    for (texts in chunk.data) {
+        if (texts.validity.rowIsValid(0)) {
+            out.push(HeaderValue(false, loadString(stringData(texts.data), stringSize(texts.data))));
+        } else {
+            out.push(HeaderValue(true));
+        }
+    }
+    return out;
+}

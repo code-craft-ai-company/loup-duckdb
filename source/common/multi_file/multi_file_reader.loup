@@ -1,0 +1,360 @@
+@mode(host.dual)
+
+# Binding a function that reads files: which files, the options that all formats have, and the columns that come from
+# the names of the files.
+# Upstream: src/common/multi_file/multi_file_reader.cpp and src/common/multi_file/union_by_name.cpp. What a
+# MultiFileReader of an extension could do otherwise is not ported; so there is no such class here, but its functions.
+# Files that union_by_name reads are read one after the other here.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE,
+    LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FileGlobInput, FILE_GLOB_ALLOW_EMPTY);
+from common.exception import (BinderException, InternalException, InvalidInputException, IOException, ParserException);
+from common.hive_partitioning import (HivePartitionName, hivePartitionsOf, isHiveNull);
+from common.column_index import (COLUMN_IDENTIFIER_EMPTY);
+from common.multi_file.base_file_reader import (BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.glob_multi_file_list import (GlobMultiFileList);
+from common.multi_file.multi_file_data import (COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILENAME);
+from common.multi_file.multi_file_list import (allFiles, FILE_EXPAND_NO_FILES, MultiFileList);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_states import (MultiFileBindData);
+from common.open_file_info import (OpenFileInfo);
+from common.string_util import (ciEquals, lower);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType, structInfo);
+from common.types.max_logical_type import (forceMaxLogicalType);
+from common.types.value import (Value, varcharValue);
+from function.cast.value_cast import (tryCastValue, tryCastValueStrictly);
+
+# ---- the files
+
+## ParsePaths
+pub func parsePaths(functionName: string, input: Value): list[string] {
+    if (input.isNull) {
+        throw ParserException(functionName + " cannot take NULL list as parameter");
+    }
+    if (input.valueType.id == LOGICAL_TYPE_ID_VARCHAR) {
+        return [input.text];
+    }
+    if (input.valueType.id != LOGICAL_TYPE_ID_LIST) {
+        throw InternalException("Unsupported type for MultiFileReader::ParsePaths");
+    }
+    var paths: list[string] = [];
+    for (path in input.children) {
+        if (path.isNull) {
+            throw ParserException(functionName + " reader cannot take NULL input as parameter");
+        }
+        if (path.valueType.id != LOGICAL_TYPE_ID_VARCHAR) {
+            throw ParserException(functionName + " reader can only take a list of strings as a parameter");
+        }
+        paths.push(path.text);
+    }
+    return paths;
+}
+
+## CreateFileList
+pub func fileListOf(context: ClientContextBase, functionName: string, paths: list[string],
+    input: FileGlobInput): MultiFileList {
+    let files = GlobMultiFileList(context, paths, input);
+    if (files.getExpandResult() == FILE_EXPAND_NO_FILES and input.behavior != FILE_GLOB_ALLOW_EMPTY) {
+        throw IOException(functionName + " needs at least one file to read");
+    }
+    return files;
+}
+
+# ---- the options
+
+func parseHiveTypes(context: ClientContextBase, value: Value, options: MultiFileOptions) {
+    if (value.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw InvalidInputException("'hive_types' only accepts a STRUCT('name':VARCHAR, ...), but '"
+            + value.valueType.toString() + "' was provided");
+    }
+    let names = structInfo(value.valueType).childNames;
+    for ((i, child) in value.children.enumerate()) {
+        if (child.valueType.id != LOGICAL_TYPE_ID_VARCHAR) {
+            throw InvalidInputException("hive_types: '" + names[i] + "' must be a VARCHAR, instead: '"
+                + child.valueType.toString() + "' was provided");
+        }
+        options.setHiveType(names[i], context.parseType(child.toString()));
+    }
+}
+
+## ParseOption: false for an option of the format.
+pub func parseFileOption(context: ClientContextBase, key: string, value: Value, given: MultiFileOptions): bool {
+    let options = given;
+    let name = lower(key);
+    if (name != "filename" and name != "hive_partitioning" and name != "union_by_name"
+        and name != "hive_types_autocast" and name != "hive_type_autocast" and name != "hive_types"
+        and name != "hive_type") {
+        return false;
+    }
+    if (value.isNull) {
+        throw InvalidInputException("Cannot use NULL as argument for \"" + key + "\"");
+    }
+    let isTrue = value.number != 0;
+    safe {
+        if (name == "filename") {
+            if (value.valueType.id == LOGICAL_TYPE_ID_VARCHAR) {
+                # the name of the column
+                options.filename = true;
+                options.filenameColumn = value.text;
+            } else {
+                match (tryCastValue(value, LogicalType(LOGICAL_TYPE_ID_BOOLEAN))) {
+                    Some(flag) => { options.filename = flag.number != 0; }
+                    None => {}
+                }
+            }
+        } else if (name == "hive_partitioning") {
+            options.hivePartitioning = isTrue;
+            options.autoDetectHivePartitioning = false;
+        } else if (name == "union_by_name") {
+            options.unionByName = isTrue;
+        } else if (name == "hive_types_autocast" or name == "hive_type_autocast") {
+            options.hiveTypesAutocast = isTrue;
+        } else {
+            parseHiveTypes(context, value, options);
+        }
+    }
+    return true;
+}
+
+# ---- hive partitions
+
+func hasKey(partitions: list[HivePartitionName], key: string): bool {
+    for (partition in partitions) {
+        if (partition.key == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## AutoDetectHivePartitioningInternal
+func areAllPartitioned(files: MultiFileList): bool {
+    let first = hivePartitionsOf(files.getFirstFile().path);
+    if (first.length() == 0) {
+        return false;
+    }
+    for (file in allFiles(files)) {
+        let partitions = hivePartitionsOf(file.path);
+        if (partitions.length() != first.length()) {
+            return false;
+        }
+        for (partition in partitions) {
+            if (not hasKey(first, partition.key)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+func typeOfPartition(text: string): LogicalType {
+    let value = varcharValue(text);
+    for (id in [LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_BIGINT]) {
+        let candidate = LogicalType(id);
+        if (tryCastValueStrictly(value, candidate).is_some()) {
+            return candidate;
+        }
+    }
+    return LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+}
+
+## AutoDetectHiveTypesInternal
+func detectHiveTypes(files: MultiFileList, options: MultiFileOptions) {
+    var keys: list[string] = [];
+    var detected: dict[string, LogicalType] = {};
+    for (file in allFiles(files)) {
+        let partitions = hivePartitionsOf(file.path);
+        if (partitions.length() == 0) {
+            return;
+        }
+        for (partition in partitions) {
+            let key = partition.key;
+            if (options.hiveTypeOf(key).is_some() or isHiveNull(partition.value)) {
+                continue;
+            }
+            let found = typeOfPartition(partition.value);
+            if (not detected.containsKey(key)) {
+                keys.push(key);
+                detected[key] = found;
+            } else if (not detected[key].equals(found)) {
+                detected[key] = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+            }
+        }
+    }
+    for (key in keys) {
+        if (options.hiveTypeOf(key).is_none()) {
+            options.setHiveType(key, detected[key]);
+        }
+    }
+}
+
+## AutoDetectHivePartitioning
+pub func detectHivePartitioning(files: MultiFileList, given: MultiFileOptions) {
+    let options = given;
+    if (files.getExpandResult() == FILE_EXPAND_NO_FILES) {
+        return;
+    }
+    let hasTypes = options.hiveTypes.length() > 0;
+    if (hasTypes and not options.autoDetectHivePartitioning and not options.hivePartitioning) {
+        throw InvalidInputException("cannot disable hive_partitioning when hive_types is enabled");
+    }
+    safe {
+        if (hasTypes and options.autoDetectHivePartitioning and not options.hivePartitioning) {
+            options.hivePartitioning = true;
+            options.autoDetectHivePartitioning = false;
+        }
+        if (options.autoDetectHivePartitioning) {
+            options.hivePartitioning = areAllPartitioned(files);
+        }
+    }
+    if (options.hivePartitioning and options.hiveTypesAutocast) {
+        detectHiveTypes(files, options);
+    }
+}
+
+## The partitions of the first file; an error when another one has others.
+func checkedPartitions(files: MultiFileList, options: MultiFileOptions): list[HivePartitionName] {
+    let first = files.getFirstFile().path;
+    let partitions = hivePartitionsOf(first);
+    for (file in allFiles(files)) {
+        let own = hivePartitionsOf(file.path);
+        var problem = "";
+        for (partition in partitions) {
+            if (problem == "" and not hasKey(own, partition.key)) {
+                problem = ": key \"" + partition.key + "\" not found";
+            }
+        }
+        if (problem == "" and own.length() == partitions.length()) {
+            continue;
+        }
+        let text = "Hive partition mismatch between file \"" + first + "\" and \"" + file.path + "\"" + problem;
+        if (options.autoDetectHivePartitioning) {
+            throw InternalException(text + "(hive partitioning was autodetected)");
+        }
+        throw BinderException(text);
+    }
+    # VerifyHiveTypesArePartitions
+    for (hiveType in options.hiveTypes) {
+        if (not hasKey(partitions, hiveType.name)) {
+            throw InvalidInputException("Unknown hive_type: \"" + hiveType.name
+                + "\" does not appear to be a partition");
+        }
+    }
+    return partitions;
+}
+
+# ---- the columns
+
+func placeOfColumn(names: list[string], name: string): int {
+    for ((i, other) in names.enumerate()) {
+        if (ciEquals(other, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## BindOptions: the columns of the files with those for the name and the partitions.
+pub func bindFileOptions(data: MultiFileBindData, fileNames: list[string], fileTypes: list[LogicalType]) {
+    let options = data.options;
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    var names = fileNames;
+    var types = fileTypes;
+    if (options.filename) {
+        if (names.contains(options.filenameColumn)) {
+            throw BinderException("Option filename adds column \"" + options.filenameColumn
+                + "\", but a column with this name is also in the file. Try setting a different name: "
+                + "filename='<filename column name>'");
+        }
+        data.reader.setFilenameColumn(names.length());
+        names.push(options.filenameColumn);
+        types.push(text);
+    }
+    if (options.hivePartitioning) {
+        let partitions = checkedPartitions(data.files, options);
+        for (partition in partitions) {
+            let partitionType: LogicalType = options.hiveTypeOf(partition.key) ?? text;
+            var place = placeOfColumn(names, partition.key);
+            if (place >= 0) {
+                # the file has such a column too: the partition counts
+                types[place] = partitionType;
+            } else {
+                place = names.length();
+                names.push(partition.key);
+                types.push(partitionType);
+            }
+            data.reader.addHivePartition(partition.key, place);
+        }
+    }
+    data.setColumns(names, types);
+}
+
+## GetVirtualColumns
+pub func addFileColumns(data: MultiFileBindData, out: VirtualColumns) {
+    let filename = data.reader.filenameColumn;
+    if (filename == -1 or filename == COLUMN_IDENTIFIER_FILENAME) {
+        data.reader.setFilenameColumn(COLUMN_IDENTIFIER_FILENAME);
+        out.add(COLUMN_IDENTIFIER_FILENAME, "filename", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+    }
+    out.add(COLUMN_IDENTIFIER_FILE_INDEX, "file_index", LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+    out.add(COLUMN_IDENTIFIER_EMPTY, "", LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+}
+
+## CombineUnionTypes, for all files
+func uniteColumns(data: MultiFileBindData, readers: list[BaseUnionData]) {
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    var places: dict[string, int] = {};
+    for (reader in readers) {
+        for ((i, name) in reader.names.enumerate()) {
+            let key = lower(name);
+            let own = reader.types[i];
+            if (places.containsKey(key)) {
+                let place = places[key];
+                types[place] = forceMaxLogicalType(types[place], own);
+            } else {
+                places[key] = names.length();
+                names.push(name);
+                types.push(own);
+            }
+        }
+    }
+    bindFileOptions(data, names, types);
+}
+
+## BindUnionReader: opens all files for the columns of all.
+pub func bindUnionReader(context: ClientContextBase, data: MultiFileBindData, options: BaseFileReaderOptions) {
+    let given = data;
+    var readers: list[BaseUnionData] = [];
+    let files: list[OpenFileInfo] = allFiles(data.files);
+    for ((i, file) in files.enumerate()) {
+        let reader = data.format.readerToBind(context, file, options, data.options);
+        readers.push(reader.unionData(i));
+    }
+    uniteColumns(data, readers);
+    safe {
+        given.unionReaders = readers;
+    }
+    data.setInitialReader(readers[0].reader);
+}
+
+## BindReader: the columns of the first file, or of all with union_by_name.
+pub func bindFirstReader(context: ClientContextBase, data: MultiFileBindData, options: BaseFileReaderOptions) {
+    if (data.options.unionByName) {
+        bindUnionReader(context, data, options);
+        return;
+    }
+    let reader = data.format.readerToBind(context, data.files.getFirstFile(), options, data.options);
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (column in reader.columns) {
+        names.push(column.name);
+        types.push(column.columnType);
+    }
+    data.setInitialReader(Some(reader));
+    bindFileOptions(data, names, types);
+}

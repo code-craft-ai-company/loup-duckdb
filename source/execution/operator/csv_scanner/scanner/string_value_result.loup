@@ -1,0 +1,978 @@
+@mode(host.dual)
+
+# The values that a scanner reads from a CSV file.
+# Upstream: StringValueResult and LineError of
+# src/execution/operator/csv_scanner/scanner/string_value_scanner.cpp and
+# src/include/duckdb/execution/operator/csv_scanner/string_value_scanner.hpp.
+# debug_set_max_line_length is not ported.
+
+from common.enum_util import (LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ,
+    LOGICAL_TYPE_ID_VARCHAR, logicalTypeIdToChars);
+from common.exception import (InternalException, InvalidInputException);
+from common.index_map import (IndexSet);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.operator.csv_scanner.buffer_manager.csv_buffer import (CsvBufferHandle);
+from execution.operator.csv_scanner.csv_option import (NEW_LINE_CARRY_ON);
+from execution.operator.csv_scanner.scanner.base_scanner import (ScannerResult, ScanStatus);
+from execution.operator.csv_scanner.scanner.line_position import (CsvLine, HeldBuffers, lineBetween, LinePosition,
+    validText);
+from execution.operator.csv_scanner.scanner.scanned_file import (CsvScannedFile);
+from execution.operator.csv_scanner.scanner.scanner_boundary import (CsvIterator);
+from execution.operator.csv_scanner.scanner.value_column import (isCastDirectly, ValueColumn);
+from execution.operator.csv_scanner.state_machine.csv_state import (CSV_STATE_CARRIAGE_RETURN,
+    CSV_STATE_RECORD_SEPARATOR, CsvStates);
+from execution.operator.csv_scanner.state_machine.csv_state_machine import (CsvStateMachine);
+from execution.operator.csv_scanner.util.csv_error import (CSV_ERROR_CAST, CSV_ERROR_INVALID_ENCODING,
+    CSV_ERROR_INVALID_STATE, CSV_ERROR_MAXIMUM_LINE_SIZE, CSV_ERROR_TOO_FEW_COLUMNS, CSV_ERROR_TOO_MANY_COLUMNS,
+    CSV_ERROR_UNTERMINATED_QUOTES, csvCastError, CsvError, CsvErrorHandler, CsvErrorPlace, incorrectColumnAmountError,
+    invalidStateError, invalidUtf8Error, lineSizeError, nullPaddingError, unterminatedQuotesError);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from function.scalar.strftime_format import (StrTimeFormat);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.unicode.utf8 import (isUtf8);
+from os.memory import (load64, load8, store64);
+from platform.allocator import (allocateBytes, freeBytes);
+
+const STRING_SIZE: int = 16;
+const SPACE: int = 32;
+## The bytes that are kept for a row: where its line begins and ends.
+const LINE_SIZE: int = 48;
+
+## StringValueScanner::LINE_FINDER_ID: a scanner that only finds out where a line begins.
+pub const LINE_FINDER_ID: int = -1;
+
+## CurrentError
+class LineProblem {
+    pub let kind: int;
+    ## The column of the file, and that of the chunk.
+    pub let column: int;
+    pub let chunkColumn: int;
+    pub let position: LinePosition;
+    pub var message: string = "";
+
+    pub func constructor(kind: int, column: int, chunkColumn: int, position: LinePosition) {
+        this.kind = kind;
+        this.column = column;
+        this.chunkColumn = chunkColumn;
+        this.position = position;
+    }
+}
+
+func isBeginOf(data: int, n: int, whole: TextBuffer): bool {
+    if (n > whole.size) {
+        return false;
+    }
+    for (i in 0..n) {
+        if (load8(whole.address + i) != load8(data + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## RemoveEscape
+pub func removeEscape(data: int, n: int, escape: int, quote: int, isStrict: bool, out: TextBuffer) {
+    out.clear();
+    var isAfterEscape = false;
+    for (a in data..data + n) {
+        let c = load8(a);
+        if (c == escape and not isAfterEscape) {
+            isAfterEscape = true;
+        } else {
+            if (c != quote or isAfterEscape or not isStrict) {
+                out.addByte(c);
+            }
+            isAfterEscape = false;
+        }
+    }
+}
+
+## StringValueResult
+pub class StringValueResult : ScannerResult implements Finalizable {
+    let columns: list[ValueColumn];
+    pub let columnCount: int;
+    let nullTexts: list[TextBuffer];
+    let nullPadding: bool;
+    let ignoresErrors: bool;
+    pub let isStrict: bool;
+    let extraDelimiterBytes: int;
+    pub let ignoresEmptyValues: bool;
+    ## Of the current buffer, but as long as a value of two buffers is read, of the one before.
+    var address: int = 0;
+    var bufferSize: int = 0;
+    let requestedSize: int;
+    pub let chunk: DataChunk;
+    ## The rows so far. It can be -1 for a moment, when a line is taken out.
+    pub var rows: int = 0;
+    pub var column: int = 0;
+    pub var chunkColumn: int = 0;
+    let errors: CsvErrorHandler;
+    let iterator: CsvIterator;
+    let status: ScanStatus;
+    ## The current line, and for each row its line.
+    pub let lineBegin: LinePosition;
+    pub let lineEnd: LinePosition;
+    let linePlaces: int;
+    let linePlacesSize: int;
+    ## The rows that there is room for: more than `capacity`, for the empty lines.
+    let room: int;
+    var positionBeforeComment: int = 0;
+    pub var addedLastLine: bool = false;
+    pub var hasQuotedNewLine: bool = false;
+    ## Whether this only tries where a line begins.
+    let isTrying: bool;
+    pub let isSniffing: bool;
+    let file: CsvScannedFile?;
+    let names: list[string];
+    let path: string;
+    let hasIcu: bool;
+    ## For each column of the file whether it is read, when not all are.
+    let isProjected: list[bool];
+    pub let buffers: HeldBuffers;
+    # LineError
+    var problems: list[LineProblem] = [];
+    var hasProblem: bool = false;
+    ## Rows that have to go.
+    pub var brokenRows: IndexSet;
+    pub var firstLineIsComment: bool = false;
+    ## Room for a string_t.
+    let cell: int;
+    let unescaped: TextBuffer;
+    let stripped: TextBuffer;
+    var isClosed: bool = false;
+
+    pub func constructor(states: CsvStates, machine: CsvStateMachine, buffer: CsvBufferHandle?, capacity: int,
+        errors: CsvErrorHandler, iterator: CsvIterator, file: CsvScannedFile?, status: ScanStatus, isSniffing: bool,
+        path: string, scannerIndex: int, hasIcu: bool) {
+        super(states, machine, capacity);
+        let options = machine.options;
+        let dialect = machine.dialect;
+        let count = dialect.columnCount;
+        this.columnCount = count;
+        this.nullPadding = options.nullPadding;
+        this.ignoresErrors = options.ignoresErrors();
+        this.isStrict = machine.machine.strictMode.isTrue();
+        let delimiter = dialect.machine.delimiter.text;
+        this.extraDelimiterBytes = if (delimiter == "") { 0 } else { delimiter.byteLength() - 1 };
+        this.ignoresEmptyValues = (delimiter == "" or delimiter.byteAt(0) != SPACE)
+            and dialect.machine.quote.number != SPACE and dialect.machine.escape.number != SPACE
+            and dialect.machine.comment.number != SPACE;
+        this.errors = errors;
+        this.iterator = iterator;
+        this.status = status;
+        this.lineBegin = LinePosition();
+        this.lineEnd = LinePosition();
+        this.isTrying = scannerIndex == LINE_FINDER_ID;
+        this.isSniffing = isSniffing;
+        this.file = file;
+        this.path = path;
+        this.hasIcu = hasIcu;
+        this.buffers = HeldBuffers();
+        this.brokenRows = IndexSet();
+        this.cell = allocateBytes(STRING_SIZE);
+        this.unescaped = TextBuffer();
+        this.stripped = TextBuffer();
+        this.chunk = DataChunk();
+        this.nullTexts = nullTextBuffers(options.nullTexts);
+
+        # the types: `kinds` tells which texts have to be UTF-8
+        var types: list[LogicalType] = [];
+        var validated: list[bool] = [];
+        var names: list[string] = [];
+        var projected: list[bool] = [];
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        match (file) {
+            Some(scanned) => {
+                if (buffer.is_some() and scanned.types.length() > count) {
+                    throw InvalidInputException("Mismatch between the number of columns (" + count.to_string()
+                        + ") in the CSV file and what is expected in the scanner ("
+                        + scanned.types.length().to_string() + ").");
+                }
+                for (t in scanned.types) {
+                    if (not t.isJson() and isCastDirectly(t, hasIcu)) {
+                        types.push(t);
+                        validated.push(true);
+                    } else {
+                        types.push(text);
+                        validated.push(t.id == LOGICAL_TYPE_ID_VARCHAR or t.isNested());
+                    }
+                }
+                names = scanned.names;
+                if (scanned.isProjected.contains(false)) {
+                    projected = scanned.isProjected;
+                }
+            }
+            None => {
+                for (i in 0..count) {
+                    names.push("Column_" + i.to_string());
+                }
+            }
+        }
+        if (projected.length() == 0) {
+            # there can be columns of NULLs at the end that are not wanted
+            while (types.length() < count) {
+                types.push(text);
+                validated.push(true);
+            }
+        }
+        this.names = names;
+        this.isProjected = projected;
+        let room = capacity + options.nullTexts.length() + 1;
+        this.chunk.initialize(types, room);
+        var columns: list[ValueColumn] = [];
+        let separator = options.decimalSeparator.byteAt(0);
+        for ((i, vector) in this.chunk.data.enumerate()) {
+            let format = formatFor(options, types[i].id);
+            columns.push(ValueColumn(vector, validated[i], separator, format));
+        }
+        this.columns = columns;
+        this.room = room;
+        this.linePlacesSize = room * LINE_SIZE;
+        this.linePlaces = allocateBytes(this.linePlacesSize);
+        match (buffer) {
+            Some(held) => {
+                this.buffers.put(held);
+                this.address = held.address;
+                this.bufferSize = held.size;
+                this.requestedSize = held.requestedSize;
+                this.last.set(held.index, iterator.position, held.size);
+                this.lineBegin.set(iterator.bufferIndex, iterator.position, held.size);
+                this.lineEnd.take(this.lineBegin);
+                if (iterator.isFirst) {
+                    status.addLines(dialect.skipRows.number + dialect.header.number);
+                    if (status.linesRead == 0) {
+                        this.skipBom();
+                    }
+                }
+            }
+            None => { this.requestedSize = 0; }
+        }
+    }
+
+    pub modifier func finalize() {
+        this.close();
+        freeBytes(this.cell, STRING_SIZE);
+        freeBytes(this.linePlaces, this.linePlacesSize);
+    }
+
+    ## ~StringValueResult: tells how many lines there were.
+    pub safe func close() {
+        let me = this;
+        if (me.isClosed) {
+            return;
+        }
+        me.isClosed = true;
+        if (me.address == 0) {
+            return;
+        }
+        me.errors.addLines(me.iterator.boundaryIndex, me.status.linesRead);
+        if (not me.iterator.isDone) {
+            # the query ended early, as with LIMIT, and the number of a line would be wrong
+            me.errors.hideLines();
+        }
+    }
+
+    ## StringUtil::SkipBOM
+    func skipBom() {
+        let a = this.address;
+        let it = this.iterator;
+        if (this.bufferSize >= 3 and it.position == 0 and load8(a) == 0xEF and load8(a + 1) == 0xBB
+            and load8(a + 2) == 0xBF) {
+            it.moveTo(it.bufferIndex, 3);
+        }
+    }
+
+    pub safe func useBuffer(address: int, size: int) {
+        let me = this;
+        me.address = address;
+        me.bufferSize = size;
+    }
+
+    pub func isProjecting(): bool { return this.isProjected.length() > 0; }
+
+    func isLeftOut(column: int): bool {
+        return column < this.isProjected.length() and not this.isProjected[column];
+    }
+
+    ## Whether the current column is not read; then goes to the next one.
+    pub safe func skipsColumn(): bool {
+        let me = this;
+        if (not me.isLeftOut(me.column)) {
+            return false;
+        }
+        me.column = me.column + 1;
+        return true;
+    }
+
+    func escapeByte(): int { return this.machine.dialect.machine.escape.number; }
+
+    # ---- the problems of a line
+
+    pub safe func addProblem(kind: int) { this.addProblemIn(kind, this.column); }
+
+    ## LineError::Insert
+    safe func addProblemIn(kind: int, column: int) {
+        let me = this;
+        me.hasProblem = true;
+        if (not me.ignoresErrors) {
+            me.problems.push(LineProblem(kind, column, me.chunkColumn, me.last.copy()));
+        }
+    }
+
+    pub func hasProblemOf(kind: int): bool {
+        for (problem in this.problems) {
+            if (problem.kind == kind) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## Whether there is a problem other than one line that is too long.
+    pub func hasOtherProblem(): bool {
+        let n = this.problems.length();
+        return n > 0 and (n != 1 or this.problems[0].kind != CSV_ERROR_MAXIMUM_LINE_SIZE);
+    }
+
+    ## The text for a value that could not be cast.
+    pub safe func addCastProblem(data: int, n: int) {
+        let me = this;
+        me.addProblem(CSV_ERROR_CAST);
+        if (not me.ignoresErrors) {
+            let t = me.columns[me.chunkColumn].valueType;
+            let problem = me.problems[me.problems.length() - 1];
+            problem.message = castMessage(data, n, logicalTypeIdToChars(t.id));
+        }
+    }
+
+    ## The current line, for an error.
+    pub func currentLine(): CsvLine {
+        return lineBetween(this.lineBegin, this.lineEnd, this.buffers, this.printsLines());
+    }
+
+    ## PrintErrorLine
+    pub func printsLines(): bool {
+        let options = this.machine.options;
+        return this.capacity != 1 and (options.storeRejects.isTrue() or not options.ignoreErrors.isTrue());
+    }
+
+    ## Where an error at `position` of the current line is.
+    func placeOf(position: LinePosition): CsvErrorPlace {
+        let line = this.currentLine();
+        return CsvErrorPlace(this.iterator.boundaryIndex, this.status.linesRead, line.text,
+            this.lineBegin.inFile(this.requestedSize, line.hasNewLine),
+            position.inFile(this.requestedSize, line.hasNewLine and this.lineBegin.isSame(position)));
+    }
+
+    func errorOfProblem(problem: LineProblem): CsvError {
+        let options = this.machine.options;
+        let place = this.placeOf(problem.position);
+        let column = problem.column;
+        let path = this.path;
+        let kind = problem.kind;
+        if (kind == CSV_ERROR_TOO_MANY_COLUMNS or kind == CSV_ERROR_TOO_FEW_COLUMNS) {
+            return incorrectColumnAmountError(options, column, place, path);
+        }
+        if (kind == CSV_ERROR_INVALID_ENCODING) {
+            return invalidUtf8Error(options, column, place, path);
+        }
+        if (kind == CSV_ERROR_UNTERMINATED_QUOTES) {
+            return unterminatedQuotesError(options, column, place, path);
+        }
+        if (kind == CSV_ERROR_CAST) {
+            let name = if (column < this.names.length()) { this.names[column] } else { "" };
+            let typeName = if (column < this.columnCount and problem.chunkColumn < this.columns.length()) {
+                logicalTypeIdToChars(this.columns[problem.chunkColumn].valueType.id) } else { "INVALID" };
+            return csvCastError(options, name, problem.message, column, place, typeName, path);
+        }
+        if (kind == CSV_ERROR_MAXIMUM_LINE_SIZE) {
+            return lineSizeError(options, place.boundaryIndex, place.lineInBoundary, place.line, place.linePosition,
+                path);
+        }
+        if (kind == CSV_ERROR_INVALID_STATE) {
+            return invalidStateError(options, column, place, path);
+        }
+        throw InvalidInputException("CSV Error not allowed when inserting row");
+    }
+
+    ## LineError::Reset
+    safe func clearProblems() {
+        let me = this;
+        me.problems = [];
+        me.hasProblem = false;
+    }
+
+    ## LineError::HandleErrors: whether the line had problems; it is taken out then.
+    pub safe func handleProblems(): bool {
+        let me = this;
+        let skipsSniffing = me.isSniffing and me.hasProblemOf(CSV_ERROR_INVALID_ENCODING);
+        if ((me.ignoresErrors or skipsSniffing) and me.hasProblem) {
+            me.removeLastLine();
+            me.clearProblems();
+            return true;
+        }
+        let problems = me.problems;
+        for (problem in problems) {
+            let error = me.errorOfProblem(problem);
+            if (problem.kind == CSV_ERROR_INVALID_ENCODING) {
+                match (me.file) {
+                    Some(file) => {
+                        if (not isCastDirectly(file.types[problem.column], me.hasIcu)) {
+                            me.rows = me.rows - 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            me.errors.add(error, me.isTrying);
+        }
+        if (me.hasProblem and not me.isTrying) {
+            if (me.isSniffing) {
+                me.removeLastLine();
+            } else {
+                # it goes later, with the other ones
+                if (me.rows >= 0) {
+                    me.brokenRows.insert(me.rows);
+                }
+                me.column = 0;
+                me.chunkColumn = 0;
+            }
+            me.clearProblems();
+            return true;
+        }
+        return false;
+    }
+
+    # ---- values
+
+    ## Whether the value is NULL.
+    func isNullText(data: int, n: int): bool {
+        let isEscapedNull = not this.isStrict and this.isEscaped and not this.isQuoted and n == 1;
+        for (known in this.nullTexts) {
+            let size = known.size;
+            if (size == 2 and load8(known.address) == this.machine.machine.escape.number) {
+                # as \N, whose escape is not in the value any more
+                if (isEscapedNull and load8(known.address + 1) == load8(data)) {
+                    return true;
+                }
+            } else if (n == size and not isEscapedNull and isBeginOf(data, n, known)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    func mayBeNull(): bool { return not this.isQuoted or this.machine.options.allowQuotedNulls; }
+
+    ## HandleTooManyColumnsError: whether the value is behind the last column, and refused or left out.
+    pub safe func hasTooManyColumns(data: int, n: int): bool {
+        let me = this;
+        if (me.column < me.columnCount) {
+            return false;
+        }
+        if (not me.isStrict) {
+            me.status.setUnstrict();
+            return false;
+        }
+        var isError = true;
+        if (me.column == me.columnCount and me.mayBeNull()) {
+            # one NULL is allowed there
+            for (known in me.nullTexts) {
+                if (isBeginOf(data, n, known)) {
+                    isError = false;
+                    break;
+                }
+            }
+        }
+        if (isError) {
+            me.addProblem(CSV_ERROR_TOO_MANY_COLUMNS);
+            me.column = me.column + 1;
+        }
+        return true;
+    }
+
+    func isNotNullColumn(column: int): bool {
+        let flags = this.machine.options.forceNotNull;
+        return column < flags.length() and flags[column];
+    }
+
+    ## AddValueToVector; the text is copied when `isCopied`.
+    pub safe func addText(data: int, n: int, isCopied: bool = false) {
+        let me = this;
+        if (me.hasTooManyColumns(data, n) or me.column >= me.columnCount or me.skipsColumn()) {
+            return;
+        }
+        let row = me.rows;
+        let place = me.chunkColumn;
+        if (me.mayBeNull() and me.isNullText(data, n)) {
+            if (me.isNotNullColumn(place)) {
+                if (me.columns[place].isText) {
+                    me.columns[place].setEmpty(row);
+                } else {
+                    me.addProblem(CSV_ERROR_CAST);
+                }
+            } else {
+                me.columns[place].setInvalid(row);
+            }
+            me.column = me.column + 1;
+            me.chunkColumn = place + 1;
+            return;
+        }
+        let column = me.columns[place];
+        if (column.isText) {
+            if (column.validatesUtf8 and not isUtf8(data, n)) {
+                if (me.isSniffing and not me.machine.options.ignoreErrors.isTrue()) {
+                    me.throwUnicodeError();
+                }
+                me.addProblem(CSV_ERROR_INVALID_ENCODING);
+                column.setEmpty(row);
+            } else {
+                column.setText(row, data, n, isCopied);
+            }
+        } else {
+            me.addCast(column, row, data, n);
+        }
+        me.column = me.column + 1;
+        me.chunkColumn = place + 1;
+    }
+
+    func addCast(column: ValueColumn, row: int, data: int, n: int) {
+        let separator = this.machine.options.thousandsSeparator;
+        if (separator == 0 or not column.isNumeric) {
+            if (not column.setCast(row, data, n, this.cell)) {
+                this.addCastProblem(data, n);
+            }
+            return;
+        }
+        # RemoveSeparator
+        let plain = this.stripped;
+        plain.clear();
+        for (a in data..data + n) {
+            let c = load8(a);
+            if (c != separator) {
+                plain.addByte(c);
+            }
+        }
+        if (not column.setCast(row, plain.address, plain.size, this.cell)) {
+            this.addCastProblem(plain.address, plain.size);
+        }
+    }
+
+    ## HandleUnicodeError
+    func throwUnicodeError() {
+        let place = this.placeOf(this.last);
+        let error = invalidUtf8Error(this.machine.options, this.column, place, this.path);
+        this.errors.add(error, true);
+    }
+
+    ## AddQuotedValue
+    func addQuoted(position: int) {
+        if (not this.isUnquoted) {
+            this.addProblem(CSV_ERROR_UNTERMINATED_QUOTES);
+        }
+        let from_ = this.address + this.quotedPosition + 1;
+        var n = 0;
+        var isEmpty = position < this.last.position + 2;
+        if (position > this.quotedPosition + 1) {
+            n = position - this.quotedPosition - 1;
+            while (n > 0 and this.ignoresEmptyValues and load8(from_ + n - 1) == SPACE) {
+                n = n - 1;
+            }
+            if (n == 0) {
+                isEmpty = true;
+            } else {
+                n = n - 1;
+            }
+        }
+        this.addEscaped(from_, n, isEmpty);
+        this.clearQuoted();
+    }
+
+    pub safe func clearQuoted() { let me = this; me.isQuoted = false; }
+    pub safe func clearEscaped() { let me = this; me.isEscaped = false; }
+
+    ## AddPossiblyEscapedValue
+    safe func addEscaped(data: int, n: int, isEmpty: bool) {
+        let me = this;
+        if (me.isEscaped) {
+            if (me.skipsColumn()) {
+                me.isEscaped = false;
+                return;
+            }
+            if (me.column >= me.columnCount and not me.isStrict) {
+                me.status.setUnstrict();
+                return;
+            }
+            if (not me.hasTooManyColumns(data, n)) {
+                if (me.columns[me.chunkColumn].isText) {
+                    me.addUnescaped(data, n);
+                } else {
+                    # only texts can have escapes
+                    me.addCastProblem(data, n);
+                    me.column = me.column + 1;
+                    me.chunkColumn = me.chunkColumn + 1;
+                }
+            }
+        } else {
+            me.addText(data, if (isEmpty) { 0 } else { n });
+        }
+        me.isEscaped = false;
+    }
+
+    func addUnescaped(data: int, n: int) {
+        let bytes = this.unescaped;
+        this.unescapeInto(data, n, bytes);
+        this.addText(bytes.address, bytes.size, true);
+    }
+
+    pub func unescapeInto(data: int, n: int, out: TextBuffer) {
+        let dialect = this.machine.dialect.machine;
+        removeEscape(data, n, dialect.escape.number, dialect.quote.number, dialect.strictMode.isTrue(), out);
+    }
+
+    ## HandleMultiDelimiter: the size of the value that ends with the delimiter at this place.
+    func sizeBefore(position: int): int {
+        let from_ = this.last.position;
+        let extra = this.extraDelimiterBytes;
+        if (position >= from_ + extra) {
+            return position - from_ - extra;
+        }
+        if (position == from_) {
+            return 0;
+        }
+        throw InternalException("Value size is lower than the number of extra delimiter bytes in the "
+            + "HandleMultiDelimiter(). buffer_pos = " + position.to_string() + ", last_position.buffer_pos = "
+            + from_.to_string() + ", extra_delimiter_bytes = " + extra.to_string());
+    }
+
+    pub override safe func addValue(position: int) {
+        let me = this;
+        let from_ = me.last.position;
+        if (from_ > position) {
+            return;
+        }
+        if (me.isQuoted) {
+            me.addQuoted(position - me.extraDelimiterBytes);
+        } else if (me.isEscaped) {
+            me.addEscaped(me.address + from_, position - from_, false);
+        } else {
+            me.addText(me.address + from_, me.sizeBefore(position));
+        }
+        me.last.moveTo(position + 1);
+    }
+
+    # ---- lines
+
+    pub override safe func addRow(position: int): bool {
+        let me = this;
+        let from_ = me.last.position;
+        if (from_ <= position) {
+            if (me.isQuoted) {
+                me.addQuoted(position);
+            } else if (me.isEscaped) {
+                me.addEscaped(me.address + from_, position - from_, position == from_);
+            } else {
+                me.addText(me.address + from_, position - from_);
+            }
+            let isDouble = me.machine.dialect.machine.newLine.number == NEW_LINE_CARRY_ON
+                and me.states.now != CSV_STATE_RECORD_SEPARATOR;
+            me.last.moveTo(position + (if (isDouble) { 2 } else { 1 }));
+        }
+        return me.endRow();
+    }
+
+    ## Moves the current line: it began where the last one ended and ends here.
+    pub func moveLine() {
+        this.lineBegin.take(this.lineEnd);
+        this.lineEnd.set(this.iterator.bufferIndex, this.iterator.position, this.bufferSize);
+    }
+
+    ## AddRowInternal
+    pub safe func endRow(): bool {
+        let me = this;
+        me.moveLine();
+        let options = me.machine.options;
+        if (me.lineEnd.distanceFrom(me.lineBegin) > options.maximumLineSize.number) {
+            me.addProblemIn(CSV_ERROR_MAXIMUM_LINE_SIZE, 1);
+        }
+        if (not me.nullPadding) {
+            for (missing in me.column..me.columnCount) {
+                me.addProblemIn(CSV_ERROR_TOO_FEW_COLUMNS, missing - 1);
+            }
+        }
+        let filled = me.chunkColumn;
+        if (me.handleProblems()) {
+            # what was not written of the row must not be read
+            if (me.rows >= 0 and me.brokenRows.contains(me.rows)) {
+                for (i in filled..me.columns.length()) {
+                    me.columns[i].setInvalid(me.rows);
+                }
+            }
+            return me.finishRow();
+        }
+        me.checkPaddedNewLine();
+        me.hasQuotedNewLine = false;
+        if (me.column < me.columnCount) {
+            if (me.nullPadding) {
+                me.padRow();
+            } else {
+                if (not me.ignoresErrors) {
+                    let place = me.placeOf(me.last);
+                    let error = incorrectColumnAmountError(options, me.column - 1, place, me.path);
+                    me.errors.add(error, me.isTrying);
+                }
+                me.removeLastLine();
+            }
+        }
+        me.column = 0;
+        me.chunkColumn = 0;
+        return me.finishRow();
+    }
+
+    safe func padRow() {
+        let me = this;
+        while (me.column < me.columnCount) {
+            let isEmpty = me.isNotNullColumn(me.column);
+            if (me.skipsColumn()) {
+                continue;
+            }
+            let column = me.columns[me.chunkColumn];
+            if (isEmpty) {
+                column.setEmpty(me.rows);
+            } else {
+                column.setInvalid(me.rows);
+            }
+            me.column = me.column + 1;
+            me.chunkColumn = me.chunkColumn + 1;
+        }
+    }
+
+    ## Notes the line of the row and goes to the next one; whether the chunk is full.
+    safe func finishRow(): bool {
+        let me = this;
+        if (me.rows >= 0) {
+            let a = me.linePlaces + me.rows * LINE_SIZE;
+            storePosition(a, me.lineBegin);
+            storePosition(a + 24, me.lineEnd);
+        }
+        me.rows = me.rows + 1;
+        return me.rows >= me.capacity;
+    }
+
+    ## Where the line of the row begins, and where it ends.
+    pub func lineBeginOf(row: int): LinePosition { return loadPosition(this.linePlaces + row * LINE_SIZE); }
+    pub func lineEndOf(row: int): LinePosition { return loadPosition(this.linePlaces + row * LINE_SIZE + 24); }
+
+    ## NullPaddingQuotedNewlineCheck
+    pub func checkPaddedNewLine() {
+        if (this.nullPadding and this.iterator.hasBoundary and this.hasQuotedNewLine) {
+            let error = nullPaddingError(this.machine.options, this.iterator.boundaryIndex, this.status.linesRead,
+                this.path);
+            this.errors.add(error, true);
+        }
+    }
+
+    ## RemoveLastLine
+    pub safe func removeLastLine() {
+        let me = this;
+        if (me.rows >= 0) {
+            for (i in 0..me.chunkColumn) {
+                me.columns[i].setValid(me.rows);
+            }
+        }
+        me.column = 0;
+        me.chunkColumn = 0;
+        me.rows = me.rows - 1;
+    }
+
+    pub override safe func emptyLine(position: int): bool {
+        let me = this;
+        let it = me.iterator;
+        let isDouble = me.states.now == CSV_STATE_CARRIAGE_RETURN
+            and me.machine.dialect.machine.newLine.number == NEW_LINE_CARRY_ON;
+        me.last.set(it.bufferIndex, it.position + (if (isDouble) { 2 } else { 1 }), me.bufferSize);
+        if (me.columnCount != 1) {
+            return false;
+        }
+        # an empty line is a value then
+        for (known in me.nullTexts) {
+            if (known.size == 0) {
+                if (me.isNotNullColumn(0)) {
+                    me.columns[0].setEmpty(me.rows);
+                } else {
+                    me.columns[0].setInvalid(me.rows);
+                }
+                storePosition(me.linePlaces + me.rows * LINE_SIZE, me.lineBegin);
+                storePosition(me.linePlaces + me.rows * LINE_SIZE + 24, me.lineBegin);
+                me.rows = me.rows + 1;
+            }
+        }
+        return me.rows >= me.capacity;
+    }
+
+    pub override safe func setComment(position: int) {
+        let me = this;
+        if (not me.isComment) {
+            me.positionBeforeComment = position;
+            me.isComment = true;
+        }
+    }
+
+    pub override safe func unsetComment(position: int): bool {
+        let me = this;
+        var isFull = false;
+        var hasValues = me.column != 0;
+        if (me.last.position < me.positionBeforeComment) {
+            hasValues = false;
+            for (a in me.address + me.last.position..me.address + me.positionBeforeComment) {
+                if (load8(a) != SPACE) {
+                    hasValues = true;
+                    break;
+                }
+            }
+        }
+        if (hasValues) {
+            isFull = me.addRow(me.positionBeforeComment);
+        }
+        if (me.rows == 0) {
+            me.firstLineIsComment = true;
+        }
+        me.isComment = false;
+        let isDouble = me.machine.dialect.machine.newLine.number == NEW_LINE_CARRY_ON;
+        me.last.moveTo(position + (if (isDouble) { 2 } else { 1 }));
+        me.moveLine();
+        me.column = 0;
+        me.chunkColumn = 0;
+        return isFull;
+    }
+
+    pub override safe func quotedNewLine() { let me = this; me.hasQuotedNewLine = true; }
+
+    pub override safe func invalidState() {
+        let me = this;
+        if (me.isQuoted) {
+            me.addProblem(CSV_ERROR_UNTERMINATED_QUOTES);
+            return;
+        }
+        let line = me.currentLine();
+        let place = CsvErrorPlace(me.iterator.boundaryIndex, me.status.linesRead, line.text,
+            me.lineBegin.inFile(me.requestedSize, line.hasNewLine), me.last.inFile(me.requestedSize, line.hasNewLine));
+        let error = invalidStateError(me.machine.options, me.column, place, me.path);
+        me.errors.add(error, true);
+    }
+
+    # ---- chunks
+
+    ## Goes on with an empty chunk.
+    pub safe func reset() {
+        let me = this;
+        if (me.rows == 0) {
+            return;
+        }
+        me.rows = 0;
+        me.column = 0;
+        me.chunkColumn = 0;
+        for (column in me.columns) {
+            column.setAllValid(me.room);
+        }
+        let it = me.iterator;
+        me.buffers.keepOnly(it.bufferIndex);
+        let size: int = match (me.buffers.find(it.bufferIndex)) { Some(held) => { held.size } None => { 0 } };
+        me.clearProblems();
+        me.brokenRows = IndexSet();
+        me.lineBegin.set(it.bufferIndex, it.position, size);
+        me.lineEnd.take(me.lineBegin);
+    }
+
+    ## ToChunk
+    pub func toChunk(): DataChunk {
+        if (this.rows < 0) {
+            throw InternalException("CSVScanner: ToChunk() function. Has a negative number of rows, this indicates an "
+                + "issue with the error handler.");
+        }
+        this.chunk.setCardinality(this.rows);
+        return this.chunk;
+    }
+
+    pub safe func addEmptyRow() { let me = this; me.rows = me.rows + 1; }
+
+    pub safe func clearColumns() {
+        let me = this;
+        me.column = 0;
+        me.chunkColumn = 0;
+    }
+
+    pub safe func addBrokenRow(row: int) { this.brokenRows.insert(row); }
+
+    ## The next value begins here.
+    pub func setLast(bufferIndex: int, position: int) { this.last.set(bufferIndex, position, this.bufferSize); }
+
+    ## The first line begins where the scanner is.
+    pub func beginLine(bufferSize: int) {
+        this.last.set(this.iterator.bufferIndex, this.iterator.position, bufferSize);
+        this.lineBegin.take(this.last);
+        this.lineEnd.take(this.last);
+    }
+
+    pub safe func setAddedLastLine() { let me = this; me.addedLastLine = true; }
+    pub safe func forgetQuotedNewLine() { let me = this; me.hasQuotedNewLine = false; }
+
+    ## Makes the rest of the columns NULL, when some were read of the last line.
+    pub safe func padLastRow() {
+        let me = this;
+        while (me.chunkColumn < me.columns.length()) {
+            me.columns[me.chunkColumn].setInvalid(me.rows);
+            me.chunkColumn = me.chunkColumn + 1;
+            me.column = me.column + 1;
+        }
+        me.rows = me.rows + 1;
+    }
+
+    ## Whether the current column is one of texts.
+    pub func isTextColumn(): bool { return this.columns[this.chunkColumn].isText; }
+}
+
+func storePosition(a: int, position: LinePosition) {
+    store64(a, position.bufferIndex);
+    store64(a + 8, position.position);
+    store64(a + 16, position.size);
+}
+
+func loadPosition(a: int): LinePosition { return LinePosition(load64(a), load64(a + 8), load64(a + 16)); }
+
+func nullTextBuffers(texts: list[string]): list[TextBuffer] {
+    var out: list[TextBuffer] = [];
+    for (text in texts) {
+        let bytes = TextBuffer();
+        bytes.addText(text);
+        out.push(bytes);
+    }
+    return out;
+}
+
+func formatFor(options: CsvReaderOptions, typeId: int): StrTimeFormat? {
+    if (typeId == LOGICAL_TYPE_ID_DATE) {
+        return nonEmptyFormat(options.dialect.dateFormat.format);
+    }
+    if (typeId == LOGICAL_TYPE_ID_TIMESTAMP or typeId == LOGICAL_TYPE_ID_TIMESTAMP_TZ) {
+        return nonEmptyFormat(options.dialect.timestampFormat.format);
+    }
+    return None;
+}
+
+func nonEmptyFormat(format: StrTimeFormat?): StrTimeFormat? {
+    match (format) {
+        Some(known) => { return if (known.text == "") { None } else { Some(known) }; }
+        None => { return None; }
+    }
+}
+
+## The message for a text that could not be cast.
+pub func castMessage(data: int, n: int, typeName: string): string {
+    let bytes = TextBuffer();
+    bytes.addText("Could not convert string \"");
+    bytes.addBytes(data, n);
+    bytes.addText("\" to '" + typeName + "'");
+    return validText(bytes);
+}

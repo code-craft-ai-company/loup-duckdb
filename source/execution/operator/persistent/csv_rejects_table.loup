@@ -1,0 +1,327 @@
+@mode(host.dual)
+
+# The temporary tables with the errors of CSV files (store_rejects).
+# Upstream: src/execution/operator/persistent/csv_rejects_table.cpp,
+# src/include/duckdb/execution/operator/persistent/csv_rejects_table.hpp, FillRejectsTable of
+# src/execution/operator/csv_scanner/table_function/global_csv_state.cpp and of
+# src/execution/operator/csv_scanner/util/csv_error.cpp.
+
+from catalog.catalog import (CatalogEntryRetriever, getCatalog, getEntryIn, getSchema);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_entry import (createDuckTable, DuckTableEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.enum_util import (CATALOG_TYPE_SCHEMA_ENTRY, CATALOG_TYPE_TABLE_ENTRY, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_VARCHAR, ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT,
+    ON_ENTRY_NOT_FOUND_RETURN_NULL);
+from common.exception import (BinderException);
+from common.string_util import (upper);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (enumType, LogicalType);
+from common.types.value import (booleanValue, integerValue, nullValue, Value, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.csv_scanner.util.csv_error import (CsvErrorHandler, CSV_ERROR_CAST, CSV_ERROR_INVALID_ENCODING,
+    CSV_ERROR_INVALID_STATE, CSV_ERROR_MAXIMUM_LINE_SIZE, CSV_ERROR_TOO_FEW_COLUMNS, CSV_ERROR_TOO_MANY_COLUMNS,
+    CSV_ERROR_UNTERMINATED_QUOTES);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from parser.column_definition import (ColumnDefinition);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_data.create_type_info import (CreateTypeInfo);
+from parser.qualified_name import (DEFAULT_SCHEMA, TEMP_CATALOG);
+from planner.binder.statement.bind_create_table import (bindCreateTableCheckpoint);
+from platform.thread import (Lock);
+from storage.object_cache import (ObjectCacheEntry);
+from transaction.duck_transaction import (duckTransactionOf);
+from transaction.transaction_context import (transactionsOf);
+
+## The values of CSV_ERROR_TYPE.
+func errorTypes(): list[string] {
+    return ["CAST", "MISSING COLUMNS", "TOO MANY COLUMNS", "UNQUOTED VALUE", "LINE SIZE OVER MAXIMUM",
+        "INVALID ENCODING", "INVALID STATE"];
+}
+
+## CSVErrorTypeToEnum: the place in `errorTypes`; -1 for an error that does not go into the table.
+func placeOfKind(kind: int): int {
+    return match (kind) {
+        CSV_ERROR_CAST => { 0 }
+        CSV_ERROR_TOO_FEW_COLUMNS => { 1 }
+        CSV_ERROR_TOO_MANY_COLUMNS => { 2 }
+        CSV_ERROR_UNTERMINATED_QUOTES => { 3 }
+        CSV_ERROR_MAXIMUM_LINE_SIZE => { 4 }
+        CSV_ERROR_INVALID_ENCODING => { 5 }
+        CSV_ERROR_INVALID_STATE => { 6 }
+        _ => { -1 }
+    };
+}
+
+## CSVRejectsTable
+class CsvRejectsTable : ObjectCacheEntry {
+    pub let scansTable: string;
+    pub let errorsTable: string;
+    pub let writeLock: Lock;
+    ## The errors since a file was written to the table of the scans.
+    pub var count: int = 0;
+    var currentFile: int = 0;
+    var currentQuery: int = 0;
+
+    pub func constructor(scansTable: string, errorsTable: string) {
+        super();
+        this.scansTable = scansTable;
+        this.errorsTable = errorsTable;
+        this.writeLock = Lock();
+    }
+
+    pub safe func setCount(count: int) { let me = this; me.count = count; }
+
+    ## GetCurrentFileIndex
+    pub safe func nextFile(query: int): int {
+        let me = this;
+        if (me.currentQuery != query) {
+            me.currentQuery = query;
+            me.currentFile = 0;
+        }
+        let out = me.currentFile;
+        me.currentFile = out + 1;
+        return out;
+    }
+
+    ## InitializeTable: creates the type and the tables if they are not there.
+    pub safe func createTables(context: ClientContextBase) {
+        let me = this;
+        let catalog = getCatalog(context, TEMP_CATALOG);
+        let transaction = context.catalogTransaction(catalog);
+        let schema: DuckSchemaEntry = temporarySchema(context);
+        let errorType = enumType(errorTypes());
+        let typeInfo = CreateTypeInfo("CSV_ERROR_TYPE", errorType);
+        typeInfo.temporary = true;
+        typeInfo.onConflict = ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT;
+        schema.createType(transaction, typeInfo);
+        let number = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        createTable(context, schema, me.scansTable, ["scan_id", "file_id", "file_path", "delimiter", "quote", "escape",
+            "newline_delimiter", "skip_rows", "has_header", "columns", "date_format", "timestamp_format",
+            "user_arguments"], [number, number, text, text, text, text, text, LogicalType(LOGICAL_TYPE_ID_UINTEGER),
+            LogicalType(LOGICAL_TYPE_ID_BOOLEAN), text, text, text, text]);
+        createTable(context, schema, me.errorsTable, ["scan_id", "file_id", "line", "line_byte_position",
+            "byte_position", "column_idx", "column_name", "error_type", "csv_line", "error_message"], [number, number,
+            number, number, number, number, text, errorType, text, text]);
+        me.count = 0;
+    }
+}
+
+func temporarySchema(context: ClientContextBase): DuckSchemaEntry {
+    let found = getSchema(CatalogEntryRetriever(context), TEMP_CATALOG,
+        EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, DEFAULT_SCHEMA));
+    let schema = found!;
+    return schema as DuckSchemaEntry;
+}
+
+func createTable(context: ClientContextBase, schema: DuckSchemaEntry, name: string, columns: list[string],
+    types: list[LogicalType]) {
+    let info = CreateTableInfo(TEMP_CATALOG, DEFAULT_SCHEMA, name);
+    safe {
+        info.temporary = true;
+        info.onConflict = ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT;
+        for ((i, column) in columns.enumerate()) {
+            info.columns.addColumn(ColumnDefinition(column, types[i]));
+        }
+    }
+    let bound = bindCreateTableCheckpoint(info, schema);
+    createDuckTable(context.catalogTransaction(schema.catalog), schema, bound);
+}
+
+func findTemporary(context: ClientContextBase, name: string): CatalogEntry? {
+    let catalog = getCatalog(context, TEMP_CATALOG);
+    return getEntryIn(CatalogEntryRetriever(context), catalog, DEFAULT_SCHEMA,
+        EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, name), ON_ENTRY_NOT_FOUND_RETURN_NULL);
+}
+
+## CSVRejectsTable::GetOrCreate
+func rejectsTableOf(context: ClientContextBase, scans: string, errors: string): CsvRejectsTable {
+    if (scans == errors) {
+        throw BinderException("The names of the rejects scan and rejects error tables can't be the same. Use different "
+            + "names for these tables.");
+    }
+    let key = "CSV_REJECTS_TABLE_CACHE_ENTRY_" + upper(scans) + "_" + upper(errors);
+    let cache = context.objectCache();
+    if (cache.get(key).is_none()) {
+        var problem = "";
+        if (findTemporary(context, scans).is_some()) {
+            problem = "Reject Scan Table name \"" + scans + "\" is already in use. ";
+        }
+        if (findTemporary(context, errors).is_some()) {
+            problem = problem + "Reject Error Table name \"" + errors + "\" is already in use. ";
+        }
+        if (problem != "") {
+            throw BinderException(problem
+                + "Either drop the used name(s), or give other name options in the CSV Reader function.\n");
+        }
+    }
+    let out = cache.getOrPut(key, CsvRejectsTable(scans, errors));
+    return out as CsvRejectsTable;
+}
+
+## Before a scan with store_rejects.
+pub func createRejectsTables(context: ClientContextBase, options: CsvReaderOptions) {
+    let table = rejectsTableOf(context, options.rejectsScanName.text, options.rejectsTableName.text);
+    table.createTables(context);
+}
+
+## InternalAppender, for these tables: they have no constraints.
+class RowAppender {
+    let context: ClientContextBase;
+    let table: DuckTableEntry;
+    let types: list[LogicalType];
+    var chunk: DataChunk;
+
+    pub func constructor(context: ClientContextBase, name: string) {
+        this.context = context;
+        let found = findTemporary(context, name);
+        let entry = found!;
+        this.table = entry as DuckTableEntry;
+        let columns = this.table.columns;
+        this.types = columns.getColumnTypes();
+        this.chunk = DataChunk();
+        this.chunk.initialize(this.types);
+    }
+
+    pub safe func addRow(values: list[Value]) {
+        let me = this;
+        let row = me.chunk.count;
+        for ((i, value) in values.enumerate()) {
+            me.chunk.setValue(i, row, if (value.isNull) { nullValue(me.types[i]) } else { value });
+        }
+        me.chunk.setCardinality(row + 1);
+        if (row + 1 == STANDARD_VECTOR_SIZE) {
+            me.flush();
+        }
+    }
+
+    pub safe func flush() {
+        let me = this;
+        if (me.chunk.count == 0) {
+            return;
+        }
+        let transaction = duckTransactionOf(me.context, me.table.catalog);
+        let storage = me.table.storage;
+        storage.localAppendOnce(transaction, me.table, me.context, me.chunk, []);
+        me.chunk.reset();
+    }
+}
+
+## A file that was read.
+pub class RejectingFile {
+    pub let options: CsvReaderOptions;
+    pub let errors: CsvErrorHandler;
+    pub let path: string;
+    ## The number in the list of files.
+    pub let number: int;
+    pub let names: list[string];
+    pub let types: list[LogicalType];
+
+    pub func constructor(options: CsvReaderOptions, errors: CsvErrorHandler, path: string, number: int,
+        names: list[string], types: list[LogicalType]) {
+        this.options = options;
+        this.errors = errors;
+        this.path = path;
+        this.number = number;
+        this.names = names;
+        this.types = types;
+    }
+}
+
+func textOrNull(text: string): Value {
+    return if (text == "") { nullValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR)) } else { varcharValue(text) };
+}
+
+func numberValue(number: int): Value { return integerValue(LogicalType(LOGICAL_TYPE_ID_UBIGINT), number); }
+
+## What a scan writes into the tables.
+pub class RejectsWriter {
+    let options: CsvReaderOptions;
+    ## The names of the columns of the scan.
+    let names: list[string];
+    ## rejects_file_indexes: the numbers of the files in the tables, so that they do not depend on the threads.
+    var fileNumbers: list[int] = [];
+
+    pub func constructor(options: CsvReaderOptions, names: list[string]) {
+        this.options = options;
+        this.names = names;
+    }
+
+    ## FillRejectsTable
+    pub safe func write(context: ClientContextBase, file: RejectingFile) {
+        let me = this;
+        let options = me.options;
+        let table = rejectsTableOf(context, options.rejectsScanName.text, options.rejectsTableName.text);
+        table.writeLock.acquire();
+        try {
+            me.writeFile(context, table, file);
+        } finally {
+            table.writeLock.release();
+        }
+    }
+
+    modifier func writeFile(context: ClientContextBase, table: CsvRejectsTable, file: RejectingFile) {
+        let scan = transactionsOf(context).activeQuery();
+        while (this.fileNumbers.length() <= file.number) {
+            this.fileNumbers.push(table.nextFile(scan));
+        }
+        let number = this.fileNumbers[file.number];
+        this.writeErrors(context, table, file, scan, number);
+        if (table.count != 0) {
+            table.setCount(0);
+            let scans = RowAppender(context, table.scansTable);
+            scans.addRow(rowOfScan(file, scan, number));
+            scans.flush();
+        }
+    }
+
+    ## CSVErrorHandler::FillRejectsTable
+    func writeErrors(context: ClientContextBase, table: CsvRejectsTable, file: RejectingFile, scan: int, number: int) {
+        let limit = this.options.rejectsLimit;
+        let rows = RowAppender(context, table.errorsTable);
+        let errorType = enumType(errorTypes());
+        let handler = file.errors;
+        for (error in handler.errors) {
+            let kind = placeOfKind(error.kind);
+            if (kind < 0 or (limit != 0 and table.count >= limit)) {
+                continue;
+            }
+            table.setCount(table.count + 1);
+            let position = if (error.position < 0) { nullValue(LogicalType(LOGICAL_TYPE_ID_UBIGINT)) } else {
+                numberValue(error.position + 1) };
+            let isTooLong = error.kind == CSV_ERROR_MAXIMUM_LINE_SIZE;
+            let column = if (isTooLong) { nullValue(LogicalType(LOGICAL_TYPE_ID_UBIGINT)) } else {
+                numberValue(error.column + 1) };
+            # of a row with too few of them the first one that is missing
+            let named = error.column + (if (error.kind == CSV_ERROR_TOO_FEW_COLUMNS) { 1 } else { 0 });
+            let hasName = not isTooLong and error.kind != CSV_ERROR_TOO_MANY_COLUMNS and named < this.names.length();
+            let name = if (hasName) { varcharValue(this.names[named]) } else {
+                nullValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR)) };
+            rows.addRow([numberValue(scan), numberValue(number),
+                numberValue(handler.lineOf(error.boundaryIndex, error.lineInBoundary)),
+                numberValue(error.linePosition + 1), position, column, name, integerValue(errorType, kind),
+                varcharValue(error.line), varcharValue(error.message)]);
+        }
+        rows.flush();
+    }
+}
+
+## FillScanErrorTable
+func rowOfScan(file: RejectingFile, scan: int, number: int): list[Value] {
+    let options = file.options;
+    let dialect = options.dialect;
+    let machine = dialect.machine;
+    var columns: list[string] = [];
+    for ((i, name) in file.names.enumerate()) {
+        columns.push("'" + name + "': '" + file.types[i].toString() + "'");
+    }
+    return [numberValue(scan), numberValue(number), varcharValue(file.path),
+        varcharValue(machine.delimiter.toString()), varcharValue(machine.quote.toString()),
+        varcharValue(machine.escape.toString()), varcharValue(options.newlineText()),
+        integerValue(LogicalType(LOGICAL_TYPE_ID_UINTEGER), dialect.skipRows.number),
+        booleanValue(dialect.header.isTrue()), varcharValue("{" + columns.join(",") + "}"),
+        textOrNull(dialect.dateFormat.text), textOrNull(dialect.timestampFormat.text),
+        textOrNull(options.userParametersText())];
+}
