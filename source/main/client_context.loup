@@ -1,0 +1,797 @@
+@mode(host.dual)
+
+# A connection, and how it runs queries.
+# Upstream: src/main/client_context.cpp, src/main/client_data.cpp, src/include/duckdb/main/client_context.hpp,
+# CatalogSearchPath::Set of src/catalog/catalog_search_path.cpp, PhysicalSet::GetDataInternal and
+# PhysicalReset::GetDataInternal of src/execution/operator/helper/.
+# Not ported here yet: results that are read while the query runs (E24.10), PREPARE by the program (E24.11), the states
+# that extensions register (E24.2), the profiler, the progress bar and the log (E03), VerifyQuery (E35), the lock around
+# all of it (E24.2).
+
+from catalog.catalog import (CatalogEntryRetriever, getSchema);
+from catalog.catalog_entry import (Catalog, CatalogTransaction, ClientContextBase, PreparedStatementBase,
+    TransactionContextBase, ViewColumns);
+from catalog.catalog_search_path import (CatalogSearchEntry, CatalogSearchPath, parseSearchEntries, parseSearchEntry,
+    searchEntriesToString);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.constants import (SYSTEM_CATALOG, TEMP_CATALOG);
+from common.engine_enums import (explainOutputTypeFromString, defaultOrderByNullTypeFromString, lambdaSyntaxFromString,
+    PENDING_EXECUTION_RESULT_BLOCKED, PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE,
+    physicalTableScanExecutionStrategyFromString, windowAggregationModeFromString);
+from common.enum_util import (CATALOG_TYPE_SCHEMA_ENTRY, ON_ENTRY_NOT_FOUND_RETURN_NULL, ORDER_TYPE_ASCENDING,
+    ORDER_TYPE_DESCENDING, SET_SCOPE_GLOBAL, SET_SCOPE_SESSION, STATEMENT_TYPE_INVALID_STATEMENT,
+    TRANSACTION_INVALIDATION_POLICY_ALL_ERRORS_INVALIDATE_TRANSACTION, transactionInvalidationPolicyFromString);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (CatalogException, DuckDBException, EXCEPTION_INTERNAL, InvalidInputException,
+    invalidatesDatabase, invalidatesTransaction);
+from common.string_util import (candidatesErrorMessage, ciEquals, lower);
+from common.types.column.client_collection import (clientCollection);
+from common.types.value import (Value, varcharValue);
+from execution.operator.helper.physical_result_collector import (resultCollectorOf);
+from execution.physical_plan_generator import (PhysicalPlanGenerator);
+from function.cast.value_cast import (castValueAs);
+from main.attached_database import (ATTACHED_DATABASE_TEMP, AttachedDatabase);
+from main.client_config import (ClientConfig);
+from main.database import (DatabaseInstance);
+from main.error_manager import (invalidatedDatabase, invalidatedTransaction);
+from main.extension.extension_entries import (EXTENSION_SETTINGS);
+from main.extension.extension_helper import (addExtensionInstallHint, findExtensionInEntries);
+from main.materialized_query_result import (failedResult, materializedResult);
+from main.prepared_statement_data import (PreparedStatementData);
+from main.query_result import (QueryResult);
+from main.setting_info import (SettingInfo);
+from main.settings.custom_settings import (checkedSetting, customSetting, resetCustomSetting, setCustomSetting);
+from optimizer.optimizer import (Optimizer);
+from parallel.executor import (Executor);
+from parallel.task_scheduler import (TaskScheduler);
+from parser.parser import (Parser);
+from parser.parser_options import (ParserOptions);
+from parser.peg.matcher import (PegMatcher);
+from parser.query_node import (SelectStatement);
+from parser.sql_statement import (SQLStatement);
+from planner.binder import (Binder);
+from planner.binder.statement.bind_create import (bindViewQuery);
+from planner.planner import (Planner);
+from planner.statement_preprocessor import (needsPreprocessing, preprocessStatements);
+from planner.statement_properties import (StatementProperties);
+from storage.buffer.block_handle import (BufferManager);
+from transaction.transaction_context import (catalogTransactionOf, databaseOf, TransactionContext);
+
+## Catalog::UnrecognizedConfigurationError
+func unknownSetting(context: ClientContext, name: string): CatalogException {
+    let extension = findExtensionInEntries(name, EXTENSION_SETTINGS);
+    if (extension != "") {
+        let error = "Setting with name \"" + name + "\" is not in the catalog, but it exists in the " + extension
+            + " extension.";
+        return CatalogException(addExtensionInstallHint(error, extension, context.autoloadKnownExtensions(),
+            context.autoinstallKnownExtensions()));
+    }
+    let names = context.database.options.names();
+    return CatalogException("unrecognized configuration parameter \"" + name + "\"\n"
+        + candidatesErrorMessage(names, name, "Did you mean"));
+}
+
+pub class ClientContext : ClientContextBase {
+    pub let database: DatabaseInstance;
+    pub let config: ClientConfig;
+    pub let connectionId: int;
+    ## temporary_objects: the database "temp".
+    let temporary: AttachedDatabase;
+    ## None once the connection is closed, as the two know each other.
+    var transaction: TransactionContext? = None;
+    var path: CatalogSearchPath;
+    ## prepared_statements, by their names in small letters
+    var prepared: dict[string, PreparedStatementBase] = {};
+    ## active_query: the one that runs now, and its text.
+    var executor: Executor? = None;
+    var running: string = "";
+
+    pub func constructor(database: DatabaseInstance) {
+        super();
+        this.database = database;
+        this.config = ClientConfig();
+        this.connectionId = database.connectionNumbers.add(1);
+        database.connections.add(1);
+        this.temporary = AttachedDatabase(TEMP_CATALOG, ATTACHED_DATABASE_TEMP, database.oids, database.buffers);
+        this.path = CatalogSearchPath();
+    }
+
+    ## What needs the connection itself. Has to be called first.
+    pub safe func open() {
+        let me = this;
+        me.temporary.open();
+        me.temporary.takeOid();
+        let made = TransactionContext(me, me.database.transactionNumbers);
+        me.transaction = Some(made);
+    }
+
+    ## Destroy. Has to be called last.
+    pub safe func close() {
+        let me = this;
+        match (me.transaction) {
+            Some(transaction) => {
+                if (transaction.hasActiveTransaction()) {
+                    transaction.resetActiveQuery();
+                    transaction.rollback();
+                }
+            }
+            None => {}
+        }
+        me.transaction = None;
+        me.prepared = {};
+        me.temporary.close();
+        me.database.connections.add(-1);
+    }
+
+    # ---- databases and transactions
+
+    pub override func transactions(): TransactionContextBase { return this.transaction!; }
+
+    pub func own(): TransactionContext { return this.transaction!; }
+
+    ## DatabaseManager::GetDefaultDatabase
+    pub override func defaultDatabase(): string {
+        let entry = this.path.getDefault();
+        return if (entry.catalog == "") { this.database.defaultDatabase } else { entry.catalog };
+    }
+
+    ## DatabaseManager::GetDatabase
+    pub func findDatabase(name: string): AttachedDatabase? {
+        let transaction = this.own().activeTransaction();
+        match (transaction.referencedDatabase(name)) {
+            Some(found) => { return Some(found); }
+            None => {}
+        }
+        let found = if (lower(name) == TEMP_CATALOG) {
+            Some(this.temporary)
+        } else {
+            this.database.findDatabase(name)
+        };
+        match (found) {
+            Some(database) => { transaction.useDatabase(database); }
+            None => {}
+        }
+        return found;
+    }
+
+    pub override func findCatalog(name: string): Catalog? {
+        let whole = if (name == "") { this.defaultDatabase() } else { name };
+        match (this.findDatabase(whole)) {
+            Some(database) => { return Some(database.catalog()); }
+            None => { return None; }
+        }
+    }
+
+    pub override func databases(limit: int = -1): list[Catalog] {
+        var out: list[Catalog] = [];
+        # the other two count too
+        let named = this.database.databases(if (limit < 0) { -1 } else if (limit > 2) { limit - 2 } else { 0 });
+        for (i in 0..named.length()) {
+            let database = named[i];
+            out.push(database.catalog());
+        }
+        if (limit < 0 or limit >= 1) {
+            out.push(this.database.system.catalog());
+        }
+        if (limit < 0 or limit >= 2) {
+            out.push(this.temporary.catalog());
+        }
+        return out;
+    }
+
+    pub override func catalogTransaction(catalog: Catalog): CatalogTransaction {
+        return catalogTransactionOf(this, catalog);
+    }
+
+    pub override func modifies(catalog: Catalog): bool {
+        let transaction = this.own().activeTransaction();
+        return transaction.hasModified(databaseOf(catalog));
+    }
+
+    pub override func searchPath(): CatalogSearchPath { return this.path; }
+
+    ## CatalogSearchPath::Set for one entry: gives it with its catalog and schema.
+    func checkedEntry(entry: CatalogSearchEntry, setName: string): CatalogSearchEntry {
+        let retriever = CatalogEntryRetriever(this);
+        let lookup = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, entry.schema);
+        match (getSchema(retriever, entry.catalog, lookup, ON_ENTRY_NOT_FOUND_RETURN_NULL)) {
+            Some(_) => {
+                if (entry.catalog == "") {
+                    let normal = this.path.getDefault();
+                    return CatalogSearchEntry(normal.catalog, entry.schema, entry.defaultSchemaPrecedence);
+                }
+                return entry;
+            }
+            None => {}
+        }
+        if (entry.catalog == "") {
+            # only one name: it may be that of a catalog
+            match (this.findCatalog(entry.schema)) {
+                Some(catalog) => {
+                    let normal = catalog.getDefaultSchema();
+                    let other = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, normal);
+                    let transaction = this.catalogTransaction(catalog);
+                    match (catalog.lookupSchema(transaction, other, ON_ENTRY_NOT_FOUND_RETURN_NULL)) {
+                        Some(schema) => {
+                            return CatalogSearchEntry(entry.schema, schema.name, entry.defaultSchemaPrecedence);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        throw CatalogException(setName + ": No catalog + schema named \"" + entry.toString() + "\" found.");
+    }
+
+    safe func setPath(entries: list[CatalogSearchEntry], setName: string) {
+        let me = this;
+        var checked: list[CatalogSearchEntry] = [];
+        for (i in 0..entries.length()) {
+            let entry = me.checkedEntry(entries[i], setName);
+            checked.push(entry);
+        }
+        if (setName == "SET schema" and (checked[0].catalog == TEMP_CATALOG or checked[0].catalog == SYSTEM_CATALOG)) {
+            throw CatalogException(setName + " cannot be set to internal schema \"" + checked[0].catalog + "\"");
+        }
+        me.path = CatalogSearchPath(checked);
+    }
+
+    ## CatalogSearchPath::Set with SET_DIRECTLY
+    pub safe func takeSearchPath(path: CatalogSearchPath) { let me = this; me.path = path; }
+
+    pub override func setSchema(name: string): void { this.setPath([parseSearchEntry(name)], "SET schema"); }
+
+    # ---- settings
+
+    func infoOf(name: string): SettingInfo? { return this.database.options.find(name); }
+
+    ## The value of a generic setting; None for its default.
+    func genericSetting(name: string): Value? {
+        match (this.config.settings.find(name)) {
+            Some(value) => { return Some(value); }
+            None => { return this.database.settings.find(name); }
+        }
+    }
+
+    ## Settings::Get, for settings of each kind.
+    pub func booleanSetting(name: string): bool {
+        match (this.genericSetting(name)) {
+            Some(value) => {
+                if (not value.isNull) {
+                    return value.number != 0;
+                }
+            }
+            None => {}
+        }
+        return this.infoOf(name)!.defaultText == "true";
+    }
+
+    pub func integerSetting(name: string): int {
+        match (this.genericSetting(name)) {
+            Some(value) => {
+                if (not value.isNull) {
+                    return value.number;
+                }
+            }
+            None => {}
+        }
+        return this.infoOf(name)!.defaultText.to_int();
+    }
+
+    pub func textSetting(name: string): string {
+        match (this.genericSetting(name)) {
+            Some(value) => {
+                if (not value.isNull) {
+                    return value.text;
+                }
+            }
+            None => {}
+        }
+        return this.infoOf(name)!.defaultText;
+    }
+
+    ## DBConfig::CheckLock
+    func checkLock(name: string) {
+        if (this.booleanSetting("lock_configuration") and not ciEquals(name, "schema")
+            and not ciEquals(name, "search_path")) {
+            throw InvalidInputException("Cannot change configuration option \"" + name
+                + "\" - the configuration has been locked");
+        }
+    }
+
+    ## The setting with this name, which Catalog::AutoloadExtensionByConfigName does not find in an extension either.
+    func requiredInfo(name: string): SettingInfo {
+        match (this.infoOf(name)) {
+            Some(info) => { return info; }
+            None => { throw unknownSetting(this, name); }
+        }
+    }
+
+    func checkScope(info: SettingInfo, scope: int, name: string, verb: string) {
+        if (scope == SET_SCOPE_GLOBAL and not info.hasGlobal) {
+            throw CatalogException("option \"" + name + "\" cannot be " + verb + " globally");
+        }
+        if (scope == SET_SCOPE_SESSION and not info.hasLocal) {
+            throw CatalogException("option \"" + name + "\" cannot be " + verb + " locally");
+        }
+    }
+
+    pub override func changeSetting(name: string, value: Value, scope: int): void {
+        this.checkLock(name);
+        let info = this.requiredInfo(name);
+        let place = info.scopeFor(scope);
+        var input = castValueAs(value, info.logicalType());
+        if (info.isGeneric) {
+            if (info.isChecked) {
+                let checked = checkedSetting(this.database, info.name, input);
+                input = checked;
+            }
+            if (info.name == "current_transaction_invalidation_policy") {
+                this.own().setInvalidationPolicy(transactionInvalidationPolicyFromString(input.toString()));
+            }
+            let settings = if (place == SET_SCOPE_GLOBAL) { this.database.settings } else { this.config.settings };
+            settings.set(info.name, input);
+            return;
+        }
+        this.checkScope(info, place, name, "set");
+        if (info.name == "schema") {
+            this.setSchema(input.toString());
+        } else if (info.name == "search_path") {
+            this.setPath(parseSearchEntries(input.toString()), "SET search_path");
+        } else {
+            setCustomSetting(this.database, this.config, info, place, input);
+        }
+    }
+
+    pub override safe func resetSetting(name: string, scope: int): void {
+        let me = this;
+        me.checkLock(name);
+        let info = me.requiredInfo(name);
+        let place = info.scopeFor(scope);
+        if (info.isGeneric) {
+            if (info.isChecked) {
+                let normal = castValueAs(varcharValue(info.defaultText), info.logicalType());
+                checkedSetting(me.database, info.name, normal);
+                if (info.name == "current_transaction_invalidation_policy") {
+                    me.own().setInvalidationPolicy(transactionInvalidationPolicyFromString(info.defaultText));
+                }
+            }
+            let settings = if (place == SET_SCOPE_GLOBAL) { me.database.settings } else { me.config.settings };
+            settings.clear(info.name);
+            return;
+        }
+        me.checkScope(info, place, name, "reset");
+        if (info.name == "schema" or info.name == "search_path") {
+            me.path = CatalogSearchPath();
+        } else {
+            resetCustomSetting(me.database, me.config, info, place);
+        }
+    }
+
+    pub override func currentSetting(name: string): Value? {
+        match (this.infoOf(name)) {
+            Some(info) => {
+                if (info.name == "schema") {
+                    return Some(varcharValue(this.path.getDefault().schema));
+                }
+                if (info.name == "search_path") {
+                    return Some(varcharValue(searchEntriesToString(this.path.setPaths)));
+                }
+                if (not info.isGeneric) {
+                    return Some(customSetting(this.database, this.config, info));
+                }
+                match (this.genericSetting(info.name)) {
+                    Some(value) => { return Some(value); }
+                    None => { return Some(castValueAs(varcharValue(info.defaultText), info.logicalType())); }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    pub override func requireSetting(name: string): Value {
+        match (this.currentSetting(name)) {
+            Some(value) => { return value; }
+            None => { throw unknownSetting(this, name); }
+        }
+    }
+
+    pub override func currentQuery(): string { return this.running; }
+
+    pub override func variable(name: string): Value? { return this.config.variable(name); }
+
+    pub override func setVariable(name: string, value: Value?): void { this.config.setVariable(name, value); }
+
+    pub override func setFlag(name: string, value: bool): void { this.config.setFlag(name, value); }
+
+    pub override func immediateTransactionMode(): bool { return this.booleanSetting("immediate_transaction_mode"); }
+
+    pub override func explainOutput(): int { return explainOutputTypeFromString(this.textSetting("explain_output")); }
+
+    pub override func enableViewDependencies(): bool { return this.booleanSetting("enable_view_dependencies"); }
+
+    pub override func enableMacroDependencies(): bool { return this.booleanSetting("enable_macro_dependencies"); }
+
+    pub override func oldImplicitCasting(): bool { return this.booleanSetting("old_implicit_casting"); }
+
+    pub override func maxExpressionDepth(): int { return this.integerSetting("max_expression_depth"); }
+
+    pub override func forceNoCrossProduct(): bool { return this.booleanSetting("debug_force_no_cross_product"); }
+
+    pub override func lateMaterializationMaxRows(): int { return this.integerSetting("late_materialization_max_rows"); }
+
+    pub override func preserveInsertionOrder(): bool { return this.booleanSetting("preserve_insertion_order"); }
+
+    pub override func preferRangeJoins(): bool { return this.booleanSetting("prefer_range_joins"); }
+
+    pub override func nestedLoopJoinThreshold(): int { return this.integerSetting("nested_loop_join_threshold"); }
+
+    pub override func mergeJoinThreshold(): int { return this.integerSetting("merge_join_threshold"); }
+
+    pub override func asofLoopJoinThreshold(): int { return this.integerSetting("asof_loop_join_threshold"); }
+
+    pub override func debugAsofIejoin(): bool { return this.booleanSetting("debug_asof_iejoin"); }
+
+    pub override func dynamicOrFilterThreshold(): int { return this.integerSetting("dynamic_or_filter_threshold"); }
+
+    pub override func orderedAggregateThreshold(): int { return this.integerSetting("ordered_aggregate_threshold"); }
+
+    pub override func debugWindowMode(): int {
+        return windowAggregationModeFromString(this.textSetting("debug_window_mode"));
+    }
+
+    pub override func scalarSubqueryErrorOnMultipleRows(): bool {
+        return this.booleanSetting("scalar_subquery_error_on_multiple_rows");
+    }
+
+    pub override func perfectHashThreshold(): int { return this.integerSetting("perfect_ht_threshold"); }
+
+    pub override func ieeeFloatingPointOps(): bool { return this.booleanSetting("ieee_floating_point_ops"); }
+
+    pub override func tableScanStrategy(): int {
+        return physicalTableScanExecutionStrategyFromString(
+            this.textSetting("debug_physical_table_scan_execution_strategy"));
+    }
+
+    pub override func lambdaSyntax(): int { return lambdaSyntaxFromString(this.textSetting("lambda_syntax")); }
+
+    pub override func defaultCollation(): string { return this.textSetting("default_collation"); }
+
+    pub override func defaultOrder(): int {
+        return if (this.textSetting("default_order") == "DESC") { ORDER_TYPE_DESCENDING } else { ORDER_TYPE_ASCENDING };
+    }
+
+    pub override func defaultNullOrder(): int {
+        return defaultOrderByNullTypeFromString(this.textSetting("default_null_order"));
+    }
+
+    pub override func orderByNonIntegerLiteral(): bool { return this.booleanSetting("order_by_non_integer_literal"); }
+
+    pub override func pivotLimit(): int { return this.integerSetting("pivot_limit"); }
+
+    pub override func pivotFilterThreshold(): int { return this.integerSetting("pivot_filter_threshold"); }
+
+    pub override func catalogErrorMaxSchemas(): int { return this.integerSetting("catalog_error_max_schemas"); }
+
+    pub override func autoloadKnownExtensions(): bool { return this.booleanSetting("autoload_known_extensions"); }
+
+    pub override func autoinstallKnownExtensions(): bool { return this.booleanSetting("autoinstall_known_extensions"); }
+
+    pub override func verifyParallelism(): bool { return this.config.flag("verify_parallelism", false); }
+
+    pub override func forceFetchRow(): bool {
+        return this.config.flag("force_fetch_row", false) or this.config.flag("verify_fetch_row", false);
+    }
+
+    pub override func enableOptimizer(): bool { return this.config.flag("enable_optimizer", true); }
+
+    pub override func verifySerializer(): bool { return this.config.flag("verify_serializer", false); }
+
+    pub override func forceExternal(): bool { return this.config.flag("force_external", false); }
+
+    pub override func enableCachingOperators(): bool { return this.config.flag("enable_caching_operators", true); }
+
+    pub override func useReplacementScans(): bool { return this.config.flag("use_replacement_scans", true); }
+
+    pub override func streamingBufferSize(): int { return this.config.streamingBufferSize; }
+
+    pub override func optimizerDisabled(kind: int): bool { return this.database.disabledOptimizers.contains(kind); }
+
+    # ---- parts of the database
+
+    pub override func taskScheduler(): TaskScheduler { return this.database.scheduler; }
+
+    pub override func bufferManager(): BufferManager? {
+        let manager: BufferManager = this.database.buffers;
+        return Some(manager);
+    }
+
+    pub override func connectionCount(): int { return this.database.connections.load(); }
+
+    pub override func parserMatcher(): PegMatcher { return this.database.grammar; }
+
+    ## GetParserOptions
+    pub override func parserOptions(): ParserOptions {
+        return ParserOptions(this.booleanSetting("preserve_identifier_case"), this.booleanSetting("integer_division"),
+            this.maxExpressionDepth());
+    }
+
+    pub override func fileExists(path: string): bool { return this.database.files.fileExists(path, None); }
+
+    pub override func directoryExists(path: string): bool { return this.database.files.directoryExists(path, None); }
+
+    pub override func createDirectory(path: string): void { this.database.files.createDirectory(path, None); }
+
+    pub override func bindView(query: SelectStatement, catalog: string, schema: string, aliases: list[string]):
+        ViewColumns {
+        let binder = Binder(this);
+        try {
+            return bindViewQuery(binder, query, catalog, schema, aliases);
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    # ---- prepared statements
+
+    pub override func preparedStatement(name: string): PreparedStatementBase? {
+        return this.prepared.get(lower(name));
+    }
+
+    pub override safe func keepPreparedStatement(name: string, statement: PreparedStatementBase): void {
+        let me = this;
+        me.prepared[lower(name)] = statement;
+    }
+
+    pub override safe func removePreparedStatement(name: string): void {
+        let me = this;
+        if (me.prepared.containsKey(lower(name))) {
+            me.prepared.remove(lower(name));
+        }
+    }
+
+    # ---- queries
+
+    ## ErrorInvalidatesTransaction
+    func spoilsTransaction(error: ErrorData): bool {
+        return this.own().invalidationPolicy == TRANSACTION_INVALIDATION_POLICY_ALL_ERRORS_INVALIDATE_TRANSACTION
+            or invalidatesTransaction(error.kind);
+    }
+
+    ## An error after which the database cannot be used any more.
+    func noteFatal(error: ErrorData, alsoInternal: bool) {
+        if (invalidatesDatabase(error.kind) or (alsoInternal and error.kind == EXCEPTION_INTERNAL)) {
+            this.database.validity.invalidate(error.rawMessage);
+        }
+    }
+
+    ## BeginQueryInternal
+    func beginQuery() {
+        if (this.database.validity.isInvalidated()) {
+            throw invalidatedDatabase(this.database.validity.invalidatedMessage());
+        }
+        let own = this.own();
+        if (own.isAutoCommit) {
+            own.beginTransaction();
+        }
+        own.setActiveQuery(this.database.queryNumbers.add(1));
+    }
+
+    ## EndQueryInternal: gives the error of the commit.
+    func endQuery(success: bool, spoils: bool): ErrorData {
+        let own = this.own();
+        try {
+            if (own.hasActiveTransaction()) {
+                own.resetActiveQuery();
+                if (own.isAutoCommit) {
+                    if (success) {
+                        own.commit();
+                    } else {
+                        own.rollback();
+                    }
+                } else if (spoils) {
+                    if (own.autoRollback) {
+                        own.rollback();
+                    } else {
+                        let transaction = own.activeTransaction();
+                        transaction.validity.invalidate("Failed to commit");
+                    }
+                }
+            }
+        } catch (DuckDBException as thrown) {
+            let error = errorOf(thrown);
+            this.noteFatal(error, true);
+            return error;
+        }
+        return noError();
+    }
+
+    ## CheckIfPreparedStatementIsExecutable
+    func checkIsExecutable(properties: StatementProperties) {
+        let transaction = this.own().activeTransaction();
+        if (transaction.validity.isInvalidated() and properties.requiresValidTransaction) {
+            throw invalidatedTransaction();
+        }
+        for (identity in properties.modifiedDatabases) {
+            match (this.findDatabase(identity.name)) {
+                Some(database) => { transaction.modifyDatabase(database, identity.modifications); }
+                None => { throw InvalidInputException("Database \"" + identity.name + "\" not found"); }
+            }
+        }
+    }
+
+    ## CreatePreparedStatementInternal
+    func planStatement(statement: SQLStatement): PreparedStatementData {
+        let binder = Binder(this);
+        try {
+            let planner = Planner(binder);
+            let data = planner.prepareStatement(statement);
+            if (not data.properties.boundAllParameters) {
+                return data;
+            }
+            var plan = planner.root();
+            if (this.enableOptimizer() and plan.requireOptimizer()) {
+                let optimizer = Optimizer(binder);
+                let better = optimizer.optimize(plan);
+                plan = better;
+            }
+            let generator = PhysicalPlanGenerator(this);
+            let root = generator.plan(plan);
+            data.setPhysicalPlan(Some(root));
+            return data;
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    safe func setExecutor(executor: Executor?) { let me = this; me.executor = executor; }
+
+    safe func setRunning(query: string) { let me = this; me.running = query; }
+
+    ## ExecuteTask, until the plan has run. Throws the first error.
+    func execute(executor: Executor) {
+        while (not executor.isFinished()) {
+            let state = executor.executeTask();
+            if (state == PENDING_EXECUTION_RESULT_BLOCKED or state == PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE) {
+                executor.waitForTask();
+            }
+        }
+        if (executor.hasError()) {
+            let error = executor.firstError();
+            error.raise();
+        }
+    }
+
+    ## ProcessError
+    func failed(error: ErrorData, query: string): QueryResult {
+        if (this.booleanSetting("errors_as_json")) {
+            error.convertToJson();
+        } else {
+            error.addErrorLocation(query);
+        }
+        return failedResult(error);
+    }
+
+    ## PendingStatementOrPreparedStatement and ExecuteInternal, for a result that is kept as a whole.
+    pub func runStatement(statement: SQLStatement): QueryResult {
+        let query = statement.query;
+        this.setRunning(query);
+        try {
+            this.beginQuery();
+        } catch (DuckDBException as thrown) {
+            let error = errorOf(thrown);
+            this.noteFatal(error, false);
+            return this.failed(error, query);
+        }
+        var isRunning = false;
+        let executor = Executor(this);
+        try {
+            let data = this.planStatement(statement);
+            if (data.properties.parameterCount > 0) {
+                throw InvalidInputException("Expected " + data.properties.parameterCount.to_string()
+                    + " parameters, but none were supplied");
+            }
+            this.checkIsExecutable(data.properties);
+            let collector = resultCollectorOf(this, data);
+            executor.initialize(collector);
+            isRunning = true;
+            this.setExecutor(Some(executor));
+            this.execute(executor);
+            let result = collector.result(this);
+            executor.release();
+            this.setExecutor(None);
+            # Relaunch the threads if a SET THREADS command was issued
+            this.database.scheduler.relaunchThreads();
+            let error = this.endQuery(true, false);
+            return if (error.hasError) { this.failed(error, "") } else { result };
+        } catch (DuckDBException as thrown) {
+            executor.release();
+            this.setExecutor(None);
+            let error = errorOf(thrown);
+            let spoils = this.spoilsTransaction(error);
+            this.noteFatal(error, isRunning);
+            this.endQuery(false, spoils);
+            return this.failed(error, query);
+        }
+    }
+
+    ## RunFunctionInTransactionInternal, for StatementPreprocessor::Preprocess.
+    func preprocess(statements: list[SQLStatement]): list[SQLStatement] {
+        let own = this.own();
+        let isInside = own.hasActiveTransaction();
+        if (isInside) {
+            let transaction = own.activeTransaction();
+            if (transaction.validity.isInvalidated()) {
+                throw invalidatedTransaction();
+            }
+        }
+        let isNew = own.isAutoCommit and not isInside;
+        if (isNew) {
+            own.beginTransaction();
+        }
+        var out = statements;
+        try {
+            let replaced = preprocessStatements(this, statements, isInside);
+            out = replaced;
+        } catch (DuckDBException as thrown) {
+            let error = errorOf(thrown);
+            let spoils = this.spoilsTransaction(error);
+            this.noteFatal(error, false);
+            if (isNew) {
+                own.rollback();
+            } else if (spoils) {
+                let transaction = own.activeTransaction();
+                transaction.validity.invalidate(error.rawMessage);
+            }
+            throw thrown;
+        }
+        if (isNew) {
+            own.commit();
+        }
+        return out;
+    }
+
+    ## ParseStatementsInternal
+    pub func parseStatements(query: string): list[SQLStatement] {
+        let parser = Parser(this.database.grammar, this.parserOptions());
+        safe { parser.parseQuery(query); }
+        let statements = parser.statements;
+        return if (needsPreprocessing(statements)) { this.preprocess(statements) } else { statements };
+    }
+
+    ## Query: runs all statements and gives the last result, or the first error.
+    pub func query(text: string): QueryResult {
+        this.setInterrupted(false);
+        var statements: list[SQLStatement] = [];
+        try {
+            let parsed = this.parseStatements(text);
+            statements = parsed;
+        } catch (DuckDBException as thrown) {
+            let error = errorOf(thrown);
+            return this.failed(error, text);
+        }
+        var last: QueryResult? = None;
+        for (i in 0..statements.length()) {
+            let statement = statements[i];
+            let result = this.runStatement(statement);
+            if (result.hasError()) {
+                let own = this.own();
+                if (own.hasActiveTransaction() and own.autoRollback) {
+                    own.rollback();
+                }
+                this.setInterrupted(false);
+                return result;
+            }
+            last = Some(result);
+        }
+        match (last) {
+            Some(result) => { return result; }
+            None => {
+                let properties = StatementProperties();
+                return materializedResult(STATEMENT_TYPE_INVALID_STATEMENT, properties, [], clientCollection(this, []),
+                    this.clientProperties());
+            }
+        }
+    }
+}

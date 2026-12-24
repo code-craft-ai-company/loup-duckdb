@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# least and greatest: the smallest and the largest of the arguments that are not NULL.
+# Upstream: extension/core_functions/scalar/generic/least.cpp. One kernel for all types: it finds which argument each
+# row takes and copies it then. Types that upstream compares by their sort keys come back from the keys, as there.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_INTEGER_LITERAL,
+    LOGICAL_TYPE_ID_STRING_LITERAL, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR, ORDER_BY_NULL_TYPE_NULLS_FIRST,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, ParameterNotResolvedException);
+from common.numeric import (unsignedLess);
+from common.operator.integer_access import (loadSigned);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (integerLiteralInfo, LogicalType, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT8,
+    PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.max_logical_type import (tryMaxLogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.string_type import (compareStrings);
+from common.types.vector import (vectorReferring, flatSetNull, Vector);
+from execution.expression_executor.fill_switch import (fillSwitch);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_set import (ScalarFunctionSet, scalarSetOf);
+from function.scalar.create_sort_key import (createSortKey, decodeSortKey, OrderModifiers);
+from function.scalar.generic.known_value import (withNulls);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction, UnboundBody);
+from os.memory import (load64, loadDouble);
+from planner.expression.bound_constant_expression import (expressionReturnType);
+
+const DIRECT_TYPES: list[int] = [PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32,
+    PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_VARCHAR];
+
+## NaN is above all other numbers.
+func doubleIsLess(a: float, b: float): bool {
+    if (a != a) {
+        return false;
+    }
+    return b != b or a < b;
+}
+
+func isLess(physical: int, size: int, a: int, b: int): bool {
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        return compareStrings(a, b) < 0;
+    }
+    if (physical == PHYSICAL_TYPE_DOUBLE) {
+        return doubleIsLess(loadDouble(a), loadDouble(b));
+    }
+    if (physical == PHYSICAL_TYPE_INT128) {
+        let x = load64(a + 8);
+        let y = load64(b + 8);
+        return if (x == y) { unsignedLess(load64(a), load64(b)) } else { x < y };
+    }
+    return loadSigned(a, size) < loadSigned(b, size);
+}
+
+class LeastGreatestBody : ScalarBody {
+    let isGreatest: bool;
+
+    pub func constructor(isGreatest: bool) {
+        super();
+        this.isGreatest = isGreatest;
+    }
+
+    ## Which of the columns each row takes; -1 for none.
+    func choose(columns: list[Vector], count: int, physical: int): list[int] {
+        let size = physicalTypeSize(physical);
+        var chosen: list[int] = [];
+        var places: list[int] = [];
+        for (i in 0..count) {
+            chosen.push(-1);
+            places.push(0);
+        }
+        for (k in 0..columns.length()) {
+            let column = columns[k];
+            let rows = column.toUnifiedFormat(count);
+            for (i in 0..count) {
+                if (rows.isValid(i)) {
+                    let place = rows.data + rows.index(i) * size;
+                    let isBetter = chosen[i] < 0 or (if (this.isGreatest) {
+                        isLess(physical, size, places[i], place)
+                    } else {
+                        isLess(physical, size, place, places[i])
+                    });
+                    if (isBetter) {
+                        chosen[i] = k;
+                        places[i] = place;
+                    }
+                }
+            }
+        }
+        return chosen;
+    }
+
+    func executeWithKeys(arguments: DataChunk, count: int, result: Vector) {
+        let nulls = if (this.isGreatest) { ORDER_BY_NULL_TYPE_NULLS_FIRST } else { ORDER_BY_NULL_TYPE_NULLS_LAST };
+        let order = OrderModifiers(ORDER_TYPE_ASCENDING, nulls);
+        var keys: list[Vector] = [];
+        for (k in 0..arguments.columnCount()) {
+            let column = arguments.data[k];
+            let key = Vector(LogicalType(LOGICAL_TYPE_ID_BLOB));
+            createSortKey(column, count, order, key);
+            keys.push(key);
+        }
+        # the key of a NULL is the worst one
+        var places: list[int] = [];
+        for (k in 0..keys.length()) {
+            let key = keys[k];
+            let bytes = key.toUnifiedFormat(count);
+            for (i in 0..count) {
+                let place = bytes.data + bytes.index(i) * 16;
+                if (k == 0) {
+                    places.push(place);
+                    continue;
+                }
+                let order = compareStrings(place, places[i]);
+                if ((this.isGreatest and order > 0) or (not this.isGreatest and order < 0)) {
+                    places[i] = place;
+                }
+            }
+        }
+        for (i in 0..count) {
+            decodeSortKey(places[i], result, i, order);
+        }
+    }
+
+    func executeDirectly(arguments: DataChunk, count: int, physical: int, result: Vector) {
+        var columns: list[Vector] = [];
+        for (k in 0..arguments.columnCount()) {
+            let column = arguments.data[k];
+            columns.push(column);
+        }
+        let chosen = this.choose(columns, count, physical);
+        for (k in 0..columns.length()) {
+            let sel = selectionWithRoom(count);
+            let own = selectionWithRoom(count);
+            var found = 0;
+            for (i in 0..count) {
+                if (chosen[i] == k) {
+                    sel.set(found, i);
+                    own.set(found, i);
+                    found = found + 1;
+                }
+            }
+            if (found > 0) {
+                let column = columns[k];
+                let part = vectorReferring(column);
+                part.slice(own, found);
+                fillSwitch(part, result, sel, found);
+            }
+        }
+        for (i in 0..count) {
+            if (chosen[i] < 0) {
+                flatSetNull(result, i);
+            }
+        }
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        if (arguments.columnCount() == 1) {
+            result.reference(arguments.data[0]);
+            return;
+        }
+        let isConstant = arguments.allConstant();
+        let count = if (isConstant) { 1 } else { arguments.count };
+        let physical = result.valueType.internalType();
+        if (DIRECT_TYPES.contains(physical)) {
+            this.executeDirectly(arguments, count, physical, result);
+        } else {
+            this.executeWithKeys(arguments, count, result);
+        }
+        if (isConstant) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+class LeastGreatestBinding : ScalarBinding {
+    let isGreatest: bool;
+
+    pub func constructor(isGreatest: bool) {
+        super(if (isGreatest) { "BindGreatest" } else { "BindLeast" });
+        this.isGreatest = isGreatest;
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let first = arguments.at(0);
+        var common = expressionReturnType(first);
+        for (i in 1..arguments.items.length()) {
+            let argument = arguments.at(i);
+            let own = expressionReturnType(argument);
+            match (tryMaxLogicalType(common, own)) {
+                Some(t) => { common = t; }
+                None => {
+                    throw BinderException("Cannot combine types of " + common.toString() + " and " + own.toString()
+                        + " - an explicit cast is required", argument.queryLocation);
+                }
+            }
+        }
+        if (common.id == LOGICAL_TYPE_ID_UNKNOWN) {
+            throw ParameterNotResolvedException();
+        }
+        if (common.id == LOGICAL_TYPE_ID_INTEGER_LITERAL) {
+            common = integerLiteralInfo(common).valueType;
+        } else if (common.id == LOGICAL_TYPE_ID_STRING_LITERAL) {
+            common = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        }
+        let changed = function;
+        safe {
+            changed.setBody(LeastGreatestBody(this.isGreatest));
+            changed.setArgument(0, common);
+            changed.setVarArgs(common);
+            changed.setReturnType(common);
+        }
+        return NoFunctionData();
+    }
+}
+
+func leastGreatestFunctions(name: string, isGreatest: bool): ScalarFunctionSet {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let function = withNulls(ScalarFunction(name, [any], any, UnboundBody(), Some(LeastGreatestBinding(isGreatest)),
+        Some(any)));
+    return scalarSetOf(function);
+}
+
+pub func leastFunctions(): ScalarFunctionSet { return leastGreatestFunctions("least", false); }
+
+pub func greatestFunctions(): ScalarFunctionSet { return leastGreatestFunctions("greatest", true); }

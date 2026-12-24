@@ -1,0 +1,259 @@
+@mode(host.dual)
+
+# The transaction of a connection, which starts one in each database that it touches.
+# Upstream: src/transaction/meta_transaction.cpp, src/include/duckdb/transaction/meta_transaction.hpp.
+# Not ported here yet: closing a database that was detached meanwhile (Finalize, E24).
+
+from catalog.catalog_entry import (ClientContextBase, Transaction);
+from common.constants import (MAXIMUM_QUERY_ID);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (InternalException, IOException, TransactionException);
+from common.string_util import (ciEquals);
+from main.attached_database import (AttachedDatabase);
+from main.valid_checker import (ValidChecker);
+from platform.thread import (AtomicWord, Lock);
+
+# TransactionState
+const UNCOMMITTED: int = 0;
+const COMMITTED: int = 1;
+const ROLLED_BACK: int = 2;
+
+## TransactionReference
+class DatabaseTransaction {
+    pub let database: AttachedDatabase;
+    pub let transaction: Transaction;
+    pub var state: int = UNCOMMITTED;
+
+    pub func constructor(database: AttachedDatabase, transaction: Transaction) {
+        this.database = database;
+        this.transaction = transaction;
+    }
+
+    pub safe func setState(state: int) { let me = this; me.state = state; }
+}
+
+pub class MetaTransaction {
+    let context: ClientContextBase;
+    ## In microseconds since 1970: what now() gives.
+    pub let startTimestamp: int;
+    pub let globalId: int;
+    pub let validity: ValidChecker;
+    let query: AtomicWord;
+    let lock: Lock;
+    ## transactions, all_transactions: in the order in which they started.
+    var parts: list[DatabaseTransaction] = [];
+    ## The only one, besides the system and the temporary database, that may change.
+    pub var modifiedDatabase: AttachedDatabase? = None;
+    pub var isReadOnly: bool = false;
+    let databaseLock: Lock;
+    ## referenced_databases, used_databases
+    var databases: list[AttachedDatabase] = [];
+
+    pub func constructor(context: ClientContextBase, startTimestamp: int, globalId: int) {
+        this.context = context;
+        this.startTimestamp = startTimestamp;
+        this.globalId = globalId;
+        this.validity = ValidChecker();
+        this.query = AtomicWord(MAXIMUM_QUERY_ID);
+        this.lock = Lock();
+        this.databaseLock = Lock();
+    }
+
+    func partOf(database: AttachedDatabase): DatabaseTransaction? {
+        for (i in 0..this.parts.length()) {
+            let part = this.parts[i];
+            if (part.database == database) {
+                return Some(part);
+            }
+        }
+        return None;
+    }
+
+    ## TryGetTransaction
+    pub func tryTransaction(database: AttachedDatabase): Transaction? {
+        this.lock.acquire();
+        let part = this.partOf(database);
+        this.lock.release();
+        return match (part) {
+            Some(found) => { Some(found.transaction) }
+            None => { None }
+        };
+    }
+
+    ## GetTransaction: starts one if there is none.
+    pub safe func transactionIn(database: AttachedDatabase): Transaction {
+        let me = this;
+        if (database.validity.isInvalidated()) {
+            throw IOException(database.validity.invalidatedMessage());
+        }
+        me.lock.acquire();
+        try {
+            match (me.partOf(database)) {
+                Some(found) => { return found.transaction; }
+                None => {}
+            }
+            let manager = database.transactionManager();
+            let made = manager.startTransaction(me.context, me.isReadOnly);
+            made.activeQuery.store(me.query.load());
+            let part = DatabaseTransaction(database, made);
+            me.parts.push(part);
+            me.useDatabase(database);
+            return made;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    pub safe func setReadOnly() {
+        let me = this;
+        if (not me.modifiedDatabase.is_none()) {
+            throw InternalException(
+                "Cannot set MetaTransaction to read only - modifications have already been made");
+        }
+        me.isReadOnly = true;
+    }
+
+    ## Commit: in reverse order. After an error the others are rolled back.
+    pub func commit(): ErrorData {
+        var error = noError();
+        for (k in 0..this.parts.length()) {
+            let part = this.parts[this.parts.length() - 1 - k];
+            let database = part.database;
+            if (database.validity.isInvalidated()) {
+                let invalid = errorOf(IOException(database.validity.invalidatedMessage()));
+                error.merge(invalid);
+                continue;
+            }
+            if (part.state != UNCOMMITTED) {
+                continue;
+            }
+            let manager = database.transactionManager();
+            try {
+                if (not error.hasError) {
+                    let result = manager.commitTransaction(this.context, part.transaction);
+                    error = result;
+                    part.setState(if (error.hasError) { ROLLED_BACK } else { COMMITTED });
+                } else {
+                    manager.rollbackTransaction(part.transaction);
+                    part.setState(ROLLED_BACK);
+                }
+            } catch (Exception as e) {
+                let thrown = errorOf(e);
+                error.merge(thrown);
+                part.setState(ROLLED_BACK);
+            }
+        }
+        return error;
+    }
+
+    ## Rollback: in reverse order.
+    pub func rollback() {
+        let error = noError();
+        for (k in 0..this.parts.length()) {
+            let part = this.parts[this.parts.length() - 1 - k];
+            let database = part.database;
+            if (database.validity.isInvalidated()) {
+                let invalid = errorOf(IOException(database.validity.invalidatedMessage()));
+                error.merge(invalid);
+                continue;
+            }
+            if (part.state != UNCOMMITTED) {
+                continue;
+            }
+            try {
+                let manager = database.transactionManager();
+                manager.rollbackTransaction(part.transaction);
+            } catch (Exception as e) {
+                let thrown = errorOf(e);
+                error.merge(thrown);
+            }
+            part.setState(ROLLED_BACK);
+        }
+        if (error.hasError) {
+            error.raise();
+        }
+    }
+
+    pub func activeQuery(): int { return this.query.load(); }
+
+    pub func setActiveQuery(number: int) {
+        this.lock.acquire();
+        this.query.store(number);
+        for (i in 0..this.parts.length()) {
+            let part = this.parts[i];
+            let transaction = part.transaction;
+            transaction.activeQuery.store(number);
+        }
+        this.lock.release();
+    }
+
+    ## GetReferencedDatabase: one that this transaction uses, even if it is detached by now.
+    pub func referencedDatabase(name: string): AttachedDatabase? {
+        var out: AttachedDatabase? = None;
+        this.databaseLock.acquire();
+        for (i in 0..this.databases.length()) {
+            let database = this.databases[i];
+            if (ciEquals(database.getName(), name)) {
+                out = Some(database);
+            }
+        }
+        this.databaseLock.release();
+        return out;
+    }
+
+    ## UseDatabase
+    pub safe func useDatabase(database: AttachedDatabase) {
+        let me = this;
+        me.databaseLock.acquire();
+        try {
+            for (i in 0..me.databases.length()) {
+                let known = me.databases[i];
+                if (known == database) {
+                    return;
+                }
+                if (ciEquals(known.getName(), database.getName())) {
+                    throw InternalException("Database name " + database.getName()
+                        + " was already used by a different database for this meta transaction");
+                }
+            }
+            me.databases.push(database);
+        } finally {
+            me.databaseLock.release();
+        }
+    }
+
+    ## Whether ModifiedDatabase is this one.
+    pub func hasModified(database: AttachedDatabase): bool {
+        match (this.modifiedDatabase) {
+            Some(modified) => { return modified == database; }
+            None => { return false; }
+        }
+    }
+
+    ## ModifyDatabase: a statement is going to do this to it (DATABASE_... of statement_properties).
+    pub safe func modifyDatabase(database: AttachedDatabase, modifications: int) {
+        let me = this;
+        if (me.isReadOnly) {
+            throw TransactionException("Cannot write to database \"" + database.getName()
+                + "\" - transaction is launched in read-only mode");
+        }
+        let transaction = me.transactionIn(database);
+        if (transaction.isReadOnly) {
+            transaction.setReadWrite();
+        }
+        transaction.setModifications(modifications);
+        if (database.isSystem() or database.isTemporary()) {
+            return;
+        }
+        match (me.modifiedDatabase) {
+            Some(other) => {
+                if (other != database) {
+                    throw TransactionException("Attempting to write to database \"" + database.getName()
+                        + "\" in a transaction that has already modified database \"" + other.getName()
+                        + "\" - a single transaction can only write to a single attached database.");
+                }
+            }
+            None => { me.modifiedDatabase = Some(database); }
+        }
+    }
+}

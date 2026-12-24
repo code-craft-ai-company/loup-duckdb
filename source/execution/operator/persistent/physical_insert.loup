@@ -1,0 +1,179 @@
+@mode(host.dual)
+
+# INSERT and CREATE TABLE AS.
+# Upstream: src/execution/operator/persistent/physical_insert.cpp,
+# src/include/duckdb/execution/operator/persistent/physical_insert.hpp.
+# Not ported here yet: ON CONFLICT, which only tables with keys can have (E16); writing full row groups while the
+# statement runs (E13.35).
+
+from catalog.catalog_entry import (ClientContextBase, SchemaCatalogEntry);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_entry import (createDuckTable);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_CREATE_TABLE_AS, PHYSICAL_OPERATOR_TYPE_INSERT,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.operator.persistent.changed_rows import (ChangedRowsState, PhysicalTableChange);
+from execution.physical_operator import (ExecutionContext);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorSinkInput);
+from planner.bound_constraint import (BoundConstraint);
+from planner.parsed_data.bound_create_table_info import (BoundCreateTableInfo);
+from storage.data_table import (DataTable, dataTableOf, verifyAppendConstraints);
+from storage.local_storage import (ConstraintState);
+from storage.optimistic_data_writer import (createWriteCollection, OptimisticWriteCollection);
+from storage.storage_index import (StorageIndex);
+from storage.table.row_group_collection import (TableAppendState);
+from storage.table.scan_state import (TableScanState);
+from transaction.duck_transaction import (DuckTransaction, duckTransactionOf);
+from transaction.transaction_data import (TransactionData);
+
+class InsertGlobalState : ChangedRowsState {
+    pub let table: TableCatalogEntry;
+    pub let storage: DataTable;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], table: TableCatalogEntry) {
+        super(context, types);
+        this.table = table;
+        this.storage = dataTableOf(table);
+    }
+}
+
+class InsertLocalState : LocalSinkState {
+    pub let constraints: ConstraintState;
+    ## The rows of this thread, when the threads need not keep the order.
+    pub var written: OptimisticWriteCollection? = None;
+    pub let appending: TableAppendState;
+
+    pub func constructor(constraints: ConstraintState) {
+        super();
+        this.constraints = constraints;
+        this.appending = TableAppendState();
+    }
+
+    pub safe func setWritten(written: OptimisticWriteCollection) { let me = this; me.written = Some(written); }
+}
+
+pub class PhysicalInsert : PhysicalTableChange {
+    ## None for CREATE TABLE AS, which has the two after it.
+    pub let table: TableCatalogEntry?;
+    pub let schema: SchemaCatalogEntry?;
+    pub let info: BoundCreateTableInfo?;
+    pub let constraints: list[BoundConstraint];
+    let isParallel: bool;
+
+    pub func constructor(types: list[LogicalType], table: TableCatalogEntry?, constraints: list[BoundConstraint],
+        estimatedCardinality: int, returnsRows: bool, isParallel: bool, schema: SchemaCatalogEntry? = None,
+        info: BoundCreateTableInfo? = None) {
+        super(if (table.is_none()) { PHYSICAL_OPERATOR_TYPE_CREATE_TABLE_AS } else { PHYSICAL_OPERATOR_TYPE_INSERT },
+            types, estimatedCardinality, returnsRows);
+        this.table = table;
+        this.schema = schema;
+        this.info = info;
+        this.constraints = constraints;
+        this.isParallel = isParallel;
+    }
+
+    pub override func parallelSink(): bool { return this.isParallel; }
+
+    pub override func sinkOrderDependent(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        match (this.table) {
+            Some(table) => { return InsertGlobalState(context, this.types, table); }
+            None => {}
+        }
+        let schema: DuckSchemaEntry = this.schema! as DuckSchemaEntry;
+        let transaction = context.catalogTransaction(schema.catalog);
+        match (createDuckTable(transaction, schema, this.info!)) {
+            Some(made) => { return InsertGlobalState(context, this.types, made as TableCatalogEntry); }
+            None => { throw InternalException("CREATE TABLE AS without a table"); }
+        }
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let state = this.sinkState();
+        let all: InsertGlobalState = state as InsertGlobalState;
+        return InsertLocalState(ConstraintState(all.table, this.constraints));
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: InsertGlobalState = input.globalState as InsertGlobalState;
+        let own: InsertLocalState = input.localState as InsertLocalState;
+        let client = context.client;
+        let storage = all.storage;
+        chunk.flatten();
+        if (not this.isParallel) {
+            # OnConflictHandling, which verifies the rows, before they are counted
+            verifyAppendConstraints(own.constraints, client, chunk);
+            all.addCount(chunk.count);
+            if (this.returnsRows) {
+                all.rows.append(chunk);
+            }
+            let transaction = duckTransactionOf(client, all.table.catalog);
+            let state = storage.initializeLocalAppend(transaction, all.table, this.constraints);
+            storage.localAppend(transaction, state, client, chunk, true);
+            storage.finalizeLocalAppend(transaction, state);
+            return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (own.written.is_none()) {
+            let made = createWriteCollection(storage.info, storage.types);
+            made.collection.initializeEmpty();
+            made.collection.initializeAppend(own.appending, TransactionData(0, 0));
+            own.setWritten(made);
+        }
+        verifyAppendConstraints(own.constraints, client, chunk);
+        let written = own.written!;
+        written.collection.append(chunk, own.appending);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## Puts the few rows of a thread to those of the transaction.
+    func appendAgain(context: ClientContextBase, transaction: DuckTransaction, all: InsertGlobalState,
+        written: OptimisticWriteCollection) {
+        let storage = all.storage;
+        let state = storage.initializeLocalAppend(transaction, all.table, this.constraints);
+        var columns: list[StorageIndex] = [];
+        for (i in 0..storage.types.length()) {
+            columns.push(StorageIndex(i));
+        }
+        let scan = TableScanState(columns, Some(context));
+        written.collection.initializeScan(scan.tableState, scan.casts);
+        let chunk = DataChunk();
+        chunk.initialize(storage.types);
+        while (true) {
+            chunk.reset();
+            scan.tableState.scan(transaction.data(), chunk);
+            if (chunk.count == 0) {
+                break;
+            }
+            storage.localAppend(transaction, state, context, chunk, true);
+        }
+        storage.finalizeLocalAppend(transaction, state);
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: InsertGlobalState = input.globalState as InsertGlobalState;
+        let own: InsertLocalState = input.localState as InsertLocalState;
+        if (not this.isParallel or own.written.is_none()) {
+            return SINK_COMBINE_RESULT_TYPE_FINISHED;
+        }
+        let written = own.written!;
+        written.collection.finalizeAppend(own.appending);
+        let count = written.collection.totalRows;
+        let transaction = duckTransactionOf(context.client, all.table.catalog);
+        all.changeLock.acquire();
+        try {
+            all.addCount(count);
+            if (count < all.storage.info.rowGroupSize) {
+                this.appendAgain(context.client, transaction, all, written);
+            } else {
+                all.storage.localMerge(transaction, written);
+            }
+        } finally {
+            all.changeLock.release();
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+}
