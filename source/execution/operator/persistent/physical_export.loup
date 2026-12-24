@@ -1,0 +1,165 @@
+@mode(host.dual)
+
+# EXPORT DATABASE: once its child has written the rows of the tables, writes schema.sql, which makes the entries of the
+# catalog again, and load.sql, which reads the rows.
+# Upstream: src/execution/operator/persistent/physical_export.cpp and its header. What is exported, and in which order,
+# is in export_entries.loup.
+
+from catalog.catalog import (getCatalog);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.duck_catalog import (DuckCatalog);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_EXPORT, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED);
+from common.exception import (NotImplementedException);
+from common.file_open_flags import (FILE_FLAGS_FILE_CREATE_NEW, FILE_FLAGS_WRITE, FILE_LOCK_WRITE, FileOpenFlags);
+from common.file_system import (FileSystem, joinPath);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, varcharValue);
+from execution.operator.persistent.export_entries import (naiveExportOrder);
+from execution.physical_operator import (ExecutionContext, MetaPipeline, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (OperatorSinkInput, OperatorSourceInput);
+from lib.fmt.text_buffer import (TextBuffer);
+from parser.keyword_helper import (sqlIdentifier, sqlString, writeOptionallyQuoted);
+from parser.named_expressions import (NamedValues, orderedValues);
+from parser.parsed_data.copy_info import (CopyInfo);
+from parser.parsed_data.exported_table_data import (BoundExportData, ExportedTableData);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+
+func statementOf(entry: CatalogEntry): string {
+    let info = entry.getInfo();
+    try {
+        # the entries are made in the database that reads them
+        safe { info.catalog = ""; }
+        return info.toString();
+    } catch (NotImplementedException as e) {
+        return entry.toSql();
+    }
+}
+
+## WriteCatalogEntries
+func schemaText(entries: list[CatalogEntry]): string {
+    var parts: list[string] = [];
+    for (entry in entries) {
+        if (not entry.internal) {
+            let text = statementOf(entry);
+            parts.push(text + ";\n");
+        }
+    }
+    return parts.join("") + "\n";
+}
+
+func optionText(option: NamedValues): string {
+    let values = option.values;
+    # an option without values is true
+    if (values.length() == 0) {
+        return ", " + option.name + " true";
+    }
+    if (values.length() == 1) {
+        let only = values[0];
+        return ", " + option.name + " " + only.toSQLString();
+    }
+    var parts: list[string] = [];
+    for (value in values) {
+        let text = value.toSQLString();
+        parts.push(text);
+    }
+    return ", " + option.name + " (" + parts.join(", ") + ")";
+}
+
+## WriteCopyStatement. The database is left out.
+func copyText(info: CopyInfo, table: ExportedTableData): string {
+    let schema = table.schemaName;
+    let place = if (schema != DEFAULT_SCHEMA and schema != "") { writeOptionallyQuoted(schema) + "." } else { "" };
+    let path = table.filePath.replace("\\", "/");
+    var out = "COPY " + place + sqlIdentifier(table.tableName) + " FROM " + sqlString(path) + " (FORMAT '" + info.format
+        + "'";
+    var options: list[NamedValues] = info.options;
+    if (info.format == "csv") {
+        var others: list[NamedValues] = [];
+        for (option in options) {
+            if (option.name != "force_not_null") {
+                others.push(option);
+            }
+        }
+        if (table.notNullColumns.length() > 0) {
+            var names: list[Value] = [];
+            for (name in table.notNullColumns) {
+                names.push(varcharValue(name));
+            }
+            others.push(NamedValues("force_not_null", names));
+        }
+        options = others;
+    }
+    let ordered = orderedValues(options);
+    for (option in ordered) {
+        out = out + optionText(option);
+    }
+    return out + ");\n";
+}
+
+## WriteStringStreamToFile
+func writeText(files: FileSystem, text: string, path: string) {
+    let buffer = TextBuffer();
+    buffer.addText(text);
+    let flags = FileOpenFlags(FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE_NEW, FILE_LOCK_WRITE);
+    let handle = files.openFile(path, flags, None);
+    handle.write(buffer.address, buffer.size);
+    safe { handle.close(); }
+}
+
+pub class PhysicalExport : PhysicalOperator {
+    pub let info: CopyInfo;
+    pub let exportedTables: BoundExportData;
+
+    pub func constructor(types: list[LogicalType], info: CopyInfo, exportedTables: BoundExportData,
+        estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_EXPORT, types, estimatedCardinality);
+        this.info = info;
+        this.exportedTables = exportedTables;
+    }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func sources(): list[PhysicalOperator] { return [this]; }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## Without tables it has no child.
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        current.setSource(this);
+        if (this.children.length() > 0) {
+            super.buildPipelines(current, metaPipeline);
+        }
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let client = context.client;
+        this.writeFiles(client);
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+
+    func writeFiles(context: ClientContextBase) {
+        let files = context.fileSystem();
+        let info = this.info;
+        let catalog = getCatalog(context, info.catalog);
+        var entries = naiveExportOrder(context, catalog);
+        if (catalog instanceof DuckCatalog) {
+            let own: DuckCatalog = catalog as DuckCatalog;
+            entries = own.dependencyManager().reorderEntries(entries, context.catalogTransaction(catalog));
+        }
+        writeText(files, schemaText(entries), joinPath(info.filePath, "schema.sql"));
+        var parts: list[string] = [];
+        for (table in this.exportedTables.data) {
+            let text = copyText(info, table);
+            parts.push(text);
+        }
+        writeText(files, parts.join(""), joinPath(info.filePath, "load.sql"));
+    }
+}

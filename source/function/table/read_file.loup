@@ -1,0 +1,243 @@
+@mode(host.dual)
+
+# read_text and read_blob: one row for each file, with all that it has.
+# Upstream: src/function/table/read_file.cpp and direct_file_reader.cpp there, and their headers.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_TIMESTAMP_TZ,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FILE_GLOB_ALLOW_EMPTY, FileGlobInput);
+from common.exception import (ConversionException, InvalidInputException, IOException, NotImplementedException);
+from common.file_open_flags import (FILE_FLAGS_DIRECT_IO, FILE_FLAGS_READ, FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem, isRemoteFile);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_data import (MultiFileColumnDefinition);
+from common.multi_file.multi_file_function import (fileFunctionSet, multiFileFunction, MultiFileBinding);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_reader import (bindFirstReader);
+from common.multi_file.multi_file_states import (FormatBindData, MultiFileBindData, MultiFileFormat,
+    MultiFileGlobalState);
+from common.open_file_info import (OpenFileInfo);
+from common.string_util import (bytesToHumanReadable);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.string_type import (finalizeString);
+from common.types.value import (varcharValue, Value);
+from common.types.vector import (addString, emptyString, flatSetNull, Vector);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.unicode.utf8 import (isUtf8);
+from os.memory import (store64);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+const NAME_COLUMN: int = 0;
+const CONTENT_COLUMN: int = 1;
+const SIZE_COLUMN: int = 2;
+const MODIFIED_COLUMN: int = 3;
+## NumericLimits<uint32_t>::Maximum()
+const MOST_BYTES: int = 4294967295;
+const MOST_AT_ONCE: int = 134217728;
+
+func checkSize(path: string, size: int) {
+    if (size > MOST_BYTES) {
+        throw InvalidInputException("File '" + path + "' size (" + bytesToHumanReadable(size)
+            + ") exceeds maximum allowed file (" + bytesToHumanReadable(MOST_BYTES) + ")");
+    }
+}
+
+class DirectReadData : FormatBindData {
+    pub let options: BaseFileReaderOptions;
+
+    pub func constructor(options: BaseFileReaderOptions) {
+        super();
+        this.options = options;
+    }
+}
+
+## DirectFileReader
+class DirectFileReader : BaseFileReader {
+    let isText: bool;
+    var isDone: bool = false;
+
+    pub func constructor(file: OpenFileInfo, isText: bool) {
+        super(file);
+        this.isText = isText;
+        let content = LogicalType(if (isText) { LOGICAL_TYPE_ID_VARCHAR } else { LOGICAL_TYPE_ID_BLOB });
+        this.setColumns([MultiFileColumnDefinition("filename", LogicalType(LOGICAL_TYPE_ID_VARCHAR)),
+            MultiFileColumnDefinition("content", content),
+            MultiFileColumnDefinition("size", LogicalType(LOGICAL_TYPE_ID_BIGINT)),
+            MultiFileColumnDefinition("last_modified", LogicalType(LOGICAL_TYPE_ID_TIMESTAMP_TZ))]);
+    }
+
+    pub override func startScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState): bool {
+        return not this.isDone;
+    }
+
+    func readContent(handle: FileHandle, result: Vector) {
+        let path = this.file.path;
+        let size = handle.getFileSize();
+        checkSize(path, size);
+        var data = 0;
+        var length = size;
+        let gathered = TextBuffer();
+        if (handle.isPipe()) {
+            let part = TextBuffer();
+            part.reserve(MOST_AT_ONCE);
+            var read = handle.read(part.address, MOST_AT_ONCE);
+            while (read > 0) {
+                gathered.addBytes(part.address, read);
+                checkSize(path, gathered.size);
+                read = handle.read(part.address, MOST_AT_ONCE);
+            }
+            length = gathered.size;
+            data = gathered.address;
+            addString(result, result.data, data, length);
+        } else {
+            data = emptyString(result, result.data, size);
+            var done = 0;
+            while (done < size) {
+                let left = size - done;
+                let read = handle.read(data + done, if (left < MOST_AT_ONCE) { left } else { MOST_AT_ONCE });
+                if (read == 0) {
+                    throw IOException("Failed to read file '" + path + "' at offset " + done.to_string()
+                        + ", unexpected EOF");
+                }
+                done = done + read;
+            }
+            finalizeString(result.data);
+        }
+        if (this.isText and not isUtf8(data, length)) {
+            throw InvalidInputException("read_text: could not read content of file '" + path
+                + "' as valid UTF-8 encoded text. You may want to use read_blob instead.");
+        }
+    }
+
+    ## The time of some files is not known.
+    func readTime(files: FileSystem, handle: FileHandle, result: Vector) {
+        try {
+            store64(result.data, files.getLastModifiedTime(handle));
+        } catch (ConversionException as e) {
+            flatSetNull(result, 0, true);
+        }
+    }
+
+    func readColumnOf(files: FileSystem, handle: FileHandle, column: int, result: Vector) {
+        try {
+            if (column == CONTENT_COLUMN) {
+                this.readContent(handle, result);
+            } else if (column == SIZE_COLUMN) {
+                store64(result.data, handle.getFileSize());
+            } else {
+                this.readTime(files, handle, result);
+            }
+        } catch (NotImplementedException as e) {
+            # not every file system can tell all
+            flatSetNull(result, 0, true);
+        }
+    }
+
+    pub override safe func scan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState, chunk: DataChunk): bool {
+        let me = this;
+        if (me.isDone) {
+            return false;
+        }
+        me.isDone = true;
+        let files = context.fileSystem();
+        let path = me.file.path;
+        let isRemote = isRemoteFile(path);
+        var opened: FileHandle? = None;
+        for (column in me.columnIds) {
+            # the name does not need the file
+            if (column != NAME_COLUMN and opened.is_none()) {
+                let flags = if (isRemote) { FILE_FLAGS_READ | FILE_FLAGS_DIRECT_IO } else { FILE_FLAGS_READ };
+                opened = Some(files.openFile(path, FileOpenFlags(flags), None));
+            }
+        }
+        if (opened.is_none() and isRemote and not files.fileExists(path, None)) {
+            chunk.setCardinality(0);
+            return false;
+        }
+        for ((i, column) in me.columnIds.enumerate()) {
+            let result = chunk.data[i];
+            if (column == NAME_COLUMN) {
+                result.setValue(0, varcharValue(path));
+            } else {
+                let handle = opened!;
+                me.readColumnOf(files, handle, column, result);
+            }
+        }
+        chunk.setCardinality(1);
+        match (opened) {
+            Some(handle) => { handle.close(); }
+            None => {}
+        }
+        return true;
+    }
+}
+
+## DirectMultiFileInfo
+class DirectFormat : MultiFileFormat {
+    let isText: bool;
+
+    pub func constructor(isText: bool) {
+        super();
+        this.isText = isText;
+    }
+
+    pub override func parseCopyOption(context: ClientContextBase, key: string, values: list[Value],
+        options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]): bool {
+        return true;
+    }
+
+    pub override func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        return true;
+    }
+
+    pub override func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        return DirectReadData(options);
+    }
+
+    pub override func bindReader(context: ClientContextBase, data: MultiFileBindData) {
+        let own: DirectReadData = data.formatData as DirectReadData;
+        bindFirstReader(context, data, own.options);
+    }
+
+    pub override func threadLimit(data: MultiFileBindData, state: MultiFileGlobalState, expandResult: int): int {
+        return 1;
+    }
+
+    pub override func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        union: BaseUnionData, data: MultiFileBindData): BaseFileReader {
+        return DirectFileReader(union.file, this.isText);
+    }
+
+    pub override func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        file: OpenFileInfo, fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        return DirectFileReader(file, this.isText);
+    }
+
+    pub override func readerToBind(context: ClientContextBase, file: OpenFileInfo, options: BaseFileReaderOptions,
+        files: MultiFileOptions): BaseFileReader {
+        return DirectFileReader(file, this.isText);
+    }
+
+    pub override func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int):
+        NodeStatistics {
+        let count = data.files.getTotalFileCount();
+        return NodeStatistics(true, count, true, count);
+    }
+
+    pub override func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_ALLOW_EMPTY); }
+}
+
+func readFileFunctions(name: string, isText: bool): TableFunctionSet {
+    let format = DirectFormat(isText);
+    return fileFunctionSet(multiFileFunction(name, MultiFileBinding(name, format), false));
+}
+
+pub func readTextFunctions(): TableFunctionSet { return readFileFunctions("read_text", true); }
+pub func readBlobFunctions(): TableFunctionSet { return readFileFunctions("read_blob", false); }
