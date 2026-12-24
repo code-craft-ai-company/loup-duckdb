@@ -1,0 +1,250 @@
+@mode(host.dual)
+
+# Casts to and from UNION. Upstream: src/function/cast/union_casts.cpp, src/function/cast/union/from_struct.cpp,
+# src/include/duckdb/function/cast/union/from_struct.hpp. A UNION becomes text value by value (value_cast.loup).
+# Not ported here yet (E18.8): what a cast keeps from its binding, so that the member is chosen for each vector anew.
+
+from common.enum_util import (LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNION,
+    LOGICAL_TYPE_ID_VARCHAR, LOGICAL_TYPE_ID_VARIANT);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (ConversionException, InternalException);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType, nestedChildType, structInfo, unionMemberCount);
+from common.types.nested_vector import (checkUnionValidity, setUnionToMember, UNION_INVALID_REASON_NULL_TAG,
+    UNION_INVALID_REASON_TAG_MISMATCH, UNION_INVALID_REASON_TAG_OUT_OF_RANGE, UNION_INVALID_REASON_VALID,
+    UNION_INVALID_REASON_VALIDITY_OVERLAP, unionMember, unionTags);
+from common.types.selection_vector import (SelectionVector);
+from common.types.vector import (constantIsNull, constantSetNull, flatSetNull, structBuffer, Vector);
+from function.cast.child_caster import (ChildCaster);
+from function.cast.default_casts import (CastParameters);
+from function.cast_rules import (implicitCastCost);
+from os.memory import (load8, store8);
+
+func memberName(union_: LogicalType, i: int): string { return structInfo(union_).childNames[i + 1]; }
+func memberType(union_: LogicalType, i: int): LogicalType { return nestedChildType(union_, i + 1); }
+
+## Whether a cast to a UNION is one of the casts here; NULLs and VARIANTs have casts of their own.
+pub func becomesUnion(source: LogicalType, target: LogicalType): bool {
+    return target.id == LOGICAL_TYPE_ID_UNION and source.id != LOGICAL_TYPE_ID_SQLNULL
+        and source.id != LOGICAL_TYPE_ID_VARIANT;
+}
+
+## StructToUnionCast::AllowImplicitCastFromStruct: whether the fields are those of the UNION, with the tag in front.
+## A member may be text, which EXPORT DATABASE makes of types that Parquet does not have.
+func isStructOfUnion(source: LogicalType, target: LogicalType): bool {
+    if (source.id != LOGICAL_TYPE_ID_STRUCT) {
+        return false;
+    }
+    let own = structInfo(source);
+    let wanted = structInfo(target);
+    if (own.childTypes.length() != wanted.childTypes.length()) {
+        return false;
+    }
+    for (i in 0..own.childTypes.length()) {
+        let isSame = own.childTypes[i].equals(wanted.childTypes[i]);
+        if (i == 0) {
+            if (not isSame) {
+                return false;
+            }
+        } else if (not ciEquals(own.childNames[i], wanted.childNames[i])
+            or (not isSame and own.childTypes[i].id != LOGICAL_TYPE_ID_VARCHAR)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## BindToUnionCast: the member that a value can become at the lowest cost.
+func chooseMember(source: LogicalType, target: LogicalType): int {
+    let count = unionMemberCount(target);
+    var best = -1;
+    var bestCost = -1;
+    var equals: list[int] = [];
+    var candidateCount = 0;
+    for (i in 0..count) {
+        let cost = implicitCastCost(source, memberType(target, i));
+        if (cost < 0) {
+            continue;
+        }
+        candidateCount = candidateCount + 1;
+        if (best < 0 or cost < bestCost) {
+            best = i;
+            bestCost = cost;
+            equals = [i];
+        } else if (cost == bestCost) {
+            equals.push(i);
+        }
+    }
+    if (best < 0) {
+        let name = source.toString();
+        var types: list[string] = [];
+        for (i in 0..count) {
+            types.push(memberType(target, i).toString());
+        }
+        throw ConversionException("Type " + name + " can't be cast as " + target.toString() + ". " + name
+            + " can't be implicitly cast to any of the union member types: " + types.join(", "));
+    }
+    if (equals.length() > 1) {
+        var message = "Type " + source.toString() + " can't be cast as " + target.toString()
+            + ". The cast is ambiguous, multiple possible members in target: ";
+        for ((k, i) in equals.enumerate()) {
+            message = message + "'" + memberName(target, i) + " (" + memberType(target, i).toString() + ")'";
+            if (k < candidateCount - 1) {
+                message = message + ", ";
+            }
+        }
+        throw ConversionException(message + ". Disambiguate the target type by using the 'union_value(<tag> := <arg>)'"
+            + " function to promote the source value to a single member union before casting.");
+    }
+    return best;
+}
+
+## BindUnionToUnionCast: which member of the target each member of the source becomes.
+func matchMembers(source: LogicalType, target: LogicalType): list[int] {
+    var out: list[int] = [];
+    for (i in 0..unionMemberCount(source)) {
+        let name = memberName(source, i);
+        var found = -1;
+        for (k in 0..unionMemberCount(target)) {
+            if (found < 0 and ciEquals(name, memberName(target, k))) {
+                found = k;
+            }
+        }
+        if (found < 0) {
+            throw ConversionException("Type " + source.toString() + " can't be cast as " + target.toString()
+                + ". The member '" + name + "' is not present in target union");
+        }
+        out.push(found);
+    }
+    return out;
+}
+
+## The casts inside of a cast to a UNION: from which type to which. Throws when there is no such cast.
+pub func unionCastParts(source: LogicalType, target: LogicalType): list[(LogicalType, LogicalType)] {
+    var out: list[(LogicalType, LogicalType)] = [];
+    if (not becomesUnion(source, target)) {
+        return out;
+    }
+    if (source.id == LOGICAL_TYPE_ID_UNION) {
+        for ((i, k) in matchMembers(source, target).enumerate()) {
+            out.push((memberType(source, i), memberType(target, k)));
+        }
+    } else if (isStructOfUnion(source, target)) {
+        for (i in 1..structInfo(source).childTypes.length()) {
+            out.push((nestedChildType(source, i), nestedChildType(target, i)));
+        }
+    } else {
+        let member = memberType(target, chooseMember(source, target));
+        out.push((source, member));
+    }
+    return out;
+}
+
+## UnionToUnionCast
+func unionToUnion(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+    let tagMap = matchMembers(source.valueType, result.valueType);
+    let wanted = unionMemberCount(result.valueType);
+    for (i in 0..tagMap.length()) {
+        if (not caster.castChild(unionMember(source, i), unionMember(result, tagMap[i]), count, parameters)) {
+            return false;
+        }
+    }
+    for (k in 0..wanted) {
+        if (not tagMap.contains(k)) {
+            let member = unionMember(result, k);
+            member.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(member);
+        }
+    }
+    let ownTags = unionTags(source);
+    let tags = unionTags(result);
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        if (constantIsNull(source)) {
+            constantSetNull(result);
+        } else {
+            store8(tags.data, tagMap[load8(ownTags.data)]);
+        }
+        return true;
+    }
+    for (k in 0..wanted) {
+        unionMember(result, k).flatten(count);
+    }
+    let view = ownTags.toUnifiedFormat(count);
+    for (i in 0..count) {
+        if (view.isValid(i)) {
+            store8(tags.data + i, tagMap[load8(view.data + view.index(i))]);
+        } else {
+            flatSetNull(result, i);
+        }
+    }
+    return true;
+}
+
+func checkUnion(result: Vector, count: int) {
+    let all = SelectionVector();
+    let reason = checkUnionValidity(result, count, all);
+    if (reason == UNION_INVALID_REASON_VALID) {
+        return;
+    }
+    if (reason == UNION_INVALID_REASON_TAG_OUT_OF_RANGE) {
+        throw ConversionException("One or more of the tags do not point to a valid union member");
+    }
+    if (reason == UNION_INVALID_REASON_VALIDITY_OVERLAP) {
+        throw ConversionException(
+            "One or more rows in the produced UNION have validity set for more than 1 member");
+    }
+    if (reason == UNION_INVALID_REASON_TAG_MISMATCH) {
+        throw ConversionException(
+            "One or more rows in the produced UNION have tags that don't point to the valid member");
+    }
+    if (reason == UNION_INVALID_REASON_NULL_TAG) {
+        throw ConversionException("One or more rows in the produced UNION have a NULL tag");
+    }
+    throw InternalException("Struct to union cast failed for unknown reason");
+}
+
+## StructToUnionCast::Cast
+func structToUnion(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters) {
+    let own = structBuffer(source).children;
+    let wanted = structBuffer(result).children;
+    for (i in 0..own.length()) {
+        let from_ = own[i];
+        let to = wanted[i];
+        caster.castChild(from_, to, count, parameters);
+        to.flatten(count);
+    }
+    let tags = wanted[0];
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        let tagIsNull = constantIsNull(tags);
+        constantSetNull(result, constantIsNull(source));
+        constantSetNull(result, tagIsNull);
+    } else {
+        let view = source.toUnifiedFormat(count);
+        let tagView = tags.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (not view.isValid(i) or not tagView.isValid(i)) {
+                flatSetNull(result, i);
+            }
+        }
+    }
+    checkUnion(result, count);
+}
+
+## The cast to a UNION, for the types that becomesUnion allows.
+pub func castToUnion(caster: ChildCaster, source: Vector, result: Vector, count: int,
+    parameters: CastParameters): bool {
+    if (source.valueType.id == LOGICAL_TYPE_ID_UNION) {
+        return unionToUnion(caster, source, result, count, parameters);
+    }
+    if (isStructOfUnion(source.valueType, result.valueType)) {
+        structToUnion(caster, source, result, count, parameters);
+        return true;
+    }
+    let tag = chooseMember(source.valueType, result.valueType);
+    let member = Vector(memberType(result.valueType, tag), true, false, count);
+    let isWhole = caster.castChild(source, member, count, parameters);
+    setUnionToMember(result, tag, member, count, true);
+    return isWhole;
+}
