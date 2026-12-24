@@ -1,0 +1,241 @@
+@mode(host.dual)
+
+# Stores a vector of rows in one of the ways to compress, and reads it back in each of the ways that a scan does.
+# Used by tests/unit/storage/compression.
+
+from common.engine_enums import (BITPACKING_MODE_AUTO);
+from common.local_file_system import (createLocalFileSystem);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.threads import (hasThreads);
+from storage.buffer.block_handle import (BlockManager, InMemoryBlockManager);
+from storage.buffer.buffer_pool import (BufferPool);
+from storage.partial_block_manager import (PartialBlockManager, PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT);
+from storage.standard_buffer_manager import (StandardBufferManager);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+from storage.table.column_segment import (AnalyzeOptions, ColumnFetchState, ColumnScanState, ColumnSegment,
+    ColumnSegmentNode, CompressionFunction, SegmentTarget);
+
+pub class KeptSegments : SegmentTarget {
+    pub var segments: list[ColumnSegment] = [];
+    pub var sizes: list[int] = [];
+
+    # made by the caller: an object that is made in the arguments of super() stays for ever
+    pub func constructor(valueType: LogicalType, partialBlocks: PartialBlockManager) {
+        super(valueType, partialBlocks);
+    }
+
+    pub override safe func flushSegment(segment: ColumnSegment, size: int) {
+        let me = this;
+        me.segments.push(segment);
+        me.sizes.push(size);
+    }
+}
+
+pub class SegmentCheck {
+    let blocks: BlockManager;
+    let storageVersion: int;
+    let mode: int;
+    pub var kept: KeptSegments?;
+    ## What analyzing has told.
+    pub var score: int = 0;
+
+    pub func constructor(storageVersion: int = 1, mode: int = BITPACKING_MODE_AUTO) {
+        let files = createLocalFileSystem();
+        let pool = BufferPool(1 << 40);
+        let buffers = StandardBufferManager(pool, files);
+        this.blocks = InMemoryBlockManager(buffers, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+        this.storageVersion = storageVersion;
+        this.mode = mode;
+        this.kept = None;
+    }
+
+    ## Stores the rows of the vectors, which are full but for the last. False when this way is not for them.
+    pub safe func store(function: CompressionFunction, valueType: LogicalType, rows: list[Vector],
+        lastCount: int): bool {
+        var sizes: list[int] = [];
+        for (i in 0..rows.length()) {
+            sizes.push(if (i + 1 == rows.length()) { lastCount } else { STANDARD_VECTOR_SIZE });
+        }
+        return this.storeSizes(function, valueType, rows, sizes);
+    }
+
+    ## The same with the number of rows in each vector: a checkpoint reads one old segment after the other.
+    pub safe func storeSizes(function: CompressionFunction, valueType: LogicalType, rows: list[Vector],
+        sizes: list[int]): bool {
+        let me = this;
+        let options = AnalyzeOptions(me.blocks.blockSize(), me.storageVersion, me.mode);
+        if (not function.canAnalyze(options)) {
+            return false;
+        }
+        let analyzed = function.initAnalyze(options);
+        for (i in 0..rows.length()) {
+            let vector = rows[i];
+            let count = sizes[i];
+            if (not analyzed.analyze(vector, count)) {
+                return false;
+            }
+        }
+        me.score = analyzed.finalAnalyze();
+        if (me.score == -1) {
+            return false;
+        }
+        let partialBlocks = PartialBlockManager(me.blocks, PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT);
+        let target = KeptSegments(valueType, partialBlocks);
+        me.kept = Some(target);
+        let compressor = function.initCompression(target, analyzed);
+        for (i in 0..rows.length()) {
+            let vector = rows[i];
+            let count = sizes[i];
+            compressor.compress(vector, count);
+        }
+        compressor.finalizeCompress();
+        return true;
+    }
+
+    func isSame(rows: list[Vector], row: int, found: Vector, at: int): bool {
+        let vector = rows[row / STANDARD_VECTOR_SIZE];
+        let want = vector.getValue(row % STANDARD_VECTOR_SIZE);
+        if (want.isNull) {
+            return true;
+        }
+        let got = found.getValue(at);
+        return got.notDistinctFrom(want);
+    }
+
+    ## Reads all rows, `step` at a time, after each step skips `gap` rows, and says where the first wrong row is.
+    pub func scan(function: CompressionFunction, rows: list[Vector], step: int, gap: int): string {
+        let kept = this.kept!;
+        var begin = 0;
+        for (i in 0..kept.segments.length()) {
+            let segment = kept.segments[i];
+            let node = ColumnSegmentNode(begin, segment, i);
+            let state = ColumnScanState();
+            state.moveTo(Some(node), begin, begin);
+            let made = function.initScan(segment);
+            state.setScanState(Some(made));
+            var row = 0;
+            while (row < segment.count) {
+                let left = segment.count - row;
+                let count = if (left < step) { left } else { step };
+                state.moveTo(Some(node), begin + row, begin + row);
+                let result = Vector(kept.valueType, true, false);
+                if (step == STANDARD_VECTOR_SIZE) {
+                    function.scanVector(segment, state, count, result);
+                } else {
+                    function.scanPartial(segment, state, count, result, 3);
+                }
+                let offset = if (step == STANDARD_VECTOR_SIZE) { 0 } else { 3 };
+                for (k in 0..count) {
+                    if (not this.isSame(rows, begin + row + k, result, offset + k)) {
+                        return "row " + (begin + row + k).to_string() + " in segment " + i.to_string();
+                    }
+                }
+                row = row + count;
+                let rest = segment.count - row;
+                let skipped = if (rest < gap) { rest } else { gap };
+                if (skipped > 0) {
+                    # a scan only passes over rows of a segment that it reads more of
+                    if (skipped < rest) {
+                        state.moveTo(Some(node), begin + row, begin + row);
+                        function.skip(segment, state, skipped);
+                    }
+                    row = row + skipped;
+                }
+            }
+            begin = begin + segment.count;
+        }
+        return "";
+    }
+
+    ## Each `step`th row alone.
+    pub func fetch(function: CompressionFunction, rows: list[Vector], step: int): string {
+        let kept = this.kept!;
+        var begin = 0;
+        for (i in 0..kept.segments.length()) {
+            let segment = kept.segments[i];
+            var row = 0;
+            while (row < segment.count) {
+                let state = ColumnFetchState();
+                let result = Vector(kept.valueType, true, false);
+                function.fetchRow(segment, state, row, result, 2);
+                if (not this.isSame(rows, begin + row, result, 2)) {
+                    return "fetched row " + (begin + row).to_string() + " in segment " + i.to_string();
+                }
+                row = row + step;
+            }
+            begin = begin + segment.count;
+        }
+        return "";
+    }
+
+    ## Of each vector the rows whose number is divided by `every`.
+    pub func select(function: CompressionFunction, rows: list[Vector], every: int): string {
+        let kept = this.kept!;
+        var begin = 0;
+        for (i in 0..kept.segments.length()) {
+            let segment = kept.segments[i];
+            let node = ColumnSegmentNode(begin, segment, i);
+            let state = ColumnScanState();
+            state.moveTo(Some(node), begin, begin);
+            let made = function.initScan(segment);
+            state.setScanState(Some(made));
+            var row = 0;
+            while (row < segment.count) {
+                let left = segment.count - row;
+                let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+                state.moveTo(Some(node), begin + row, begin + row);
+                let sel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+                var chosen = 0;
+                for (k in 0..count) {
+                    if (k % every == 1) {
+                        sel.set(chosen, k);
+                        chosen = chosen + 1;
+                    }
+                }
+                let result = Vector(kept.valueType, true, false);
+                function.select(segment, state, count, result, sel, chosen);
+                for (k in 0..chosen) {
+                    if (not this.isSame(rows, begin + row + sel.get(k), result, k)) {
+                        return "selected row " + (begin + row + sel.get(k)).to_string();
+                    }
+                }
+                row = row + count;
+            }
+            begin = begin + segment.count;
+        }
+        return "";
+    }
+
+    pub func summary(): string {
+        let kept = this.kept!;
+        var out: list[string] = [];
+        for (i in 0..kept.segments.length()) {
+            let segment = kept.segments[i];
+            out.push(segment.count.to_string() + ":" + kept.sizes[i].to_string());
+        }
+        return this.score.to_string() + " " + out.join(" ");
+    }
+
+    ## All of them.
+    pub func check(function: CompressionFunction, rows: list[Vector], fetchStep: int): string {
+        let setups = if (hasThreads()) { [[2048, 0], [2048, 2048], [100, 0], [33, 3000], [1, 77], [64, 31]] } else {
+            [[2048, 0], [33, 50]]
+        };
+        for (setup in setups) {
+            let wrong = this.scan(function, rows, setup[0], setup[1]);
+            if (wrong != "") {
+                return "step " + setup[0].to_string() + ", gap " + setup[1].to_string() + ": " + wrong;
+            }
+        }
+        if (function.selects()) {
+            let wrong = this.select(function, rows, 7);
+            if (wrong != "") {
+                return wrong;
+            }
+        }
+        return this.fetch(function, rows, fetchStep);
+    }
+}

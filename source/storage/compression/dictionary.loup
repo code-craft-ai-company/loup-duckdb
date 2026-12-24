@@ -1,0 +1,370 @@
+@mode(host.dual)
+
+# Strings by their number in a dictionary that each segment has.
+# Upstream: src/storage/compression/dictionary_compression.cpp, src/storage/compression/dictionary/*.cpp and
+# src/include/duckdb/storage/compression/dictionary/*.hpp.
+# A segment: size of the dictionary, where it ends, where the ends of its texts are and how many, the width of a number
+# (4 bytes each), the numbers, the ends, and the texts, the first one last. Number 0 is NULL.
+# Only for files older than those of storage version 5 (v1.3.0), which has DICT_FSST.
+
+from common.allocator import (defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_DICTIONARY);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException, IOException);
+from common.numeric import (floatBits, floatOfBits);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR);
+from common.types.selection_vector import (SelectionVector);
+from common.types.string_type import (setString, stringData, stringSize);
+from common.types.uuid import (randomUuidText);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (createReusableDictionary, flatSetNull, Vector, VectorChildBuffer);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from lib.bitpacking.bit_packing import (minimumWidth, packedSize, packNumbers);
+from os.memory import (copyMemory, load32, store32);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.segment_writer import (SegmentWriter);
+from storage.compression.string_dictionary import (RawList, TextIndex, unpackRows);
+from storage.compression.string_uncompressed import (stringBlockLimit, stringSegmentState);
+from storage.statistics.string_stats import (updateString);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, ColumnSegmentState, CompressedSegmentState, CompressionFunction, pinBlock, SegmentCompressor,
+    SegmentScanState, SegmentTarget);
+
+## sizeof(dictionary_compression_header_t)
+const HEADER: int = 20;
+## 1.2F
+const COMPRESSION_RATIO: float = 1.2000000476837158;
+
+## DictionaryCompression::RequiredSpace
+func requiredSpace(rows: int, entries: int, dictionarySize: int, width: int): int {
+    return HEADER + dictionarySize + entries * 4 + packedSize(rows, width);
+}
+
+## GetCompactionFlushLimit: a block with as much as this is not made smaller.
+pub func fullEnough(blockSize: int): int { return blockSize / 5 * 4; }
+
+class DictionaryAnalyzeState : AnalyzeState {
+    let blockSize: int;
+    let limit: int;
+    let index: TextIndex;
+    let texts: ArenaAllocator;
+    var segments: int = 0;
+    var rows: int = 0;
+    var entries: int = 0;
+    var size: int = 0;
+    var width: int = 0;
+    var nextWidth: int = 0;
+
+    pub func constructor(options: AnalyzeOptions) {
+        super();
+        this.blockSize = options.blockSize;
+        this.limit = stringBlockLimit(options.blockSize);
+        this.index = TextIndex();
+        this.texts = ArenaAllocator(defaultAllocator());
+    }
+
+    ## CalculateSpaceRequirements
+    safe func fits(isNew: bool, size: int): bool {
+        let me = this;
+        if (not isNew) {
+            return requiredSpace(me.rows + 1, me.entries, me.size, me.width) <= me.blockSize;
+        }
+        # one for NULL, one for the new one
+        me.nextWidth = minimumWidth(me.entries + 2, 8);
+        return requiredSpace(me.rows + 1, me.entries + 1, me.size + size, me.nextWidth) <= me.blockSize;
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        let texts = me.texts;
+        for (i in 0..count) {
+            let row = values.index(i);
+            let isValid = rowIsValid(words, row);
+            var size = 0;
+            var text = 0;
+            var isNew = false;
+            if (isValid) {
+                let value = values.data + row * 16;
+                size = stringSize(value);
+                if (size >= me.limit) {
+                    return false;
+                }
+                text = stringData(value);
+                isNew = me.index.find(text, size) < 0;
+            }
+            if (not me.fits(isNew, size)) {
+                me.segments = me.segments + 1;
+                me.rows = 0;
+                me.entries = 0;
+                me.size = 0;
+                me.index.clear();
+                texts.reset();
+                isNew = true;
+                if (not me.fits(true, size)) {
+                    throw InternalException("Dictionary compression could not write to new segment");
+                }
+            }
+            me.rows = me.rows + 1;
+            if (isValid and isNew) {
+                me.entries = me.entries + 1;
+                me.size = me.size + size;
+                let copy = texts.allocate(size);
+                copyMemory(copy, text, size);
+                me.index.add(copy, size);
+                me.width = me.nextWidth;
+            }
+        }
+        return true;
+    }
+
+    pub override func finalAnalyze(): int {
+        let width = minimumWidth(this.entries + 1, 8);
+        let total = this.segments * this.blockSize + requiredSpace(this.rows, this.entries, this.size, width);
+        # numbers of 32 bits
+        let size = floatOfBits(floatBits(total as float));
+        return floatOfBits(floatBits(size * COMPRESSION_RATIO)) as int;
+    }
+}
+
+class DictionaryCompressor : SegmentCompressor {
+    let writer: SegmentWriter;
+    let blockSize: int;
+    let index: TextIndex;
+    ## Where each text ends, seen from the end of the block; first the one of NULL.
+    let ends: RawList;
+    let numbers: RawList;
+    var size: int = 0;
+    var width: int = 0;
+    var nextWidth: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction) {
+        super();
+        this.writer = SegmentWriter(target, function);
+        this.blockSize = this.writer.blockSize;
+        this.index = TextIndex();
+        this.ends = RawList(4);
+        this.numbers = RawList(4);
+        this.ends.pushNumber(0);
+    }
+
+    safe func begin() {
+        let me = this;
+        me.writer.next();
+        me.index.clear();
+        me.ends.clear();
+        me.ends.pushNumber(0);
+        me.numbers.clear();
+        me.size = 0;
+        me.width = 0;
+        me.nextWidth = 0;
+    }
+
+    safe func fits(isNew: bool, size: int): bool {
+        let me = this;
+        let rows = me.numbers.count + 1;
+        if (not isNew) {
+            return requiredSpace(rows, me.ends.count, me.size, me.width) <= me.blockSize;
+        }
+        me.nextWidth = minimumWidth(me.ends.count, 8);
+        return requiredSpace(rows, me.ends.count + 1, me.size + size, me.nextWidth) <= me.blockSize;
+    }
+
+    pub override safe func compress(data: Vector, count: int) {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        for (i in 0..count) {
+            let row = values.index(i);
+            let isValid = rowIsValid(words, row);
+            var size = 0;
+            var text = 0;
+            var number = 0;
+            if (isValid) {
+                let value = values.data + row * 16;
+                size = stringSize(value);
+                text = stringData(value);
+                number = me.index.find(text, size) + 1;
+            }
+            var isNew = isValid and number == 0;
+            if (not me.fits(isNew, size)) {
+                me.flush();
+                me.begin();
+                isNew = true;
+                if (not me.fits(true, size)) {
+                    throw InternalException("Dictionary compression could not write to new segment");
+                }
+                if (isValid) {
+                    me.index.find(text, size);
+                }
+            }
+            let stats = me.writer.stats();
+            if (not isValid) {
+                stats.setHasNull();
+                me.numbers.pushNumber(0);
+            } else {
+                stats.setHasNoNull();
+                updateString(stats, text, size);
+                if (isNew) {
+                    me.size = me.size + size;
+                    let copy = me.writer.block() + me.blockSize - me.size;
+                    copyMemory(copy, text, size);
+                    number = me.ends.count;
+                    me.ends.pushNumber(me.size);
+                    me.index.add(copy, size);
+                    me.width = me.nextWidth;
+                }
+                me.numbers.pushNumber(number);
+            }
+            me.writer.addCount(1);
+        }
+    }
+
+    func flush() {
+        let block = this.writer.block();
+        let rows = this.numbers.count;
+        let endsAt = HEADER + packedSize(rows, this.width);
+        let endsSize = this.ends.count * 4;
+        packNumbers(block + HEADER, this.numbers.address(), rows, 4, this.width);
+        copyMemory(block + endsAt, this.ends.address(), endsSize);
+        store32(block, this.size);
+        store32(block + 4, this.blockSize);
+        store32(block + 8, endsAt);
+        store32(block + 12, this.ends.count);
+        store32(block + 16, this.width);
+        let total = endsAt + endsSize + this.size;
+        if (total >= fullEnough(this.blockSize)) {
+            this.writer.flush(this.blockSize);
+            return;
+        }
+        copyMemory(block + endsAt + endsSize, block + this.blockSize - this.size, this.size);
+        store32(block + 4, total);
+        this.writer.flush(total);
+    }
+
+    pub override func finalizeCompress() { this.flush(); }
+}
+
+## CompressedStringScanState
+class DictionaryScanState : SegmentScanState {
+    let base: int;
+    let dictionaryEnd: int;
+    let ends: int;
+    let entries: int;
+    let width: int;
+    let dictionary: VectorChildBuffer?;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, withDictionary: bool) {
+        super(Some(handle));
+        let base = handle.ptr() + segment.offset;
+        let blockSize = segment.blockSize();
+        this.base = base;
+        let endsAt = load32(base + 8);
+        this.entries = load32(base + 12);
+        this.width = load32(base + 16) & 255;
+        if (segment.offset + endsAt + this.entries * 4 > blockSize) {
+            throw IOException("Failed to scan dictionary string - index was out of range. Database file appears to be "
+                + "corrupted.");
+        }
+        this.ends = base + endsAt;
+        this.dictionaryEnd = load32(base + 4);
+        if (segment.offset + this.dictionaryEnd > blockSize) {
+            throw IOException("Failed to scan dictionary string - dictionary end out of range. Database file appears "
+                + "to be corrupted.");
+        }
+        var dictionary: VectorChildBuffer? = None;
+        if (withDictionary) {
+            let id = randomUuidText();
+            let made = createReusableDictionary(segment.valueType, this.entries, id);
+            let texts = made.child;
+            flatSetNull(texts, 0, true);
+            for (i in 1..this.entries) {
+                this.fetch(i, texts.data + i * 16);
+            }
+            dictionary = Some(made);
+        }
+        this.dictionary = dictionary;
+    }
+
+    ## FetchStringFromDict and GetStringLength
+    pub func fetch(number: int, out: int) {
+        let end = load32(this.ends + number * 4);
+        let size = if (number == 0) { 0 } else { (end - load32(this.ends + number * 4 - 4)) & 65535 };
+        if (end > 2147483647 or end > this.dictionaryEnd or size > end) {
+            throw IOException("Failed to scan dictionary string - offset out of range. Database file appears to be "
+                + "corrupted.");
+        }
+        setString(out, this.base + this.dictionaryEnd - end, size);
+    }
+
+    pub func numbers(start: int, count: int): SelectionVector {
+        return unpackRows(this.base + HEADER, start, count, this.width);
+    }
+
+    ## ScanToFlatVector
+    pub func scan(start: int, count: int, result: Vector, resultOffset: int) {
+        let numbers = this.numbers(start, count);
+        for (i in 0..count) {
+            this.fetch(numbers.get(i), result.data + (resultOffset + i) * 16);
+        }
+    }
+
+    pub func scanDictionary(start: int, count: int, result: Vector) {
+        let numbers = this.numbers(start, count);
+        let dictionary = this.dictionary!;
+        result.useDictionary(dictionary, numbers);
+    }
+}
+
+func dictionaryScanOf(state: ColumnScanState): DictionaryScanState {
+    let found = state.scanState!;
+    return found as DictionaryScanState;
+}
+
+pub class Dictionary : CompressionFunction {
+    pub func constructor() { super(COMPRESSION_TYPE_COMPRESSION_DICTIONARY, PHYSICAL_TYPE_VARCHAR); }
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool { return options.storageVersion < 5; }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState { return DictionaryAnalyzeState(options); }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        return DictionaryCompressor(target, this);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return DictionaryScanState(segment, handle, true);
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        if (count != STANDARD_VECTOR_SIZE) {
+            this.scanPartial(segment, state, count, result, 0);
+            return;
+        }
+        let texts = dictionaryScanOf(state);
+        texts.scanDictionary(state.positionInSegment(), count, result);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let texts = dictionaryScanOf(state);
+        texts.scan(state.positionInSegment(), count, result, resultOffset);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let handle = state.handleOf(segment);
+        let texts = DictionaryScanState(segment, handle, false);
+        texts.scan(row, 1, result, resultIndex);
+    }
+
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? {
+        return stringSegmentState(segment, blockId, state);
+    }
+}

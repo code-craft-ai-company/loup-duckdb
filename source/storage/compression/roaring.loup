@@ -1,0 +1,826 @@
+@mode(host.dual)
+
+# Roaring bitmaps, for bits: which rows are NULL, and the values of BOOLEAN columns.
+# Upstream: src/storage/compression/roaring/ and src/include/duckdb/storage/compression/roaring/. Upstream writes and
+# reads a container run by run; here one is gathered as plain bits first, and is made into plain bits to read it.
+# A segment: where the descriptions begin (8 bytes, counted from behind this number), the containers, each of the bits
+# of 2048 rows, and their descriptions: what kind each is (2 bits), the number of runs of those of runs (7 bits), the
+# number of rows of those of rows (1 byte; 249 for one of plain bits). A container is one of
+# - the runs of 0: the first row and the length less one (2 bytes each); the length of a run at the end is not less one
+# - 4 or more runs: how many begins and ends there are in each 256 rows (8 bytes), then the lowest byte of each
+# - the rows that are 0, or those that are 1 (2 bytes each)
+# - 8 or more rows: how many there are in each 256 rows (8 bytes), then the lowest byte of each
+# - plain bits (256 bytes), on a multiple of 8 bytes.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_ROARING);
+from common.exception import (InternalException);
+from common.numeric import (countOnes, shiftRight, trailingZeros);
+from common.types.logical_type import (PHYSICAL_TYPE_BOOL);
+from common.types.validity_mask import (entryWithValidBits, rowIsValid);
+from common.types.vector import (Vector);
+from lib.bitpacking.bit_packing import (packedSize, packNumbers, unpackNumbers);
+from os.memory import (copyMemory, fillMemory, load16, load64, load8, store16, store64, store8);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.segment_writer import (alignedSize, countNumber, SegmentWriter);
+from storage.compression.validity_uncompressed import (combineValidity);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, ColumnSegmentState, CompressedSegmentState, CompressionFunction, pinBlock, SegmentCompressor,
+    SegmentScanState, SegmentTarget);
+
+const HEADER_SIZE: int = 8;
+## ROARING_CONTAINER_SIZE, and the bytes of its bits
+const CONTAINER_ROWS: int = 2048;
+const CONTAINER_BYTES: int = 256;
+## COMPRESSED_SEGMENT_COUNT: a container is of 8 parts of 256 rows.
+const PARTS: int = 8;
+## MAX_RUN_IDX, MAX_ARRAY_IDX: as many do not take less room than plain bits.
+const MOST_RUNS: int = 124;
+const MOST_ROWS: int = 248;
+const PLAIN_MARK: int = 249;
+## COMPRESSED_RUN_THRESHOLD, COMPRESSED_ARRAY_THRESHOLD
+const MANY_RUNS: int = 4;
+const MANY_ROWS: int = 8;
+
+## The kinds as they are stored: the higher bit is for runs, the lower one if it is the zeros that are listed.
+const PLAIN_BITS: int = 0;
+const ONES: int = 0;
+const ZEROS: int = 1;
+const RUNS: int = 3;
+
+## ContainerMetadata
+class Container {
+    pub let kind: int;
+    ## Of runs or of rows; PLAIN_MARK for plain bits.
+    pub let amount: int;
+
+    pub func constructor(kind: int, amount: int) {
+        this.kind = kind;
+        this.amount = amount;
+    }
+
+    pub func isPlain(): bool { return this.kind == PLAIN_BITS and this.amount == PLAIN_MARK; }
+    pub func isRuns(): bool { return this.kind == RUNS; }
+    pub func isLarge(): bool { return this.amount >= (if (this.kind == RUNS) { MANY_RUNS } else { MANY_ROWS }); }
+
+    ## GetDataSizeInBytes, of a container of `rows`
+    pub func dataSize(rows: int): int {
+        if (this.isPlain()) {
+            return rows / 64 * 8;
+        }
+        if (this.isRuns()) {
+            return if (this.isLarge()) { PARTS + this.amount * 2 } else { this.amount * 4 };
+        }
+        return if (this.isLarge()) { PARTS + this.amount } else { this.amount * 2 };
+    }
+
+    ## On a multiple of how many bytes it begins.
+    pub func alignment(): int {
+        return if (this.isPlain()) { 8 } else if (this.isLarge()) { 1 } else if (this.isRuns()) { 4 } else { 2 };
+    }
+}
+
+func alignedTo(at: int, bytes: int): int { return (at + bytes - 1) & (0 - bytes); }
+
+func rowsCost(rows: int): int { return if (rows < MANY_ROWS) { rows * 2 } else { PARTS + rows }; }
+
+## CreateMetadata: the kind that takes least room.
+func containerFor(count: int, zeros: int, ones: int, runs: int): Container {
+    if (zeros >= MOST_ROWS and ones >= MOST_ROWS and runs >= MOST_RUNS) {
+        return Container(PLAIN_BITS, PLAIN_MARK);
+    }
+    let zerosCost = rowsCost(zeros);
+    let onesCost = rowsCost(ones);
+    let least = if (zerosCost < onesCost) { zerosCost } else { onesCost };
+    let runsCost = if (runs < MANY_RUNS) { runs * 4 } else { PARTS + runs * 2 };
+    if ((if (least < runsCost) { least } else { runsCost }) > (count + 63) / 64 * 8) {
+        return Container(PLAIN_BITS, PLAIN_MARK);
+    }
+    if (least <= runsCost) {
+        return if (zeros <= ones) { Container(ZEROS, zeros) } else { Container(ONES, ones) };
+    }
+    return Container(RUNS, runs);
+}
+
+## GetMetadataSize
+func descriptionSize(runs: int, others: int): int {
+    return packedSize(runs + others, 2) + packedSize(runs, 7) + others;
+}
+
+## ContainerMetadataCollection: the containers of a segment that is being written.
+class Descriptions {
+    var kinds: list[int] = [];
+    var runs: list[int] = [];
+    var others: list[int] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(container: Container) {
+        let me = this;
+        me.kinds.push(container.kind);
+        if (container.isRuns()) {
+            me.runs.push(container.amount);
+        } else {
+            me.others.push(container.amount);
+        }
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.kinds = [];
+        me.runs = [];
+        me.others = [];
+    }
+
+    ## The bytes of all of them; also with `next`.
+    pub func size(): int { return descriptionSize(this.runs.length(), this.others.length()); }
+    pub func sizeWith(next: Container): int {
+        let more = if (next.isRuns()) { 1 } else { 0 };
+        return descriptionSize(this.runs.length() + more, this.others.length() + 1 - more);
+    }
+
+    ## Serialize
+    pub func store(target: int) {
+        let kinds = this.kinds;
+        let runs = this.runs;
+        let others = this.others;
+        let room = defaultAllocator().newData(kinds.length() + 1);
+        for (i in 0..kinds.length()) {
+            store8(room.address + i, kinds[i]);
+        }
+        packNumbers(target, room.address, kinds.length(), 1, 2);
+        let runsAt = target + packedSize(kinds.length(), 2);
+        for (i in 0..runs.length()) {
+            store8(room.address + i, runs[i]);
+        }
+        packNumbers(runsAt, room.address, runs.length(), 1, 7);
+        let othersAt = runsAt + packedSize(runs.length(), 7);
+        for (i in 0..others.length()) {
+            store8(othersAt + i, others[i]);
+        }
+    }
+}
+
+## BitPackBooleans: the values as bits. A NULL is as the value before it, false at the beginning.
+func packBooleans(target: int, input: Vector, count: int) {
+    let format = input.toUnifiedFormat(count);
+    let words = format.validity.words;
+    let values = format.data;
+    var word = 0;
+    var last = 0;
+    for (i in 0..count) {
+        let row = format.index(i);
+        if (rowIsValid(words, row)) {
+            last = load8(values + row) & 1;
+        }
+        word = word | (last << (i & 63));
+        if ((i & 63) == 63) {
+            store64(target + (i >> 6) * 8, word);
+            word = 0;
+        }
+    }
+    if ((count & 63) != 0) {
+        store64(target + (count >> 6) * 8, word);
+    }
+}
+
+## RoaringStateAppender: gathers the bits of one container after the other.
+class BitGatherer {
+    ## The bits of the container that is not full yet; all behind its rows are 1.
+    let bits: AllocatedData;
+    let booleans: AllocatedData;
+    let isBoolean: bool;
+    pub var count: int = 0;
+
+    pub func constructor(isBoolean: bool) {
+        this.isBoolean = isBoolean;
+        this.bits = defaultAllocator().newData(CONTAINER_BYTES);
+        this.booleans = defaultAllocator().newData(CONTAINER_BYTES);
+        fillMemory(this.bits.address, 255, CONTAINER_BYTES);
+    }
+
+    pub func address(): int { return this.bits.address; }
+
+    pub safe func reset() {
+        let me = this;
+        me.count = 0;
+        fillMemory(me.bits.address, 255, CONTAINER_BYTES);
+    }
+
+    ## Where the bits of the rows of a vector are; 0 if all are 1.
+    pub func bitsOf(input: Vector, count: int): int {
+        if (this.isBoolean) {
+            packBooleans(this.booleans.address, input, count);
+            return this.booleans.address;
+        }
+        let format = input.toUnifiedFormat(count);
+        return format.validity.words;
+    }
+
+    ## Takes rows from row `from_` on, as many as fit in the container, up to `most`, and says how many.
+    pub safe func take(words: int, from_: int, most: int): int {
+        let me = this;
+        let room = CONTAINER_ROWS - me.count;
+        let taken = if (most < room) { most } else { room };
+        if (words != 0) {
+            let target = me.bits.address;
+            var done = 0;
+            while (done < taken) {
+                let row = from_ + done;
+                let to = me.count + done;
+                var step = taken - done;
+                if (64 - (row & 63) < step) {
+                    step = 64 - (row & 63);
+                }
+                if (64 - (to & 63) < step) {
+                    step = 64 - (to & 63);
+                }
+                let wanted = entryWithValidBits(step);
+                let entry = shiftRight(load64(words + (row >> 6) * 8), row & 63) & wanted;
+                if (entry != wanted) {
+                    let a = target + (to >> 6) * 8;
+                    store64(a, load64(a) & bnot ((entry ^ wanted) << (to & 63)));
+                }
+                done = done + step;
+            }
+        }
+        me.count = me.count + taken;
+        return taken;
+    }
+
+    pub func isFull(): bool { return this.count == CONTAINER_ROWS; }
+}
+
+func countZeros(bits: int): int {
+    var ones = 0;
+    for (i in 0..CONTAINER_BYTES / 8) {
+        ones = ones + countOnes(load64(bits + i * 8));
+    }
+    return CONTAINER_ROWS - ones;
+}
+
+## How many runs of 0 there are.
+func countRuns(bits: int): int {
+    var runs = 0;
+    var before = 1;
+    for (i in 0..CONTAINER_BYTES / 8) {
+        let word = load64(bits + i * 8);
+        if (word != -1) {
+            runs = runs + countOnes(bnot word & ((word << 1) | before));
+        }
+        before = shiftRight(word, 63);
+    }
+    return runs;
+}
+
+class RoaringAnalyzeState : AnalyzeState {
+    let blockSize: int;
+    let gatherer: BitGatherer;
+    let descriptions: Descriptions;
+    var dataSize: int = 0;
+    var descriptionBytes: int = 0;
+    var inSegment: int = 0;
+    var totalSize: int = 0;
+    pub var totalCount: int = 0;
+    ## container_metadata
+    pub var containers: list[Container] = [];
+
+    pub func constructor(blockSize: int, isBoolean: bool) {
+        super();
+        this.blockSize = blockSize;
+        this.gatherer = BitGatherer(isBoolean);
+        this.descriptions = Descriptions();
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let gatherer = me.gatherer;
+        let words = gatherer.bitsOf(data, count);
+        var done = 0;
+        while (done < count) {
+            done = done + gatherer.take(words, done, count - done);
+            if (gatherer.isFull()) {
+                me.endContainer();
+            }
+        }
+        me.totalCount = me.totalCount + count;
+        return true;
+    }
+
+    ## FlushContainer
+    safe func endContainer() {
+        let me = this;
+        let gatherer = me.gatherer;
+        let count = gatherer.count;
+        if (count == 0) {
+            return;
+        }
+        let bits = gatherer.address();
+        let zeros = countZeros(bits);
+        let container = containerFor(count, zeros, count - zeros, countRuns(bits));
+        let descriptions = me.descriptions;
+        me.descriptionBytes = descriptions.sizeWith(container);
+        me.dataSize = me.dataSize + container.dataSize(count);
+        if (me.descriptionBytes + me.dataSize > me.blockSize - me.descriptionBytes - me.dataSize) {
+            me.endSegment();
+        }
+        me.containers.push(container);
+        descriptions.add(container);
+        me.inSegment = me.inSegment + count;
+        gatherer.reset();
+    }
+
+    ## FlushSegment
+    safe func endSegment() {
+        let me = this;
+        if (me.inSegment == 0) {
+            return;
+        }
+        let descriptions = me.descriptions;
+        descriptions.clear();
+        me.totalSize = me.totalSize + me.dataSize + me.descriptionBytes;
+        me.dataSize = 0;
+        me.descriptionBytes = 0;
+        me.inSegment = 0;
+    }
+
+    pub override safe func finalAnalyze(): int {
+        let me = this;
+        me.endContainer();
+        me.endSegment();
+        # ROARING_COMPRESS_PENALTY
+        return me.totalSize * 2;
+    }
+}
+
+## Writes the begins and ends of runs, or rows, of which only the lowest byte is kept.
+class ByteList {
+    let counts: int;
+    var at: int;
+
+    pub func constructor(target: int) {
+        this.counts = target;
+        this.at = target + PARTS;
+        store64(target, 0);
+    }
+
+    pub safe func add(row: int) {
+        let me = this;
+        store8(me.at, row & 255);
+        me.at = me.at + 1;
+        # an end behind the last row belongs to no part
+        if (row < CONTAINER_ROWS) {
+            let part = me.counts + (row >> 8);
+            store8(part, load8(part) + 1);
+        }
+    }
+}
+
+## The next row from `from_` on whose bit is `bit`; `count` if there is none before that.
+func nextRow(bits: int, from_: int, count: int, bit: int): int {
+    var row = from_;
+    while (row < count) {
+        let word = load64(bits + (row >> 6) * 8);
+        let found = shiftRight(if (bit == 1) { word } else { bnot word }, row & 63);
+        if (found != 0) {
+            row = row + trailingZeros(found);
+            return if (row < count) { row } else { count };
+        }
+        row = (row | 63) + 1;
+    }
+    return count;
+}
+
+func storeContainer(target: int, container: Container, bits: int, count: int, bytes: int) {
+    if (container.isPlain()) {
+        copyMemory(target, bits, bytes);
+        return;
+    }
+    let many: ByteList? = if (container.isLarge()) { Some(ByteList(target)) } else { None };
+    var at = target;
+    if (container.isRuns()) {
+        var row = nextRow(bits, 0, count, 0);
+        while (row < count) {
+            let end = nextRow(bits, row, count, 1);
+            match (many) {
+                Some(list_) => {
+                    list_.add(row);
+                    list_.add(end);
+                }
+                None => {
+                    store16(at, row);
+                    store16(at + 2, end - row - (if (end < count) { 1 } else { 0 }));
+                    at = at + 4;
+                }
+            }
+            row = nextRow(bits, end, count, 0);
+        }
+        return;
+    }
+    let wanted = if (container.kind == ZEROS) { 0 } else { 1 };
+    var row = nextRow(bits, 0, count, wanted);
+    while (row < count) {
+        match (many) {
+            Some(list_) => { list_.add(row); }
+            None => {
+                store16(at, row);
+                at = at + 2;
+            }
+        }
+        row = nextRow(bits, row + 1, count, wanted);
+    }
+}
+
+class RoaringCompressor : SegmentCompressor {
+    let writer: SegmentWriter;
+    let gatherer: BitGatherer;
+    let descriptions: Descriptions;
+    let containers: list[Container];
+    let totalCount: int;
+    let isBoolean: bool;
+    var done: int = 0;
+    ## data_ptr, counted from the begin of the block: where the next container goes.
+    var used: int = HEADER_SIZE;
+    var inSegment: int = 0;
+    ## Where the container goes whose bits are being gathered, and its bytes.
+    var place: int = 0;
+    var bytes: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: Roaring, analyzed: RoaringAnalyzeState, isBoolean: bool) {
+        super();
+        this.writer = SegmentWriter(target, function);
+        this.gatherer = BitGatherer(isBoolean);
+        this.descriptions = Descriptions();
+        this.containers = analyzed.containers;
+        this.totalCount = analyzed.totalCount;
+        this.isBoolean = isBoolean;
+        this.beginContainer();
+    }
+
+    ## InitializeContainer
+    safe func beginContainer() {
+        let me = this;
+        if (me.done == me.totalCount) {
+            return;
+        }
+        let container = me.containers[me.done / CONTAINER_ROWS];
+        # upstream takes the last container for a whole one, too
+        let rows = if (me.totalCount < CONTAINER_ROWS) { (me.totalCount + 63) & -64 } else { CONTAINER_ROWS };
+        me.bytes = container.dataSize(rows);
+        let descriptions = me.descriptions;
+        # CanStore
+        let from_ = if (container.isPlain()) { alignedSize(me.used) } else { me.used };
+        let needed = alignedSize(from_ - HEADER_SIZE + me.bytes) + descriptions.sizeWith(container);
+        if (needed > me.writer.blockSize - HEADER_SIZE) {
+            me.endSegment();
+            me.writer.next();
+            me.used = HEADER_SIZE;
+        }
+        me.place = alignedTo(me.used, container.alignment());
+        me.used = me.place + me.bytes;
+        descriptions.add(container);
+    }
+
+    ## FlushContainer
+    safe func endContainer() {
+        let me = this;
+        let gatherer = me.gatherer;
+        let count = gatherer.count;
+        if (count == 0) {
+            return;
+        }
+        let container = me.containers[me.done / CONTAINER_ROWS];
+        let bits = gatherer.address();
+        storeContainer(me.writer.block() + me.place, container, bits, count, me.bytes);
+        let zeros = countZeros(bits);
+        let stats = me.writer.stats();
+        if (zeros > 0 or container.isPlain()) {
+            stats.setHasNull();
+        }
+        if (zeros < count or container.isPlain()) {
+            stats.setHasNoNull();
+        }
+        me.writer.addCount(count);
+        me.inSegment = me.inSegment + count;
+        me.done = me.done + count;
+        gatherer.reset();
+    }
+
+    ## FlushSegment
+    safe func endSegment() {
+        let me = this;
+        if (me.inSegment == 0) {
+            return;
+        }
+        let descriptions = me.descriptions;
+        let at = alignedSize(me.used);
+        let block = me.writer.block();
+        descriptions.store(block + at);
+        store64(block, at - HEADER_SIZE);
+        let size = at + descriptions.size();
+        descriptions.clear();
+        me.writer.flush(size);
+        me.inSegment = 0;
+    }
+
+    ## What BitPackBooleans tells the statistics
+    func countBooleans(input: Vector, count: int) {
+        let format = input.toUnifiedFormat(count);
+        let words = format.validity.words;
+        let stats = this.writer.stats();
+        var hasNull = false;
+        var hasFalse = false;
+        var hasTrue = false;
+        for (i in 0..count) {
+            let row = format.index(i);
+            if (not rowIsValid(words, row)) {
+                hasNull = true;
+            } else if (load8(format.data + row) != 0) {
+                hasTrue = true;
+            } else {
+                hasFalse = true;
+            }
+        }
+        if (hasNull) {
+            stats.setHasNull();
+        }
+        if (hasFalse) {
+            countNumber(stats, PHYSICAL_TYPE_BOOL, 0, 0);
+        }
+        if (hasTrue) {
+            countNumber(stats, PHYSICAL_TYPE_BOOL, 1, 0);
+        }
+        if (hasFalse or hasTrue) {
+            stats.setHasNoNull();
+        }
+    }
+
+    pub override safe func compress(data: Vector, count: int) {
+        let me = this;
+        if (me.isBoolean) {
+            me.countBooleans(data, count);
+        }
+        let gatherer = me.gatherer;
+        let words = gatherer.bitsOf(data, count);
+        var done = 0;
+        while (done < count) {
+            done = done + gatherer.take(words, done, count - done);
+            if (gatherer.isFull()) {
+                me.endContainer();
+                me.beginContainer();
+            }
+        }
+    }
+
+    pub override safe func finalizeCompress() {
+        let me = this;
+        me.endContainer();
+        me.endSegment();
+    }
+}
+
+## ContainerSegmentScan: reads what ByteList wrote.
+class ByteListReader {
+    let counts: int;
+    var at: int;
+    var part: int = 0;
+    var inPart: int = 0;
+
+    pub func constructor(source: int) {
+        this.counts = source;
+        this.at = source + PARTS;
+    }
+
+    pub safe func next(): int {
+        let me = this;
+        while (me.part < PARTS and me.inPart >= load8(me.counts + me.part)) {
+            me.inPart = 0;
+            me.part = me.part + 1;
+        }
+        me.inPart = me.inPart + 1;
+        let row = me.part * 256 + load8(me.at);
+        me.at = me.at + 1;
+        return row;
+    }
+}
+
+## SetInvalidRange, of a container
+func clearRows(bits: int, from_: int, end: int) {
+    let last = if (end < CONTAINER_ROWS) { end } else { CONTAINER_ROWS };
+    var row = from_;
+    while (row < last) {
+        var step = 64 - (row & 63);
+        if (last - row < step) {
+            step = last - row;
+        }
+        let a = bits + (row >> 6) * 8;
+        store64(a, load64(a) & bnot (entryWithValidBits(step) << (row & 63)));
+        row = row + step;
+    }
+}
+
+## The bits of a container that is not of plain ones.
+func readContainer(source: int, container: Container, bits: int) {
+    fillMemory(bits, if (container.kind == ONES) { 0 } else { 255 }, CONTAINER_BYTES);
+    let many: ByteListReader? = if (container.isLarge()) { Some(ByteListReader(source)) } else { None };
+    for (i in 0..container.amount) {
+        if (container.isRuns()) {
+            match (many) {
+                Some(list_) => {
+                    let first = list_.next();
+                    let end = list_.next();
+                    clearRows(bits, first, end);
+                }
+                None => {
+                    let first = load16(source + i * 4);
+                    clearRows(bits, first, first + 1 + load16(source + i * 4 + 2));
+                }
+            }
+        } else {
+            let row = match (many) {
+                Some(list_) => list_.next(),
+                None => load16(source + i * 2),
+            };
+            if (row < CONTAINER_ROWS) {
+                let a = bits + (row >> 6) * 8;
+                let bit = 1 << (row & 63);
+                store64(a, if (container.kind == ONES) { load64(a) | bit } else { load64(a) & bnot bit });
+            }
+        }
+    }
+}
+
+class RoaringScanState : SegmentScanState {
+    let data: int;
+    ## For each container what it is, and where it begins.
+    let containers: list[Container];
+    let places: list[int];
+    ## The container that `bits` has.
+    var loaded: int = -1;
+    let bits: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle) {
+        super(Some(handle));
+        let size = segment.size;
+        if (segment.offset >= size) {
+            throw InternalException("invalid segment_block_offset in RoaringScanState constructor");
+        }
+        let base = handle.ptr() + segment.offset;
+        let descriptionsAt = load64(base);
+        if (descriptionsAt < 0 or descriptionsAt >= size) {
+            throw InternalException("invalid metadata offset in RoaringScanState constructor");
+        }
+        this.data = base + HEADER_SIZE;
+        this.bits = defaultAllocator().newData(CONTAINER_BYTES);
+        let count = (segment.count + CONTAINER_ROWS - 1) / CONTAINER_ROWS;
+        let containers = readDescriptions(this.data + descriptionsAt, count);
+        this.containers = containers;
+        var places: list[int] = [];
+        var at = 0;
+        for (container in containers) {
+            at = alignedTo(at, container.alignment());
+            places.push(at);
+            at = at + container.dataSize(CONTAINER_ROWS);
+        }
+        this.places = places;
+    }
+
+    ## Where the bits of a container are.
+    safe func bitsOf(index: int): int {
+        let me = this;
+        let container = me.containers[index];
+        let source = me.data + me.places[index];
+        if (container.isPlain()) {
+            return source;
+        }
+        if (me.loaded != index) {
+            readContainer(source, container, me.bits.address);
+            me.loaded = index;
+        }
+        return me.bits.address;
+    }
+
+    ## ScanPartial: rows whose bit is 0 get NULL.
+    pub func scan(start: int, result: Vector, resultOffset: int, count: int) {
+        var done = 0;
+        while (done < count) {
+            let row = start + done;
+            let inContainer = row % CONTAINER_ROWS;
+            let left = CONTAINER_ROWS - inContainer;
+            let step = if (count - done < left) { count - done } else { left };
+            combineValidity(this.bitsOf(row / CONTAINER_ROWS), inContainer, result, resultOffset + done, step);
+            done = done + step;
+        }
+    }
+
+    ## ExtractValidityMaskToData: the bits as values.
+    pub func scanValues(start: int, target: int, count: int) {
+        var done = 0;
+        while (done < count) {
+            let row = start + done;
+            let inContainer = row % CONTAINER_ROWS;
+            let left = CONTAINER_ROWS - inContainer;
+            let step = if (count - done < left) { count - done } else { left };
+            let bits = this.bitsOf(row / CONTAINER_ROWS);
+            for (i in 0..step) {
+                let at = inContainer + i;
+                store8(target + done + i, load8(bits + (at >> 3)) >> (at & 7) & 1);
+            }
+            done = done + step;
+        }
+    }
+}
+
+## Deserialize
+func readDescriptions(source: int, count: int): list[Container] {
+    let rounded = (count + 31) & -32;
+    let kinds = defaultAllocator().newData(rounded + 1);
+    unpackNumbers(kinds.address, source, count, 1, 2);
+    var runs = 0;
+    for (i in 0..count) {
+        if (load8(kinds.address + i) >= 2) {
+            runs = runs + 1;
+        }
+    }
+    let runsAt = source + packedSize(count, 2);
+    let lengths = defaultAllocator().newData(rounded + 1);
+    unpackNumbers(lengths.address, runsAt, runs, 1, 7);
+    var other = runsAt + packedSize(runs, 7);
+    var run = 0;
+    var out: list[Container] = [];
+    for (i in 0..count) {
+        let kind = load8(kinds.address + i);
+        if (kind >= 2) {
+            out.push(Container(RUNS, load8(lengths.address + run)));
+            run = run + 1;
+        } else {
+            let amount = load8(other);
+            out.push(Container(if (amount == PLAIN_MARK) { PLAIN_BITS } else { kind }, amount));
+            other = other + 1;
+        }
+    }
+    return out;
+}
+
+func bitsOfScan(state: ColumnScanState): RoaringScanState {
+    let scanState = state.scanState!;
+    let out: RoaringScanState = scanState as RoaringScanState;
+    return out;
+}
+
+pub class Roaring : CompressionFunction {
+    let isBoolean: bool;
+
+    pub func constructor(physicalType: int) {
+        super(COMPRESSION_TYPE_COMPRESSION_ROARING, physicalType);
+        this.isBoolean = physicalType == PHYSICAL_TYPE_BOOL;
+    }
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool {
+        return options.storageVersion >= (if (this.isBoolean) { 7 } else { 4 });
+    }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState {
+        return RoaringAnalyzeState(options.blockSize, this.isBoolean);
+    }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let state: RoaringAnalyzeState = analyzed as RoaringAnalyzeState;
+        return RoaringCompressor(target, this, state, this.isBoolean);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState { return this.stateOf(segment); }
+
+    func stateOf(segment: ColumnSegment): RoaringScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return RoaringScanState(segment, handle);
+    }
+
+    func scanRows(state: RoaringScanState, start: int, result: Vector, resultOffset: int, count: int) {
+        if (this.isBoolean) {
+            state.scanValues(start, result.data + resultOffset, count);
+        } else {
+            result.flatten(count);
+            state.scan(start, result, resultOffset, count);
+        }
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanRows(bitsOfScan(state), state.positionInSegment(), result, 0, count);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        this.scanRows(bitsOfScan(state), state.positionInSegment(), result, resultOffset, count);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        this.scanRows(this.stateOf(segment), row, result, resultIndex, 1);
+    }
+
+    ## Its block has the same type as an uncompressed one, but does not begin with all bits set.
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? { return None; }
+}

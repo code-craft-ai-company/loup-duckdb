@@ -827,3 +827,11 @@
   Not tested yet: that comes with row groups and tables, through SQL. `docs/design/storage.md`.
 - `ceil`, `floor`, `trunc` and `round` (E18.21), which `INTERVAL (x) HOUR` needs.
 - Next: row groups, tables, transactions, so that CREATE TABLE and INSERT run; then checkpoints and the WAL.
+
+## 2026-12-24: Compression (E14) (cloud session)
+
+- RLE, bitpacking (HUGEINT too), dictionary, FSST, DICT_FSST, ALP, ALPRD, roaring, and reading of Chimp and Patas
+  (E14.1 to E14.15, E14.18 to E14.24). `docs/design/compression.md`. Segments are byte for byte those of the reference.
+- Upstream's own tests run against the engine: 2189 of 3413 files of test/sql passed before CSV, COPY, the profiler and
+  compression were in (873, 1361 and 2101 before that).
+- Open: ZSTD (E14.16, E14.17: ask A8).

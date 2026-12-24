@@ -1,0 +1,729 @@
+@mode(host.dual)
+
+# Fast Static Symbol Table: texts in codes of one byte for the up to 255 pieces of 1 to 8 bytes that save the most,
+# found in a sample of the texts.
+# Upstream: third_party/fsst/libfsst.cpp, libfsst.hpp and fsst.h. Gives the same tables and codes, bit for bit.
+# Left out: texts that end in a 0 (DuckDB has none), and the variants of the inner loop that are there for the branch
+# predictor alone.
+#
+# A piece ("symbol") is two words: its bytes, the first one lowest, and what upstream calls icl: the length << 28, the
+# code << 16, and how many bits of the first word are not used. Codes up to 255 mean a byte that no piece is there for;
+# those from 256 on are the pieces while a table is made, and finalize numbers them anew from 0.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.numeric import (mulWrap, shiftRight, trailingZeros, unsignedLess);
+from common.unordered_order import (unsignedRemainder);
+from os.memory import (copyMemory, fillMemory, load16, load32, load64, load8, store16, store32, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+
+## FSST_ESC: the byte after it stands for itself.
+const ESCAPE: int = 255;
+const CODE_BASE: int = 256;
+const CODE_MAX: int = 512;
+const CODE_MASK: int = 511;
+const VERSION: int = 20190218;
+const PRIME: int = 2971215073;
+const TABLE_MASK: int = 1023;
+## FSST_ICL_FREE: an empty place of the hash table.
+const FREE: int = 4060020736;
+const SAMPLE_TARGET: int = 16384;
+const SAMPLE_MOST: int = 32768;
+const SAMPLE_LINE: int = 512;
+## Where the parts of a symbol table are in its memory: shortCodes, byteCodes, symbols, hashTab.
+const BYTE_CODES: int = 131072;
+const SYMBOLS: int = 131584;
+const HASH_TABLE: int = 139776;
+const TABLE_SIZE: int = 156160;
+## The same for the counters: count1High, count1Low, count2High, count2Low.
+const LOW_1: int = 512;
+const HIGH_2: int = 1024;
+const LOW_2: int = 132096;
+const COUNTERS_SIZE: int = 394240;
+## Candidates: places by hash, then what is known of each: its bytes, its length, its gain.
+const PLACES: int = 131072;
+const CANDIDATE: int = 24;
+const CANDIDATES_SIZE: int = 3145728;
+
+## sizeof(duckdb_fsst_decoder_t)
+pub const FSST_DECODER_SIZE: int = 2304;
+
+func hashOf(v: int): int {
+    let product = mulWrap(v, PRIME);
+    return product ^ shiftRight(product, 15);
+}
+
+func pieceOf(length: int, code: int): int { return (length << 28) | (code << 16) | ((8 - length) * 8); }
+
+## The bytes from `a` on, up to 8 of them and no more than there are.
+func bytesUpTo(a: int, size: int): int {
+    if (size >= 8) {
+        return load64(a);
+    }
+    var out = 0;
+    for (i in 0..size) {
+        out = out | (load8(a + i) << (i * 8));
+    }
+    return out;
+}
+
+class SymbolTable {
+    let data: AllocatedData;
+    pub let memory: int;
+    pub var count: int = 0;
+    pub var suffixLimit: int = 512;
+    pub var terminator: int = 0;
+    ## lenHisto: how many pieces there are of each length less one.
+    pub var lengths: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];
+
+    pub func constructor() {
+        this.data = defaultAllocator().newData(TABLE_SIZE);
+        let a = this.data.address;
+        this.memory = a;
+        for (i in 0..256) {
+            store64(a + SYMBOLS + i * 16, i);
+            store64(a + SYMBOLS + i * 16 + 8, pieceOf(1, i));
+            store16(a + BYTE_CODES + i * 2, 4096 | i);
+        }
+        for (i in 256..CODE_MAX) {
+            store64(a + SYMBOLS + i * 16, 0);
+            store64(a + SYMBOLS + i * 16 + 8, pieceOf(1, CODE_MASK));
+        }
+        for (i in 0..1024) {
+            store64(a + HASH_TABLE + i * 16, 0);
+            store64(a + HASH_TABLE + i * 16 + 8, FREE);
+        }
+        for (i in 0..65536) {
+            store16(a + i * 2, 4096 | (i & 255));
+        }
+    }
+
+    pub safe func copyFrom(other: SymbolTable) {
+        let me = this;
+        copyMemory(me.memory, other.memory, TABLE_SIZE);
+        me.count = other.count;
+        me.suffixLimit = other.suffixLimit;
+        me.terminator = other.terminator;
+        me.lengths = other.lengths;
+    }
+
+    pub func bytesOf(code: int): int { return load64(this.memory + SYMBOLS + code * 16); }
+    pub func lengthOf(code: int): int { return load64(this.memory + SYMBOLS + code * 16 + 8) >> 28; }
+
+    pub safe func clear() {
+        let me = this;
+        let a = me.memory;
+        me.lengths = [0, 0, 0, 0, 0, 0, 0, 0];
+        for (i in CODE_BASE..CODE_BASE + me.count) {
+            let length = me.lengthOf(i);
+            let bytes = me.bytesOf(i);
+            if (length == 1) {
+                store16(a + BYTE_CODES + (bytes & 255) * 2, 4096 | (bytes & 255));
+            } else if (length == 2) {
+                store16(a + (bytes & 65535) * 2, 4096 | (bytes & 255));
+            } else {
+                let place = a + HASH_TABLE + (hashOf(bytes & 16777215) & TABLE_MASK) * 16;
+                store64(place, 0);
+                store64(place + 8, FREE);
+            }
+        }
+        me.count = 0;
+    }
+
+    ## False when its place in the hash table is taken.
+    pub safe func add(bytes: int, length: int): bool {
+        let me = this;
+        let a = me.memory;
+        let code = CODE_BASE + me.count;
+        let piece = pieceOf(length, code);
+        if (length == 1) {
+            store16(a + BYTE_CODES + (bytes & 255) * 2, code + 4096);
+        } else if (length == 2) {
+            store16(a + (bytes & 65535) * 2, code + 8192);
+        } else {
+            let place = a + HASH_TABLE + (hashOf(bytes & 16777215) & TABLE_MASK) * 16;
+            if (load64(place + 8) < FREE) {
+                return false;
+            }
+            store64(place, bytes & shiftRight(-1, (8 - length) * 8));
+            store64(place + 8, piece);
+        }
+        store64(a + SYMBOLS + code * 16, bytes);
+        store64(a + SYMBOLS + code * 16 + 8, piece);
+        me.count = me.count + 1;
+        me.lengths[length - 1] = me.lengths[length - 1] + 1;
+        return true;
+    }
+
+    ## findLongestSymbol, of a text of `size` bytes that are not all there is room for.
+    pub func longest(at: int, size: int): int {
+        let a = this.memory;
+        let bytes = bytesUpTo(at, size);
+        let length = if (size > 8) { 8 } else { size };
+        let place = a + HASH_TABLE + (hashOf(bytes & 16777215) & TABLE_MASK) * 16;
+        let piece = load64(place + 8);
+        if (piece <= pieceOf(length, CODE_MAX) and load64(place) == (bytes & shiftRight(-1, piece & 63))) {
+            return (piece >> 16) & CODE_MASK;
+        }
+        if (length >= 2) {
+            let code = load16(a + (bytes & 65535) * 2) & CODE_MASK;
+            if (code >= CODE_BASE) {
+                return code;
+            }
+        }
+        return load16(a + BYTE_CODES + (bytes & 255) * 2) & CODE_MASK;
+    }
+
+    ## finalize. Numbers the pieces: those of 2 bytes that no longer one begins with, the other ones of 2, then by
+    ## length, and those of one byte last.
+    pub safe func renumber() {
+        let me = this;
+        let a = me.memory;
+        let count = me.count;
+        var starts: list[int] = [count - me.lengths[0], 0, 0, 0, 0, 0, 0, 0];
+        for (i in 1..7) {
+            starts[i + 1] = starts[i] + me.lengths[i];
+        }
+        me.suffixLimit = 0;
+        var codes: list[int] = [];
+        var last = starts[2];
+        for (i in 0..count) {
+            let bytes = me.bytesOf(CODE_BASE + i);
+            let length = me.lengthOf(CODE_BASE + i);
+            var code = 0;
+            if (length == 2) {
+                var isAlone = true;
+                for (k in 0..count) {
+                    if (k != i and me.lengthOf(CODE_BASE + k) > 1
+                        and (me.bytesOf(CODE_BASE + k) & 65535) == (bytes & 65535)) {
+                        isAlone = false;
+                    }
+                }
+                if (isAlone) {
+                    code = me.suffixLimit;
+                    me.suffixLimit = me.suffixLimit + 1;
+                } else {
+                    last = last - 1;
+                    code = last;
+                }
+            } else {
+                code = starts[length - 1];
+                starts[length - 1] = code + 1;
+            }
+            codes.push(code);
+            store64(a + SYMBOLS + code * 16, bytes);
+            store64(a + SYMBOLS + code * 16 + 8, pieceOf(length, code));
+        }
+        for (i in 0..256) {
+            let code = load16(a + BYTE_CODES + i * 2);
+            let next = if ((code & CODE_MASK) >= CODE_BASE) { codes[code & 255] } else { 511 };
+            store16(a + BYTE_CODES + i * 2, next + 4096);
+        }
+        for (i in 0..65536) {
+            let code = load16(a + i * 2);
+            if ((code & CODE_MASK) >= CODE_BASE) {
+                store16(a + i * 2, codes[code & 255] + (code & 61440));
+            } else {
+                store16(a + i * 2, load16(a + BYTE_CODES + (i & 255) * 2));
+            }
+        }
+        for (i in 0..1024) {
+            let place = a + HASH_TABLE + i * 16;
+            let piece = load64(place + 8);
+            if (piece < FREE) {
+                copyMemory(place, a + SYMBOLS + codes[(piece >> 16) & 255] * 16, 16);
+            }
+        }
+    }
+}
+
+# ---- counting. The low half of a counter overflows into the high one early, and high halves of 4 bits into each other,
+# as upstream's do.
+
+func countOne(counters: int, code: int) {
+    let low = load8(counters + LOW_1 + code);
+    store8(counters + LOW_1 + code, (low + 1) & 255);
+    if (low == 0) {
+        store8(counters + code, (load8(counters + code) + 1) & 255);
+    }
+}
+
+func countPair(counters: int, first: int, second: int) {
+    let at = counters + LOW_2 + first * 512 + second;
+    let low = load8(at);
+    store8(at, (low + 1) & 255);
+    if (low == 0) {
+        let high = counters + HIGH_2 + first * 256 + (second >> 1);
+        store8(high, (load8(high) + (1 << ((second & 1) << 2))) & 255);
+    }
+}
+
+## What is counted, from the high and the low part.
+func countOf(high: int, low: int): int { return if (low != 0) { ((high - 1) << 8) + low } else { high << 8 }; }
+
+## compressCount: puts the sample into codes and counts the pieces and the pairs of them. Gives how many bytes it saves.
+func countSample(table: SymbolTable, counters: int, sample: int, lines: int, fraction: int): int {
+    let memory = table.memory;
+    var gain = 0;
+    for (i in 0..lines) {
+        if (fraction < 128 and 1 + (hashOf((i + 1) * fraction) & 127) > fraction) {
+            continue;
+        }
+        var at = load64(sample + i * 16);
+        let end = at + load64(sample + i * 16 + 8);
+        if (at >= end) {
+            continue;
+        }
+        var start = at;
+        var code = table.longest(at, end - at);
+        var length = table.lengthOf(code);
+        at = at + length;
+        gain = gain + length - (if (code < CODE_BASE) { 2 } else { 1 });
+        while (true) {
+            countOne(counters, code);
+            if (table.lengthOf(code) != 1) {
+                countOne(counters, load8(start));
+            }
+            if (at == end) {
+                break;
+            }
+            start = at;
+            var next = 0;
+            if (at < end - 7) {
+                let word = load64(at);
+                let place = memory + HASH_TABLE + (hashOf(word & 16777215) & TABLE_MASK) * 16;
+                let piece = load64(place + 8);
+                next = load16(memory + (word & 65535) * 2) & CODE_MASK;
+                if (piece < FREE and load64(place) == (word & shiftRight(-1, piece & 63))) {
+                    next = (piece >> 16) & CODE_MASK;
+                    at = at + (piece >> 28);
+                } else if (next >= CODE_BASE) {
+                    at = at + 2;
+                } else {
+                    next = load16(memory + BYTE_CODES + (word & 255) * 2) & CODE_MASK;
+                    at = at + 1;
+                }
+            } else {
+                next = table.longest(at, end - at);
+                at = at + table.lengthOf(next);
+            }
+            gain = gain + (at - start) - (if (next < CODE_BASE) { 2 } else { 1 });
+            if (fraction < 128) {
+                countPair(counters, code, next);
+                if (at - start > 1) {
+                    countPair(counters, code, load8(start));
+                }
+            }
+            code = next;
+        }
+    }
+    return gain;
+}
+
+# ---- choosing the pieces
+
+## Those that may become pieces, with what each saves.
+class Candidates {
+    let places: int;
+    let items: int;
+    var count: int = 0;
+
+    pub func constructor() {
+        this.places = allocateBytes(PLACES * 4);
+        this.items = allocateBytes(CANDIDATES_SIZE);
+    }
+
+    pub func destroy() {
+        freeBytes(this.places, PLACES * 4);
+        freeBytes(this.items, CANDIDATES_SIZE);
+    }
+
+    pub safe func clear() {
+        let me = this;
+        fillMemory(me.places, 0, PLACES * 4);
+        me.count = 0;
+    }
+
+    ## addOrInc
+    pub safe func add(bytes: int, length: int, count: int) {
+        let me = this;
+        let gain = count * length;
+        var place = (shiftRight(mulWrap(bytes, -7046029254386353131), 40) + length) & (PLACES - 1);
+        while (true) {
+            let number = load32(me.places + place * 4);
+            if (number == 0) {
+                break;
+            }
+            let item = me.items + (number - 1) * CANDIDATE;
+            if (load64(item) == bytes and load64(item + 8) == length) {
+                store64(item + 16, load64(item + 16) + gain);
+                return;
+            }
+            place = (place + 1) & (PLACES - 1);
+        }
+        let item = me.items + me.count * CANDIDATE;
+        store64(item, bytes);
+        store64(item + 8, length);
+        store64(item + 16, gain);
+        me.count = me.count + 1;
+        store32(me.places + place * 4, me.count);
+    }
+
+    ## Whether the one comes before the other: more gain, or the same and smaller bytes.
+    func isBetter(a: int, b: int): bool {
+        let one = this.items + a * CANDIDATE;
+        let other = this.items + b * CANDIDATE;
+        let gain = load64(one + 16);
+        let otherGain = load64(other + 16);
+        return gain > otherGain or (gain == otherGain and unsignedLess(load64(one), load64(other)));
+    }
+
+    func sink(heap: int, start: int, size: int) {
+        var at = start;
+        let moved = load32(heap + at * 4);
+        while (true) {
+            var child = at * 2 + 1;
+            if (child >= size) {
+                break;
+            }
+            if (child + 1 < size and this.isBetter(load32(heap + child * 4 + 4), load32(heap + child * 4))) {
+                child = child + 1;
+            }
+            let number = load32(heap + child * 4);
+            if (not this.isBetter(number, moved)) {
+                break;
+            }
+            store32(heap + at * 4, number);
+            at = child;
+        }
+        store32(heap + at * 4, moved);
+    }
+
+    ## Fills the table with the best ones, up to 255.
+    pub func choose(table: SymbolTable) {
+        # the places are not needed any more
+        let heap = this.places;
+        var size = this.count;
+        for (i in 0..size) {
+            store32(heap + i * 4, i);
+        }
+        var i = size / 2;
+        while (i > 0) {
+            i = i - 1;
+            this.sink(heap, i, size);
+        }
+        while (table.count < 255 and size > 0) {
+            let item = this.items + load32(heap) * CANDIDATE;
+            size = size - 1;
+            store32(heap, load32(heap + size * 4));
+            if (size > 0) {
+                this.sink(heap, 0, size);
+            }
+            table.add(load64(item), load64(item + 8));
+        }
+    }
+}
+
+func makeTable(table: SymbolTable, counters: int, candidates: Candidates, fraction: int) {
+    candidates.clear();
+    let least = 5 * fraction / 128;
+    let terminator = if (table.count > 0) { CODE_BASE } else { table.terminator };
+    store8(counters + terminator, 255);
+    store8(counters + LOW_1 + terminator, 255);
+    let codes = CODE_BASE + table.count;
+    var first = 0;
+    while (first < codes) {
+        # on to the next one that was counted
+        let high = load64(counters + first);
+        let zeros = if (high != 0) { trailingZeros(high) >> 3 } else { 7 };
+        first = first + zeros;
+        let highByte = if (high != 0) { (high >> (zeros * 8)) & 255 } else { 0 };
+        if (first >= CODE_MAX or highByte == 0) {
+            first = first + 1;
+            continue;
+        }
+        let count = countOf(highByte, load8(counters + LOW_1 + first));
+        if (count != 0) {
+            let bytes = table.bytesOf(first);
+            let length = table.lengthOf(first);
+            let weighed = if (length == 1) { count * 8 } else { count };
+            if (weighed >= least) {
+                candidates.add(bytes, length, weighed);
+            }
+            # longer ones, but not in the last round, and none with the terminator in it
+            if (fraction < 128 and length != 8 and (bytes & 255) != table.terminator) {
+                addPairs(table, counters, candidates, first, codes, least);
+            }
+        }
+        first = first + 1;
+    }
+    table.clear();
+    candidates.choose(table);
+}
+
+func addPairs(table: SymbolTable, counters: int, candidates: Candidates, first: int, codes: int, least: int) {
+    let bytes = table.bytesOf(first);
+    let length = table.lengthOf(first);
+    var second = 0;
+    while (second < codes) {
+        var high = load64(counters + HIGH_2 + first * 256 + (second >> 1));
+        high = shiftRight(high, (second & 1) << 2);
+        let zeros = if (high != 0) { trailingZeros(high) >> 2 } else { 15 - (second & 1) };
+        let highBits = if (high != 0) { (high >> (zeros * 4)) & 15 } else { 0 };
+        second = second + zeros;
+        if (second < CODE_MAX and highBits != 0) {
+            let count = countOf(highBits, load8(counters + LOW_2 + first * 512 + second));
+            let other = table.bytesOf(second);
+            if (count != 0 and count >= least and (other & 255) != table.terminator) {
+                let sum = length + table.lengthOf(second);
+                candidates.add((other << (length * 8)) | bytes, if (sum > 8) { 8 } else { sum }, count);
+            }
+        }
+        second = second + 1;
+    }
+}
+
+## The byte that there is least of, which no piece of more than one byte has.
+func rarestByte(sample: int, lines: int): int {
+    let counts = allocateBytes(2048);
+    fillMemory(counts, 0, 2048);
+    for (i in 0..lines) {
+        let at = load64(sample + i * 16);
+        for (k in 0..load64(sample + i * 16 + 8)) {
+            let place = counts + load8(at + k) * 8;
+            store64(place, load64(place) + 1);
+        }
+    }
+    var least = SAMPLE_MOST;
+    var out = 256;
+    var i = 255;
+    while (i >= 0) {
+        let count = load64(counts + i * 8) & 65535;
+        if (count <= least) {
+            out = i;
+            least = count;
+        }
+        i = i - 1;
+    }
+    freeBytes(counts, 2048);
+    return out;
+}
+
+## buildSymbolTable
+func buildTable(sample: int, lines: int): SymbolTable {
+    let table = SymbolTable();
+    let best = SymbolTable();
+    let candidates = Candidates();
+    let counters = allocateBytes(COUNTERS_SIZE);
+    let bestCounters = allocateBytes(HIGH_2);
+    let terminator = rarestByte(sample, lines);
+    setTerminator(table, terminator);
+    var bestGain = 0 - SAMPLE_MOST;
+    var fraction = 8;
+    while (true) {
+        fillMemory(counters, 0, COUNTERS_SIZE);
+        let gain = countSample(table, counters, sample, lines, fraction);
+        if (gain >= bestGain) {
+            copyMemory(bestCounters, counters, HIGH_2);
+            best.copyFrom(table);
+            bestGain = gain;
+        }
+        if (fraction >= 128) {
+            break;
+        }
+        makeTable(table, counters, candidates, fraction);
+        fraction = fraction + 30;
+    }
+    copyMemory(counters, bestCounters, HIGH_2);
+    makeTable(best, counters, candidates, fraction);
+    best.renumber();
+    candidates.destroy();
+    freeBytes(counters, COUNTERS_SIZE);
+    freeBytes(bestCounters, HIGH_2);
+    return best;
+}
+
+safe func setTerminator(table: SymbolTable, terminator: int) { let t = table; t.terminator = terminator; }
+
+# ---- what others use
+
+## duckdb_fsst_encoder_t. Texts are given as pairs of words, where one is and how many bytes it has.
+pub class FsstEncoder {
+    let table: SymbolTable;
+
+    ## duckdb_fsst_create
+    pub func constructor(texts: int, count: int) {
+        var total = 0;
+        for (i in 0..count) {
+            total = total + load64(texts + i * 16 + 8);
+        }
+        if (total < SAMPLE_TARGET) {
+            this.table = buildTable(texts, count);
+            return;
+        }
+        # makeSample
+        let lines = allocateBytes((SAMPLE_TARGET + 1) * 16);
+        let bytes = allocateBytes(SAMPLE_MOST);
+        var used = 0;
+        var chosen = 0;
+        var random = hashOf(4637947);
+        while (used < SAMPLE_TARGET) {
+            random = hashOf(random);
+            var line = unsignedRemainder(random, count);
+            while (load64(texts + line * 16 + 8) == 0) {
+                line = line + 1;
+                if (line == count) {
+                    line = 0;
+                }
+            }
+            let size = load64(texts + line * 16 + 8);
+            let chunks = 1 + (size - 1) / SAMPLE_LINE;
+            random = hashOf(random);
+            let chunk = SAMPLE_LINE * unsignedRemainder(random, chunks);
+            let length = if (size - chunk < SAMPLE_LINE) { size - chunk } else { SAMPLE_LINE };
+            copyMemory(bytes + used, load64(texts + line * 16) + chunk, length);
+            store64(lines + chosen * 16, bytes + used);
+            store64(lines + chosen * 16 + 8, length);
+            chosen = chosen + 1;
+            used = used + length;
+        }
+        this.table = buildTable(lines, chosen);
+        freeBytes(lines, (SAMPLE_TARGET + 1) * 16);
+        freeBytes(bytes, SAMPLE_MOST);
+    }
+
+    ## duckdb_fsst_export: the table for a decoder, which has room for FSST_DECODER_SIZE bytes. Gives its size.
+    pub func export(out: int): int {
+        let table = this.table;
+        store64(out, (VERSION << 32) | (table.suffixLimit << 24) | (table.terminator << 16) | (table.count << 8) | 1);
+        store8(out + 8, 0);
+        for (i in 0..8) {
+            store8(out + 9 + i, table.lengths[i]);
+        }
+        var at = 17;
+        for (i in 0..table.count) {
+            let bytes = table.bytesOf(i);
+            for (k in 0..table.lengthOf(i)) {
+                store8(out + at, (bytes >> (k * 8)) & 255);
+                at = at + 1;
+            }
+        }
+        return at;
+    }
+
+    ## duckdb_fsst_compress: one after the other to `out`, which has room for `room` bytes; twice the bytes and 7 more
+    ## are always enough. Where each one is goes to `outTexts`. Gives how many there was room for.
+    pub func compress(texts: int, count: int, out: int, room: int, outTexts: int): int {
+        let buffer = allocateBytes(520);
+        fillMemory(buffer, 0, 520);
+        let end = out + room;
+        var at = out;
+        var i = 0;
+        var isFull = false;
+        while (i < count and not isFull) {
+            let data = load64(texts + i * 16);
+            let size = load64(texts + i * 16 + 8);
+            store64(outTexts + i * 16, at);
+            let start = at;
+            var done = 0;
+            while (true) {
+                let left = size - done;
+                let chunk = if (left > 511) { 511 } else { left };
+                if (2 * chunk + 7 > end - at) {
+                    isFull = true;
+                    break;
+                }
+                copyMemory(buffer, data + done, chunk);
+                store8(buffer + chunk, this.table.terminator);
+                at = compressChunk(this.table.memory, buffer, chunk, at);
+                done = done + chunk;
+                if (done >= size) {
+                    break;
+                }
+            }
+            if (not isFull) {
+                store64(outTexts + i * 16 + 8, at - start);
+                i = i + 1;
+            }
+        }
+        freeBytes(buffer, 520);
+        return i;
+    }
+}
+
+func compressChunk(memory: int, buffer: int, size: int, target: int): int {
+    var out = target;
+    var at = buffer;
+    let end = buffer + size;
+    while (at < end) {
+        let word = load64(at);
+        let place = memory + HASH_TABLE + (hashOf(word & 16777215) & TABLE_MASK) * 16;
+        let piece = load64(place + 8);
+        if (piece < FREE and load64(place) == (word & shiftRight(-1, piece & 63))) {
+            store8(out, (piece >> 16) & 255);
+            out = out + 1;
+            at = at + (piece >> 28);
+        } else {
+            let code = load16(memory + (word & 65535) * 2);
+            store8(out, code & 255);
+            if ((code & CODE_BASE) != 0) {
+                store8(out + 1, word & 255);
+                out = out + 2;
+            } else {
+                out = out + 1;
+            }
+            at = at + (code >> 12);
+        }
+    }
+    return out;
+}
+
+## duckdb_fsst_import: makes a decoder at `out` of an exported table. Gives the size of the table, 0 when it is none.
+## The decoder: 256 bytes with the lengths, from 256 on the pieces.
+pub func importTable(out: int, table: int): int {
+    if (load32(table + 4) != VERSION) {
+        return 0;
+    }
+    var code = 0;
+    var at = table + 17;
+    store8(out, 1);
+    store64(out + 256, 0);
+    for (l in 1..9) {
+        # those of one byte come last
+        let length = (l & 7) + 1;
+        for (i in 0..load8(table + 9 + (l & 7))) {
+            if (code < 255) {
+                store8(out + code, length);
+                store64(out + 256 + code * 8, bytesUpTo(at, length));
+                code = code + 1;
+            }
+            at = at + length;
+        }
+    }
+    while (code < 255) {
+        # "corrupt"
+        store64(out + 256 + code * 8, 32774747032022883);
+        store8(out + code, 8);
+        code = code + 1;
+    }
+    return at - table;
+}
+
+## duckdb_fsst_decompress. Needs room for 8 bytes for each one of the text, and gives how many there are.
+pub func decompressText(decoder: int, data: int, size: int, target: int): int {
+    var at = data;
+    let end = data + size;
+    var out = target;
+    while (at < end) {
+        let code = load8(at);
+        if (code != ESCAPE) {
+            store64(out, load64(decoder + 256 + code * 8));
+            out = out + load8(decoder + code);
+            at = at + 1;
+        } else {
+            store8(out, load8(at + 1));
+            out = out + 1;
+            at = at + 2;
+        }
+    }
+    return out - target;
+}

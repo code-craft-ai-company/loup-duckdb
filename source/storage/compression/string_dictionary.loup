@@ -1,0 +1,163 @@
+@mode(host.dual)
+
+# What the ways to compress strings share: a list of numbers or of texts that grows, and the place of a text among those
+# that were seen. Upstream: std::vector, string_set_t and src/include/duckdb/common/primitive_dictionary.hpp.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.fast_mem import (sameBytes);
+from common.types.hash import (hashBytes);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (addString, Vector);
+from lib.bitpacking.bit_packing import (packedSize, roundUpToGroup, unpackNumbers);
+from lib.fsst.fsst import (decompressText);
+from os.memory import (fillMemory, load32, load64, store32, store64);
+
+const FIRST_PLACES: int = 1024;
+const ENTRY: int = 24;
+
+## Items of the same size, one after the other.
+pub class RawList {
+    let itemSize: int;
+    let data: AllocatedData;
+    pub var count: int = 0;
+
+    pub func constructor(itemSize: int) {
+        this.itemSize = itemSize;
+        this.data = defaultAllocator().newData(itemSize * 256);
+    }
+
+    pub func address(): int { return this.data.address; }
+    pub func at(i: int): int { return this.data.address + i * this.itemSize; }
+
+    ## Makes room for one more, and says where.
+    pub safe func push(): int {
+        let me = this;
+        let data = me.data;
+        if ((me.count + 1) * me.itemSize > data.size) {
+            data.resize(data.size * 2);
+        }
+        me.count = me.count + 1;
+        return data.address + (me.count - 1) * me.itemSize;
+    }
+
+    ## Of items of 16 bytes: a text by where it is and its size.
+    pub func pushText(data: int, size: int) {
+        let to = this.push();
+        store64(to, data);
+        store64(to + 8, size);
+    }
+
+    ## Of items of 4 bytes.
+    pub func pushNumber(v: int) {
+        let to = this.push();
+        store32(to, v);
+    }
+
+    pub func number(i: int): int { return load32(this.data.address + i * 4); }
+    pub func textAt(i: int): int { return load64(this.data.address + i * 16); }
+    pub func textSize(i: int): int { return load64(this.data.address + i * 16 + 8); }
+
+    pub safe func clear() { let me = this; me.count = 0; }
+}
+
+## Texts with the numbers 0, 1 and so on, in the order they come in. The texts have to stay where they are.
+pub class TextIndex {
+    ## How many texts there may be, -1 for any number. Those above that are not remembered.
+    let limit: int;
+    ## Where the entries are, by hash: their number plus 1, or 0.
+    let places: AllocatedData;
+    ## For each its address, its size and its hash.
+    let entries: RawList;
+    var hash: int = 0;
+
+    pub func constructor(limit: int = -1) {
+        this.limit = limit;
+        this.places = defaultAllocator().newData(FIRST_PLACES * 4);
+        fillMemory(this.places.address, 0, FIRST_PLACES * 4);
+        this.entries = RawList(ENTRY);
+    }
+
+    pub func count(): int { return this.entries.count; }
+
+    pub func clear() {
+        fillMemory(this.places.address, 0, this.places.size);
+        this.entries.clear();
+    }
+
+    ## The number of the text, -1 when it is not there.
+    pub safe func find(data: int, size: int): int {
+        let me = this;
+        let hash = hashBytes(data, size);
+        me.hash = hash;
+        let mask = me.places.size / 4 - 1;
+        var place = hash & mask;
+        while (true) {
+            let number = load32(me.places.address + place * 4);
+            if (number == 0) {
+                return -1;
+            }
+            let entry = me.entries.at(number - 1);
+            if (load64(entry + 16) == hash and load64(entry + 8) == size and sameBytes(load64(entry), data, size)) {
+                return number - 1;
+            }
+            place = (place + 1) & mask;
+        }
+        return -1;
+    }
+
+    ## Adds the text that `find` has just not found.
+    pub safe func add(data: int, size: int) {
+        let me = this;
+        if (me.limit >= 0 and me.entries.count >= me.limit) {
+            return;
+        }
+        if (me.entries.count * 2 >= me.places.size / 4) {
+            let places = me.places;
+            places.resize(places.size * 2);
+            fillMemory(places.address, 0, places.size);
+            for (i in 0..me.entries.count) {
+                me.place(load64(me.entries.at(i) + 16), i + 1);
+            }
+        }
+        let entry = me.entries.push();
+        store64(entry, data);
+        store64(entry + 8, size);
+        store64(entry + 16, me.hash);
+        me.place(me.hash, me.entries.count);
+    }
+
+    func place(hash: int, number: int) {
+        let mask = this.places.size / 4 - 1;
+        var place = hash & mask;
+        while (load32(this.places.address + place * 4) != 0) {
+            place = (place + 1) & mask;
+        }
+        store32(this.places.address + place * 4, number);
+    }
+}
+
+## The numbers of `width` bits of the rows from `start` on, as a selection.
+pub func unpackRows(packed: int, start: int, count: int, width: int): SelectionVector {
+    let ahead = start % 32;
+    let whole = roundUpToGroup(count + ahead);
+    let out = selectionWithRoom(whole);
+    unpackNumbers(out.rows, packed + packedSize(start - ahead, width), whole, 4, width);
+    if (ahead != 0) {
+        for (i in 0..count) {
+            store32(out.rows + i * 4, load32(out.rows + (i + ahead) * 4));
+        }
+    }
+    return out;
+}
+
+## FSSTPrimitives::DecompressValue: the string_t at `out`, in the memory of the vector. `buffer` has room for 8 bytes
+## for each of a text's.
+pub func addDecompressed(result: Vector, out: int, decoder: int, data: int, size: int, buffer: AllocatedData) {
+    let needed = size * 8;
+    if (needed > buffer.size) {
+        let target = buffer;
+        safe { target.resize(needed * 2); }
+    }
+    let length = decompressText(decoder, data, size, buffer.address);
+    addString(result, out, buffer.address, length);
+}

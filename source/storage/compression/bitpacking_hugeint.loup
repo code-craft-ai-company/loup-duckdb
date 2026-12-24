@@ -1,0 +1,457 @@
+@mode(host.dual)
+
+# Bitpacking of HUGEINT and UHUGEINT; bitpacking.loup says how.
+# Upstream: src/storage/compression/bitpacking.cpp (with hugeint_t and uhugeint_t).
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (BITPACKING_MODE_AUTO, BITPACKING_MODE_CONSTANT, BITPACKING_MODE_CONSTANT_DELTA,
+    BITPACKING_MODE_DELTA_FOR, BITPACKING_MODE_FOR);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_BITPACKING);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.insertion_order_preserving_map import (TextMap);
+from common.numeric import (leadingZeros);
+from common.types.hugeint import (add128, Hugeint, hugeint, hugeintEquals, hugeintLess, hugeintMaximum, hugeintMinimum,
+    hugeintOf, hugeintSubtractOverflows, multiply128, subtract128, uhugeintLess);
+from common.types.logical_type import (PHYSICAL_TYPE_INT128);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from lib.bitpacking.bit_packing import (effectiveWidth, PACK_GROUP, packedSize, unpackWideGroup);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.bitpacking import (modesOf, PACKED_ROWS, PackedGroups, PackedSegmentWriter);
+from storage.compression.segment_writer import (fillNumbers);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, CompressionFunction, pinBlock, SegmentCompressor, SegmentScanState, SegmentTarget);
+
+const WIDE: int = 16;
+
+func loadWide(a: int): Hugeint { return hugeint(load64(a + 8), load64(a)); }
+
+func storeWide(a: int, v: Hugeint) {
+    store64(a, v.lower);
+    store64(a + 8, v.upper);
+}
+
+## MinimumBitWidth of a number that is not negative, or of an unsigned one.
+func wideWidth(v: Hugeint, isSigned: bool = false): int {
+    if (v.lower == 0 and v.upper == 0) {
+        return 0;
+    }
+    let bits = if (v.upper == 0) { 64 - leadingZeros(v.lower) } else { 128 - leadingZeros(v.upper) };
+    return effectiveWidth(bits + (if (isSigned) { 1 } else { 0 }), WIDE);
+}
+
+class WideGroup {
+    let isSigned: bool;
+    let mode: int;
+    let buffer: AllocatedData;
+    let values: int;
+    let deltas: int;
+    pub var count: int = 0;
+    pub var total: int = 0;
+    ## The least and the largest number. (A field that is a struct is not freed in native programs.)
+    let limits: AllocatedData;
+    pub var hasValid: bool = false;
+    pub var hasInvalid: bool = false;
+
+    pub func constructor(physical: int, mode: int) {
+        this.isSigned = physical == PHYSICAL_TYPE_INT128;
+        this.mode = mode;
+        this.buffer = defaultAllocator().newData(PACKED_ROWS * WIDE * 2);
+        fillMemory(this.buffer.address, 0, PACKED_ROWS * WIDE * 2);
+        this.values = this.buffer.address;
+        this.deltas = this.values + PACKED_ROWS * WIDE;
+        this.limits = defaultAllocator().newData(WIDE * 2);
+        this.reset();
+    }
+
+    safe func reset() {
+        let me = this;
+        me.count = 0;
+        me.hasValid = false;
+        me.hasInvalid = false;
+        me.setMinimum(hugeintOf(0));
+        me.setMaximum(if (me.isSigned) { hugeintMinimum() } else { hugeintOf(0) });
+    }
+
+    pub func minimum(): Hugeint { return loadWide(this.limits.address); }
+    pub func maximum(): Hugeint { return loadWide(this.limits.address + WIDE); }
+    func setMinimum(v: Hugeint) { storeWide(this.limits.address, v); }
+    func setMaximum(v: Hugeint) { storeWide(this.limits.address + WIDE, v); }
+
+    pub func writeConstant(value: Hugeint) {}
+    pub func writeConstantDelta(step: Hugeint, first: Hugeint) {}
+    pub func writeDeltaFor(rows: int, width: int, frame: Hugeint, before: Hugeint) {}
+    pub func writeFor(rows: int, width: int, frame: Hugeint) {}
+
+    func isLess(a: Hugeint, b: Hugeint): bool {
+        return if (this.isSigned) { hugeintLess(a, b) } else { uhugeintLess(a, b) };
+    }
+
+    func takeOff(rows: int, frame: Hugeint) {
+        for (i in 0..this.count) {
+            storeWide(rows + i * WIDE, subtract128(loadWide(rows + i * WIDE), frame));
+        }
+    }
+
+    ## Flush: whether there is a mode for these rows.
+    pub safe func flush(): bool {
+        let me = this;
+        let count = me.count;
+        let mode = me.mode;
+        if (count == 0) {
+            return true;
+        }
+        if ((not me.hasValid or hugeintEquals(me.maximum(), me.minimum()))
+            and (mode == BITPACKING_MODE_AUTO or mode == BITPACKING_MODE_CONSTANT)) {
+            me.writeConstant(me.maximum());
+            me.total = me.total + WIDE + 4;
+            return true;
+        }
+        let hasFor = me.hasValid and (not me.isSigned or not hugeintSubtractOverflows(me.maximum(), me.minimum()));
+        let difference = if (hasFor) { subtract128(me.maximum(), me.minimum()) } else { hugeintOf(0) };
+        # no differences with NULLs, or with numbers that HUGEINT has not
+        if (count >= 2 and not me.hasInvalid and (me.isSigned or load64(me.limits.address + WIDE + 8) >= 0)) {
+            let first = loadWide(me.values);
+            var hasDelta = true;
+            var before = first;
+            var least = hugeintMaximum();
+            var largest = hugeintMinimum();
+            for (i in 1..count) {
+                let v = loadWide(me.values + i * WIDE);
+                if (hugeintSubtractOverflows(v, before)) {
+                    hasDelta = false;
+                    break;
+                }
+                let d = subtract128(v, before);
+                storeWide(me.deltas + i * WIDE, d);
+                if (hugeintLess(largest, d)) {
+                    largest = d;
+                }
+                if (hugeintLess(d, least)) {
+                    least = d;
+                }
+                before = v;
+            }
+            if (hasDelta and not hugeintSubtractOverflows(largest, least)
+                and not hugeintSubtractOverflows(first, least)) {
+                storeWide(me.deltas, least);
+                if (hugeintEquals(largest, least) and mode != BITPACKING_MODE_FOR
+                    and mode != BITPACKING_MODE_DELTA_FOR) {
+                    me.writeConstantDelta(largest, first);
+                    me.total = me.total + WIDE * 2 + 4;
+                    return true;
+                }
+                let deltaWidth = wideWidth(subtract128(largest, least));
+                let prefersFor = hasFor and deltaWidth >= wideWidth(difference, me.isSigned);
+                if (not prefersFor and mode != BITPACKING_MODE_FOR) {
+                    me.takeOff(me.deltas, least);
+                    me.writeDeltaFor(me.deltas, deltaWidth, least, subtract128(first, least));
+                    me.total = me.total + WIDE * 2 + 8 + packedSize(count, deltaWidth);
+                    return true;
+                }
+            }
+        }
+        if (hasFor) {
+            let width = wideWidth(difference);
+            me.takeOff(me.values, me.minimum());
+            me.writeFor(me.values, width, me.minimum());
+            me.total = me.total + packedSize(count, width) + WIDE + 8;
+            return true;
+        }
+        return false;
+    }
+
+    pub safe func add(data: UnifiedVectorFormat, count: int): bool {
+        let me = this;
+        let hasNulls = data.validity.words != 0;
+        for (i in 0..count) {
+            let row = data.index(i);
+            if (hasNulls and not data.validity.rowIsValid(row)) {
+                me.hasInvalid = true;
+            } else {
+                let v = loadWide(data.data + row * WIDE);
+                storeWide(me.values + me.count * WIDE, v);
+                if (not me.hasValid) {
+                    me.hasValid = true;
+                    me.setMinimum(v);
+                    me.setMaximum(v);
+                } else {
+                    if (me.isLess(v, me.minimum())) {
+                        me.setMinimum(v);
+                    }
+                    if (me.isLess(me.maximum(), v)) {
+                        me.setMaximum(v);
+                    }
+                }
+            }
+            me.count = me.count + 1;
+            if (me.count == PACKED_ROWS) {
+                let isStored = me.flush();
+                me.reset();
+                if (not isStored) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}
+
+class WideAnalyzeState : AnalyzeState {
+    let group: WideGroup;
+    let hasRoom: bool;
+    pub let mode: int;
+
+    pub func constructor(physical: int, options: AnalyzeOptions) {
+        super();
+        this.mode = options.bitpackingMode;
+        this.group = WideGroup(physical, options.bitpackingMode);
+        this.hasRoom = WIDE * PACKED_ROWS * 2 <= options.blockSize;
+    }
+
+    pub override func analyze(data: Vector, count: int): bool {
+        if (not this.hasRoom) {
+            return false;
+        }
+        let values = data.toUnifiedFormat(count);
+        return this.group.add(values, count);
+    }
+
+    pub override func finalAnalyze(): int { return if (this.group.flush()) { this.group.total } else { -1 }; }
+}
+
+class WideGroupWriter : WideGroup {
+    pub let output: PackedSegmentWriter;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, mode: int) {
+        super(function.physicalType, mode);
+        this.output = PackedSegmentWriter(target, function);
+    }
+
+    func put(v: Hugeint) { this.output.put(v.lower, v.upper); }
+
+    func finish() {
+        this.output.addRows(this.count, this.hasValid, this.hasInvalid);
+        if (this.hasValid) {
+            let largest = this.maximum();
+            let least = this.minimum();
+            this.output.addNumber(largest.lower, largest.upper);
+            this.output.addNumber(least.lower, least.upper);
+        }
+    }
+
+    pub override func writeConstant(value: Hugeint) {
+        this.output.reserve(BITPACKING_MODE_CONSTANT, WIDE);
+        this.put(value);
+        this.finish();
+    }
+
+    pub override func writeConstantDelta(step: Hugeint, first: Hugeint) {
+        this.output.reserve(BITPACKING_MODE_CONSTANT_DELTA, WIDE * 2);
+        this.put(first);
+        this.put(step);
+        this.finish();
+    }
+
+    pub override func writeDeltaFor(rows: int, width: int, frame: Hugeint, before: Hugeint) {
+        this.output.reserve(BITPACKING_MODE_DELTA_FOR, packedSize(this.count, width) + WIDE * 3);
+        this.put(frame);
+        this.output.put(width);
+        this.put(before);
+        this.output.pack(rows, this.count, width);
+        this.finish();
+    }
+
+    pub override func writeFor(rows: int, width: int, frame: Hugeint) {
+        this.output.reserve(BITPACKING_MODE_FOR, packedSize(this.count, width) + WIDE * 2);
+        this.put(frame);
+        this.output.put(width);
+        this.output.pack(rows, this.count, width);
+        this.finish();
+    }
+}
+
+class WideCompressor : SegmentCompressor {
+    let group: WideGroupWriter;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, mode: int) {
+        super();
+        this.group = WideGroupWriter(target, function, mode);
+    }
+
+    pub override func compress(data: Vector, count: int) {
+        let values = data.toUnifiedFormat(count);
+        this.group.add(values, count);
+    }
+
+    pub override func finalizeCompress() {
+        this.group.flush();
+        this.group.output.flush();
+    }
+}
+
+class WideNumbers : PackedGroups {
+    ## The frame of reference, the constant, and current_delta_offset. (A field that is a struct is not freed in native
+    ## programs.)
+    let numbers: AllocatedData;
+    let buffer: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle) {
+        super(segment, handle, WIDE);
+        this.numbers = defaultAllocator().newData(WIDE * 3);
+        fillMemory(this.numbers.address, 0, WIDE * 3);
+        this.buffer = defaultAllocator().newData(PACK_GROUP * WIDE);
+        this.nextGroup();
+    }
+
+    func frame(): Hugeint { return loadWide(this.numbers.address); }
+    func constant(): Hugeint { return loadWide(this.numbers.address + WIDE); }
+    func before(): Hugeint { return loadWide(this.numbers.address + WIDE * 2); }
+    func setFrame(v: Hugeint) { storeWide(this.numbers.address, v); }
+    func setConstant(v: Hugeint) { storeWide(this.numbers.address + WIDE, v); }
+    func setBefore(v: Hugeint) { storeWide(this.numbers.address + WIDE * 2, v); }
+
+    pub override safe func takeFirst(a: int) {
+        let me = this;
+        me.setFrame(loadWide(a));
+        me.setConstant(me.frame());
+    }
+
+    pub override safe func takeSecond(a: int) {
+        let me = this;
+        me.setConstant(loadWide(a));
+    }
+
+    pub override safe func takeDelta(a: int) {
+        let me = this;
+        me.setBefore(loadWide(a));
+    }
+
+    ## The 32 rows with the next one. Gives where they are.
+    func unpack(): int {
+        let out = this.buffer.address;
+        unpackWideGroup(out, this.packedAt(), this.width);
+        for (i in 0..PACK_GROUP) {
+            storeWide(out + i * WIDE, add128(loadWide(out + i * WIDE), this.frame()));
+        }
+        return out;
+    }
+
+    safe func addUp(rows: int, target: int, count: int) {
+        let me = this;
+        var v = me.before();
+        for (i in 0..count) {
+            v = add128(v, loadWide(rows + i * WIDE));
+            if (target != 0) {
+                storeWide(target + i * WIDE, v);
+            }
+        }
+        me.setBefore(v);
+    }
+
+    pub safe func scan(target: int, count: int) {
+        let me = this;
+        var done = 0;
+        while (done < count) {
+            if (me.row == PACKED_ROWS) {
+                me.nextGroup();
+            }
+            let left = if (count - done < PACKED_ROWS - me.row) { count - done } else { PACKED_ROWS - me.row };
+            let out = target + done * WIDE;
+            var step = left;
+            if (me.mode == BITPACKING_MODE_CONSTANT) {
+                let value = me.constant();
+                fillNumbers(out, value.lower, value.upper, WIDE, left);
+            } else if (me.mode == BITPACKING_MODE_CONSTANT_DELTA) {
+                let step128 = me.constant();
+                var v = add128(multiply128(step128, hugeintOf(me.row)), me.frame());
+                for (i in 0..left) {
+                    storeWide(out + i * WIDE, v);
+                    v = add128(v, step128);
+                }
+            } else {
+                let inGroup = me.row & 31;
+                step = if (left < PACK_GROUP - inGroup) { left } else { PACK_GROUP - inGroup };
+                let rows = me.unpack() + inGroup * WIDE;
+                if (me.mode == BITPACKING_MODE_DELTA_FOR) {
+                    me.addUp(rows, out, step);
+                } else {
+                    copyMemory(out, rows, step * WIDE);
+                }
+            }
+            done = done + step;
+            me.row = me.row + step;
+        }
+    }
+
+    pub safe func skip(count: int) {
+        let me = this;
+        var left = me.skipGroups(count);
+        if (me.mode != BITPACKING_MODE_DELTA_FOR) {
+            me.row = me.row + left;
+            return;
+        }
+        while (left > 0) {
+            let inGroup = me.row & 31;
+            let step = if (left < PACK_GROUP - inGroup) { left } else { PACK_GROUP - inGroup };
+            let rows = me.unpack() + inGroup * WIDE;
+            me.addUp(rows, 0, step);
+            me.row = me.row + step;
+            left = left - step;
+        }
+    }
+}
+
+func wideNumbersOf(state: ColumnScanState): WideNumbers {
+    let found = state.scanState!;
+    return found as WideNumbers;
+}
+
+pub class WideBitpacking : CompressionFunction {
+    pub func constructor(physicalType: int) { super(COMPRESSION_TYPE_COMPRESSION_BITPACKING, physicalType); }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState {
+        return WideAnalyzeState(this.physicalType, options);
+    }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let known: WideAnalyzeState = analyzed as WideAnalyzeState;
+        return WideCompressor(target, this, known.mode);
+    }
+
+    func stateOf(segment: ColumnSegment): WideNumbers {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return WideNumbers(segment, handle);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState { return this.stateOf(segment); }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let numbers = wideNumbersOf(state);
+        numbers.scan(result.data + resultOffset * WIDE, count);
+    }
+
+    pub override func skip(segment: ColumnSegment, state: ColumnScanState, count: int) {
+        let numbers = wideNumbersOf(state);
+        numbers.skip(count);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let numbers = this.stateOf(segment);
+        numbers.skip(row);
+        numbers.scan(result.data + resultIndex * WIDE, 1);
+    }
+
+    pub override func segmentInfo(segment: ColumnSegment): TextMap {
+        let numbers = this.stateOf(segment);
+        return modesOf(segment, numbers);
+    }
+}

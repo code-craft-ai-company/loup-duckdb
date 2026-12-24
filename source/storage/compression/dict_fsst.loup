@@ -1,0 +1,838 @@
+@mode(host.dual)
+
+# Strings by their number in a dictionary, whose texts are in the codes of a table of pieces if that saves enough, or
+# only in such codes if every text comes up once.
+# Upstream: src/storage/compression/dict_fsst.cpp, src/storage/compression/dict_fsst/*.cpp and
+# src/include/duckdb/storage/compression/dict_fsst/*.hpp.
+# A segment: the size of the dictionary, how many texts it has (4 bytes each), the mode, the width of a size, the width
+# of a number (1 byte each), the size of the table of pieces (4 bytes, at 12), then, each at a multiple of 8, the texts,
+# the table, the sizes and the numbers. Number 0 is NULL.
+# Only for files from storage version 5 (v1.3.0) on.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_DICT_FSST);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (FatalException, InternalException, IOException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR);
+from common.types.selection_vector import (consecutiveRows, SelectionVector, selectionWithRoom);
+from common.types.string_type import (setString, stringData, stringSize);
+from common.types.uuid import (randomUuidText);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (createReusableDictionary, flatSetNull, UnifiedVectorFormat, Vector, VectorChildBuffer);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from lib.bitpacking.bit_packing import (minimumWidth, packedSize, packNumbers, roundUpToGroup, unpackNumbers);
+from lib.fsst.fsst import (FSST_DECODER_SIZE, FsstEncoder, importTable);
+from os.memory import (copyMemory, fillMemory, load32, load64, load8, store32, store8);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_state import (TableFilterState);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.segment_writer import (alignedSize, SegmentWriter);
+from storage.compression.string_dictionary import (addDecompressed, RawList, TextIndex, unpackRows);
+from storage.compression.string_uncompressed import (stringSegmentState);
+from storage.statistics.string_stats import (updateString);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, ColumnSegmentState, CompressedSegmentState, CompressionFunction, pinBlock, SegmentCompressor,
+    SegmentScanState, SegmentTarget);
+from storage.table.filter_selection import (filterSelection);
+
+## sizeof(dict_fsst_compression_header_t)
+const HEADER: int = 16;
+const STRING_SIZE_LIMIT: int = 16384;
+## DICTIONARY_ENCODE_THRESHOLD
+const ENCODE_THRESHOLD: int = 4096;
+
+## DictFSSTMode
+const MODE_DICTIONARY: int = 0;
+const MODE_DICT_FSST: int = 1;
+const MODE_FSST_ONLY: int = 2;
+
+## DictionaryAppendState: not decided yet; codes; no codes; codes, and every text so far is there once.
+const APPEND_REGULAR: int = 0;
+const APPEND_ENCODED: int = 1;
+const APPEND_NOT_ENCODED: int = 2;
+const APPEND_ENCODED_ALL_UNIQUE: int = 3;
+
+func isEncoded(state: int): bool { return state == APPEND_ENCODED or state == APPEND_ENCODED_ALL_UNIQUE; }
+
+## GetStringSizeLimit: a text of this size may need more than a block of its own.
+func sizeLimit(blockSize: int, withFsst: bool): int {
+    let longest = (STRING_SIZE_LIMIT - 1) * (if (withFsst) { 2 } else { 1 });
+    var described = HEADER + 7 + alignedSize(packedSize(2, minimumWidth(longest, 8)))
+        + packedSize(1, minimumWidth(1, 4, true));
+    if (withFsst) {
+        described = described + 7 + alignedSize(FSST_DECODER_SIZE);
+    }
+    let most = (blockSize - described) / (if (withFsst) { 2 } else { 1 });
+    return if (most + 1 < STRING_SIZE_LIMIT) { most + 1 } else { STRING_SIZE_LIMIT };
+}
+
+class DictFsstAnalyzeState : AnalyzeState {
+    let limit: int;
+    let fsstLimit: int;
+    pub var hasNulls: bool = false;
+    pub var withoutFsst: bool = false;
+    pub var count: int = 0;
+    var totalSize: int = 0;
+
+    pub func constructor(options: AnalyzeOptions) {
+        super();
+        this.limit = sizeLimit(options.blockSize, false);
+        this.fsstLimit = sizeLimit(options.blockSize, true);
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        for (i in 0..count) {
+            let row = values.index(i);
+            if (not rowIsValid(words, row)) {
+                me.hasNulls = true;
+                continue;
+            }
+            let size = stringSize(values.data + row * 16);
+            me.totalSize = me.totalSize + size;
+            if (size >= me.limit) {
+                return false;
+            }
+            if (size >= me.fsstLimit) {
+                me.withoutFsst = true;
+            }
+        }
+        me.count = me.count + count;
+        return true;
+    }
+
+    pub override func finalAnalyze(): int { return this.totalSize / 2; }
+}
+
+## The texts of a vector in codes. Upstream: EncodedInput.
+class EncodedTexts {
+    pub var first: int = 0;
+    pub var count: int = 0;
+    let codes: AllocatedData;
+    pub let places: AllocatedData;
+
+    pub func constructor() {
+        this.codes = defaultAllocator().newData(8192);
+        this.places = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 16);
+    }
+
+    pub safe func clear() { let me = this; me.count = 0; me.first = 0; }
+
+    ## Those of the rows from `first` on. None of them is NULL.
+    pub safe func fill(encoder: FsstEncoder, values: UnifiedVectorFormat, first: int, count: int) {
+        let me = this;
+        let texts = RawList(16);
+        var total = 0;
+        for (i in first..count) {
+            let value = values.data + values.index(i) * 16;
+            texts.pushText(stringData(value), stringSize(value));
+            total = total + stringSize(value);
+        }
+        let room = 7 + 2 * total;
+        if (room > me.codes.size) {
+            let codes = me.codes;
+            codes.resize(room);
+        }
+        let done = encoder.compress(texts.address(), texts.count, me.codes.address, room, me.places.address);
+        if (done != texts.count) {
+            throw FatalException("FSST compression failed to compress all input strings");
+        }
+        me.first = first;
+        me.count = done;
+    }
+}
+
+class DictFsstCompressor : SegmentCompressor {
+    let writer: SegmentWriter;
+    let blockSize: int;
+    let hasNulls: bool;
+    let withoutFsst: bool;
+    ## current_string_map
+    let index: TextIndex;
+    ## APPEND_...
+    var state: int = 0;
+    ## The texts so far.
+    var size: int = 0;
+    let sizes: RawList;
+    var entries: int = 1;
+    ## Of a text that waits for its codes the most that these can need is counted, so there is the width that was
+    ## needed before those.
+    var sizesWidth: int = 0;
+    var realSizesWidth: int = 0;
+    var sizesSpace: int = 0;
+    let numbers: RawList;
+    var numbersWidth: int = 0;
+    var numbersSpace: int = 0;
+    ## dictionary_encoding_buffer, and the most that it needs.
+    let waiting: RawList;
+    var waitingSize: int = 0;
+    ## uncompressed_dictionary_copy
+    let texts: ArenaAllocator;
+    let encoded: EncodedTexts;
+    var encoder: FsstEncoder?;
+    let table: AllocatedData;
+    var tableSize: int = -1;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, analyzed: DictFsstAnalyzeState) {
+        super();
+        this.writer = SegmentWriter(target, function);
+        this.blockSize = this.writer.blockSize;
+        this.hasNulls = analyzed.hasNulls;
+        this.withoutFsst = analyzed.withoutFsst;
+        # with more texts than this upstream's table is full and does not find the later ones
+        let most = if (analyzed.count < this.blockSize) { analyzed.count } else { this.blockSize };
+        this.index = TextIndex(most / 2);
+        this.sizes = RawList(4);
+        this.numbers = RawList(4);
+        this.waiting = RawList(16);
+        this.texts = ArenaAllocator(defaultAllocator());
+        this.encoded = EncodedTexts();
+        this.encoder = None;
+        this.table = defaultAllocator().newData(FSST_DECODER_SIZE);
+        this.begin();
+    }
+
+    ## CreateEmptySegment, but for the segment.
+    safe func begin() {
+        let me = this;
+        me.state = if (me.withoutFsst) { APPEND_NOT_ENCODED } else { APPEND_REGULAR };
+        me.sizesWidth = 0;
+        me.realSizesWidth = 0;
+        me.numbersWidth = 0;
+        me.sizesSpace = 0;
+        me.numbersSpace = 0;
+        me.sizes.clear();
+        me.sizes.pushNumber(0);
+        me.numbers.clear();
+        me.entries = 1;
+        me.index.clear();
+        me.tableSize = -1;
+        me.size = 0;
+        let texts = me.texts;
+        texts.reset();
+        me.encoder = None;
+    }
+
+    func dictionaryAt(): int { return this.writer.block() + HEADER; }
+
+    ## What a segment needs with these parts.
+    func required(size: int, sizesSpace: int, numbersSpace: int): int {
+        var out = HEADER + alignedSize(size);
+        if (isEncoded(this.state)) {
+            out = alignedSize(out + this.tableSize);
+        }
+        return alignedSize(out + sizesSpace) + numbersSpace;
+    }
+
+    ## Room for a table is kept as long as it may be needed.
+    func available(): int {
+        return if (this.state == APPEND_REGULAR) { this.blockSize - FSST_DECODER_SIZE } else { this.blockSize };
+    }
+
+    ## AddLookup: a text that the dictionary has.
+    safe func addNumber(number: int, renews: bool, mustFit: bool): bool {
+        let me = this;
+        var space = me.numbersSpace;
+        let isSpaceNew = me.state != APPEND_ENCODED_ALL_UNIQUE and renews;
+        if (isSpaceNew) {
+            space = packedSize(me.numbers.count + 1, me.numbersWidth);
+        }
+        let waiting = if (me.state == APPEND_ENCODED) { me.waitingSize } else { 0 };
+        let needed = me.required(me.size + waiting, me.sizesSpace, space);
+        if (needed > me.available()) {
+            if (mustFit) {
+                let flag = if (isSpaceNew) { "true" } else { "false" };
+                throw FatalException("AddLookup in DictFSST failed: required: " + needed.to_string() + ", available: "
+                    + me.available().to_string() + ", indices: " + space.to_string() + ", bitpacking: " + flag
+                    + ", dict offset: " + me.size.to_string() + ", str length: " + me.sizesSpace.to_string());
+            }
+            return false;
+        }
+        if (renews) {
+            me.numbersSpace = space;
+        }
+        me.numbers.pushNumber(number);
+        return true;
+    }
+
+    ## AddToDictionary
+    safe func addText(text: int, textSize: int, renews: bool, mustFit: bool): bool {
+        let me = this;
+        let state = me.state;
+        let isWaiting = state == APPEND_ENCODED;
+        # codes can need twice the size
+        let size = if (isWaiting) { textSize * 2 } else { textSize };
+        let needsWiderSizes = size >= 1 << me.sizesWidth;
+        let needsWiderNumbers = me.entries >= 1 << me.numbersWidth;
+        let renewsSizes = me.entries % 32 == 0;
+        var sizesWidth = me.sizesWidth;
+        var sizesSpace = me.sizesSpace;
+        if (needsWiderSizes) {
+            sizesWidth = minimumWidth(size, 4);
+        }
+        if (needsWiderSizes or renewsSizes) {
+            sizesSpace = packedSize(me.entries + 1, sizesWidth);
+        }
+        var numbersWidth = me.numbersWidth;
+        var numbersSpace = me.numbersSpace;
+        if (state != APPEND_ENCODED_ALL_UNIQUE) {
+            if (needsWiderNumbers) {
+                numbersWidth = minimumWidth(me.entries, 4);
+            }
+            if (needsWiderNumbers or renews) {
+                numbersSpace = packedSize(me.numbers.count + 1, numbersWidth);
+            }
+        }
+        var dictionary = me.size + size;
+        if (isWaiting) {
+            dictionary = dictionary + (if (me.waitingSize == 0) { 7 } else { me.waitingSize });
+        }
+        let needed = me.required(dictionary, sizesSpace, numbersSpace);
+        if (needed > me.available()) {
+            if (mustFit) {
+                throw FatalException("AddToDictionary in DictFSST failed: required: " + needed.to_string()
+                    + ", available: " + me.available().to_string() + ", dict offset + str_len: "
+                    + (me.size + size).to_string() + ", new str length: " + sizesSpace.to_string()
+                    + ", new dict indices: " + numbersSpace.to_string());
+            }
+            return false;
+        }
+        me.numbers.pushNumber(me.entries);
+        if (isWaiting) {
+            let texts = me.texts;
+            let copy = texts.allocate(textSize);
+            copyMemory(copy, text, textSize);
+            me.waiting.pushText(copy, textSize);
+            me.waitingSize = (if (me.waitingSize == 0) { 7 } else { me.waitingSize }) + size;
+            me.index.add(copy, textSize);
+        } else {
+            me.sizes.pushNumber(size);
+            let to = me.dictionaryAt() + me.size;
+            copyMemory(to, text, size);
+            me.size = me.size + size;
+            if (state != APPEND_ENCODED_ALL_UNIQUE) {
+                me.index.add(to, size);
+            }
+        }
+        me.entries = me.entries + 1;
+        # but for the last one these are as before if nothing has changed them
+        me.sizesWidth = sizesWidth;
+        me.sizesSpace = sizesSpace;
+        if (state != APPEND_ENCODED_ALL_UNIQUE) {
+            me.numbersWidth = numbersWidth;
+            me.numbersSpace = numbersSpace;
+        }
+        return true;
+    }
+
+    func addEither(number: int, text: int, size: int, renews: bool, mustFit: bool): bool {
+        if (number >= 0) {
+            return this.addNumber(number, renews, mustFit);
+        }
+        return this.addText(text, size, renews, mustFit);
+    }
+
+    ## CompressInternal: false when the row does not fit.
+    func addRow(values: UnifiedVectorFormat, i: int, count: int, isValid: bool, mustFit: bool): bool {
+        let value = values.data + values.index(i) * 16;
+        let state = this.state;
+        let renews = state != APPEND_ENCODED_ALL_UNIQUE and this.numbers.count % 32 == 0;
+        if (state == APPEND_ENCODED_ALL_UNIQUE) {
+            let encoded = this.encoded;
+            if (encoded.count == 0) {
+                let encoder = this.encoder!;
+                encoded.fill(encoder, values, i, count);
+            }
+            let place = encoded.places.address + (i - encoded.first) * 16;
+            return this.addText(load64(place), load64(place + 8), renews, mustFit);
+        }
+        var number = 0;
+        var text = 0;
+        var size = 0;
+        if (isValid) {
+            text = stringData(value);
+            size = stringSize(value);
+            let found = this.index.find(text, size);
+            number = if (found < 0) { -1 } else { found + 1 };
+        }
+        if (this.addEither(number, text, size, renews, mustFit and state != APPEND_ENCODED)) {
+            return true;
+        }
+        if (state != APPEND_ENCODED or this.waiting.count == 0) {
+            if (mustFit) {
+                return this.addEither(number, text, size, renews, true);
+            }
+            return false;
+        }
+        # the codes of the texts that wait may need less than was kept for them
+        this.encodeWaiting();
+        return this.addEither(number, text, size, renews, mustFit);
+    }
+
+    ## FlushEncodingBuffer
+    safe func encodeWaiting() {
+        let me = this;
+        let count = me.waiting.count;
+        if (count == 0) {
+            return;
+        }
+        let places = defaultAllocator().newData(count * 16);
+        var taken = alignedSize(HEADER + me.tableSize);
+        taken = alignedSize(taken + me.sizesSpace);
+        taken = alignedSize(taken + me.numbersSpace) + me.size;
+        let encoder = me.encoder!;
+        let done = encoder.compress(me.waiting.address(), count, me.dictionaryAt() + me.size, me.blockSize - taken,
+            places.address);
+        if (done != count) {
+            throw FatalException("Somehow we did not have enough room in the segment to store the encoded strings");
+        }
+        var longest = (1 << me.realSizesWidth) - 1;
+        for (i in 0..count) {
+            let size = load32(places.address + i * 16 + 8);
+            if (size > longest) {
+                longest = size;
+            }
+            me.sizes.pushNumber(size);
+            me.size = me.size + size;
+        }
+        me.sizesWidth = me.realSizesWidth;
+        if (longest >= 1 << me.sizesWidth) {
+            me.sizesWidth = minimumWidth(longest, 4);
+        }
+        me.realSizesWidth = me.sizesWidth;
+        me.sizesSpace = packedSize(me.entries, me.sizesWidth);
+        me.waitingSize = 0;
+        me.waiting.clear();
+    }
+
+    ## TryEncode: the segment is full; whether codes make it smaller.
+    safe func decide() {
+        let me = this;
+        if (me.size < ENCODE_THRESHOLD) {
+            me.state = APPEND_NOT_ENCODED;
+            return;
+        }
+        let isUnique = not me.hasNulls and me.sizes.count - 1 == me.numbers.count;
+        let count = me.sizes.count - 1;
+        let dictionary = me.dictionaryAt();
+        let arena = me.texts;
+        let copy = arena.allocate(me.size);
+        copyMemory(copy, dictionary, me.size);
+        let texts = RawList(16);
+        var offset = 0;
+        for (i in 1..count + 1) {
+            texts.pushText(copy + offset, me.sizes.number(i));
+            offset = offset + me.sizes.number(i);
+        }
+        let encoder = FsstEncoder(texts.address(), count);
+        let places = defaultAllocator().newData(count * 16);
+        let done = encoder.compress(texts.address(), count, dictionary, me.size, places.address);
+        var isSmaller = done == count;
+        var size = 0;
+        var longest = 0;
+        if (isSmaller) {
+            for (i in 0..count) {
+                let length = load32(places.address + i * 16 + 8);
+                size = size + length;
+                if (length > longest) {
+                    longest = length;
+                }
+            }
+            isSmaller = size + ENCODE_THRESHOLD <= me.size;
+        }
+        let width = minimumWidth(longest, 4);
+        let space = packedSize(me.entries, width);
+        if (isSmaller) {
+            let tableSize = encoder.export(me.table.address);
+            me.tableSize = tableSize;
+            var needed = alignedSize(HEADER + size);
+            needed = alignedSize(needed + tableSize);
+            needed = alignedSize(needed + space) + me.numbersSpace;
+            isSmaller = needed <= me.blockSize;
+        }
+        if (not isSmaller) {
+            copyMemory(dictionary, copy, me.size);
+            arena.reset();
+            me.tableSize = -1;
+            me.state = APPEND_NOT_ENCODED;
+            return;
+        }
+        me.encoder = Some(encoder);
+        me.index.clear();
+        if (isUnique) {
+            me.state = APPEND_ENCODED_ALL_UNIQUE;
+            me.numbersWidth = 0;
+            me.numbersSpace = 0;
+        } else {
+            me.state = APPEND_ENCODED;
+            for (i in 0..count) {
+                if (me.index.find(texts.textAt(i), texts.textSize(i)) < 0) {
+                    me.index.add(texts.textAt(i), texts.textSize(i));
+                }
+            }
+        }
+        for (i in 0..count) {
+            store32(me.sizes.at(i + 1), load32(places.address + i * 16 + 8));
+        }
+        me.size = size;
+        me.sizesWidth = width;
+        me.sizesSpace = space;
+        me.realSizesWidth = width;
+    }
+
+    pub override safe func compress(data: Vector, count: int) {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        me.encoded.clear();
+        for (i in 0..count) {
+            let row = values.index(i);
+            let isValid = rowIsValid(words, row);
+            var fits = me.addRow(values, i, count, isValid, false);
+            if (not fits and me.state == APPEND_REGULAR) {
+                me.decide();
+                fits = me.addRow(values, i, count, isValid, false);
+            }
+            if (not fits) {
+                me.flush(false);
+                me.encoded.clear();
+                me.addRow(values, i, count, isValid, true);
+            }
+            let stats = me.writer.stats();
+            if (isValid) {
+                let value = values.data + row * 16;
+                stats.setHasNoNull();
+                updateString(stats, stringData(value), stringSize(value));
+            } else {
+                stats.setHasNull();
+            }
+            me.writer.addCount(1);
+        }
+    }
+
+    ## Flush and Finalize
+    safe func flush(isLast: bool) {
+        let me = this;
+        if (isLast) {
+            me.encodeWaiting();
+        }
+        if (me.numbers.count == 0) {
+            return;
+        }
+        let hasTable = isEncoded(me.state);
+        let tableSize = if (hasTable) { me.tableSize } else { 0 };
+        let block = me.writer.block();
+        let tableAt = alignedSize(HEADER + me.size);
+        let sizesAt = alignedSize(tableAt + tableSize);
+        let numbersAt = alignedSize(sizesAt + me.sizesSpace);
+        store32(block, me.size);
+        store32(block + 4, me.entries);
+        let rest = if (hasTable) { MODE_FSST_ONLY } else { MODE_DICTIONARY };
+        store8(block + 8, if (me.state == APPEND_ENCODED) { MODE_DICT_FSST } else { rest });
+        store8(block + 9, me.sizesWidth);
+        store8(block + 10, me.numbersWidth);
+        store8(block + 11, 0);
+        store32(block + 12, tableSize);
+        copyMemory(block + tableAt, me.table.address, tableSize);
+        packNumbers(block + sizesAt, me.sizes.address(), me.entries, 4, me.sizesWidth);
+        packNumbers(block + numbersAt, me.numbers.address(), me.numbers.count, 4, me.numbersWidth);
+        me.writer.flush(numbersAt + me.numbersSpace);
+        me.begin();
+        if (not isLast) {
+            me.writer.next();
+        }
+    }
+
+    pub override func finalizeCompress() { this.flush(true); }
+}
+
+# ---- reading
+
+## CompressedStringScanState
+class DictFsstScanState : SegmentScanState {
+    pub let mode: int;
+    pub let entries: int;
+    let dictionaryAt: int;
+    let sizes: AllocatedData;
+    let numbersAt: int;
+    let numbersWidth: int;
+    let decoder: AllocatedData?;
+    let buffer: AllocatedData;
+    pub let dictionary: VectorChildBuffer?;
+    ## Without a dictionary: the sizes of the texts before this one, added up.
+    var next: int = 0;
+    var offset: int = 0;
+    ## For each number whether it passes the filter, and whether that of NULL is known.
+    pub var passes: AllocatedData?;
+    pub var isNullKnown: bool = false;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, withDictionary: bool) {
+        super(Some(handle));
+        this.passes = None;
+        let base = handle.ptr() + segment.offset;
+        let mode = load8(base + 8);
+        this.mode = mode;
+        if (mode > MODE_FSST_ONLY) {
+            throw FatalException("This block was written with a mode that is not recognized by this version, highest "
+                + "available mode 3, found mode: " + mode.to_string());
+        }
+        this.entries = load32(base + 4);
+        this.dictionaryAt = base + HEADER;
+        this.numbersWidth = load8(base + 10);
+        let sizesWidth = load8(base + 9);
+        let tableAt = alignedSize(HEADER + load32(base));
+        let sizesAt = alignedSize(tableAt + load32(base + 12));
+        let numbersAt = alignedSize(sizesAt + packedSize(this.entries, sizesWidth));
+        this.numbersAt = base + numbersAt;
+        if (segment.offset + numbersAt + packedSize(segment.count, this.numbersWidth) > segment.blockSize()) {
+            throw IOException("Failed to scan dictionary string - index was out of range. Database file appears to be "
+                + "corrupted.");
+        }
+        var decoder: AllocatedData? = None;
+        if (mode != MODE_DICTIONARY) {
+            let made = defaultAllocator().newData(FSST_DECODER_SIZE);
+            importTable(made.address, base + tableAt);
+            decoder = Some(made);
+        }
+        this.decoder = decoder;
+        this.buffer = defaultAllocator().newData(4096);
+        let sizes = defaultAllocator().newData((roundUpToGroup(this.entries) + 32) * 4);
+        unpackNumbers(sizes.address, base + sizesAt, this.entries, 4, sizesWidth);
+        this.sizes = sizes;
+        var dictionary: VectorChildBuffer? = None;
+        if (withDictionary and mode != MODE_FSST_ONLY) {
+            let id = randomUuidText();
+            let holder = createReusableDictionary(segment.valueType, this.entries, id);
+            let texts = holder.child;
+            flatSetNull(texts, 0, true);
+            var offset = 0;
+            for (i in 0..this.entries) {
+                this.fetch(i, offset, texts, texts.data + i * 16);
+                offset = offset + load32(sizes.address + i * 4);
+            }
+            dictionary = Some(holder);
+        }
+        this.dictionary = dictionary;
+    }
+
+    ## FetchStringFromDict
+    func fetch(number: int, offset: int, result: Vector, out: int) {
+        let size = if (number == 0) { 0 } else { load32(this.sizes.address + number * 4) };
+        if (size == 0) {
+            setString(out, 0, 0);
+            return;
+        }
+        let text = this.dictionaryAt + offset;
+        match (this.decoder) {
+            Some(decoder) => { addDecompressed(result, out, decoder.address, text, size, this.buffer); }
+            None => { setString(out, text, size); }
+        }
+    }
+
+    ## GetSelVec
+    pub func numbers(start: int, count: int): SelectionVector {
+        return unpackRows(this.numbersAt, start, count, this.numbersWidth);
+    }
+
+    ## A text without a dictionary: the one that comes next, or one after it.
+    safe func fetchNext(number: int, result: Vector, out: int) {
+        let me = this;
+        if (me.next > number) {
+            throw InternalException("DICT_FSST: not performing a sequential scan?");
+        }
+        var offset = me.offset;
+        for (i in me.next..number) {
+            offset = offset + load32(me.sizes.address + i * 4);
+        }
+        me.next = number;
+        me.offset = offset;
+        me.fetch(number, offset, result, out);
+    }
+
+    ## ScanToFlatVector
+    pub func scan(start: int, count: int, result: Vector, resultOffset: int) {
+        let out = result.data + resultOffset * 16;
+        if (this.mode == MODE_FSST_ONLY) {
+            for (i in 0..count) {
+                this.fetchNext(start + 1 + i, result, out + i * 16);
+            }
+            return;
+        }
+        let numbers = this.numbers(start, count);
+        for (i in 0..count) {
+            let number = numbers.get(i);
+            if (number == 0) {
+                flatSetNull(result, resultOffset + i, true);
+            }
+            match (this.dictionary) {
+                Some(dictionary) => { copyMemory(out + i * 16, dictionary.child.data + number * 16, 16); }
+                None => { this.fetchNext(number, result, out + i * 16); }
+            }
+        }
+    }
+
+    ## Select
+    pub func select(start: int, sel: SelectionVector, count: int, result: Vector) {
+        for (i in 0..count) {
+            this.fetchNext(start + 1 + sel.get(i), result, result.data + i * 16);
+        }
+    }
+
+    ## AllowDictionaryScan
+    pub func givesDictionary(count: int): bool { return count == STANDARD_VECTOR_SIZE and this.dictionary.is_some(); }
+
+    ## Which texts of the dictionary pass the filter: they are looked at once, all together. NULL is looked at when a
+    ## row has it.
+    pub safe func findPasses(filter: TableFilter, filterState: TableFilterState): AllocatedData {
+        let me = this;
+        match (me.passes) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let out = defaultAllocator().newData(me.entries);
+        fillMemory(out.address, 0, me.entries);
+        let count = me.entries - 1;
+        if (count > 0) {
+            let dictionary = me.dictionary!;
+            let texts = Vector(dictionary.child.valueType, false);
+            texts.sliceRange(dictionary.child, 1, me.entries);
+            let format = texts.toUnifiedFormat(count);
+            let sel = consecutiveRows(0, count);
+            let kept = filterSelection(sel, texts, format, filter, filterState, count, count);
+            for (i in 0..kept) {
+                store8(out.address + sel.get(i) + 1, 1);
+            }
+        }
+        me.passes = Some(out);
+        return out;
+    }
+
+    pub safe func findNullPasses(filter: TableFilter, filterState: TableFilterState, passes: AllocatedData) {
+        let me = this;
+        let dictionary = me.dictionary!;
+        let format = dictionary.child.toUnifiedFormat(1);
+        let sel = consecutiveRows(0, 1);
+        let kept = filterSelection(sel, dictionary.child, format, filter, filterState, 1, 1);
+        store8(passes.address, kept);
+        me.isNullKnown = true;
+    }
+}
+
+func dictFsstScanOf(state: ColumnScanState): DictFsstScanState {
+    let found = state.scanState!;
+    return found as DictFsstScanState;
+}
+
+pub class DictFsst : CompressionFunction {
+    pub func constructor() { super(COMPRESSION_TYPE_COMPRESSION_DICT_FSST, PHYSICAL_TYPE_VARCHAR); }
+
+    pub override func selects(): bool { return true; }
+    pub override func filters(): bool { return true; }
+    pub override func needsValidity(): bool { return false; }
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool { return options.storageVersion >= 5; }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState { return DictFsstAnalyzeState(options); }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let known: DictFsstAnalyzeState = analyzed as DictFsstAnalyzeState;
+        return DictFsstCompressor(target, this, known);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return DictFsstScanState(segment, handle, true);
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        let texts = dictFsstScanOf(state);
+        if (not texts.givesDictionary(count)) {
+            this.scanPartial(segment, state, count, result, 0);
+            return;
+        }
+        let dictionary = texts.dictionary!;
+        let numbers = texts.numbers(state.positionInSegment(), count);
+        result.useDictionary(dictionary, numbers);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let texts = dictFsstScanOf(state);
+        texts.scan(state.positionInSegment(), count, result, resultOffset);
+    }
+
+    pub override func select(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int) {
+        let texts = dictFsstScanOf(state);
+        if (texts.mode == MODE_FSST_ONLY) {
+            result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+            texts.select(state.positionInSegment(), sel, count, result);
+            return;
+        }
+        this.scanVector(segment, state, vectorCount, result);
+        result.slice(sel, count);
+    }
+
+    pub override safe func filter(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int, filter: TableFilter, filterState: TableFilterState): int {
+        let texts = dictFsstScanOf(state);
+        if (not texts.givesDictionary(vectorCount)) {
+            this.scanVector(segment, state, vectorCount, result);
+            let format = result.toUnifiedFormat(vectorCount);
+            return filterSelection(sel, result, format, filter, filterState, vectorCount, count);
+        }
+        let passes = texts.findPasses(filter, filterState);
+        let numbers = texts.numbers(state.positionInSegment(), vectorCount);
+        let out = selectionWithRoom(count);
+        var kept = 0;
+        for (i in 0..count) {
+            let row = sel.get(i);
+            let number = numbers.get(row);
+            if (number == 0 and not texts.isNullKnown) {
+                texts.findNullPasses(filter, filterState, passes);
+            }
+            if (load8(passes.address + number) != 0) {
+                out.set(kept, row);
+                kept = kept + 1;
+            }
+        }
+        if (kept < vectorCount) {
+            let target = sel;
+            target.initializeFrom(out);
+        }
+        let dictionary = texts.dictionary!;
+        result.useDictionary(dictionary, numbers);
+        return kept;
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let handle = state.handleOf(segment);
+        let texts = DictFsstScanState(segment, handle, false);
+        texts.scan(row, 1, result, resultIndex);
+    }
+
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? {
+        return stringSegmentState(segment, blockId, state);
+    }
+
+    pub override func segmentInfo(segment: ColumnSegment): TextMap {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        let texts = DictFsstScanState(segment, handle, false);
+        let out = TextMap();
+        let mode = texts.mode;
+        let name = if (mode == MODE_DICTIONARY) { "DICTIONARY" } else if (mode == MODE_DICT_FSST) { "DICT_FSST" } else {
+            "FSST_ONLY"
+        };
+        out.put(name, segment.count.to_string());
+        return out;
+    }
+}

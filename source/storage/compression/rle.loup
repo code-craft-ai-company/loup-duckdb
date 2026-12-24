@@ -1,0 +1,431 @@
+@mode(host.dual)
+
+# Run-length encoding: each value once, with how many rows have it.
+# Upstream: src/storage/compression/rle.cpp.
+# A segment: where the counts begin (8 bytes), the values, the counts (2 bytes each). A NULL counts for the run that it
+# is in. Runs are found by the bits of the values, those of FLOAT and DOUBLE by what they are: 0.0 and -0.0 are one run,
+# and each NaN has a run of its own.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_RLE);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException, IOException);
+from common.numeric import (doubleOfBits, floatOfBits);
+from common.types.logical_type import (PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_LIST);
+from common.types.selection_vector import (consecutiveRows, SelectionVector, selectionWithRoom);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory, fillMemory, load16, load64, load8, store16, store64, store8);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_state import (TableFilterState);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.fixed_size_uncompressed import (copyValue, storeNullValue);
+from storage.compression.segment_writer import (alignedSize, countNumber, fillNumbers, loadNumber, SegmentWriter,
+    storedSize);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, CompressionFunction, pinBlock, SegmentCompressor, SegmentScanState, SegmentTarget);
+from storage.table.filter_selection import (filterSelection);
+
+const HEADER_SIZE: int = 8;
+const LARGEST_COUNT: int = 65535;
+
+func isSameReal(physical: int, a: int, b: int): bool {
+    if (physical == PHYSICAL_TYPE_DOUBLE) {
+        return doubleOfBits(a) == doubleOfBits(b);
+    }
+    return floatOfBits(a) == floatOfBits(b);
+}
+
+## RLEState: finds the runs. What to do with each of them is for a subclass.
+class RunFinder {
+    pub let physical: int;
+    pub let size: int;
+    let isReal: bool;
+    ## How many runs there are.
+    pub var seen: int = 0;
+    var lower: int = 0;
+    var upper: int = 0;
+    var count: int = 0;
+    var isAllNull: bool = true;
+
+    pub func constructor(physical: int) {
+        this.physical = physical;
+        this.size = storedSize(physical);
+        this.isReal = physical == PHYSICAL_TYPE_DOUBLE or physical == PHYSICAL_TYPE_FLOAT;
+        let none = defaultAllocator().newData(16);
+        storeNullValue(none.address, physical);
+        this.lower = loadNumber(none.address, physical, this.size);
+        if (this.size == 16) {
+            this.upper = load64(none.address + 8);
+        }
+    }
+
+    ## The run is over.
+    pub func write(lower: int, upper: int, count: int, isNull: bool) {}
+
+    pub func flush() { this.write(this.lower, this.upper, this.count, this.isAllNull); }
+
+    pub safe func add(data: UnifiedVectorFormat, count: int) {
+        let me = this;
+        let size = me.size;
+        let physical = me.physical;
+        let hasNulls = data.validity.words != 0;
+        let base = data.data;
+        for (i in 0..count) {
+            let row = data.index(i);
+            if (hasNulls and not data.validity.rowIsValid(row)) {
+                me.count = me.count + 1;
+            } else {
+                let a = base + row * size;
+                let lower = loadNumber(a, physical, size);
+                let upper = if (size == 16) { load64(a + 8) } else { 0 };
+                if (me.isAllNull) {
+                    # NULLs before the first value are in its run
+                    me.lower = lower;
+                    me.upper = upper;
+                    me.seen = me.seen + 1;
+                    me.count = me.count + 1;
+                    me.isAllNull = false;
+                } else {
+                    var isSame = lower == me.lower and upper == me.upper;
+                    if (me.isReal) {
+                        isSame = isSameReal(physical, me.lower, lower);
+                    }
+                    if (isSame) {
+                        me.count = me.count + 1;
+                    } else {
+                        # the run may just have been written because its count was at the limit
+                        if (me.count > 0) {
+                            me.flush();
+                            me.seen = me.seen + 1;
+                        }
+                        me.lower = lower;
+                        me.upper = upper;
+                        me.count = 1;
+                    }
+                }
+            }
+            if (me.count == LARGEST_COUNT) {
+                me.flush();
+                me.count = 0;
+                me.seen = me.seen + 1;
+            }
+        }
+    }
+}
+
+class RleAnalyzeState : AnalyzeState {
+    let runs: RunFinder;
+
+    pub func constructor(physical: int) {
+        super();
+        this.runs = RunFinder(physical);
+    }
+
+    pub override func analyze(data: Vector, count: int): bool {
+        let values = data.toUnifiedFormat(count);
+        this.runs.add(values, count);
+        return true;
+    }
+
+    pub override func finalAnalyze(): int { return (2 + this.runs.size) * this.runs.seen; }
+}
+
+class RunWriter : RunFinder {
+    let writer: SegmentWriter;
+    let writesStatistics: bool;
+    ## max_rle_count
+    let room: int;
+    ## entry_count
+    var entries: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction) {
+        super(function.physicalType);
+        this.writer = SegmentWriter(target, function);
+        this.writesStatistics = function.physicalType != PHYSICAL_TYPE_LIST;
+        this.room = ((this.writer.blockSize - HEADER_SIZE) / (this.size + 2)) & -8;
+    }
+
+    pub override safe func write(lower: int, upper: int, count: int, isNull: bool) {
+        let me = this;
+        let writer = me.writer;
+        let base = writer.block() + HEADER_SIZE;
+        fillNumbers(base + me.entries * me.size, lower, upper, me.size, 1);
+        store16(base + me.room * me.size + me.entries * 2, count);
+        me.entries = me.entries + 1;
+        if (me.writesStatistics) {
+            let stats = writer.stats();
+            if (isNull) {
+                stats.setHasNull();
+            } else {
+                stats.setHasNoNull();
+                countNumber(stats, me.physical, lower, upper);
+            }
+        }
+        writer.addCount(count);
+        if (me.entries == me.room) {
+            me.flushSegment();
+            writer.next();
+            me.entries = 0;
+        }
+    }
+
+    ## FlushSegment: the counts move next to the values.
+    pub func flushSegment() {
+        let base = this.writer.block();
+        let end = HEADER_SIZE + this.size * this.entries;
+        let countsAt = alignedSize(end);
+        fillMemory(base + end, 0, countsAt - end);
+        copyMemory(base + countsAt, base + HEADER_SIZE + this.room * this.size, this.entries * 2);
+        store64(base, countsAt);
+        this.writer.flush(countsAt + this.entries * 2);
+    }
+}
+
+class RleCompressor : SegmentCompressor {
+    let runs: RunWriter;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction) {
+        super();
+        this.runs = RunWriter(target, function);
+    }
+
+    pub override func compress(data: Vector, count: int) {
+        let values = data.toUnifiedFormat(count);
+        this.runs.add(values, count);
+    }
+
+    pub override func finalizeCompress() {
+        this.runs.flush();
+        this.runs.flushSegment();
+    }
+}
+
+class RleScanState : SegmentScanState {
+    let size: int;
+    ## entry_pos and position_in_entry
+    pub var entry: int = 0;
+    pub var position: int = 0;
+    pub let countsAt: int;
+    ## data_pointer and index_pointer
+    pub let values: int;
+    pub let counts: int;
+    let lastEntry: int;
+    ## Which runs pass the filter, one byte each, and how many.
+    pub var matches: AllocatedData?;
+    pub var matchCount: int = 0;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, size: int) {
+        super(Some(handle));
+        this.size = size;
+        this.matches = None;
+        let block = handle.ptr();
+        let blockSize = segment.blockSize();
+        let countsAt = load64(block + segment.offset) & 4294967295;
+        this.countsAt = countsAt;
+        this.values = block + segment.offset + HEADER_SIZE;
+        this.counts = block + segment.offset + countsAt;
+        this.lastEntry = (blockSize - segment.offset - countsAt) / 2;
+        if (countsAt < HEADER_SIZE) {
+            throw IOException("Corrupted RLE segment: rle_count_offset is smaller than the header size. The "
+                + "index_pointer would point into the region reserved for the header data");
+        }
+        if (segment.offset + countsAt > blockSize) {
+            throw IOException("Corrupted RLE segment: rle_count_offset exceeds the block size. The index_pointer "
+                + "would start outside of the segment");
+        }
+        if (countsAt > alignedSize(HEADER_SIZE + this.lastEntry * size)) {
+            throw IOException("Corrupted RLE segment: rle_count_offset has more values than fit in the segment. "
+                + "index_pointer[entry_pos] would reach outside of the segment");
+        }
+    }
+
+    ## Where the value of the run is.
+    pub func value(): int { return this.values + this.entry * this.size; }
+
+    pub func count(): int { return load16(this.counts + this.entry * 2); }
+
+    pub safe func setMatches(matches: AllocatedData, count: int) {
+        let me = this;
+        me.matches = Some(matches);
+        me.matchCount = count;
+    }
+
+    ## `count` rows of this run on, and to the next one if that is its end.
+    pub safe func advance(count: int) {
+        let me = this;
+        me.position = me.position + count;
+        if (me.position >= me.count()) {
+            me.entry = me.entry + 1;
+            me.position = 0;
+            if (me.entry > me.lastEntry) {
+                throw IOException(
+                    "Corrupted RLE segment: index_pointer[entry_pos] would reach outside of the blocks memory");
+            }
+        }
+    }
+
+    pub func skip(count: int) {
+        var left = count;
+        while (left > 0) {
+            let inRun = this.count() - this.position;
+            let step = if (left < inRun) { left } else { inRun };
+            left = left - step;
+            this.advance(step);
+        }
+    }
+
+    ## CanEmitConstantVector: whether a whole vector has only values of this run.
+    pub func isConstant(count: int): bool {
+        return count == STANDARD_VECTOR_SIZE and this.count() - this.position >= count;
+    }
+}
+
+func runsOf(state: ColumnScanState): RleScanState {
+    let found = state.scanState!;
+    return found as RleScanState;
+}
+
+pub class Rle : CompressionFunction {
+    let size: int;
+
+    pub func constructor(physicalType: int) {
+        super(COMPRESSION_TYPE_COMPRESSION_RLE, physicalType);
+        this.size = storedSize(physicalType);
+    }
+
+    pub override func selects(): bool { return true; }
+    pub override func filters(): bool { return this.physicalType != PHYSICAL_TYPE_BOOL; }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState { return RleAnalyzeState(this.physicalType); }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        return RleCompressor(target, this);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState { return this.stateOf(segment); }
+
+    func stateOf(segment: ColumnSegment): RleScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return RleScanState(segment, handle, this.size);
+    }
+
+    func scanConstant(runs: RleScanState, count: int, result: Vector) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        copyValue(runs.value(), result.data, this.size);
+        runs.advance(count);
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        let runs = runsOf(state);
+        if (runs.isConstant(count)) {
+            this.scanConstant(runs, count, result);
+            return;
+        }
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        let runs = runsOf(state);
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let size = this.size;
+        var done = 0;
+        while (done < count) {
+            let a = runs.value();
+            let inRun = runs.count() - runs.position;
+            let step = if (count - done < inRun) { count - done } else { inRun };
+            let upper = if (size == 16) { load64(a + 8) } else { 0 };
+            fillNumbers(result.data + (resultOffset + done) * size, loadNumber(a, this.physicalType, size), upper, size,
+                step);
+            done = done + step;
+            runs.advance(step);
+        }
+    }
+
+    pub override func select(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int) {
+        let runs = runsOf(state);
+        if (runs.isConstant(vectorCount)) {
+            this.scanConstant(runs, vectorCount, result);
+            return;
+        }
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        var before = 0;
+        for (i in 0..count) {
+            let row = sel.get(i);
+            if (row < before) {
+                throw InternalException("Error in RLESelect - selection vector indices are not ordered");
+            }
+            runs.skip(row - before);
+            copyValue(runs.value(), result.data + i * this.size, this.size);
+            before = row;
+        }
+        runs.skip(vectorCount - before);
+    }
+
+    ## Which runs pass: they are looked at once, all together.
+    func findMatches(runs: RleScanState, result: Vector, filter: TableFilter, filterState: TableFilterState) {
+        let total = (runs.countsAt - HEADER_SIZE) / this.size;
+        let matches = defaultAllocator().newData(if (total > 0) { total } else { 1 });
+        fillMemory(matches.address, 0, total);
+        let values = Vector(result.valueType, false, false);
+        values.setData(runs.values);
+        let format = values.toUnifiedFormat(total);
+        let sel = consecutiveRows(0, total);
+        let kept = filterSelection(sel, values, format, filter, filterState, total, total);
+        for (i in 0..kept) {
+            store8(matches.address + sel.get(i), 1);
+        }
+        runs.setMatches(matches, kept);
+    }
+
+    pub override safe func filter(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int, filter: TableFilter, filterState: TableFilterState): int {
+        let runs = runsOf(state);
+        if (runs.matches.is_none()) {
+            this.findMatches(runs, result, filter, filterState);
+        }
+        if (runs.matchCount == 0) {
+            return 0;
+        }
+        let matches = runs.matches!;
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let out = selectionWithRoom(count);
+        var kept = 0;
+        var before = 0;
+        for (i in 0..count) {
+            let row = sel.get(i);
+            if (row < before) {
+                throw InternalException("Error in RLEFilter - selection vector indices are not ordered");
+            }
+            runs.skip(row - before);
+            before = row;
+            if (load8(matches.address + runs.entry) != 0) {
+                copyValue(runs.value(), result.data + row * this.size, this.size);
+                out.set(kept, row);
+                kept = kept + 1;
+            }
+        }
+        runs.skip(vectorCount - before);
+        if (kept != count) {
+            let target = sel;
+            target.initializeFrom(out);
+        }
+        return kept;
+    }
+
+    pub override func skip(segment: ColumnSegment, state: ColumnScanState, count: int) {
+        let runs = runsOf(state);
+        runs.skip(count);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let runs = this.stateOf(segment);
+        runs.skip(row);
+        copyValue(runs.value(), result.data + resultIndex * this.size, this.size);
+    }
+}

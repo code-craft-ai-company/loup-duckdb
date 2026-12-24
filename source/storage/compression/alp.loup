@@ -1,0 +1,547 @@
+@mode(host.dual)
+
+# ALP: a decimal number is an integer times a power of ten. For each vector an exponent and a factor are chosen such
+# that most values become integers, which are packed; the others are kept beside them as exceptions.
+# Upstream: src/storage/compression/alp/alp.cpp and src/include/duckdb/storage/compression/alp/.
+# A vector: exponent (1 byte, 255 for one that is kept as it is), factor (1), number of exceptions (2), smallest integer
+# (8), bits of an integer (1), the integers, the exceptions, and their rows (2 bytes each).
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_ALP);
+from common.numeric import (addWrap, doubleBits, floatBits, floatOfBits, INT64_MAX, INT64_MIN, leadingZeros, subWrap);
+from common.types.double_text import (isNan);
+from common.types.logical_type import (PHYSICAL_TYPE_FLOAT);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (Vector);
+from lib.bitpacking.bit_packing import (minimumWidth, packedSize, packNumbers, unpackNumbers);
+from os.memory import (copyMemory, load16, load32, load64, load8, loadDouble, store16, store64, store8, storeDouble,
+    store32);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.real_vectors import (REAL_VECTOR_SIZE, AlpCompressorBase, RealFunction, RealScanState,
+    hasRawVectors, isSampled, loadItem, replaceNulls, sampleStep, storeItem);
+from storage.compression.segment_writer import (alignedSize);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnSegment, SegmentCompressor,
+    SegmentTarget);
+
+const VECTOR_HEADER: int = 13;
+const RAW_MARK: int = 255;
+## MAX_COMBINATIONS
+const MOST_PAIRS: int = 5;
+## SAMPLING_EARLY_EXIT_THRESHOLD
+const MOST_WORSE: int = 2;
+## ENCODING_UPPER_LIMIT, the largest DOUBLE that is an INT64
+const LARGEST: float = 9223372036854774784.0;
+## 2^51 + 2^52 and 2^22 + 2^23: added and taken away again they leave a whole number.
+const MAGIC_DOUBLE: float = 6755399441055744.0;
+const MAGIC_FLOAT: float = 12582912.0;
+const LN2: float = 0.6931471805599453;
+
+const POWERS: list[float] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0,
+    1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+    1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0];
+const FRACTIONS: list[float] = [1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001, 0.00000001, 0.000000001,
+    0.0000000001, 0.00000000001, 0.000000000001, 0.0000000000001, 0.00000000000001, 0.000000000000001,
+    0.0000000000000001, 0.00000000000000001, 0.000000000000000001];
+
+func asStored(v: float): float { return floatOfBits(floatBits(v)); }
+
+## An exponent and a factor with the numbers that belong to them.
+class Scale {
+    pub let exponent: int;
+    pub let factor: int;
+    pub let isFloat: bool;
+    ## EXP_ARR[exponent], FRAC_ARR[factor], FACT_ARR[factor], FRAC_ARR[exponent]
+    let up: float;
+    let cut: float;
+    let back: float;
+    let down: float;
+
+    pub func constructor(exponent: int, factor: int, isFloat: bool) {
+        this.exponent = exponent;
+        this.factor = factor;
+        this.isFloat = isFloat;
+        this.up = POWERS[exponent];
+        this.back = POWERS[factor];
+        this.cut = if (isFloat) { asStored(FRACTIONS[factor]) } else { FRACTIONS[factor] };
+        this.down = if (isFloat) { asStored(FRACTIONS[exponent]) } else { FRACTIONS[exponent] };
+    }
+
+    ## EncodeValue: the value does not come back when it is no such number.
+    pub func encode(v: float): int {
+        if (this.isFloat) {
+            let n = asStored(asStored(v * this.up) * this.cut);
+            if (isImpossible(n)) {
+                return LARGEST as int;
+            }
+            return asStored(asStored(n + MAGIC_FLOAT) - MAGIC_FLOAT) as int;
+        }
+        let n = v * this.up * this.cut;
+        if (isImpossible(n)) {
+            return LARGEST as int;
+        }
+        return (n + MAGIC_DOUBLE - MAGIC_DOUBLE) as int;
+    }
+
+    ## DecodeValue
+    pub func decode(v: int): float {
+        if (this.isFloat) {
+            return asStored(asStored(asStored(v as float) * this.back) * this.down);
+        }
+        return (v as float) * this.back * this.down;
+    }
+}
+
+## IsImpossibleToEncode
+func isImpossible(n: float): bool {
+    if (isNan(n) or n > LARGEST or n < -LARGEST) {
+        return true;
+    }
+    # -0.0
+    return n == 0.0 and doubleBits(n) != 0;
+}
+
+func realAt(a: int, isFloat: bool): float { return if (isFloat) { floatOfBits(load32(a)) } else { loadDouble(a) }; }
+
+## ceil(log2(delta + 1)) of a number without a sign, as DOUBLEs have it: a little more than a large power of two is not
+## seen, and of the largest number of all nothing is left.
+func bitsOf(delta: int): int {
+    if (delta == 0 or delta == -1) {
+        return 0;
+    }
+    let bits = 64 - leadingZeros(delta);
+    let power = bits - 1;
+    if (power < 49) {
+        return bits;
+    }
+    var more = subWrap(addWrap(delta, 1), 1 << power);
+    if (power > 52) {
+        # delta + 1 as a DOUBLE: to the nearest, and to an even one between two
+        let unit = 1 << (power - 52);
+        let rest = more & (unit - 1);
+        more = more - rest;
+        if (rest > unit / 2 or (rest == unit / 2 and (more / unit) % 2 == 1)) {
+            more = more + unit;
+        }
+    }
+    return if (more as float < LN2 * ((1 << (power - 48)) as float)) { power } else { bits };
+}
+
+## DryCompressToEstimateSize: how many bits these values need; -1 for too many.
+func estimatedBits(values: int, count: int, step: int, size: int, scale: Scale, penalizes: bool): int {
+    let isFloat = scale.isFloat;
+    var exceptions = 0;
+    var others = 0;
+    var largest = INT64_MIN;
+    var smallest = INT64_MAX;
+    var i = 0;
+    while (i < count) {
+        let v = realAt(values + i * size, isFloat);
+        let encoded = scale.encode(v);
+        if (scale.decode(encoded) == v) {
+            others = others + 1;
+            if (encoded > largest) {
+                largest = encoded;
+            }
+            if (encoded < smallest) {
+                smallest = encoded;
+            }
+        } else {
+            exceptions = exceptions + 1;
+        }
+        i = i + step;
+    }
+    if (penalizes and others < 2) {
+        return -1;
+    }
+    return (others + exceptions) * bitsOf(subWrap(largest, smallest)) + exceptions * (size * 8 + 16);
+}
+
+## A pair of exponent and factor, and how many of the samples it was the best for.
+class Pair {
+    pub let scale: Scale;
+    pub var count: int = 1;
+
+    pub func constructor(scale: Scale) { this.scale = scale; }
+
+    pub modifier func add() { this.count = this.count + 1; }
+}
+
+## CompareALPCombinations for pairs of different vectors
+func comparePairs(a: Pair, b: Pair): int {
+    if (a.count != b.count) {
+        return b.count - a.count;
+    }
+    if (a.scale.exponent != b.scale.exponent) {
+        return b.scale.exponent - a.scale.exponent;
+    }
+    return b.scale.factor - a.scale.factor;
+}
+
+## The best pair for one sample. The first found wins, so among equals the largest exponent and then factor.
+func bestScale(values: int, count: int, step: int, size: int): Scale {
+    let isFloat = size == 4;
+    let most = if (isFloat) { 10 } else { 18 };
+    let samples = (count + step - 1) / step;
+    var best = Scale(most, most, isFloat);
+    var bestBits = samples * (size * 8 + 16) + samples * size * 8;
+    for (down in 0..most + 1) {
+        let exponent = most - down;
+        for (less in 0..exponent + 1) {
+            let scale = Scale(exponent, exponent - less, isFloat);
+            let bits = estimatedBits(values, count, step, size, scale, true);
+            if (bits >= 0 and bits < bestBits) {
+                best = scale;
+                bestBits = bits;
+            }
+        }
+    }
+    return best;
+}
+
+## FindTopKCombinations, from the best ones of the samples
+func topScales(found: list[Scale]): list[Scale] {
+    var pairs: list[Pair] = [];
+    for (scale in found) {
+        var isNew = true;
+        for (pair in pairs) {
+            if (pair.scale.exponent == scale.exponent and pair.scale.factor == scale.factor) {
+                safe {
+                    pair.add();
+                }
+                isNew = false;
+            }
+        }
+        if (isNew) {
+            let pair = Pair(scale);
+            pairs.push(pair);
+        }
+    }
+    pairs.sort(comparePairs);
+    var out: list[Scale] = [];
+    for (i in 0..pairs.length()) {
+        if (i < MOST_PAIRS) {
+            let pair = pairs[i];
+            out.push(pair.scale);
+        }
+    }
+    return out;
+}
+
+## AlpCompressionData with Compress: one vector as integers and exceptions.
+class AlpEncoder {
+    let size: int;
+    let scales: list[Scale];
+    ## None before the first vector
+    var scale: Scale?;
+    let integers: AllocatedData;
+    let exceptions: AllocatedData;
+    let places: AllocatedData;
+    var count: int = 0;
+    var exceptionCount: int = 0;
+    var base: int = 0;
+    var width: int = 0;
+
+    pub func constructor(size: int, scales: list[Scale]) {
+        this.size = size;
+        this.scales = scales;
+        this.scale = None;
+        this.integers = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+        this.exceptions = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+        this.places = defaultAllocator().newData(REAL_VECTOR_SIZE * 2);
+    }
+
+    ## FindBestFactorAndExponent
+    func scaleFor(values: int, count: int): Scale {
+        let scales = this.scales;
+        if (scales.length() == 1) {
+            return scales[0];
+        }
+        var best = scales[0];
+        var bestBits = INT64_MAX;
+        var worse = 0;
+        let step = sampleStep(count);
+        for (scale in scales) {
+            if (worse < MOST_WORSE) {
+                let bits = estimatedBits(values, count, step, this.size, scale, false);
+                if (bits >= bestBits) {
+                    worse = worse + 1;
+                } else {
+                    bestBits = bits;
+                    best = scale;
+                    worse = 0;
+                }
+            }
+        }
+        return best;
+    }
+
+    ## How many bytes the vector needs.
+    pub safe func encode(values: int, count: int, nullPositions: int, nulls: int): int {
+        let me = this;
+        let size = me.size;
+        let scale = me.scaleFor(values, count);
+        let isFloat = scale.isFloat;
+        let integers = me.integers.address;
+        let places = me.places.address;
+        me.scale = Some(scale);
+        me.count = count;
+        var exceptions = 0;
+        for (i in 0..count) {
+            let v = realAt(values + i * size, isFloat);
+            let encoded = scale.encode(v);
+            store64(integers + i * 8, encoded);
+            store16(places + exceptions * 2, i);
+            if (scale.decode(encoded) != v) {
+                exceptions = exceptions + 1;
+            }
+        }
+        # exceptions and NULLs get the first integer that is none, which is not found when it comes last
+        var filler = 0;
+        var first = 0;
+        while (first < count and first == load16(places + first * 2)) {
+            first = first + 1;
+        }
+        if (first < count) {
+            filler = load64(integers + first * 8);
+        }
+        for (i in 0..exceptions) {
+            let row = load16(places + i * 2);
+            store64(integers + row * 8, filler);
+            storeItem(me.exceptions.address + i * size, loadItem(values + row * size, size), size);
+        }
+        for (i in 0..nulls) {
+            store64(integers + load16(nullPositions + i * 2) * 8, filler);
+        }
+        var smallest = INT64_MAX;
+        var largest = INT64_MIN;
+        for (i in 0..count) {
+            let v = load64(integers + i * 8);
+            if (v > largest) {
+                largest = v;
+            }
+            if (v < smallest) {
+                smallest = v;
+            }
+        }
+        me.exceptionCount = exceptions;
+        me.base = smallest;
+        me.width = minimumWidth(subWrap(largest, smallest), 8);
+        return packedSize(count, me.width) + exceptions * (size + 2) + VECTOR_HEADER;
+    }
+
+    pub func store(out: int) {
+        let scale = this.scale!;
+        let integers = this.integers.address;
+        let base = this.base;
+        for (i in 0..this.count) {
+            store64(integers + i * 8, subWrap(load64(integers + i * 8), base));
+        }
+        store8(out, scale.exponent);
+        store8(out + 1, scale.factor);
+        store16(out + 2, this.exceptionCount);
+        store64(out + 4, base);
+        store8(out + 12, this.width);
+        packNumbers(out + VECTOR_HEADER, integers, this.count, 8, this.width);
+        let exceptionsAt = out + VECTOR_HEADER + packedSize(this.count, this.width);
+        copyMemory(exceptionsAt, this.exceptions.address, this.exceptionCount * this.size);
+        copyMemory(exceptionsAt + this.exceptionCount * this.size, this.places.address, this.exceptionCount * 2);
+    }
+}
+
+class AlpAnalyzeState : AnalyzeState {
+    let blockSize: int;
+    pub let storageVersion: int;
+    let size: int;
+    var vectors: int = 0;
+    var rows: int = 0;
+    ## complete_vectors_sampled
+    var sampled: list[AllocatedData] = [];
+    var counts: list[int] = [];
+    ## best_k_combinations, once everything was seen
+    pub var scales: list[Scale] = [];
+
+    pub func constructor(options: AnalyzeOptions, physical: int) {
+        super();
+        this.blockSize = options.blockSize;
+        this.storageVersion = options.storageVersion;
+        this.size = if (physical == PHYSICAL_TYPE_FLOAT) { 4 } else { 8 };
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let isWanted = isSampled(me.vectors, me.sampled.length(), count);
+        me.vectors = me.vectors + 1;
+        me.rows = me.rows + count;
+        if (not isWanted) {
+            return true;
+        }
+        let format = data.toUnifiedFormat(count);
+        let words = format.validity.words;
+        let size = me.size;
+        let taken = if (count < REAL_VECTOR_SIZE) { count } else { REAL_VECTOR_SIZE };
+        let values = defaultAllocator().newData(REAL_VECTOR_SIZE * size);
+        let positions = defaultAllocator().newData(REAL_VECTOR_SIZE * 2 + 2);
+        var nulls = 0;
+        for (i in 0..taken) {
+            let row = format.index(i);
+            storeItem(values.address + i * size, loadItem(format.data + row * size, size), size);
+            store16(positions.address + nulls * 2, i);
+            if (not rowIsValid(words, row)) {
+                nulls = nulls + 1;
+            }
+        }
+        replaceNulls(values.address, size, positions.address, taken, nulls);
+        me.sampled.push(values);
+        me.counts.push(taken);
+        return true;
+    }
+
+    pub override safe func finalAnalyze(): int {
+        let me = this;
+        let size = me.size;
+        var best: list[Scale] = [];
+        for (i in 0..me.sampled.length()) {
+            let values = me.sampled[i];
+            let scale = bestScale(values.address, me.counts[i], sampleStep(me.counts[i]), size);
+            best.push(scale);
+        }
+        let scales = topScales(best);
+        me.scales = scales;
+        let encoder = AlpEncoder(size, scales);
+        let hasRaw = hasRawVectors(me.storageVersion);
+        var total = 0;
+        var inSegment = 0;
+        var seen = 0;
+        for (i in 0..me.sampled.length()) {
+            let values = me.sampled[i];
+            let count = me.counts[i];
+            var needed = encoder.encode(values.address, count, 0, 0);
+            let rawSize = 1 + size * count;
+            if (hasRaw and needed >= rawSize) {
+                needed = rawSize;
+            }
+            if (alignedSize(inSegment + needed) > me.blockSize - 4) {
+                total = total + inSegment + 4;
+                inSegment = 0;
+            }
+            inSegment = inSegment + needed;
+            seen = seen + count;
+        }
+        total = total + inSegment + 4;
+        if (seen == 0) {
+            return -1;
+        }
+        return alignedSize(total) * (me.rows / seen);
+    }
+}
+
+class AlpCompressor : AlpCompressorBase {
+    let encoder: AlpEncoder;
+
+    pub func constructor(target: SegmentTarget, function: Alp, storageVersion: int, scales: list[Scale]) {
+        super(target, function, storageVersion, 4);
+        this.encoder = AlpEncoder(this.size, scales);
+    }
+
+    pub override func encode(nullPositions: int, nulls: int): int {
+        return this.encoder.encode(this.input.address, this.count, nullPositions, nulls);
+    }
+
+    pub override func store(out: int) { this.encoder.store(out); }
+
+    pub override func markSize(): int { return 1; }
+
+    pub override func storeMark(out: int): int {
+        store8(out, RAW_MARK);
+        return 1;
+    }
+}
+
+class AlpDecoder : RealScanState {
+    let integers: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, size: int) {
+        super("ALP", segment, handle, size);
+        this.integers = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+    }
+
+    pub override func decode(source: int, target: int, count: int) {
+        let size = this.size;
+        let exponent = load8(source);
+        if (exponent == RAW_MARK) {
+            this.copyRaw(source + 1, target, count);
+            return;
+        }
+        let factor = load8(source + 1);
+        let exceptions = load16(source + 2);
+        let base = load64(source + 4);
+        let width = load8(source + 12);
+        if (exceptions > count) {
+            throw this.fail("exceptions_count (" + exceptions.to_string() + ") exceeds vector_size ("
+                + count.to_string() + ")");
+        }
+        if (factor > exponent) {
+            throw this.fail("v_factor (" + factor.to_string() + ") exceeds v_exponent (" + exponent.to_string() + ")");
+        }
+        if (width > 64) {
+            throw this.fail("Invalid bit_width encountered: " + width.to_string());
+        }
+        # upstream does not look
+        if (exponent >= POWERS.length()) {
+            throw this.fail("v_exponent (" + exponent.to_string() + ") is too large");
+        }
+        let packed = source + VECTOR_HEADER;
+        let at = source - this.block;
+        let packedBytes = packedSize(count, width);
+        if (packedBytes > REAL_VECTOR_SIZE * 8 or at + packedBytes > this.blockSize) {
+            throw this.fail("encoded payload too large");
+        }
+        if (at + packedBytes + exceptions * size > this.blockSize) {
+            throw this.fail("exceptions payload too large");
+        }
+        if (at + packedBytes + exceptions * (size + 2) > this.blockSize) {
+            throw this.fail("exceptions_positions payload too large");
+        }
+        let kept = packed + packedBytes;
+        let places = kept + exceptions * size;
+        for (i in 0..exceptions) {
+            let row = load16(places + i * 2);
+            if (row >= count) {
+                throw this.fail("exception position (" + row.to_string() + ") exceeds vector_size ("
+                    + count.to_string() + ")");
+            }
+        }
+        let integers = this.integers.address;
+        unpackNumbers(integers, packed, count, 8, width);
+        let scale = Scale(exponent, factor, size == 4);
+        if (size == 4) {
+            for (i in 0..count) {
+                store32(target + i * 4, floatBits(scale.decode(addWrap(load64(integers + i * 8), base))));
+            }
+        } else {
+            for (i in 0..count) {
+                storeDouble(target + i * 8, scale.decode(addWrap(load64(integers + i * 8), base)));
+            }
+        }
+        for (i in 0..exceptions) {
+            storeItem(target + load16(places + i * 2) * size, loadItem(kept + i * size, size), size);
+        }
+    }
+}
+
+pub class Alp : RealFunction {
+    pub func constructor(physicalType: int) { super(COMPRESSION_TYPE_COMPRESSION_ALP, physicalType); }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState {
+        return AlpAnalyzeState(options, this.physicalType);
+    }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let state: AlpAnalyzeState = analyzed as AlpAnalyzeState;
+        return AlpCompressor(target, this, state.storageVersion, state.scales);
+    }
+
+    pub override func scanOf(segment: ColumnSegment, handle: BufferHandle): RealScanState {
+        return AlpDecoder(segment, handle, if (this.physicalType == PHYSICAL_TYPE_FLOAT) { 4 } else { 8 });
+    }
+}

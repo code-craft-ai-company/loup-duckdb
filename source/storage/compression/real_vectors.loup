@@ -1,0 +1,365 @@
+@mode(host.dual)
+
+# What the ways to compress FLOAT and DOUBLE have in common: ALP, ALPRD, Chimp and Patas all read vectors of 1024
+# numbers; ALP and ALPRD also take the same samples and write the same kind of segments.
+# Upstream: src/include/duckdb/storage/compression/alp/{alp_utils,alp_constants}.hpp and the same parts of
+# {alp,alprd,chimp,patas}/*_{compress,scan,fetch}.hpp.
+# A segment of ALP and ALPRD: a header, which begins with where the list at the end of the segment ends (4 bytes); the
+# vectors, one after the other; and at the end where each of them begins (4 bytes each), the first vector last. So a
+# scan can pass over a vector without looking at it. A vector that would not get smaller is kept as it is behind a
+# mark, which files before v1.5.0 cannot have.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (IOException);
+from common.numeric import (floatBits, floatOfBits);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (Vector);
+from common.types.logical_type import (PHYSICAL_TYPE_FLOAT);
+from os.memory import (copyMemory, load16, load32, load64, store16, store32, store64);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.segment_writer import (alignedSize, countNumber, loadNumber, SegmentWriter);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+from storage.table.column_segment import (AnalyzeOptions, ColumnFetchState, ColumnScanState, ColumnSegment,
+    CompressionFunction, pinBlock, SegmentCompressor, SegmentScanState, SegmentTarget);
+
+pub const REAL_VECTOR_SIZE: int = 1024;
+## SAMPLES_PER_VECTOR
+const SAMPLES: int = 32;
+## RG_SAMPLES_DUCKDB_JUMP: of a row group's 60 vectors each seventh is looked at.
+const JUMP: int = 7;
+const POINTER_SIZE: int = 4;
+## COMPACT_BLOCK_THRESHOLD
+const FULL_ENOUGH: float = 0.80;
+## The version of the format that has vectors which are kept as they are: v1.5.0.
+const VERSION_WITH_RAW_VECTORS: int = 7;
+
+pub func canUseAlp(options: AnalyzeOptions): bool {
+    return options.blockSize + DEFAULT_BLOCK_HEADER_SIZE >= DEFAULT_BLOCK_ALLOC_SIZE
+        or options.storageVersion >= VERSION_WITH_RAW_VECTORS;
+}
+
+pub func hasRawVectors(storageVersion: int): bool { return storageVersion >= VERSION_WITH_RAW_VECTORS; }
+
+## Every how many values one is taken as a sample. GetSamplingParameters
+pub func sampleStep(count: int): int {
+    let step = (count + SAMPLES - 1) / SAMPLES;
+    return if (step < 1) { 1 } else { step };
+}
+
+## MustSkipSamplingFromCurrentVector, the opposite. A short vector is only looked at when there is nothing else.
+pub func isSampled(vectors: int, sampled: int, count: int): bool {
+    return vectors % JUMP == 0 and (count >= SAMPLES or sampled == 0);
+}
+
+pub func loadItem(a: int, size: int): int { return if (size == 8) { load64(a) } else { load32(a) }; }
+
+pub func storeItem(a: int, v: int, size: int) {
+    if (size == 8) {
+        store64(a, v);
+    } else {
+        store32(a, v);
+    }
+}
+
+## FindAndReplaceNullsInVector: the NULLs get the first other value. `positions` has the rows of the NULLs (2 bytes
+## each), and behind them the row that was looked at last; this is why a vector whose only value comes last finds 0.
+pub func replaceNulls(values: int, size: int, positions: int, count: int, nulls: int) {
+    if (nulls == 0) {
+        return;
+    }
+    var found = 0;
+    var i = 0;
+    while (i < count and i == load16(positions + i * 2)) {
+        i = i + 1;
+    }
+    if (i < count) {
+        found = loadItem(values + i * size, size);
+    }
+    for (k in 0..nulls) {
+        storeItem(values + load16(positions + k * 2) * size, found, size);
+    }
+}
+
+pub abstract class AlpCompressorBase : SegmentCompressor {
+    pub let writer: SegmentWriter;
+    pub let physical: int;
+    pub let size: int;
+    let hasRaw: bool;
+    ## Where the vectors begin.
+    let headerSize: int;
+    ## How many bytes the vectors have.
+    var used: int = 0;
+    var listAt: int;
+    pub let input: AllocatedData;
+    let positions: AllocatedData;
+    ## vector_idx and nulls_idx
+    pub var count: int = 0;
+    var nulls: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, storageVersion: int, headerSize: int) {
+        super();
+        this.writer = SegmentWriter(target, function);
+        this.physical = function.physicalType;
+        this.size = if (function.physicalType == PHYSICAL_TYPE_FLOAT) { 4 } else { 8 };
+        this.hasRaw = hasRawVectors(storageVersion);
+        this.headerSize = headerSize;
+        this.listAt = this.writer.blockSize;
+        this.input = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+        this.positions = defaultAllocator().newData(REAL_VECTOR_SIZE * 2 + 2);
+    }
+
+    ## Encodes the `count` values of `input`; how many bytes they need.
+    pub abstract func encode(nullPositions: int, nulls: int): int;
+    ## Writes them there.
+    pub abstract func store(out: int);
+    ## Writes the mark for a vector that is kept as it is; its size.
+    pub abstract func storeMark(out: int): int;
+    pub abstract func markSize(): int;
+    ## What the header has behind the pointer.
+    pub func storeHeader(block: int) {}
+
+    func isRoomFor(size: int): bool {
+        return alignedSize(this.headerSize + this.used + size) < this.listAt - POINTER_SIZE;
+    }
+
+    ## CompressVector
+    safe func addVector() {
+        let me = this;
+        let size = me.size;
+        let count = me.count;
+        let values = me.input.address;
+        let positions = me.positions.address;
+        replaceNulls(values, size, positions, count, me.nulls);
+        let encodedSize = me.encode(positions, me.nulls);
+        let rawSize = me.markSize() + size * count;
+        let isRaw = me.hasRaw and encodedSize >= rawSize;
+        let needed = if (isRaw) { rawSize } else { encodedSize };
+        let writer = me.writer;
+        if (not me.isRoomFor(needed)) {
+            me.flushSegment();
+            writer.next();
+        }
+        let stats = writer.stats();
+        if (me.nulls > 0) {
+            stats.setHasNull();
+        }
+        if (count != me.nulls) {
+            stats.setHasNoNull();
+            for (i in 0..count) {
+                countNumber(stats, me.physical, loadNumber(values + i * size, me.physical, size), 0);
+            }
+        }
+        writer.addCount(count);
+        let at = me.headerSize + me.used;
+        let block = writer.block();
+        if (isRaw) {
+            let mark = me.storeMark(block + at);
+            copyMemory(block + at + mark, values, size * count);
+        } else {
+            me.store(block + at);
+        }
+        me.used = me.used + needed;
+        me.listAt = me.listAt - POINTER_SIZE;
+        store32(block + me.listAt, at);
+        me.count = 0;
+        me.nulls = 0;
+    }
+
+    safe func flushSegment() {
+        let me = this;
+        let block = me.writer.block();
+        let blockSize = me.writer.blockSize;
+        let listTo = alignedSize(me.headerSize + me.used);
+        let listSize = blockSize - me.listAt;
+        var total = blockSize;
+        let part = floatOfBits(floatBits((listTo + listSize) as float / (blockSize as float)));
+        if (part < FULL_ENOUGH) {
+            copyMemory(block + listTo, block + me.listAt, listSize);
+            total = listTo + listSize;
+        }
+        store32(block, total);
+        me.storeHeader(block + POINTER_SIZE);
+        me.writer.flush(total);
+        me.used = 0;
+        me.listAt = blockSize;
+    }
+
+    pub override safe func compress(data: Vector, count: int) {
+        let me = this;
+        let format = data.toUnifiedFormat(count);
+        let words = format.validity.words;
+        let size = me.size;
+        let base = format.data;
+        let input = me.input.address;
+        let positions = me.positions.address;
+        for (i in 0..count) {
+            let row = format.index(i);
+            storeItem(input + me.count * size, loadItem(base + row * size, size), size);
+            if (words != 0) {
+                store16(positions + me.nulls * 2, me.count);
+                if (not rowIsValid(words, row)) {
+                    me.nulls = me.nulls + 1;
+                }
+            }
+            me.count = me.count + 1;
+            if (me.count == REAL_VECTOR_SIZE) {
+                me.addVector();
+            }
+        }
+    }
+
+    pub override func finalizeCompress() {
+        if (this.count > 0) {
+            this.addVector();
+        }
+        this.flushSegment();
+    }
+}
+
+pub abstract class RealScanState : SegmentScanState {
+    pub let name: string;
+    pub let size: int;
+    pub let block: int;
+    pub let blockSize: int;
+    let count: int;
+    ## metadata_ptr
+    pub var listAt: int;
+    ## total_value_count
+    var done: int = 0;
+    ## The values of a vector that is read in parts, and how many of them have been.
+    let decoded: AllocatedData;
+    var place: int = 0;
+
+    pub func constructor(name: string, segment: ColumnSegment, handle: BufferHandle, size: int) {
+        super(Some(handle));
+        this.name = name;
+        this.size = size;
+        this.block = handle.ptr() + segment.offset;
+        this.blockSize = segment.blockSize();
+        this.count = segment.count;
+        this.listAt = this.block + load32(this.block);
+        this.decoded = defaultAllocator().newData(REAL_VECTOR_SIZE * size);
+    }
+
+    ## The `count` values of the vector at `source` go to `target`.
+    pub func decode(source: int, target: int, count: int) {}
+
+    ## Room for a vector.
+    pub func decodedAt(): int { return this.decoded.address; }
+
+    pub func fail(message: string): IOException {
+        return IOException("Corrupted " + this.name + " segment: " + message);
+    }
+
+    ## The values as they are, which begin at `source`.
+    pub func copyRaw(source: int, target: int, count: int) {
+        let left = this.block + this.blockSize - source;
+        if (this.size * count > left) {
+            throw this.fail("stored vector_size is invalid, to-copy bytes (" + (this.size * count).to_string()
+                + ") would exceed bytes remaining in the block (" + left.to_string() + ")");
+        }
+        copyMemory(target, source, this.size * count);
+    }
+
+    ## LoadVector: the next `count` values, a whole vector or what is left, go to `target`.
+    pub safe func loadVector(target: int, count: int) {
+        let me = this;
+        me.listAt = me.listAt - POINTER_SIZE;
+        let at = load32(me.listAt);
+        if (at >= me.blockSize) {
+            throw me.fail("stored data_byte_offset (" + at.to_string() + ") exceeds the segments block size ("
+                + me.blockSize.to_string() + ")");
+        }
+        me.decode(me.block + at, target, count);
+    }
+
+    ## SkipVector: goes on without the next `count` values, a whole vector or what is left.
+    pub safe func passOver(count: int) {
+        let me = this;
+        me.listAt = me.listAt - POINTER_SIZE;
+    }
+
+    ## ScanVector: up to the end of a vector. `target` is 0 for values that are passed over.
+    safe func step(target: int, count: int) {
+        let me = this;
+        if (me.done % REAL_VECTOR_SIZE == 0 and me.done < me.count) {
+            if (count == REAL_VECTOR_SIZE) {
+                if (target == 0) {
+                    me.passOver(count);
+                } else {
+                    me.loadVector(target, count);
+                }
+                me.done = me.done + count;
+                return;
+            }
+            let left = me.count - me.done;
+            me.place = 0;
+            me.loadVector(me.decoded.address, if (left < REAL_VECTOR_SIZE) { left } else { REAL_VECTOR_SIZE });
+        }
+        if (target != 0) {
+            copyMemory(target, me.decoded.address + me.place * me.size, count * me.size);
+        }
+        me.place = me.place + count;
+        me.done = me.done + count;
+    }
+
+    pub func read(target: int, count: int) {
+        var read = 0;
+        while (read < count) {
+            let left = REAL_VECTOR_SIZE - this.done % REAL_VECTOR_SIZE;
+            let part = if (count - read < left) { count - read } else { left };
+            this.step(if (target == 0) { 0 } else { target + read * this.size }, part);
+            read = read + part;
+        }
+    }
+}
+
+func realScanOf(state: ColumnScanState): RealScanState {
+    let found = state.scanState!;
+    return found as RealScanState;
+}
+
+pub abstract class RealFunction : CompressionFunction {
+    let size: int;
+
+    pub func constructor(compressionType: int, physicalType: int) {
+        super(compressionType, physicalType);
+        this.size = if (physicalType == PHYSICAL_TYPE_FLOAT) { 4 } else { 8 };
+    }
+
+    pub abstract func scanOf(segment: ColumnSegment, handle: BufferHandle): RealScanState;
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool { return canUseAlp(options); }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return this.scanOf(segment, handle);
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let numbers = realScanOf(state);
+        numbers.read(result.data + resultOffset * this.size, count);
+    }
+
+    pub override func skip(segment: ColumnSegment, state: ColumnScanState, count: int) {
+        let numbers = realScanOf(state);
+        numbers.read(0, count);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        let numbers = this.scanOf(segment, handle);
+        numbers.read(0, row);
+        numbers.read(result.data + resultIndex * this.size, 1);
+    }
+}

@@ -1,0 +1,399 @@
+@mode(host.dual)
+
+# Strings in the codes of a table of the pieces that come up most often (source/lib/fsst/fsst.loup), one table for all
+# rows of a column of a row group.
+# Upstream: src/storage/compression/fsst.cpp, src/common/fsst.cpp.
+# A segment: size of the texts, where they end, the width of a size, where the table is (4 bytes each), the sizes, the
+# table, and the texts, the first one last. NULL and the empty text both have size 0.
+# Only for files older than those of storage version 5 (v1.3.0), which has DICT_FSST.
+# Left out: vectors of texts that are still in codes (enable_fsst_vectors); the setting changes no result.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_FSST);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (FatalException, InternalException);
+from common.random_engine import (RandomEngine);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR);
+from common.types.selection_vector import (SelectionVector);
+from common.types.string_type import (setString, stringData, stringSize);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (Vector);
+from lib.bitpacking.bit_packing import (minimumWidth, packedSize, packNumbers);
+from lib.fsst.fsst import (FSST_DECODER_SIZE, FsstEncoder, importTable);
+from os.memory import (copyMemory, load32, load64, store32);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.dictionary import (fullEnough);
+from storage.compression.segment_writer import (SegmentWriter);
+from storage.compression.string_dictionary import (addDecompressed, RawList, unpackRows);
+from storage.compression.string_uncompressed import (stringBlockLimit, stringSegmentState);
+from storage.statistics.string_stats import (updateString);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, ColumnSegmentState, CompressedSegmentState, CompressionFunction, pinBlock, SegmentCompressor,
+    SegmentScanState, SegmentTarget);
+
+## sizeof(fsst_compression_header_t)
+const HEADER: int = 16;
+const COMPRESSION_RATIO: float = 1.2;
+const SAMPLE_SIZE: float = 0.25;
+
+class FsstAnalyzeState : AnalyzeState {
+    let blockSize: int;
+    let limit: int;
+    let random: RandomEngine;
+    let texts: ArenaAllocator;
+    let sample: RawList;
+    var totalSize: int = 0;
+    var emptyTexts: int = 0;
+    var encoder: FsstEncoder?;
+
+    pub func constructor(options: AnalyzeOptions) {
+        super();
+        this.blockSize = options.blockSize;
+        this.limit = stringBlockLimit(options.blockSize);
+        this.random = RandomEngine();
+        this.texts = ArenaAllocator(defaultAllocator());
+        this.sample = RawList(16);
+        this.encoder = None;
+    }
+
+    ## The encoder goes to the one that compresses.
+    pub func takeEncoder(): FsstEncoder {
+        match (this.encoder) {
+            Some(encoder) => { return encoder; }
+            None => { throw InternalException("No encoder found during FSST compression"); }
+        }
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        let texts = me.texts;
+        let random = me.random;
+        # all vectors up to the first one that has a text, then one in four
+        let isChosen = me.sample.count == 0 or random.nextRandom() < SAMPLE_SIZE;
+        for (i in 0..count) {
+            let row = values.index(i);
+            if (not rowIsValid(words, row)) {
+                continue;
+            }
+            let value = values.data + row * 16;
+            let size = stringSize(value);
+            if (size >= me.limit) {
+                return false;
+            }
+            if (not isChosen) {
+                continue;
+            }
+            if (size > 0) {
+                let copy = texts.allocate(size);
+                copyMemory(copy, stringData(value), size);
+                me.sample.pushText(copy, size);
+                me.totalSize = me.totalSize + size;
+            } else {
+                me.emptyTexts = me.emptyTexts + 1;
+            }
+        }
+        return true;
+    }
+
+    pub override safe func finalAnalyze(): int {
+        let me = this;
+        let count = me.sample.count;
+        if (count == 0) {
+            return -1;
+        }
+        let encoder = FsstEncoder(me.sample.address(), count);
+        me.encoder = Some(encoder);
+        let room = 7 + 2 * me.totalSize;
+        let codes = defaultAllocator().newData(room);
+        let places = defaultAllocator().newData(count * 16);
+        if (encoder.compress(me.sample.address(), count, codes.address, room, places.address) != count) {
+            throw InternalException("FSST output buffer is too small unexpectedly");
+        }
+        var size = 0;
+        var longest = 0;
+        for (i in 0..count) {
+            let length = load32(places.address + i * 16 + 8);
+            size = size + length;
+            if (length > longest) {
+                longest = length;
+            }
+        }
+        let sizes = packedSize(count + me.emptyTexts, minimumWidth(longest, 8));
+        let base = ((sizes + size) as float) * (1.0 / SAMPLE_SIZE);
+        let blocks = base / ((me.blockSize - FSST_DECODER_SIZE) as float);
+        return ((base + blocks * (FSST_DECODER_SIZE as float)) * COMPRESSION_RATIO) as int;
+    }
+}
+
+class FsstCompressor : SegmentCompressor {
+    let writer: SegmentWriter;
+    let blockSize: int;
+    let encoder: FsstEncoder;
+    let table: AllocatedData;
+    let tableSize: int;
+    let sizes: RawList;
+    let codes: AllocatedData;
+    var size: int = 0;
+    var width: int = 0;
+    var longest: int = 0;
+    var lastFitting: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, encoder: FsstEncoder) {
+        super();
+        this.writer = SegmentWriter(target, function);
+        this.blockSize = this.writer.blockSize;
+        this.encoder = encoder;
+        this.table = defaultAllocator().newData(FSST_DECODER_SIZE);
+        this.tableSize = encoder.export(this.table.address);
+        this.sizes = RawList(4);
+        this.codes = defaultAllocator().newData(8192);
+    }
+
+    ## HasEnoughSpace
+    safe func fits(size: int): bool {
+        let me = this;
+        let width = if (size > me.longest) { minimumWidth(size, 8) } else { me.width };
+        let needed = HEADER + me.size + packedSize(me.sizes.count + 1, width) + size + me.tableSize;
+        if (needed <= me.blockSize) {
+            me.lastFitting = needed;
+            return true;
+        }
+        return false;
+    }
+
+    ## UpdateState and AddEmptyStringInternal
+    safe func add(codes: int, size: int) {
+        let me = this;
+        if (not me.fits(size)) {
+            me.flush();
+            me.writer.next();
+            me.sizes.clear();
+            me.size = 0;
+            me.width = 0;
+            me.longest = 0;
+            if (not me.fits(size)) {
+                throw InternalException("FSST string compression failed due to insufficient space in empty block");
+            }
+        }
+        me.sizes.pushNumber(size);
+        if (size > 0) {
+            me.size = me.size + size;
+            copyMemory(me.writer.block() + me.blockSize - me.size, codes, size);
+            if (size > me.longest) {
+                me.longest = size;
+            }
+            me.width = minimumWidth(me.longest, 8);
+        }
+        me.writer.addCount(1);
+    }
+
+    pub override func compress(data: Vector, count: int) {
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        let texts = RawList(16);
+        var total = 0;
+        for (i in 0..count) {
+            let row = values.index(i);
+            let value = values.data + row * 16;
+            if (rowIsValid(words, row) and stringSize(value) > 0) {
+                texts.pushText(stringData(value), stringSize(value));
+                total = total + stringSize(value);
+            }
+        }
+        let room = total * 2 + 7;
+        if (room > this.codes.size) {
+            let codes = this.codes;
+            safe { codes.resize(room); }
+        }
+        let places = defaultAllocator().newData(texts.count * 16 + 16);
+        if (texts.count > 0) {
+            let done = this.encoder.compress(texts.address(), texts.count, this.codes.address, room, places.address);
+            if (done != texts.count) {
+                throw FatalException("FSST compression failed to compress all strings");
+            }
+        }
+        var next = 0;
+        for (i in 0..count) {
+            let row = values.index(i);
+            let value = values.data + row * 16;
+            if (not rowIsValid(words, row)) {
+                this.add(0, 0);
+                this.writer.stats().setHasNull();
+                continue;
+            }
+            let size = stringSize(value);
+            if (size == 0) {
+                this.add(0, 0);
+            } else {
+                let place = places.address + next * 16;
+                this.add(load64(place), load32(place + 8));
+                next = next + 1;
+            }
+            let stats = this.writer.stats();
+            stats.setHasNoNull();
+            updateString(stats, stringData(value), size);
+        }
+    }
+
+    func flush() {
+        let block = this.writer.block();
+        let rows = this.sizes.count;
+        let tableAt = HEADER + packedSize(rows, this.width);
+        let total = tableAt + this.tableSize + this.size;
+        if (total != this.lastFitting) {
+            throw InternalException("FSST string compression failed due to incorrect size calculation");
+        }
+        packNumbers(block + HEADER, this.sizes.address(), rows, 4, this.width);
+        copyMemory(block + tableAt, this.table.address, this.tableSize);
+        store32(block + 8, this.width);
+        store32(block + 12, tableAt);
+        if (total >= fullEnough(this.blockSize)) {
+            # upstream leaves what a new segment starts with in the header
+            this.writer.flush(this.blockSize);
+            return;
+        }
+        copyMemory(block + tableAt + this.tableSize, block + this.blockSize - this.size, this.size);
+        store32(block, this.size);
+        store32(block + 4, total);
+        this.writer.flush(total);
+    }
+
+    pub override func finalizeCompress() { this.flush(); }
+}
+
+## FSSTScanState
+class FsstScanState : SegmentScanState {
+    let base: int;
+    let textsEnd: int;
+    let width: int;
+    let decoder: AllocatedData;
+    let hasDecoder: bool;
+    let buffer: AllocatedData;
+    ## The sizes of all rows before `row`, added up.
+    var row: int = 0;
+    var end: int = 0;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle) {
+        super(Some(handle));
+        let base = handle.ptr() + segment.offset;
+        this.base = base;
+        let tableAt = load32(base + 12);
+        if (tableAt > segment.blockSize()) {
+            throw InternalException("invalid fsst_symbol_table_offset in FSSTStorage::ParseFSSTSegmentHeader");
+        }
+        this.width = load32(base + 8) & 255;
+        this.textsEnd = load32(base + 4);
+        this.decoder = defaultAllocator().newData(FSST_DECODER_SIZE);
+        this.hasDecoder = importTable(this.decoder.address, base + tableAt) != 0;
+        this.buffer = defaultAllocator().newData(4096);
+    }
+
+    ## Reads the rows from `start` on that are chosen; `sel` counts from there, None is all.
+    pub safe func scan(start: int, count: int, sel: SelectionVector?, chosen: int, result: Vector, resultOffset: int) {
+        let me = this;
+        if (count == 0) {
+            return;
+        }
+        if (start < me.row) {
+            me.row = 0;
+            me.end = 0;
+        }
+        # the rows that were passed over count too
+        let passed = start - me.row;
+        let sizes = unpackRows(me.base + HEADER, me.row, passed + count, me.width);
+        var end = me.end;
+        for (i in 0..passed) {
+            end = end + sizes.get(i);
+        }
+        var next = 0;
+        var out = result.data + resultOffset * 16;
+        for (i in 0..count) {
+            let size = sizes.get(passed + i);
+            end = (end + size) & 4294967295;
+            match (sel) {
+                Some(rows) => {
+                    while (next < chosen and rows.get(next) == i) {
+                        me.read(end, size, result, out);
+                        out = out + 16;
+                        next = next + 1;
+                    }
+                }
+                None => {
+                    me.read(end, size, result, out);
+                    out = out + 16;
+                }
+            }
+        }
+        me.row = start + count;
+        me.end = end;
+    }
+
+    func read(end: int, size: int, result: Vector, out: int) {
+        if (size == 0 or not this.hasDecoder) {
+            setString(out, 0, 0);
+            return;
+        }
+        addDecompressed(result, out, this.decoder.address, this.base + this.textsEnd - end, size, this.buffer);
+    }
+}
+
+func fsstScanOf(state: ColumnScanState): FsstScanState {
+    let found = state.scanState!;
+    return found as FsstScanState;
+}
+
+pub class Fsst : CompressionFunction {
+    pub func constructor() { super(COMPRESSION_TYPE_COMPRESSION_FSST, PHYSICAL_TYPE_VARCHAR); }
+
+    pub override func selects(): bool { return true; }
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool { return options.storageVersion < 5; }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState { return FsstAnalyzeState(options); }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let known: FsstAnalyzeState = analyzed as FsstAnalyzeState;
+        let encoder = known.takeEncoder();
+        return FsstCompressor(target, this, encoder);
+    }
+
+    func stateOf(segment: ColumnSegment): FsstScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return FsstScanState(segment, handle);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState { return this.stateOf(segment); }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let texts = fsstScanOf(state);
+        texts.scan(state.positionInSegment(), count, None, 0, result, resultOffset);
+    }
+
+    pub override func select(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let texts = fsstScanOf(state);
+        texts.scan(state.positionInSegment(), vectorCount, Some(sel), count, result, 0);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let texts = this.stateOf(segment);
+        texts.scan(row, 1, None, 0, result, resultIndex);
+    }
+
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? {
+        return stringSegmentState(segment, blockId, state);
+    }
+}

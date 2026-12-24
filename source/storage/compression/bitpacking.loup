@@ -1,0 +1,702 @@
+@mode(host.dual)
+
+# Integers in as few bits as a group of 2048 rows allows: one value, a value that grows by the same step, or the
+# differences to the smallest value or to the row before.
+# Upstream: src/storage/compression/bitpacking.cpp, src/include/duckdb/storage/compression/bitpacking.hpp.
+# A segment: where the descriptions end (8 bytes), the groups, and from the end on backwards a description (4 bytes) of
+# each: its mode and where it begins. HUGEINT and UHUGEINT are in bitpacking_hugeint.loup.
+# As upstream, a NULL has what the group before left in its place, taken together with the changes that writing that
+# group has made.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (BITPACKING_MODE_AUTO, BITPACKING_MODE_CONSTANT, BITPACKING_MODE_CONSTANT_DELTA,
+    BITPACKING_MODE_DELTA_FOR, BITPACKING_MODE_FOR, bitpackingModeToChars);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_BITPACKING);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.numeric import (addWrap, INT64_MAX, mulWrap, subWrap, unsignedLess);
+from common.types.logical_type import (PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32,
+    PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_UINT64);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from lib.bitpacking.bit_packing import (minimumWidth, PACK_GROUP, packedSize, packNumbers, unpackGroup);
+from os.memory import (copyMemory, fillMemory, load32, load64, store32, store64);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.segment_writer import (alignedSize, countNumber, fillNumbers, loadNumber, SegmentWriter,
+    storedSize, storeNumber);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnFetchState, ColumnScanState,
+    ColumnSegment, CompressionFunction, pinBlock, SegmentCompressor, SegmentScanState, SegmentTarget);
+
+## BITPACKING_METADATA_GROUP_SIZE
+pub const PACKED_ROWS: int = 2048;
+## BITPACKING_HEADER_SIZE
+pub const PACKED_HEADER: int = 8;
+
+## What was looked at of a group of rows. Upstream: BitpackingState.
+class PackedGroup {
+    pub let physical: int;
+    pub let size: int;
+    pub let isSigned: bool;
+    ## Whether numbers above the largest int count.
+    let isLong: bool;
+    ## The limits of a signed type of this size.
+    let lowest: int;
+    let highest: int;
+    pub let mode: int;
+    let buffer: AllocatedData;
+    ## 8 bytes for each row, after a 0 for the row before the first.
+    pub let values: int;
+    pub let deltas: int;
+    pub var count: int = 0;
+    pub var total: int = 0;
+    pub var minimum: int = 0;
+    pub var maximum: int = 0;
+    pub var hasValid: bool = false;
+    pub var hasInvalid: bool = false;
+
+    pub func constructor(physical: int, mode: int) {
+        this.physical = physical;
+        this.size = storedSize(physical);
+        this.isSigned = physical == PHYSICAL_TYPE_INT8 or physical == PHYSICAL_TYPE_INT16
+            or physical == PHYSICAL_TYPE_INT32 or physical == PHYSICAL_TYPE_INT64 or physical == PHYSICAL_TYPE_BOOL;
+        this.isLong = physical == PHYSICAL_TYPE_UINT64 or physical == PHYSICAL_TYPE_LIST;
+        this.highest = INT64_MAX >> (64 - this.size * 8);
+        this.lowest = -1 - this.highest;
+        this.mode = mode;
+        this.buffer = defaultAllocator().newData((PACKED_ROWS * 2 + 1) * 8);
+        fillMemory(this.buffer.address, 0, (PACKED_ROWS * 2 + 1) * 8);
+        this.values = this.buffer.address + 8;
+        this.deltas = this.values + PACKED_ROWS * 8;
+        this.reset();
+    }
+
+    safe func reset() {
+        let me = this;
+        me.count = 0;
+        me.hasValid = false;
+        me.hasInvalid = false;
+        # the smallest number of the type, for a group that has none
+        me.minimum = 0;
+        me.maximum = if (me.isSigned) { me.lowest } else { 0 };
+    }
+
+    # ---- what a compressor does with a group
+
+    pub func writeConstant(value: int) {}
+    pub func writeConstantDelta(step: int, first: int) {}
+    pub func writeDeltaFor(width: int, frame: int, before: int) {}
+    pub func writeFor(width: int, frame: int) {}
+
+    func isLess(a: int, b: int): bool { return if (this.isLong) { unsignedLess(a, b) } else { a < b }; }
+
+    ## TrySubtractOperator of the signed type: whether a - b fits.
+    func fits(a: int, b: int): bool {
+        let d = subWrap(a, b);
+        if (this.size == 8) {
+            return ((a ^ b) & (a ^ d)) >= 0;
+        }
+        return d >= this.lowest and d <= this.highest;
+    }
+
+    ## Take a number off all rows.
+    func takeOff(rows: int, frame: int) {
+        for (i in 0..this.count) {
+            store64(rows + i * 8, subWrap(load64(rows + i * 8), frame));
+        }
+    }
+
+    ## Flush: whether there is a mode for these rows.
+    pub safe func flush(): bool {
+        let me = this;
+        let count = me.count;
+        let mode = me.mode;
+        if (count == 0) {
+            return true;
+        }
+        if ((not me.hasValid or me.maximum == me.minimum)
+            and (mode == BITPACKING_MODE_AUTO or mode == BITPACKING_MODE_CONSTANT)) {
+            me.writeConstant(me.maximum);
+            me.total = me.total + me.size + 4;
+            return true;
+        }
+        # CalculateFORStats. Without a value the limits of the type are not to be subtracted either.
+        let hasFor = me.hasValid and (not me.isSigned or me.fits(me.maximum, me.minimum));
+        let difference = if (hasFor) { subWrap(me.maximum, me.minimum) } else { 0 };
+        if (me.canDelta()) {
+            var hasDelta = true;
+            var before = me.first();
+            var least = me.highest;
+            var largest = me.lowest;
+            for (i in 1..count) {
+                let v = load64(me.values + i * 8);
+                if (not me.fits(v, before)) {
+                    hasDelta = false;
+                    break;
+                }
+                let d = subWrap(v, before);
+                store64(me.deltas + i * 8, d);
+                if (d > largest) {
+                    largest = d;
+                }
+                if (d < least) {
+                    least = d;
+                }
+                before = v;
+            }
+            if (hasDelta and me.fits(largest, least) and me.fits(me.first(), least)) {
+                store64(me.deltas, least);
+                if (largest == least and mode != BITPACKING_MODE_FOR and mode != BITPACKING_MODE_DELTA_FOR) {
+                    me.writeConstantDelta(largest, me.first());
+                    me.total = me.total + me.size * 2 + 4;
+                    return true;
+                }
+                let deltaWidth = minimumWidth(largest - least, me.size);
+                let prefersFor = hasFor and deltaWidth >= minimumWidth(difference, me.size, me.isSigned);
+                if (not prefersFor and mode != BITPACKING_MODE_FOR) {
+                    me.takeOff(me.deltas, least);
+                    me.writeDeltaFor(deltaWidth, least, me.first() - least);
+                    me.total = me.total + me.size * 2 + 8 + packedSize(count, deltaWidth);
+                    return true;
+                }
+            }
+        }
+        if (hasFor) {
+            let width = minimumWidth(difference, me.size);
+            me.takeOff(me.values, me.minimum);
+            me.writeFor(width, me.minimum);
+            me.total = me.total + packedSize(count, width) + me.size + 8;
+            return true;
+        }
+        return false;
+    }
+
+    func first(): int { return load64(this.values); }
+
+    ## Whether there are differences between rows: no NULL, and no number that the signed type has not.
+    func canDelta(): bool {
+        return this.count >= 2 and not this.hasInvalid and not this.isLess(this.highest, this.maximum);
+    }
+
+    ## Update for each row: false when a group cannot be stored.
+    pub safe func add(data: UnifiedVectorFormat, count: int): bool {
+        let me = this;
+        let size = me.size;
+        let physical = me.physical;
+        let hasNulls = data.validity.words != 0;
+        let base = data.data;
+        var done = 0;
+        var isStored = true;
+        while (done < count) {
+            let room = PACKED_ROWS - me.count;
+            let step = if (count - done < room) { count - done } else { room };
+            let target = me.values + me.count * 8;
+            var least = me.minimum;
+            var largest = me.maximum;
+            var hasValid = me.hasValid;
+            for (i in 0..step) {
+                let row = data.index(done + i);
+                if (hasNulls and not data.validity.rowIsValid(row)) {
+                    me.hasInvalid = true;
+                } else {
+                    let v = loadNumber(base + row * size, physical, size);
+                    store64(target + i * 8, v);
+                    if (not hasValid) {
+                        hasValid = true;
+                        least = v;
+                        largest = v;
+                    } else if (me.isLong) {
+                        if (unsignedLess(v, least)) {
+                            least = v;
+                        }
+                        if (unsignedLess(largest, v)) {
+                            largest = v;
+                        }
+                    } else {
+                        if (v < least) {
+                            least = v;
+                        }
+                        if (v > largest) {
+                            largest = v;
+                        }
+                    }
+                }
+            }
+            me.minimum = least;
+            me.maximum = largest;
+            me.hasValid = hasValid;
+            me.count = me.count + step;
+            done = done + step;
+            if (me.count == PACKED_ROWS) {
+                isStored = me.flush();
+                me.reset();
+                if (not isStored) {
+                    return false;
+                }
+            }
+        }
+        return isStored;
+    }
+}
+
+class PackingAnalyzeState : AnalyzeState {
+    let group: PackedGroup;
+    let hasRoom: bool;
+
+    pub func constructor(physical: int, options: AnalyzeOptions) {
+        super();
+        this.group = PackedGroup(physical, options.bitpackingMode);
+        # the rows of a group may need more than a block has
+        this.hasRoom = this.group.size * PACKED_ROWS * 2 <= options.blockSize;
+    }
+
+    pub func mode(): int { return this.group.mode; }
+
+    pub override func analyze(data: Vector, count: int): bool {
+        if (not this.hasRoom) {
+            return false;
+        }
+        let values = data.toUnifiedFormat(count);
+        return this.group.add(values, count);
+    }
+
+    pub override func finalAnalyze(): int { return if (this.group.flush()) { this.group.total } else { -1 }; }
+}
+
+## Where the groups of a segment go. Numbers have `size` bytes, those of 16 come in two halves.
+pub class PackedSegmentWriter {
+    let writer: SegmentWriter;
+    let physical: int;
+    let size: int;
+    ## Where the next group and the next description but one go.
+    var dataAt: int = 0;
+    var descriptionAt: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction) {
+        this.writer = SegmentWriter(target, function);
+        this.physical = function.physicalType;
+        this.size = storedSize(this.physical);
+        this.begin();
+    }
+
+    safe func begin() {
+        let me = this;
+        me.dataAt = me.writer.block() + PACKED_HEADER;
+        me.descriptionAt = me.writer.block() + me.writer.blockSize;
+    }
+
+    ## CanStore
+    func hasRoom(dataBytes: int, descriptionBytes: int): bool {
+        let described = this.writer.blockSize - (this.descriptionAt - this.dataAt) + descriptionBytes;
+        return alignedSize(dataBytes) + described <= this.writer.blockSize - PACKED_HEADER;
+    }
+
+    ## ReserveSpace and WriteMetaData
+    pub safe func reserve(mode: int, dataBytes: int) {
+        let me = this;
+        if (not me.hasRoom(dataBytes, 4)) {
+            me.flush();
+            me.writer.next();
+            me.begin();
+        }
+        me.descriptionAt = me.descriptionAt - 4;
+        store32(me.descriptionAt, (me.dataAt - me.writer.block()) | (mode << 24));
+    }
+
+    pub safe func put(lower: int, upper: int = 0) {
+        let me = this;
+        storeNumber(me.dataAt, lower, me.size);
+        if (me.size == 16) {
+            store64(me.dataAt + 8, upper);
+        }
+        me.dataAt = me.dataAt + me.size;
+    }
+
+    pub safe func pack(values: int, count: int, width: int) {
+        let me = this;
+        packNumbers(me.dataAt, values, count, me.size, width);
+        me.dataAt = me.dataAt + packedSize(count, width);
+    }
+
+    ## UpdateStats, but for the numbers.
+    pub func addRows(count: int, hasValid: bool, hasInvalid: bool) {
+        this.writer.addCount(count);
+        if (this.physical == PHYSICAL_TYPE_LIST) {
+            return;
+        }
+        let stats = this.writer.stats();
+        if (hasValid) {
+            stats.setHasNoNull();
+        }
+        if (hasInvalid) {
+            stats.setHasNull();
+        }
+    }
+
+    pub func addNumber(lower: int, upper: int = 0) {
+        if (this.physical != PHYSICAL_TYPE_LIST) {
+            countNumber(this.writer.stats(), this.physical, lower, upper);
+        }
+    }
+
+    ## FlushSegment: the descriptions move next to the groups.
+    pub func flush() {
+        let block = this.writer.block();
+        let end = this.dataAt - block;
+        let descriptionsAt = alignedSize(end);
+        let size = block + this.writer.blockSize - this.descriptionAt;
+        if (not this.hasRoom(0, 0)) {
+            throw InternalException("Error in bitpacking size calculation");
+        }
+        fillMemory(block + end, 0, descriptionsAt - end);
+        copyMemory(block + descriptionsAt, this.descriptionAt, size);
+        store64(block, descriptionsAt + size);
+        this.writer.flush(descriptionsAt + size);
+    }
+}
+
+class PackedGroupWriter : PackedGroup {
+    pub let output: PackedSegmentWriter;
+    let scratch: AllocatedData;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, mode: int) {
+        super(function.physicalType, mode);
+        this.output = PackedSegmentWriter(target, function);
+        this.scratch = defaultAllocator().newData(PACKED_ROWS * 8);
+    }
+
+    func finish() {
+        this.output.addRows(this.count, this.hasValid, this.hasInvalid);
+        # of a FOR group the numbers themselves are changed by now
+        if (this.hasValid) {
+            this.output.addNumber(this.maximum);
+            this.output.addNumber(this.minimum);
+        }
+    }
+
+    ## The rows as numbers of their size, packed.
+    func pack(rows: int, width: int) {
+        if (this.size == 8) {
+            this.output.pack(rows, this.count, width);
+            return;
+        }
+        let target = this.scratch.address;
+        for (i in 0..this.count) {
+            storeNumber(target + i * this.size, load64(rows + i * 8), this.size);
+        }
+        this.output.pack(target, this.count, width);
+    }
+
+    pub override func writeConstant(value: int) {
+        this.output.reserve(BITPACKING_MODE_CONSTANT, this.size);
+        this.output.put(value);
+        this.finish();
+    }
+
+    pub override func writeConstantDelta(step: int, first: int) {
+        this.output.reserve(BITPACKING_MODE_CONSTANT_DELTA, this.size * 2);
+        this.output.put(first);
+        this.output.put(step);
+        this.finish();
+    }
+
+    pub override func writeDeltaFor(width: int, frame: int, before: int) {
+        this.output.reserve(BITPACKING_MODE_DELTA_FOR, packedSize(this.count, width) + this.size * 3);
+        this.output.put(frame);
+        this.output.put(width);
+        this.output.put(before);
+        this.pack(this.deltas, width);
+        this.finish();
+    }
+
+    pub override func writeFor(width: int, frame: int) {
+        this.output.reserve(BITPACKING_MODE_FOR, packedSize(this.count, width) + this.size * 2);
+        this.output.put(frame);
+        this.output.put(width);
+        this.pack(this.values, width);
+        this.finish();
+    }
+}
+
+class PackingCompressor : SegmentCompressor {
+    let group: PackedGroupWriter;
+
+    pub func constructor(target: SegmentTarget, function: CompressionFunction, mode: int) {
+        super();
+        this.group = PackedGroupWriter(target, function, mode);
+    }
+
+    pub override func compress(data: Vector, count: int) {
+        let values = data.toUnifiedFormat(count);
+        this.group.add(values, count);
+    }
+
+    pub override func finalizeCompress() {
+        this.group.flush();
+        this.group.output.flush();
+    }
+}
+
+# ---- reading
+
+## Goes through the groups of a segment.
+pub class PackedGroups : SegmentScanState {
+    pub let size: int;
+    let segmentAt: int;
+    ## The description of the group after this one.
+    var descriptionAt: int = 0;
+    ## BITPACKING_MODE_...
+    pub var mode: int = 0;
+    ## Where the numbers of the group begin, after what comes first.
+    pub var data: int = 0;
+    pub var width: int = 0;
+    ## The row in the group that comes next.
+    pub var row: int = 0;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, size: int) {
+        super(Some(handle));
+        this.size = size;
+        this.segmentAt = handle.ptr() + segment.offset;
+        this.descriptionAt = this.segmentAt + load64(this.segmentAt) - 4;
+        if (this.descriptionAt >= handle.ptr() + segment.blockSize()) {
+            let block = segment.block!;
+            throw InternalException("Bitpacking offset is out of range at block \"" + block.blockId().to_string()
+                + "\" - corrupt database file");
+        }
+    }
+
+    ## The numbers that a group starts with, in their order: frame of reference or constant, then a constant.
+    pub func takeFirst(a: int) {}
+    pub func takeSecond(a: int) {}
+    pub func takeDelta(a: int) {}
+
+    ## LoadNextGroup
+    pub safe func nextGroup() {
+        let me = this;
+        me.row = 0;
+        let described = load32(me.descriptionAt);
+        me.descriptionAt = me.descriptionAt - 4;
+        let mode = (described >> 24) & 255;
+        me.mode = mode;
+        var at = me.segmentAt + (described & 16777215);
+        if (mode != BITPACKING_MODE_CONSTANT and mode != BITPACKING_MODE_FOR and mode != BITPACKING_MODE_CONSTANT_DELTA
+            and mode != BITPACKING_MODE_DELTA_FOR) {
+            throw InternalException("Invalid bitpacking mode");
+        }
+        me.takeFirst(at);
+        at = at + me.size;
+        if (mode == BITPACKING_MODE_CONSTANT_DELTA) {
+            me.takeSecond(at);
+            at = at + me.size;
+        } else if (mode != BITPACKING_MODE_CONSTANT) {
+            me.width = load32(at) & 255;
+            at = at + me.size;
+        }
+        if (mode == BITPACKING_MODE_DELTA_FOR) {
+            me.takeDelta(at);
+            at = at + me.size;
+        }
+        me.data = at;
+    }
+
+    ## Skips to the right group. Gives how many rows of it are left to skip.
+    pub safe func skipGroups(count: int): int {
+        let me = this;
+        let begun = me.row;
+        let groups = (count + begun) / PACKED_ROWS;
+        if (groups == 0) {
+            return count;
+        }
+        me.descriptionAt = me.descriptionAt - (groups - 1) * 4;
+        me.nextGroup();
+        return count + begun - groups * PACKED_ROWS;
+    }
+
+    pub safe func advance(count: int) { let me = this; me.row = me.row + count; }
+
+    ## Where the 32 rows are packed that the next one is among.
+    pub func packedAt(): int { return this.data + (this.row & -32) * this.width / 8; }
+}
+
+class PackedNumbers : PackedGroups {
+    let physical: int;
+    pub var frame: int = 0;
+    pub var constant: int = 0;
+    ## current_delta_offset: the row before the next one.
+    pub var before: int = 0;
+    let buffer: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, physical: int) {
+        super(segment, handle, storedSize(physical));
+        this.physical = physical;
+        this.buffer = defaultAllocator().newData(PACK_GROUP * 8);
+        this.nextGroup();
+    }
+
+    pub override safe func takeFirst(a: int) {
+        let me = this;
+        me.frame = loadNumber(a, me.physical, me.size);
+        me.constant = me.frame;
+    }
+
+    pub override safe func takeSecond(a: int) {
+        let me = this;
+        me.constant = loadNumber(a, me.physical, me.size);
+    }
+
+    pub override safe func takeDelta(a: int) {
+        let me = this;
+        me.before = loadNumber(a, me.physical, me.size);
+    }
+
+    ## Adds up the differences of the next `count` rows, which begin at `rows`, into numbers at `target`, or nowhere.
+    safe func addUp(rows: int, target: int, count: int) {
+        let me = this;
+        var v = me.before;
+        let size = me.size;
+        for (i in 0..count) {
+            v = addWrap(v, loadNumber(rows + i * size, me.physical, size));
+            if (target != 0) {
+                storeNumber(target + i * size, v, size);
+            }
+        }
+        me.before = v;
+    }
+
+    pub safe func scan(target: int, count: int) {
+        let me = this;
+        let size = me.size;
+        var done = 0;
+        while (done < count) {
+            if (me.row == PACKED_ROWS) {
+                me.nextGroup();
+            }
+            let left = if (count - done < PACKED_ROWS - me.row) { count - done } else { PACKED_ROWS - me.row };
+            let out = target + done * size;
+            if (me.mode == BITPACKING_MODE_CONSTANT) {
+                fillNumbers(out, me.constant, 0, size, left);
+                done = done + left;
+                me.row = me.row + left;
+            } else if (me.mode == BITPACKING_MODE_CONSTANT_DELTA) {
+                var v = addWrap(mulWrap(me.constant, me.row), me.frame);
+                for (i in 0..left) {
+                    storeNumber(out + i * size, v, size);
+                    v = addWrap(v, me.constant);
+                }
+                done = done + left;
+                me.row = me.row + left;
+            } else {
+                let inGroup = me.row & 31;
+                let step = if (left < PACK_GROUP - inGroup) { left } else { PACK_GROUP - inGroup };
+                let packed = me.packedAt();
+                if (step == PACK_GROUP) {
+                    unpackGroup(out, packed, size, me.width, me.frame);
+                    if (me.mode == BITPACKING_MODE_DELTA_FOR) {
+                        me.addUp(out, out, step);
+                    }
+                } else {
+                    let unpacked = me.buffer.address;
+                    unpackGroup(unpacked, packed, size, me.width, me.frame);
+                    if (me.mode == BITPACKING_MODE_DELTA_FOR) {
+                        me.addUp(unpacked + inGroup * size, out, step);
+                    } else {
+                        copyMemory(out, unpacked + inGroup * size, step * size);
+                    }
+                }
+                done = done + step;
+                me.row = me.row + step;
+            }
+        }
+    }
+
+    pub safe func skip(count: int) {
+        let me = this;
+        var left = me.skipGroups(count);
+        if (me.mode != BITPACKING_MODE_DELTA_FOR) {
+            me.row = me.row + left;
+            return;
+        }
+        # the differences up to the row have to be added up
+        while (left > 0) {
+            let inGroup = me.row & 31;
+            let step = if (left < PACK_GROUP - inGroup) { left } else { PACK_GROUP - inGroup };
+            unpackGroup(me.buffer.address, me.packedAt(), me.size, me.width, me.frame);
+            me.addUp(me.buffer.address + inGroup * me.size, 0, step);
+            me.row = me.row + step;
+            left = left - step;
+        }
+    }
+}
+
+func packedOf(state: ColumnScanState): PackedNumbers {
+    let found = state.scanState!;
+    return found as PackedNumbers;
+}
+
+## GetSegmentInfo: how many groups there are of each mode. `groups` is at the first one.
+pub func modesOf(segment: ColumnSegment, groups: PackedGroups): TextMap {
+    var counts: list[int] = [0, 0, 0, 0, 0, 0];
+    var row = 0;
+    while (row < segment.count) {
+        if (row > 0) {
+            groups.nextGroup();
+        }
+        counts[groups.mode] = counts[groups.mode] + 1;
+        row = row + PACKED_ROWS;
+    }
+    let out = TextMap();
+    for (mode in 0..counts.length()) {
+        if (counts[mode] > 0) {
+            out.put(bitpackingModeToChars(mode), counts[mode].to_string());
+        }
+    }
+    return out;
+}
+
+pub class Bitpacking : CompressionFunction {
+    pub func constructor(physicalType: int) { super(COMPRESSION_TYPE_COMPRESSION_BITPACKING, physicalType); }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState {
+        return PackingAnalyzeState(this.physicalType, options);
+    }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let known: PackingAnalyzeState = analyzed as PackingAnalyzeState;
+        return PackingCompressor(target, this, known.mode());
+    }
+
+    func stateOf(segment: ColumnSegment): PackedNumbers {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return PackedNumbers(segment, handle, this.physicalType);
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState { return this.stateOf(segment); }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let numbers = packedOf(state);
+        numbers.scan(result.data + resultOffset * numbers.size, count);
+    }
+
+    pub override func skip(segment: ColumnSegment, state: ColumnScanState, count: int) {
+        let numbers = packedOf(state);
+        numbers.skip(count);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let numbers = this.stateOf(segment);
+        numbers.skip(row);
+        numbers.scan(result.data + resultIndex * numbers.size, 1);
+    }
+
+    pub override func segmentInfo(segment: ColumnSegment): TextMap {
+        let numbers = this.stateOf(segment);
+        return modesOf(segment, numbers);
+    }
+}

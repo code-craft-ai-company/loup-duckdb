@@ -272,5 +272,9 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
   function 'X$constructor$default$1'".
 - A private function with the name of another module's function that has default arguments breaks the native build.
 - A `let` bound to a `match`, or an `if` with `xs.slice(…)` in one branch, needs its type written as well.
+- Natively an object made inside the arguments of `super(…)` (a constructor call, a list, a call that gives an object)
+  is never freed: put it in a `let` before, which is allowed there. Nor is a struct that a field holds: keep its numbers
+  in fields of their own, or in raw memory.
+- Natively `list.filter(fn)` has no code for lists of objects (`E-CODEGEN-UNHANDLED-METHOD`): write a loop.
 - `(1 << 63) - 1` throws: use `INT64_MAX >> (63 - bits)`.
 - `enum` cannot be a folder or a file in a module's path (`enums` can).

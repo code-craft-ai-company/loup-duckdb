@@ -1,0 +1,410 @@
+@mode(host.dual)
+
+# ALPRD, for real numbers that are no short decimals: each is cut in two. The left parts, of up to 16 bits, are places
+# in a dictionary of at most 8 of them; those that are not in it are exceptions. The right parts are packed as they
+# are. Upstream: src/storage/compression/alprd.cpp and src/include/duckdb/storage/compression/alprd/. The header of a
+# segment: a pointer (4 bytes), the bits of a right part, those of a place in the dictionary, how many entries that
+# has (1 byte each), and the dictionary (2 bytes each). A vector: number of exceptions (2 bytes, 65535 for a vector
+# that is kept as it is), the places, the right parts, the exceptions, and their rows (2 bytes each).
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_ALPRD);
+from common.exception import (IOException);
+from common.numeric import (INT64_MAX);
+from common.standard_sort import (ElementOrder, standardOrder);
+from common.types.logical_type import (PHYSICAL_TYPE_FLOAT);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (Vector);
+from common.unordered_order import (unorderedOrder);
+from core.math import (ceil);
+from lib.bitpacking.bit_packing import (packedSize, packNumbers, unpackNumbers);
+from os.memory import (copyMemory, load16, load32, load64, load8, store16, store32, store64, store8);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.compression.real_vectors import (REAL_VECTOR_SIZE, AlpCompressorBase, RealFunction, RealScanState,
+    isSampled, loadItem, replaceNulls, sampleStep, storeItem);
+from storage.table.column_segment import (AnalyzeOptions, AnalyzeState, ColumnSegment, SegmentCompressor,
+    SegmentTarget);
+
+const HEADER_SIZE: int = 7;
+const MOST_ENTRIES: int = 8;
+## CUTTING_LIMIT
+const MOST_LEFT_BITS: int = 16;
+const RAW_MARK: int = 65535;
+
+class MoreRepeated : ElementOrder {
+    let counts: list[int];
+
+    pub func constructor(counts: list[int]) {
+        super();
+        this.counts = counts;
+    }
+
+    pub override func isLess(a: int, b: int): bool { return this.counts[a] > this.counts[b]; }
+}
+
+## The left parts of the samples: each once, and how many there are of it.
+class LeftParts {
+    pub var parts: list[int] = [];
+    pub var counts: list[int] = [];
+
+    pub func constructor(samples: list[int], rightBits: int, itemBits: int) {
+        var places: dict[int, int] = {};
+        let leftBits = itemBits - rightBits;
+        let mask = (1 << leftBits) - 1;
+        for (sample in samples) {
+            let part = sample >> rightBits & mask;
+            if (places.containsKey(part)) {
+                let place = places[part];
+                this.counts[place] = this.counts[place] + 1;
+            } else {
+                places[part] = this.parts.length();
+                this.parts.push(part);
+                this.counts.push(1);
+            }
+        }
+    }
+
+    ## The parts by how many there are of each. Of those with as many it is the order of std::unordered_map and
+    ## std::sort.
+    pub func sorted(): list[int] {
+        let seen = unorderedOrder(this.parts);
+        var counts: list[int] = [];
+        for (place in seen) {
+            counts.push(this.counts[place]);
+        }
+        let more = MoreRepeated(counts);
+        var out: list[int] = [];
+        for (i in standardOrder(more, seen.length())) {
+            out.push(seen[i]);
+        }
+        return out;
+    }
+}
+
+func placeBits(entries: int): int { return if (entries <= 2) { 1 } else if (entries <= 4) { 2 } else { 3 }; }
+
+## AlpRDCompressionData, what of it is chosen for a whole column
+class LeftDictionary {
+    pub let rightBits: int;
+    pub let placeBits: int;
+    pub let entries: list[int];
+    ## The places of the other left parts of the samples, after the entries. No value can have them, but upstream stores
+    ## their lowest bits for the exceptions; its map lacks the first of these, which so gets that of an unknown one.
+    pub let others: dict[int, int];
+    ## EstimateCompressionSize: bits for a value
+    pub let estimate: float;
+
+    pub func constructor(rightBits: int, placeBits: int, entries: list[int], others: dict[int, int], estimate: float) {
+        this.rightBits = rightBits;
+        this.placeBits = placeBits;
+        this.entries = entries;
+        this.others = others;
+        this.estimate = estimate;
+    }
+}
+
+## BuildLeftPartsDictionary
+func dictionaryFor(samples: list[int], rightBits: int, itemBits: int, isKept: bool): LeftDictionary {
+    let parts = LeftParts(samples, rightBits, itemBits);
+    let total = parts.parts.length();
+    let count = if (total < MOST_ENTRIES) { total } else { MOST_ENTRIES };
+    var exceptions = 0;
+    var entries: list[int] = [];
+    var others: dict[int, int] = {};
+    if (isKept or total > MOST_ENTRIES) {
+        let order = parts.sorted();
+        for (i in 0..total) {
+            let place = order[i];
+            if (i < count) {
+                entries.push(parts.parts[place]);
+            } else {
+                exceptions = exceptions + parts.counts[place];
+                others[parts.parts[place]] = i;
+            }
+        }
+    }
+    let bits = placeBits(count);
+    let exceptionBits = ((exceptions & 65535) * 32) as float;
+    let estimate = ((rightBits + bits) as float) + exceptionBits / (samples.length() as float);
+    return LeftDictionary(rightBits, bits, entries, others, estimate);
+}
+
+## FindBestDictionary: the best place to cut.
+func bestDictionary(samples: list[int], itemBits: int): LeftDictionary {
+    var rightBits = 0;
+    var best = 2147483647.0;
+    for (left in 1..MOST_LEFT_BITS + 1) {
+        let made = dictionaryFor(samples, itemBits - left, itemBits, false);
+        if (made.estimate <= best) {
+            rightBits = made.rightBits;
+            best = made.estimate;
+        }
+    }
+    return dictionaryFor(samples, rightBits, itemBits, true);
+}
+
+func itemSizeOf(physical: int): int { return if (physical == PHYSICAL_TYPE_FLOAT) { 4 } else { 8 }; }
+
+class AlpRdAnalyzeState : AnalyzeState {
+    let blockSize: int;
+    pub let storageVersion: int;
+    let size: int;
+    var vectors: int = 0;
+    var rows: int = 0;
+    var sampled: int = 0;
+    var samples: list[int] = [];
+    pub var dictionary: LeftDictionary?;
+
+    pub func constructor(options: AnalyzeOptions, physical: int) {
+        super();
+        this.blockSize = options.blockSize;
+        this.storageVersion = options.storageVersion;
+        this.size = itemSizeOf(physical);
+        this.dictionary = None;
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let isWanted = isSampled(me.vectors, me.sampled, count);
+        me.vectors = me.vectors + 1;
+        me.rows = me.rows + count;
+        if (not isWanted) {
+            return true;
+        }
+        let format = data.toUnifiedFormat(count);
+        let words = format.validity.words;
+        let size = me.size;
+        let taken = if (count < REAL_VECTOR_SIZE) { count } else { REAL_VECTOR_SIZE };
+        let step = sampleStep(taken);
+        let values = defaultAllocator().newData(REAL_VECTOR_SIZE * size);
+        let positions = defaultAllocator().newData(REAL_VECTOR_SIZE * 2 + 2);
+        var found = 0;
+        var nulls = 0;
+        var i = 0;
+        while (i < taken) {
+            let row = format.index(i);
+            storeItem(values.address + found * size, loadItem(format.data + row * size, size), size);
+            store16(positions.address + nulls * 2, found);
+            if (not rowIsValid(words, row)) {
+                nulls = nulls + 1;
+            }
+            found = found + 1;
+            i = i + step;
+        }
+        replaceNulls(values.address, size, positions.address, found, nulls);
+        for (k in 0..found) {
+            me.samples.push(loadItem(values.address + k * size, size));
+        }
+        me.sampled = me.sampled + 1;
+        return true;
+    }
+
+    pub override safe func finalAnalyze(): int {
+        let me = this;
+        if (me.rows == 0) {
+            return -1;
+        }
+        let samples = me.samples;
+        let sampleCount = samples.length() as float;
+        let rows = me.rows as float;
+        let factor = 1.0 / (sampleCount / rows);
+        let dictionary = bestDictionary(samples, me.size * 8);
+        me.dictionary = Some(dictionary);
+        let bytes = dictionary.estimate * sampleCount / 8.0;
+        let segmentHeader = (HEADER_SIZE + MOST_ENTRIES * 2) as float;
+        let vectors = (me.rows + REAL_VECTOR_SIZE - 1) / REAL_VECTOR_SIZE;
+        let estimate = bytes * factor + ((vectors * 6) as float);
+        let blocks = ceil(estimate / ((me.blockSize as float) - segmentHeader));
+        return (estimate + blocks * segmentHeader) as int;
+    }
+}
+
+class AlpRdCompressor : AlpCompressorBase {
+    let dictionary: LeftDictionary;
+    let lefts: AllocatedData;
+    let rights: AllocatedData;
+    let exceptions: AllocatedData;
+    let places: AllocatedData;
+    var exceptionCount: int = 0;
+
+    pub func constructor(target: SegmentTarget, function: AlpRd, storageVersion: int, dictionary: LeftDictionary) {
+        super(target, function, storageVersion, HEADER_SIZE + dictionary.entries.length() * 2);
+        this.dictionary = dictionary;
+        this.lefts = defaultAllocator().newData(REAL_VECTOR_SIZE * 2);
+        this.rights = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+        this.exceptions = defaultAllocator().newData(REAL_VECTOR_SIZE * 2);
+        this.places = defaultAllocator().newData(REAL_VECTOR_SIZE * 2);
+    }
+
+    pub override safe func encode(nullPositions: int, nulls: int): int {
+        let me = this;
+        let size = me.size;
+        let count = me.count;
+        let values = me.input.address;
+        let dictionary = me.dictionary;
+        let entries = dictionary.entries;
+        let known = entries.length();
+        let others = dictionary.others;
+        let rightBits = dictionary.rightBits;
+        let rightMask = INT64_MAX >> (63 - rightBits);
+        let leftMask = (1 << (size * 8 - rightBits)) - 1;
+        var exceptions = 0;
+        for (i in 0..count) {
+            let v = loadItem(values + i * size, size);
+            let left = v >> rightBits & leftMask;
+            store64(me.rights.address + i * 8, v & rightMask);
+            var place = 0;
+            while (place < known and entries[place] != left) {
+                place = place + 1;
+            }
+            if (place == known) {
+                place = others.get(left) ?? known;
+                store16(me.exceptions.address + exceptions * 2, left);
+                store16(me.places.address + exceptions * 2, i);
+                exceptions = exceptions + 1;
+            }
+            store16(me.lefts.address + i * 2, place);
+        }
+        me.exceptionCount = exceptions;
+        return packedSize(count, dictionary.placeBits) + packedSize(count, rightBits) + exceptions * 4 + 2;
+    }
+
+    pub override func store(out: int) {
+        let dictionary = this.dictionary;
+        let count = this.count;
+        store16(out, this.exceptionCount);
+        packNumbers(out + 2, this.lefts.address, count, 2, dictionary.placeBits);
+        let rightsAt = out + 2 + packedSize(count, dictionary.placeBits);
+        packNumbers(rightsAt, this.rights.address, count, 8, dictionary.rightBits);
+        let exceptionsAt = rightsAt + packedSize(count, dictionary.rightBits);
+        let bytes = this.exceptionCount * 2;
+        copyMemory(exceptionsAt, this.exceptions.address, bytes);
+        copyMemory(exceptionsAt + bytes, this.places.address, bytes);
+    }
+
+    pub override func markSize(): int { return 2; }
+
+    pub override func storeMark(out: int): int {
+        store16(out, RAW_MARK);
+        return 2;
+    }
+
+    pub override func storeHeader(block: int) {
+        let dictionary = this.dictionary;
+        let entries = dictionary.entries;
+        store8(block, dictionary.rightBits);
+        store8(block + 1, dictionary.placeBits);
+        store8(block + 2, entries.length());
+        for (i in 0..entries.length()) {
+            store16(block + 3 + i * 2, entries[i]);
+        }
+    }
+}
+
+class AlpRdDecoder : RealScanState {
+    let rightBits: int;
+    let placeBits: int;
+    let dictionary: AllocatedData;
+    let lefts: AllocatedData;
+    let rights: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle, size: int) {
+        super("ALPRD", segment, handle, size);
+        let blockSize = this.blockSize;
+        let listEnd = segment.offset + load32(this.block);
+        if (listEnd > blockSize) {
+            throw this.fail("metadata_offset value is corrupted");
+        }
+        if (segment.offset + 4 + HEADER_SIZE > blockSize) {
+            throw this.fail("reading header bytes would exceed block space");
+        }
+        this.rightBits = load8(this.block + 4);
+        this.placeBits = load8(this.block + 5);
+        let entries = load8(this.block + 6);
+        if (entries > MOST_ENTRIES) {
+            throw IOException("Corrupt database file: ALPRD dictionary size exceeds maximum");
+        }
+        # upstream counts the pointer twice, and does not look at the bits
+        if (segment.offset + 4 + HEADER_SIZE + entries * 2 > listEnd or this.rightBits > size * 8
+            or this.placeBits > 3) {
+            throw this.fail("actual_dictionary_size is corrupted");
+        }
+        this.dictionary = defaultAllocator().newData(MOST_ENTRIES * 2);
+        store64(this.dictionary.address, 0);
+        store64(this.dictionary.address + 8, 0);
+        copyMemory(this.dictionary.address, this.block + HEADER_SIZE, entries * 2);
+        this.lefts = defaultAllocator().newData(REAL_VECTOR_SIZE * 2);
+        this.rights = defaultAllocator().newData(REAL_VECTOR_SIZE * 8);
+    }
+
+    pub override func decode(source: int, target: int, count: int) {
+        let size = this.size;
+        let exceptions = load16(source);
+        if (exceptions == RAW_MARK) {
+            this.copyRaw(source + 2, target, count);
+            return;
+        }
+        let at = source - this.block;
+        let leftBytes = packedSize(count, this.placeBits);
+        let rightBytes = packedSize(count, this.rightBits);
+        if (at + leftBytes + rightBytes > this.blockSize) {
+            throw this.fail("left_encoded payload too large");
+        }
+        if (exceptions > REAL_VECTOR_SIZE or at + leftBytes + rightBytes + exceptions * 2 > this.blockSize) {
+            throw this.fail("exceptions payload too large");
+        }
+        if (at + leftBytes + rightBytes + exceptions * 4 > this.blockSize) {
+            throw this.fail("exceptions_positions payload too large");
+        }
+        let rightsAt = source + 2 + leftBytes;
+        let kept = rightsAt + rightBytes;
+        let places = kept + exceptions * 2;
+        for (i in 0..exceptions) {
+            let row = load16(places + i * 2);
+            if (row >= count) {
+                throw this.fail("exception position (" + row.to_string() + ") exceeds vector_size ("
+                    + count.to_string() + ")");
+            }
+        }
+        let lefts = this.lefts.address;
+        let rights = this.rights.address;
+        let dictionary = this.dictionary.address;
+        let shift = this.rightBits;
+        unpackNumbers(lefts, source + 2, count, 2, this.placeBits);
+        unpackNumbers(rights, rightsAt, count, size, shift);
+        if (size == 8) {
+            for (i in 0..count) {
+                let left = load16(dictionary + load16(lefts + i * 2) * 2);
+                store64(target + i * 8, left << shift | load64(rights + i * 8));
+            }
+        } else {
+            for (i in 0..count) {
+                let left = load16(dictionary + load16(lefts + i * 2) * 2);
+                store32(target + i * 4, (left << shift | load32(rights + i * 4)) & 4294967295);
+            }
+        }
+        for (i in 0..exceptions) {
+            let row = load16(places + i * 2);
+            let whole = load16(kept + i * 2) << shift | loadItem(rights + row * size, size);
+            storeItem(target + row * size, if (size == 8) { whole } else { whole & 4294967295 }, size);
+        }
+    }
+}
+
+pub class AlpRd : RealFunction {
+    pub func constructor(physicalType: int) { super(COMPRESSION_TYPE_COMPRESSION_ALPRD, physicalType); }
+
+    pub override func initAnalyze(options: AnalyzeOptions): AnalyzeState {
+        return AlpRdAnalyzeState(options, this.physicalType);
+    }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        let state: AlpRdAnalyzeState = analyzed as AlpRdAnalyzeState;
+        let dictionary = state.dictionary!;
+        return AlpRdCompressor(target, this, state.storageVersion, dictionary);
+    }
+
+    pub override func scanOf(segment: ColumnSegment, handle: BufferHandle): RealScanState {
+        return AlpRdDecoder(segment, handle, itemSizeOf(this.physicalType));
+    }
+}
