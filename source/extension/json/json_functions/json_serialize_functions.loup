@@ -1,0 +1,397 @@
+@mode(host.dual)
+
+# Queries as documents: json_serialize_sql, json_serialize_plan, json_deserialize_sql, and json_execute_serialized_sql
+# as a pragma and as a table function.
+# Upstream: extension/json/json_functions/json_serialize_sql.cpp and json_serialize_plan.cpp.
+#
+# These use the trees of lib/json, as the serializer does; the other functions work on the values of lib/yyjson. The
+# table function stands for its query, where upstream runs that in a connection of its own.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_CREATE_SECRET, LOGICAL_OPERATOR_TYPE_LOGICAL_EXECUTE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EXPLAIN, LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_PRAGMA,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PREPARE, logicalOperatorTypeToChars);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_VARCHAR, STATEMENT_TYPE_SELECT_STATEMENT);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, DuckDBException, exceptionTypeToString, InvalidInputException,
+    InvalidTypeException, NotImplementedException, ParameterNotResolvedException, ParserException);
+from common.string_util import (lower);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (jsonType, LogicalType);
+from common.types.string_type import (stringAt);
+from common.types.value import (Value);
+from common.types.vector import (addText, Vector);
+from common.vector_operations.unary_executor import (executeUnary, UnaryKernel);
+from execution.column_binding_resolver import (ColumnBindingResolver);
+from execution.expression_executor import (evaluateScalar);
+from execution.expression_executor_state import (ExpressionState);
+from extension.json.json_deserializer import (JsonDeserializer);
+from extension.json.json_serializer import (JsonSerializer);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (scalarSetOf, ScalarFunctionSet);
+from function.pragma_function import (PragmaBody, pragmaCall, PragmaFunction);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from function.table_function import (ReplacedTableBody, TableFunction, TableFunctionBindInput, TableFunctionBinding);
+from lib.json.json_document import (JSON_ARRAY, JSON_BOOL, JSON_OBJECT, JSON_STRING, JsonValue, parseJson);
+from optimizer.optimizer import (Optimizer);
+from parser.parser import (Parser);
+from parser.query_node import (SelectStatement);
+from common.named_parameter_map import (NamedParameterMap);
+from parser.sql_statement import (SQLStatement);
+from parser.tableref.subqueryref import (SubqueryRef);
+from planner.binder import (Binder);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_get import (LogicalGet);
+from planner.planner import (Planner);
+from storage.serialization.deserialize_parser import (ParserDeserializer);
+from storage.serialization.serialize_logical_operator import (LogicalOperatorSerializer);
+from storage.serialization.serialize_parser import (ParserSerializer);
+from storage.storage_versions import (serializationVersionOf);
+
+const OPTIONS: list[string] = ["skip_null", "skip_empty", "skip_default", "format", "optimize"];
+const SKIP_NULL: int = 0;
+const SKIP_EMPTY: int = 1;
+const SKIP_DEFAULT: int = 2;
+const FORMAT: int = 3;
+const OPTIMIZE: int = 4;
+
+## JsonSerializeBindData, JsonSerializePlanBindData
+class SerializeBindData : FunctionData {
+    ## One for each of OPTIONS.
+    pub let isOn: list[bool];
+
+    pub func constructor(isOn: list[bool]) {
+        super();
+        this.isOn = isOn;
+    }
+
+    pub override func copy(): FunctionData { return SerializeBindData(this.isOn); }
+
+    pub override func equals(other: FunctionData): bool { return true; }
+}
+
+## JsonSerializeBind, JsonSerializePlanBind
+class SerializeBinding : ScalarBinding {
+    let name: string;
+
+    pub func constructor(name: string) {
+        super(name + " bind");
+        this.name = name;
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let first = arguments.at(0);
+        if (first.returnType.id != LOGICAL_TYPE_ID_VARCHAR or first.returnType.alias() != "") {
+            throw InvalidTypeException("", this.name + " first argument must be a VARCHAR");
+        }
+        var isOn = [false, false, false, false, false];
+        for (i in 1..arguments.count()) {
+            let argument = arguments.at(i);
+            if (argument.hasParameter()) {
+                throw ParameterNotResolvedException();
+            }
+            if (not argument.isFoldable()) {
+                throw BinderException(this.name + ": arguments must be constant");
+            }
+            var place = -1;
+            for (k in 0..OPTIONS.length()) {
+                if (OPTIONS[k] == argument.alias) {
+                    place = k;
+                }
+            }
+            if (place < 0 or place == OPTIMIZE and this.name != "json_serialize_plan") {
+                throw BinderException(this.name + ": Unknown argument '" + argument.alias + "'");
+            }
+            if (argument.returnType.id != LOGICAL_TYPE_ID_BOOLEAN) {
+                throw BinderException(this.name + ": '" + argument.alias + "' argument must be a boolean");
+            }
+            let value = evaluateScalar(argument, Some(context));
+            isOn[place] = value.number != 0;
+        }
+        return SerializeBindData(isOn);
+    }
+}
+
+func statementsOf(context: ClientContextBase, sql: string): list[SQLStatement] {
+    let parser = Parser(context.parserMatcher(), context.parserOptions());
+    safe {
+        parser.parseQuery(sql);
+    }
+    return parser.statements;
+}
+
+## OperatorSupportsSerialization: the first operator that does not, or "".
+func unsupportedInPlan(op: LogicalOperator): string {
+    for (child in op.children) {
+        let inside = unsupportedInPlan(child);
+        if (inside != "") {
+            return inside;
+        }
+    }
+    let kind = op.operatorType;
+    var isSupported = kind != LOGICAL_OPERATOR_TYPE_LOGICAL_CREATE_SECRET
+        and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_EXECUTE and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_EXPLAIN
+        and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_PRAGMA and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_PREPARE;
+    if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        let get: LogicalGet = op as LogicalGet;
+        isSupported = get.function.verifySerialization;
+    }
+    return if (isSupported) { "" } else { logicalOperatorTypeToChars(kind) };
+}
+
+func text(value: string): JsonValue { return JsonValue(JSON_STRING, value); }
+
+class SerializeKernel : UnaryKernel {
+    let context: ClientContextBase;
+    let isOn: list[bool];
+    let takesPlan: bool;
+    let result: Vector;
+
+    pub func constructor(context: ClientContextBase, isOn: list[bool], takesPlan: bool, result: Vector) {
+        super(16, 16);
+        this.context = context;
+        this.isOn = isOn;
+        this.takesPlan = takesPlan;
+        this.result = result;
+    }
+
+    func serializer(version: string): JsonSerializer {
+        return JsonSerializer(this.isOn[SKIP_NULL], this.isOn[SKIP_EMPTY], this.isOn[SKIP_DEFAULT],
+            serializationVersionOf(version), version);
+    }
+
+    func statementTree(statement: SQLStatement): JsonValue {
+        if (statement.statementType != STATEMENT_TYPE_SELECT_STATEMENT) {
+            throw NotImplementedException("Only SELECT statements can be serialized to json!");
+        }
+        let select: SelectStatement = statement as SelectStatement;
+        let version = this.context.requireSetting("storage_compatibility_version");
+        let json = this.serializer(version.toString());
+        let writer = ParserSerializer(json);
+        writer.writeStatementProperties(select);
+        return json.rootObject();
+    }
+
+    func planTree(statement: SQLStatement): JsonValue {
+        let binder = Binder(this.context);
+        try {
+            let planner = Planner(binder);
+            planner.createPlan(statement);
+            var plan = planner.root();
+            if (this.isOn[OPTIMIZE] and plan.requireOptimizer()) {
+                let optimizer = Optimizer(binder);
+                let better = optimizer.optimize(plan);
+                plan = better;
+            }
+            let resolver = ColumnBindingResolver();
+            safe {
+                resolver.visitOperator(plan);
+                plan.resolveOperatorTypes();
+            }
+            let unsupported = unsupportedInPlan(plan);
+            if (unsupported != "") {
+                throw InvalidInputException("Operator '" + unsupported + "' does not support serialization");
+            }
+            let json = this.serializer("v0.10.2");
+            let writer = LogicalOperatorSerializer(json);
+            writer.writeOperator(plan);
+            return json.rootObject();
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    ## The document for a text of statements; an error is a document too.
+    func treeOf(sql: string): JsonValue {
+        let out = JsonValue(JSON_OBJECT);
+        let trees = JsonValue(JSON_ARRAY);
+        var failure: DuckDBException? = None;
+        try {
+            for (statement in statementsOf(this.context, sql)) {
+                let tree = if (this.takesPlan) { this.planTree(statement) } else { this.statementTree(statement) };
+                trees.add("", tree);
+            }
+        } catch (DuckDBException as e) {
+            failure = Some(e);
+        }
+        match (failure) {
+            Some(e) => {
+                let error = errorOf(e);
+                out.add("error", JsonValue(JSON_BOOL, "true"));
+                out.add("error_type", text(lower(exceptionTypeToString(error.kind))));
+                out.add("error_message", text(error.rawMessage));
+                for ((name, value) in error.extraInfo) {
+                    out.add(name, text(value));
+                }
+            }
+            None => {
+                out.add("error", JsonValue(JSON_BOOL, "false"));
+                out.add(if (this.takesPlan) { "plans" } else { "statements" }, trees);
+            }
+        }
+        return out;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let tree = this.treeOf(stringAt(input));
+        let written = if (this.isOn[FORMAT]) { tree.toPrettyString() } else { tree.toString() };
+        addText(this.result, result, written);
+        return true;
+    }
+}
+
+class SerializeBody : ScalarBody {
+    let takesPlan: bool;
+
+    pub func constructor(takesPlan: bool) {
+        super();
+        this.takesPlan = takesPlan;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let expr: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let data: SerializeBindData = expr.bindInfo as SerializeBindData;
+        let context = state.root.getContext("json_serialize_sql");
+        let kernel = SerializeKernel(context, data.isOn, this.takesPlan, result);
+        executeUnary(kernel, arguments.data[0], result, arguments.count);
+    }
+}
+
+func serializeFunctions(name: string, takesPlan: bool): ScalarFunctionSet {
+    let set = ScalarFunctionSet(name);
+    var types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_VARCHAR)];
+    for (i in 0..5) {
+        let function = ScalarFunction("", types, jsonType(), SerializeBody(takesPlan), Some(SerializeBinding(name)));
+        safe {
+            set.addFunction(function);
+        }
+        types.push(LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+    }
+    return set;
+}
+
+pub func jsonSerializeSqlFunctions(): ScalarFunctionSet { return serializeFunctions("json_serialize_sql", false); }
+pub func jsonSerializePlanFunctions(): ScalarFunctionSet { return serializeFunctions("json_serialize_plan", true); }
+
+# ---- back
+
+func member(object: JsonValue, name: string): JsonValue? {
+    let place = object.find(name);
+    return if (place < 0) { None } else { Some(object.items[place]) };
+}
+
+func isKind(value: JsonValue?, kind: int): bool {
+    match (value) {
+        Some(found) => { return found.kind == kind; }
+        None => { return false; }
+    }
+}
+
+## DeserializeSelectStatement
+func statementsOfTree(json: string): list[SelectStatement] {
+    let root = parseJson(json);
+    let error = member(root, "error");
+    if (isKind(error, JSON_BOOL) and error!.text == "true") {
+        let kind = member(root, "error_type");
+        let message = member(root, "error_message");
+        if (kind.is_some() and message.is_some()) {
+            throw ParserException("Error parsing json: " + kind!.text + ": " + message!.text);
+        }
+        throw ParserException(
+            "Error parsing json, expected error property to contain 'error_type' and 'error_message'");
+    }
+    let statements = member(root, "statements");
+    if (not isKind(statements, JSON_ARRAY)) {
+        throw ParserException("Error parsing json: no statements array");
+    }
+    let trees = statements!;
+    if (trees.items.length() == 0) {
+        throw ParserException("Error parsing json: no statements");
+    }
+    var out: list[SelectStatement] = [];
+    for (tree in trees.items) {
+        if (tree.find("node") < 0) {
+            throw ParserException("Error parsing json: no select node found in json");
+        }
+        let reader = ParserDeserializer(JsonDeserializer(tree));
+        let statement = reader.readStatementProperties();
+        out.push(statement);
+    }
+    return out;
+}
+
+class DeserializeKernel : UnaryKernel {
+    let result: Vector;
+
+    pub func constructor(result: Vector) {
+        super(16, 16);
+        this.result = result;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        var texts: list[string] = [];
+        for (statement in statementsOfTree(stringAt(input))) {
+            texts.push(statement.toString());
+        }
+        addText(this.result, result, texts.join("; "));
+        return true;
+    }
+}
+
+class DeserializeBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        executeUnary(DeserializeKernel(result), arguments.data[0], result, arguments.count);
+    }
+}
+
+pub func jsonDeserializeSqlFunctions(): ScalarFunctionSet {
+    return scalarSetOf(ScalarFunction("json_deserialize_sql", [jsonType()], LogicalType(LOGICAL_TYPE_ID_VARCHAR),
+        DeserializeBody(), None));
+}
+
+## ExecuteJsonSerializedSqlPragmaFunction
+class ExecutePragma : PragmaBody {
+    pub func constructor() { super(); }
+
+    pub override func hasQuery(): bool { return true; }
+
+    pub override func query(context: ClientContextBase, parameters: list[Value], named: NamedParameterMap): string {
+        let statements = statementsOfTree(parameters[0].toString());
+        if (statements.length() != 1) {
+            throw BinderException("json_execute_serialized_sql pragma expects exactly one statement");
+        }
+        return statements[0].toString();
+    }
+}
+
+pub func jsonExecutePragma(): PragmaFunction {
+    return pragmaCall("json_execute_serialized_sql", ExecutePragma(), [LogicalType(LOGICAL_TYPE_ID_VARCHAR)]);
+}
+
+## ExecuteSqlTableFunction
+class ExecuteBinding : TableFunctionBinding {
+    pub func constructor() { super(); }
+
+    pub override func hasBindReplace(): bool { return true; }
+
+    pub override func bindReplace(context: ClientContextBase, input: TableFunctionBindInput) {
+        let given = input.inputs[0];
+        if (given.isNull) {
+            throw BinderException("json_execute_serialized_sql cannot execute NULL plan");
+        }
+        let statements = statementsOfTree(given.toString());
+        if (statements.length() != 1) {
+            throw BinderException("json_execute_serialized_sql expects exactly one statement");
+        }
+        input.setReplacement(SubqueryRef(statements[0]));
+    }
+}
+
+pub func jsonExecuteFunction(): TableFunction {
+    let types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_VARCHAR)];
+    return TableFunction("json_execute_serialized_sql", types, ReplacedTableBody(), ExecuteBinding());
+}

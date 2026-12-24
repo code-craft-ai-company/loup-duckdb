@@ -1,0 +1,291 @@
+@mode(host.dual)
+
+# The casts from and to JSON.
+# Upstream: RegisterSimpleCastFunctions of extension/json/json_functions.cpp, RegisterJSONCreateCastFunctions of
+# json_functions/json_create.cpp and RegisterJSONTransformCastFunctions of json_functions/json_transform.cpp.
+#
+# Upstream's extension registers them in the CastFunctionSet of the database. JSON is always built in here, so that the
+# set and castVector of value_cast ask this module first; as it is below them, it gets the other casts as an object.
+
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_ENUM,
+    LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNION,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.types.logical_type import (LogicalType, nestedChildType);
+from common.types.string_type import (stringAt, stringData, stringSize);
+from common.types.vector import (addString, addStringT, listBuffer, listChild, UnifiedVectorFormat, Vector);
+from common.vector_operations.general_cast import (CastKernel, executeCast);
+from common.vector_operations.unary_executor import (executeUnary, UnaryKernel);
+from extension.json.json_create import (JsonCreator);
+from extension.json.json_transform import (JsonTransformer, JsonTransformOptions);
+from function.cast.child_caster import (ChildCaster);
+from function.cast.default_casts import (CastParameters);
+from function.cast_rules import (implicitCastCost);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.yyjson.json_reader import (JsonMemory);
+from lib.yyjson.json_tags import (TYPE_ARRAY);
+from lib.yyjson.json_value import (jsonFirst, jsonLength, jsonNext, jsonTypeOf);
+from lib.yyjson.json_writer import (writeBuiltJson, writeJson);
+from os.memory import (load64, store64);
+
+const COMMA: int = 44;
+const SPACE: int = 32;
+const OPEN_BRACKET: int = 91;
+const CLOSE_BRACKET: int = 93;
+
+pub const JSON_CAST_NONE: int = 0;
+## JSON is a text with another name.
+const JSON_CAST_TO_TEXT: int = 1;
+const JSON_CAST_OF_TEXT: int = 2;
+## Which castVector does.
+pub const JSON_CAST_OF_NULL: int = 3;
+## JSON[] to VARCHAR
+const JSON_CAST_LIST_TO_TEXT: int = 4;
+## JSON[] to JSON
+const JSON_CAST_LIST_TO_JSON: int = 5;
+## VARCHAR to JSON[]
+const JSON_CAST_TEXT_TO_LIST: int = 6;
+const JSON_CAST_CREATE: int = 7;
+const JSON_CAST_TRANSFORM: int = 8;
+
+func isJsonList(t: LogicalType): bool {
+    if (t.id != LOGICAL_TYPE_ID_LIST) {
+        return false;
+    }
+    let child = nestedChildType(t, 0);
+    return child.isJson();
+}
+
+## Whether the set of casts finds the type: a type with a name of its own only when it is nested, DECIMAL or ENUM.
+func isRegistered(t: LogicalType): bool {
+    let id = t.id;
+    return t.alias() == "" or id == LOGICAL_TYPE_ID_STRUCT or id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_MAP
+        or id == LOGICAL_TYPE_ID_UNION or id == LOGICAL_TYPE_ID_ARRAY or id == LOGICAL_TYPE_ID_DECIMAL
+        or id == LOGICAL_TYPE_ID_ENUM;
+}
+
+## GetEntry of the MapCastInfo: which of the casts of JSON it is, if any.
+pub func jsonCastOf(source: LogicalType, target: LogicalType): int {
+    let isFromJson = source.isJson();
+    let isToJson = target.isJson();
+    if (isFromJson and isToJson) {
+        return JSON_CAST_NONE;
+    }
+    if (isFromJson) {
+        if (target.id == LOGICAL_TYPE_ID_VARCHAR) {
+            return if (target.alias() == "") { JSON_CAST_TO_TEXT } else { JSON_CAST_NONE };
+        }
+        return if (isRegistered(target) and target.id != LOGICAL_TYPE_ID_SQLNULL) { JSON_CAST_TRANSFORM } else {
+            JSON_CAST_NONE };
+    }
+    if (isToJson) {
+        if (source.id == LOGICAL_TYPE_ID_VARCHAR) {
+            return if (source.alias() == "") { JSON_CAST_OF_TEXT } else { JSON_CAST_NONE };
+        }
+        if (source.id == LOGICAL_TYPE_ID_SQLNULL) {
+            return JSON_CAST_OF_NULL;
+        }
+        if (isJsonList(source)) {
+            return JSON_CAST_LIST_TO_JSON;
+        }
+        return if (isRegistered(source)) { JSON_CAST_CREATE } else { JSON_CAST_NONE };
+    }
+    if (target.id == LOGICAL_TYPE_ID_VARCHAR and target.alias() == "" and isJsonList(source)) {
+        return JSON_CAST_LIST_TO_TEXT;
+    }
+    if (source.id == LOGICAL_TYPE_ID_VARCHAR and source.alias() == "" and isJsonList(target)) {
+        return JSON_CAST_TEXT_TO_LIST;
+    }
+    return JSON_CAST_NONE;
+}
+
+## implicit_cast_cost; -1 when it only happens if asked for.
+pub func jsonCastCost(way: int, source: LogicalType, target: LogicalType): int {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    if (way == JSON_CAST_TO_TEXT) {
+        return 1;
+    }
+    if (way == JSON_CAST_OF_TEXT) {
+        return implicitCastCost(LogicalType(LOGICAL_TYPE_ID_SQLNULL), LogicalType(LOGICAL_TYPE_ID_STRUCT)) + 1;
+    }
+    if (way == JSON_CAST_OF_NULL) {
+        return implicitCastCost(LogicalType(LOGICAL_TYPE_ID_SQLNULL), text) + 1;
+    }
+    if (way == JSON_CAST_LIST_TO_TEXT or way == JSON_CAST_TEXT_TO_LIST) {
+        return implicitCastCost(source, target) - 1;
+    }
+    if (way == JSON_CAST_LIST_TO_JSON) {
+        return 100;
+    }
+    if (way == JSON_CAST_CREATE) {
+        let cost = implicitCastCost(source, text) - 1;
+        return if (cost < 0) { 0 } else { cost };
+    }
+    return implicitCastCost(text, target);
+}
+
+## CastVarcharToJSON
+class TextToJson : CastKernel {
+    let memory: JsonMemory;
+    let result: Vector;
+
+    pub func constructor(parameters: CastParameters, result: Vector) {
+        super(16, 16, parameters);
+        this.memory = JsonMemory();
+        this.result = result;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let memory = this.memory;
+        memory.reset();
+        let data = stringData(input);
+        let n = stringSize(input);
+        if (memory.read(data, n) == 0) {
+            return this.fails(memory.parseError(data, n));
+        }
+        addStringT(this.result, result, input);
+        return true;
+    }
+}
+
+## CastJSONListToVarchar
+class JsonListToText : UnaryKernel {
+    let elements: UnifiedVectorFormat;
+    let result: Vector;
+
+    pub func constructor(elements: UnifiedVectorFormat, result: Vector) {
+        super(16, 16);
+        this.elements = elements;
+        this.result = result;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let out = TextBuffer();
+        out.addByte(OPEN_BRACKET);
+        let first = load64(input);
+        let end = first + load64(input + 8);
+        for (i in first..end) {
+            if (i > first) {
+                out.addByte(COMMA);
+                out.addByte(SPACE);
+            }
+            if (this.elements.isValid(i)) {
+                let a = this.elements.data + this.elements.index(i) * 16;
+                out.addBytes(stringData(a), stringSize(a));
+            } else {
+                out.addText("NULL");
+            }
+        }
+        out.addByte(CLOSE_BRACKET);
+        addString(this.result, result, out.address, out.size);
+        return true;
+    }
+}
+
+## CastVarcharToJSONList
+class TextToJsonList : CastKernel {
+    let memory: JsonMemory;
+    let result: Vector;
+
+    pub func constructor(parameters: CastParameters, result: Vector) {
+        super(16, 16, parameters);
+        this.memory = JsonMemory();
+        this.result = result;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let memory = this.memory;
+        memory.reset();
+        let data = stringData(input);
+        let n = stringSize(input);
+        let array = memory.read(data, n);
+        if (array == 0) {
+            return this.fails(memory.parseError(data, n));
+        }
+        if (jsonTypeOf(array) != TYPE_ARRAY) {
+            var shown = "";
+            if (n > 50) {
+                let part = TextBuffer();
+                part.addBytes(data, 47);
+                part.addText("...");
+                shown = part.toString();
+            } else {
+                shown = stringAt(input);
+            }
+            return this.fails("Cannot cast to list of JSON. Input \"" + shown + "\"");
+        }
+        let elements = listBuffer(this.result);
+        let first = elements.size;
+        let count = jsonLength(array);
+        elements.reserve(first + count);
+        let child = elements.child;
+        let out = TextBuffer();
+        var element = jsonFirst(array);
+        for (i in 0..count) {
+            out.clear();
+            writeJson(element, out);
+            addString(child, child.data + (first + i) * 16, out.address, out.size);
+            element = jsonNext(element);
+        }
+        elements.setSize(first + count);
+        store64(result, first);
+        store64(result + 8, count);
+        return true;
+    }
+}
+
+## ToJSONFunctionInternal
+pub func vectorToJson(memory: JsonMemory, caster: ChildCaster, source: Vector, count: int, result: Vector) {
+    let isConstant = source.isConstant() or count == 1;
+    let rows = if (isConstant) { 1 } else { count };
+    let creator = JsonCreator(memory, caster);
+    let values = creator.values(source, rows);
+    let format = source.toUnifiedFormat(rows);
+    let out = TextBuffer();
+    let mask = result.validity;
+    for (i in 0..rows) {
+        if (format.isValid(i)) {
+            out.clear();
+            writeBuiltJson(values[i], out);
+            addString(result, result.data + i * 16, out.address, out.size);
+        } else {
+            safe {
+                mask.setInvalid(i);
+            }
+        }
+    }
+    if (isConstant) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    }
+}
+
+## The cast that jsonCastOf found; whether all rows have a counterpart.
+pub func castJson(way: int, caster: ChildCaster, source: Vector, result: Vector, count: int,
+    parameters: CastParameters): bool {
+    if (way == JSON_CAST_TO_TEXT) {
+        result.reinterpret(source);
+        return true;
+    }
+    if (way == JSON_CAST_OF_TEXT) {
+        return executeCast(TextToJson(parameters, result), source, result, count);
+    }
+    if (way == JSON_CAST_LIST_TO_TEXT or way == JSON_CAST_LIST_TO_JSON) {
+        let elements = listChild(source).toUnifiedFormat(listBuffer(source).size);
+        executeUnary(JsonListToText(elements, result), source, result, count);
+        return true;
+    }
+    if (way == JSON_CAST_TEXT_TO_LIST) {
+        return executeCast(TextToJsonList(parameters, result), source, result, count);
+    }
+    if (way == JSON_CAST_CREATE) {
+        vectorToJson(JsonMemory(), caster, source, count, result);
+        return true;
+    }
+    # JSONToAnyCast
+    let options = JsonTransformOptions(true, true, true, true, true);
+    let isWhole = JsonTransformer(JsonMemory(), caster, options).fromDocuments(source, count, result);
+    if (not isWhole) {
+        parameters.assignError(options.errorMessage);
+    }
+    return isWhole;
+}

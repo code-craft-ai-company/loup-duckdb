@@ -1,0 +1,401 @@
+@mode(host.dual)
+
+# json_each and json_tree: a row for each value in a document, of the first level or of all.
+# Upstream: extension/json/json_functions/json_table_in_out.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (COLUMN_IDENTIFIER_EMPTY);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, NotImplementedException);
+from common.table_column import (VirtualColumns);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (jsonType, LogicalType);
+from common.types.string_type import (stringAt);
+from common.types.vector import (addString, addText, constantIsNull, constantSetNull, flatSetNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from extension.json.json_common import (JsonPath, jsonTypeName, pathOfArgument);
+from extension.json.json_executors import (readJsonAt);
+from function.function import (FunctionData, NoFunctionData);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionBindInput, TableFunctionBinding, TableFunctionBody, TableFunctionInitInput, TableFunctionInput);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.yyjson.json_reader import (JsonMemory);
+from lib.yyjson.json_tags import (JSON_VALUE_SIZE, TYPE_ARRAY, TYPE_NULL, TYPE_OBJECT);
+from lib.yyjson.json_value import (jsonFirst, jsonLength, jsonNext, jsonTextAt, jsonTypeOf);
+from lib.yyjson.json_writer import (writeJson);
+from os.memory import (loadString, store64);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID);
+
+const KEY: int = 0;
+const VALUE: int = 1;
+const TYPE: int = 2;
+const ATOM: int = 3;
+const ID: int = 4;
+const PARENT: int = 5;
+const FULL_KEY: int = 6;
+const PATH: int = 7;
+const JSON: int = 8;
+const ROOT: int = 9;
+const EMPTY: int = 10;
+const ROW_ID: int = 11;
+
+## VIRTUAL_COLUMN_START and the next
+const JSON_COLUMN: int = -9223372036854775807 - 1;
+const ROOT_COLUMN: int = -9223372036854775807;
+
+## JSONTableInOutBind
+class EachBinding : TableFunctionBinding {
+    pub func constructor() { super("JSONTableInOutBind"); }
+
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        input.addColumn("key", text);
+        input.addColumn("value", jsonType());
+        input.addColumn("type", text);
+        input.addColumn("atom", jsonType());
+        input.addColumn("id", LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        input.addColumn("parent", LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        input.addColumn("fullkey", text);
+        input.addColumn("path", text);
+        return NoFunctionData();
+    }
+
+    pub override func hasVirtualColumns(): bool { return true; }
+
+    pub override func addVirtualColumns(context: ClientContextBase, bindData: FunctionData, out: VirtualColumns) {
+        out.add(JSON_COLUMN, "json", jsonType());
+        out.add(ROOT_COLUMN, "root", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        out.add(COLUMN_IDENTIFIER_EMPTY, "", LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+        out.add(COLUMN_IDENTIFIER_ROW_ID, "rowid", LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    }
+}
+
+## The place of each column in the chunk, or -1.
+class EachState : GlobalTableFunctionState {
+    pub let places: list[int];
+
+    pub func constructor(places: list[int]) {
+        super();
+        this.places = places;
+    }
+}
+
+## JSONTableInOutRecursionNode: an array or object whose elements are being returned.
+class Level {
+    ## Behind the path of the level above.
+    pub let path: string;
+    pub let parent: int;
+    pub let isArray: bool;
+    ## The next element, or its key.
+    pub var next: int;
+    pub var index: int = 0;
+
+    pub func constructor(path: string, parent: int) {
+        this.path = path;
+        this.parent = parent;
+        this.isArray = jsonTypeOf(parent) == TYPE_ARRAY;
+        this.next = jsonFirst(parent);
+    }
+
+    pub safe func advance(next: int) {
+        let me = this;
+        me.next = next;
+        me.index = me.index + 1;
+    }
+}
+
+class EachLocalState : LocalTableFunctionState {
+    pub let memory: JsonMemory;
+    pub let isTree: bool;
+    pub let places: list[int];
+    pub var path: string = "";
+    pub var root: int = 0;
+    pub var isInitialized: bool = false;
+    pub var total: int = 0;
+    pub var levels: list[Level] = [];
+    ## Of the chunk that is being filled.
+    pub var count: int = 0;
+
+    pub func constructor(places: list[int], isTree: bool) {
+        super();
+        this.memory = JsonMemory();
+        this.places = places;
+        this.isTree = isTree;
+    }
+
+    ## GetPath
+    func currentPath(): string {
+        var out = this.path;
+        for (level in this.levels) {
+            out = out + level.path;
+        }
+        return out;
+    }
+
+    ## AddRecursionNode
+    pub safe func enter(path: string, value: int) {
+        let me = this;
+        let level = Level(path, value);
+        me.levels.push(level);
+    }
+
+    ## JSONTableInOutResult::AddRow; `key` is 0 for what is no member of an object.
+    pub safe func addRow(output: DataChunk, key: int, value: int) {
+        let me = this;
+        let row = me.count;
+        let places = me.places;
+        let depth = me.levels.length();
+        var element = "";
+        var parent = 0;
+        if (depth > 0) {
+            let last = me.levels[depth - 1];
+            parent = last.parent;
+            if (last.isArray) {
+                element = last.index.to_string();
+            }
+        }
+        if (places[KEY] >= 0) {
+            let column = output.data[places[KEY]];
+            if (key != 0) {
+                addString(column, column.data + row * 16, jsonTextAt(key), jsonLength(key));
+            } else if (element != "") {
+                addText(column, column.data + row * 16, element);
+            } else {
+                flatSetNull(column, row);
+            }
+        }
+        let kind = jsonTypeOf(value);
+        let isPlain = kind != TYPE_NULL and kind != TYPE_ARRAY and kind != TYPE_OBJECT;
+        if (places[VALUE] >= 0 or places[ATOM] >= 0) {
+            let out = TextBuffer();
+            writeJson(value, out);
+            if (places[VALUE] >= 0) {
+                let column = output.data[places[VALUE]];
+                addString(column, column.data + row * 16, out.address, out.size);
+            }
+            if (places[ATOM] >= 0) {
+                let column = output.data[places[ATOM]];
+                if (isPlain) {
+                    addString(column, column.data + row * 16, out.address, out.size);
+                } else {
+                    flatSetNull(column, row);
+                }
+            }
+        }
+        if (places[TYPE] >= 0) {
+            let column = output.data[places[TYPE]];
+            addText(column, column.data + row * 16, jsonTypeName(value));
+        }
+        if (places[ID] >= 0) {
+            let column = output.data[places[ID]];
+            store64(column.data + row * 8, (value - me.root) / JSON_VALUE_SIZE);
+        }
+        if (places[PARENT] >= 0) {
+            let column = output.data[places[PARENT]];
+            if (not me.isTree or depth == 0) {
+                flatSetNull(column, row);
+            } else {
+                store64(column.data + row * 8, (parent - me.root) / JSON_VALUE_SIZE);
+            }
+        }
+        if (places[FULL_KEY] >= 0 or places[PATH] >= 0) {
+            let path = me.currentPath();
+            if (places[FULL_KEY] >= 0) {
+                var whole = path;
+                if (key != 0) {
+                    whole = path + "." + loadString(jsonTextAt(key), jsonLength(key));
+                } else if (element != "") {
+                    whole = path + "[" + element + "]";
+                }
+                let column = output.data[places[FULL_KEY]];
+                addText(column, column.data + row * 16, whole);
+            }
+            if (places[PATH] >= 0) {
+                let column = output.data[places[PATH]];
+                addText(column, column.data + row * 16, path);
+            }
+        }
+        if (places[ROW_ID] >= 0) {
+            let column = output.data[places[ROW_ID]];
+            store64(column.data + row * 8, me.total);
+            me.total = me.total + 1;
+        }
+        me.count = row + 1;
+    }
+
+    ## InitializeLocalState: the document and the value at the path.
+    safe func open(input: DataChunk, output: DataChunk) {
+        let me = this;
+        me.total = 0;
+        var given = "$";
+        if (input.data.length() > 1) {
+            let paths = input.data[1];
+            if (constantIsNull(paths)) {
+                return;
+            }
+            given = stringAt(paths.data);
+        }
+        let text = pathOfArgument(given, false);
+        me.path = text;
+        let path = JsonPath(text, true);
+        if (path.hasWildcards) {
+            throw BinderException("Wildcard JSON path not supported in json_each/json_tree");
+        }
+        if (not text.starts_with("$")) {
+            throw BinderException("JSON path must start with '$' for json_each/json_tree");
+        }
+        let documents = input.data[0];
+        if (constantIsNull(documents)) {
+            return;
+        }
+        me.root = readJsonAt(me.memory, documents.data);
+        let start = path.find(me.root);
+        if (start == 0) {
+            return;
+        }
+        let kind = jsonTypeOf(start);
+        let isContainer = kind == TYPE_ARRAY or kind == TYPE_OBJECT;
+        if (not isContainer or me.isTree) {
+            me.addRow(output, 0, start);
+        }
+        if (isContainer) {
+            me.enter("", start);
+        }
+    }
+
+    ## JSONTableInOutHandleValue: returns the next element of the innermost level.
+    safe func step(level: Level, output: DataChunk) {
+        let me = this;
+        let key = if (level.isArray) { 0 } else { level.next };
+        let value = if (level.isArray) { level.next } else { level.next + JSON_VALUE_SIZE };
+        me.addRow(output, key, value);
+        let index = level.index;
+        level.advance(jsonNext(value));
+        let kind = jsonTypeOf(value);
+        if (me.isTree and (kind == TYPE_ARRAY or kind == TYPE_OBJECT)) {
+            if (key != 0) {
+                me.enter("." + loadString(jsonTextAt(key), jsonLength(key)), value);
+            } else {
+                me.enter("[" + index.to_string() + "]", value);
+            }
+        }
+    }
+
+    ## JSONTableInOutFunction
+    pub safe func fill(input: DataChunk, output: DataChunk): int {
+        let me = this;
+        me.count = 0;
+        if (not me.isInitialized) {
+            me.open(input, output);
+            me.isInitialized = true;
+        }
+        while (me.levels.length() > 0 and me.count < STANDARD_VECTOR_SIZE) {
+            let level = me.levels[me.levels.length() - 1];
+            if (level.index < jsonLength(level.parent)) {
+                me.step(level, output);
+            } else {
+                me.levels.pop();
+            }
+        }
+        output.setCardinality(me.count);
+        if (me.places[JSON] >= 0) {
+            let column = output.data[me.places[JSON]];
+            column.reference(input.data[0]);
+        }
+        if (me.places[ROOT] >= 0) {
+            let column = output.data[me.places[ROOT]];
+            column.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            addText(column, column.data, me.path);
+        }
+        if (me.places[EMPTY] >= 0) {
+            let column = output.data[me.places[EMPTY]];
+            column.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(column, true);
+        }
+        if (me.count == 0) {
+            me.memory.reset();
+            me.isInitialized = false;
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+}
+
+class EachBody : TableFunctionBody {
+    let isTree: bool;
+
+    pub func constructor(isTree: bool) {
+        super();
+        this.isTree = isTree;
+    }
+
+    pub override func hasFunction(): bool { return false; }
+    pub override func hasInOut(): bool { return true; }
+    pub override func hasInitGlobal(): bool { return true; }
+
+    ## JSONTableInOutInitGlobal
+    pub override func initGlobal(context: ClientContextBase, input: TableFunctionInitInput): GlobalTableFunctionState {
+        var places: list[int] = [];
+        for (i in 0..ROW_ID + 1) {
+            places.push(-1);
+        }
+        for (i in 0..input.columnIndexes.length()) {
+            let column = input.columnIndexes[i];
+            let index = column.primaryIndex();
+            if (not column.isVirtualColumn()) {
+                if (index > PATH) {
+                    throw NotImplementedException("Column " + index.to_string() + " for json_each/json_tree");
+                }
+                places[index] = i;
+            } else if (index == JSON_COLUMN) {
+                places[JSON] = i;
+            } else if (index == ROOT_COLUMN) {
+                places[ROOT] = i;
+            } else if (column.isEmptyColumn()) {
+                places[EMPTY] = i;
+            } else if (column.isRowIdColumn()) {
+                places[ROW_ID] = i;
+            } else {
+                throw NotImplementedException("Virtual column " + index.to_string() + " for json_each/json_tree");
+            }
+        }
+        return EachState(places);
+    }
+
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        let all: EachState = globalState as EachState;
+        return EachLocalState(all.places, this.isTree);
+    }
+
+    pub override func inOut(context: ClientContextBase, input: TableFunctionInput, rows: DataChunk,
+        output: DataChunk): int {
+        let state: EachLocalState = input.localState as EachLocalState;
+        return state.fill(rows, output);
+    }
+}
+
+func eachFunctions(name: string, isTree: bool): TableFunctionSet {
+    let set = TableFunctionSet(name);
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    for (input in [text, jsonType()]) {
+        for (hasPath in [false, true]) {
+            let types: list[LogicalType] = if (hasPath) { [input, text] } else { [input] };
+            let body = EachBody(isTree);
+            let binding = EachBinding();
+            let function = TableFunction(name, types, body, binding);
+            safe {
+                function.projectionPushdown = true;
+                set.addFunction(function);
+            }
+        }
+    }
+    return set;
+}
+
+pub func jsonEachFunctions(): TableFunctionSet { return eachFunctions("json_each", false); }
+pub func jsonTreeFunctions(): TableFunctionSet { return eachFunctions("json_tree", true); }

@@ -1,0 +1,710 @@
+@mode(host.dual)
+
+# JSON as one of the formats that several files can be read of.
+# Upstream: extension/json/json_multi_file_info.cpp, extension/json/include/json_multi_file_info.hpp,
+# extension/json/json_scan.cpp, extension/json/include/json_scan.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (fileCompressionTypeFromString);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_STRUCT,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FILE_GLOB_FALLBACK, FileGlobInput);
+from common.exception import (BinderException);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_data import (columnDefinitionsOf);
+from common.multi_file.multi_file_list import (allFiles, FILE_EXPAND_MULTIPLE_FILES);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_reader import (bindFileOptions);
+from common.multi_file.multi_file_states import (FormatBindData, MultiFileBindData, MultiFileFormat,
+    MultiFileGlobalState, MultiFileReaderBindData);
+from common.open_file_info import (OpenFileInfo);
+from common.string_util import (lower, upper);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (jsonType, LogicalType, structInfo);
+from common.types.value import (Value);
+from common.types.vector import (addString, flatSetNull, Vector);
+from extension.json.date_formats import (DateFormats);
+from extension.json.json_reader import (JsonReader, JsonScanState);
+from extension.json.json_reader_options import (JSON_FORMAT_ARRAY, JSON_FORMAT_AUTO_DETECT,
+    JSON_FORMAT_NEWLINE_DELIMITED, JSON_FORMAT_UNSTRUCTURED, JSON_NO_LIMIT, JSON_RECORD_AUTO_DETECT,
+    JSON_RECORD_RECORDS, JSON_RECORD_VALUES, JSON_SCAN_READ_JSON_OBJECTS, JsonReaderOptions);
+from extension.json.json_schema_detection import (detectColumns, DetectedColumns, JsonUnionData);
+from extension.json.json_transform import (JsonTransformer, JsonTransformOptions, NeededColumn);
+from function.cast.child_caster import (ChildCaster);
+from function.cast.value_cast import (allCasts, booleanOfValue);
+from function.scalar.strftime_format import (StrTimeFormat);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInfo);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+# DateFormatMap: what texts are taken for when nothing is given. Those that come last are tried first.
+const DATE_TEMPLATES: list[string] = ["%m-%d-%Y", "%m-%d-%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%y-%m-%d"];
+const TIMESTAMP_TEMPLATES: list[string] = ["%Y-%m-%d %H:%M:%S.%f", "%m-%d-%Y %I:%M:%S %p", "%m-%d-%y %I:%M:%S %p",
+    "%d-%m-%Y %H:%M:%S", "%d-%m-%y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"];
+
+## JSONScanInfo: how functions that read JSON differ.
+pub class JsonScanInfo : TableFunctionInfo {
+    pub let scanType: int;
+    pub let format: int;
+    pub let recordType: int;
+    pub let autoDetect: bool;
+
+    pub func constructor(scanType: int, format: int, recordType: int, autoDetect: bool = false) {
+        super();
+        this.scanType = scanType;
+        this.format = format;
+        this.recordType = recordType;
+        this.autoDetect = autoDetect;
+    }
+}
+
+class JsonFileReaderOptions : BaseFileReaderOptions {
+    pub let options: JsonReaderOptions;
+
+    pub func constructor(options: JsonReaderOptions) {
+        super();
+        this.options = options;
+    }
+}
+
+func jsonOptionsOf(options: BaseFileReaderOptions): JsonReaderOptions {
+    let own: JsonFileReaderOptions = options as JsonFileReaderOptions;
+    return own.options;
+}
+
+## JSONScanData
+class JsonScanData : FormatBindData {
+    pub let options: JsonReaderOptions;
+    pub let formats: DateFormats;
+    ## The keys of the columns, which can be called otherwise.
+    pub var keys: list[string] = [];
+    pub var failsForUnknownKey: bool = false;
+    ## -1 when nothing is known.
+    pub var estimatedRowsOfFile: int = -1;
+    pub var maxThreads: int = -1;
+
+    pub func constructor(options: JsonReaderOptions) {
+        super();
+        this.options = options;
+        this.formats = DateFormats();
+    }
+
+    pub safe func setKeys(keys: list[string]) {
+        let me = this;
+        me.keys = keys;
+        me.failsForUnknownKey = me.options.autoDetect and not me.options.ignoresErrors;
+    }
+
+    pub safe func setDetected(found: DetectedColumns) {
+        let me = this;
+        me.estimatedRowsOfFile = found.estimatedRowsOfFile;
+        me.maxThreads = found.maxThreads;
+    }
+
+    ## InitializeFormats
+    pub func initializeFormats() {
+        let formats = this.formats;
+        let detects = this.options.autoDetect;
+        if (this.options.dateFormat != "") {
+            formats.add(LOGICAL_TYPE_ID_DATE, this.options.dateFormat);
+        } else if (detects) {
+            for (text in DATE_TEMPLATES) {
+                formats.add(LOGICAL_TYPE_ID_DATE, text);
+            }
+        }
+        if (this.options.timestampFormat != "") {
+            formats.add(LOGICAL_TYPE_ID_TIMESTAMP, this.options.timestampFormat);
+        } else if (detects) {
+            for (text in TIMESTAMP_TEMPLATES) {
+                formats.add(LOGICAL_TYPE_ID_TIMESTAMP, text);
+            }
+        }
+    }
+}
+
+func jsonDataOf(data: MultiFileBindData): JsonScanData {
+    let formatData = data.formatData;
+    return formatData as JsonScanData;
+}
+
+# ---- options
+
+func requireOne(key: string, values: list[Value]): Value {
+    if (values.length() != 1) {
+        throw BinderException("COPY (FORMAT JSON) parameter " + key + " expects a single argument.");
+    }
+    return values[0];
+}
+
+func isTrue(value: Value): bool {
+    let cast = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+    return booleanOfValue(cast);
+}
+
+func formatNamed(name: string): int {
+    if (name == "auto") {
+        return JSON_FORMAT_AUTO_DETECT;
+    }
+    if (name == "unstructured") {
+        return JSON_FORMAT_UNSTRUCTURED;
+    }
+    if (name == "newline_delimited" or name == "nd") {
+        return JSON_FORMAT_NEWLINE_DELIMITED;
+    }
+    if (name == "array") {
+        return JSON_FORMAT_ARRAY;
+    }
+    # in the order of upstream's hash table
+    throw BinderException("format must be one of ['nd', 'array', 'newline_delimited', 'unstructured', 'auto'], not '"
+        + name + "'");
+}
+
+func compressionNamed(value: Value): int {
+    let name = upper(value.toString());
+    return fileCompressionTypeFromString(name);
+}
+
+func recordTypeNamed(name: string): int {
+    if (name == "auto") {
+        return JSON_RECORD_AUTO_DETECT;
+    }
+    if (name == "true") {
+        return JSON_RECORD_RECORDS;
+    }
+    if (name == "false") {
+        return JSON_RECORD_VALUES;
+    }
+    throw BinderException("read_json requires \"records\" to be one of ['auto', 'true', 'false'].");
+}
+
+## A strptime format, where 'iso' stands for `iso`.
+func timeFormat(value: Value, iso: string, key: string): string {
+    var text = value.toString();
+    if (lower(text) == "iso") {
+        text = iso;
+    }
+    let format = StrTimeFormat(text);
+    var error = "";
+    safe {
+        error = format.parse();
+    }
+    if (error != "") {
+        throw BinderException("read_json could not parse \"" + key + "\": '" + error + "'.");
+    }
+    return text;
+}
+
+safe func readColumns(context: ClientContextBase, value: Value, options: JsonReaderOptions) {
+    let own = options;
+    if (value.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw BinderException("read_json \"columns\" parameter requires a struct as input.");
+    }
+    let info = structInfo(value.valueType);
+    for ((i, child) in value.children.enumerate()) {
+        if (child.isNull) {
+            throw BinderException("read_json \"columns\" parameter type specification cannot be NULL.");
+        }
+        own.names.push(info.childNames[i]);
+        if (child.valueType.id != LOGICAL_TYPE_ID_VARCHAR) {
+            throw BinderException("read_json \"columns\" parameter type specification must be VARCHAR.");
+        }
+        let t = context.parseType(child.toString());
+        own.types.push(t);
+    }
+    if (own.names.length() == 0) {
+        throw BinderException("read_json \"columns\" parameter needs at least one column.");
+    }
+}
+
+## Those that are numbers; false for another one.
+safe func readNumber(name: string, value: Value, options: JsonReaderOptions): bool {
+    let own = options;
+    let number = value.number;
+    if (name == "maximum_object_size") {
+        if (number > own.maximumObjectSize) {
+            own.maximumObjectSize = number;
+        }
+    } else if (name == "sample_size") {
+        if (number != -1 and number <= 0) {
+            throw BinderException("read_json \"sample_size\" parameter must be positive, or -1 to sample all input "
+                + "files entirely, up to \"maximum_sample_files\" files.");
+        }
+        own.sampleSize = if (number == -1) { JSON_NO_LIMIT } else { number };
+    } else if (name == "maximum_depth") {
+        own.maxDepth = if (number < 0) { -1 } else { number };
+    } else if (name == "field_appearance_threshold") {
+        if (value.real < 0.0 or value.real > 1.0) {
+            throw BinderException(
+                "read_json_auto \"field_appearance_threshold\" parameter must be between 0 and 1");
+        }
+        own.fieldAppearanceThreshold = value.real;
+    } else if (name == "map_inference_threshold") {
+        if (number < -1) {
+            throw BinderException("read_json_auto \"map_inference_threshold\" parameter must be 0 or positive, "
+                + "or -1 to disable map inference for consistent objects.");
+        }
+        own.mapInferenceThreshold = number;
+    } else if (name == "maximum_sample_files") {
+        if (number != -1 and number <= 0) {
+            throw BinderException("read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove "
+                + "the limit on the number of files used to sample \"sample_size\" rows.");
+        }
+        own.maximumSampleFiles = if (number == -1) { JSON_NO_LIMIT } else { number };
+    } else {
+        return false;
+    }
+    return true;
+}
+
+safe func readOption(context: ClientContextBase, key: string, value: Value, options: JsonReaderOptions): bool {
+    let own = options;
+    if (value.isNull) {
+        throw BinderException("Cannot use NULL as argument to key " + key);
+    }
+    let name = lower(key);
+    if (readNumber(name, value, options)) {
+        return true;
+    }
+    if (name == "ignore_errors") {
+        own.ignoresErrors = booleanOfValue(value);
+    } else if (name == "format") {
+        own.format = formatNamed(lower(value.toString()));
+    } else if (name == "compression") {
+        own.compression = compressionNamed(value);
+    } else if (name == "columns") {
+        readColumns(context, value, options);
+    } else if (name == "auto_detect") {
+        own.autoDetect = booleanOfValue(value);
+    } else if (name == "dateformat" or name == "date_format") {
+        own.dateFormat = timeFormat(value, "%Y-%m-%d", "dateformat");
+    } else if (name == "timestampformat" or name == "timestamp_format") {
+        own.timestampFormat = timeFormat(value, "%Y-%m-%dT%H:%M:%S.%fZ", "timestampformat");
+    } else if (name == "records") {
+        own.recordType = recordTypeNamed(value.toString());
+    } else if (name == "convert_strings_to_integers") {
+        own.convertsStringsToIntegers = booleanOfValue(value);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+safe func readCopyOption(key: string, values: list[Value], options: JsonReaderOptions): bool {
+    let own = options;
+    let name = lower(key);
+    if (name == "dateformat" or name == "date_format") {
+        let value = requireOne(key, values);
+        own.dateFormat = value.toString();
+    } else if (name == "timestampformat" or name == "timestamp_format") {
+        let value = requireOne(key, values);
+        own.timestampFormat = value.toString();
+    } else if (name == "auto_detect") {
+        if (values.length() == 0) {
+            own.autoDetect = true;
+        } else {
+            own.autoDetect = isTrue(requireOne(key, values));
+            if (own.format == JSON_FORMAT_AUTO_DETECT) {
+                own.format = JSON_FORMAT_NEWLINE_DELIMITED;
+            }
+        }
+    } else if (name == "compression") {
+        own.compression = compressionNamed(requireOne(key, values));
+    } else if (name == "array") {
+        let isArray = values.length() == 0 or isTrue(requireOne(key, values));
+        own.format = if (isArray) { JSON_FORMAT_ARRAY } else { JSON_FORMAT_NEWLINE_DELIMITED };
+    } else {
+        return false;
+    }
+    return true;
+}
+
+# ---- scans
+
+func neededColumn(index: ColumnIndex): NeededColumn {
+    var children: list[NeededColumn] = [];
+    for (child in index.children) {
+        let inner = neededColumn(child);
+        children.push(inner);
+    }
+    return NeededColumn(index.primaryIndex(), children);
+}
+
+## JSONScanGlobalState
+class JsonGlobalState : GlobalTableFunctionState {
+    pub let data: JsonScanData;
+    pub let caster: ChildCaster;
+    ## Of the columns to read.
+    pub var keys: list[string] = [];
+    pub var columns: list[NeededColumn] = [];
+    pub var failsForUnknownKey: bool;
+    ## Whether several threads read parts of one file.
+    pub let readsParts: bool;
+    ## Whether a thread reads the current file from beginning to end. The lock of the scan is held.
+    pub var isFileTaken: bool = false;
+
+    pub func constructor(data: JsonScanData, readsParts: bool) {
+        super();
+        this.data = data;
+        this.caster = allCasts();
+        this.failsForUnknownKey = data.failsForUnknownKey;
+        this.readsParts = readsParts;
+    }
+
+    pub safe func addColumn(key: string, index: ColumnIndex) {
+        let me = this;
+        me.keys.push(key);
+        me.columns.push(neededColumn(index));
+    }
+
+    pub safe func allowUnknownKeys() { let me = this; me.failsForUnknownKey = false; }
+
+    pub safe func takeFile(isTaken: bool) { let me = this; me.isFileTaken = isTaken; }
+
+    pub func capacity(): int { return this.data.options.maximumObjectSize * 2; }
+}
+
+## JSONScanLocalState
+class JsonScanLocalState : LocalTableFunctionState {
+    pub let state: JsonScanState;
+    pub let options: JsonTransformOptions;
+    pub let transformer: JsonTransformer;
+
+    pub func constructor(all: JsonGlobalState) {
+        super();
+        let isStrict = not all.data.options.ignoresErrors;
+        let options = JsonTransformOptions(isStrict, isStrict, false, all.failsForUnknownKey, true,
+            Some(all.data.formats));
+        let state = JsonScanState(all.capacity());
+        this.state = state;
+        this.options = options;
+        this.transformer = JsonTransformer(state.memory, all.caster, options);
+    }
+}
+
+## The part of JSONReader that scans call.
+class JsonFileReader : JsonReader {
+    pub func constructor(context: ClientContextBase, options: JsonReaderOptions, file: OpenFileInfo) {
+        super(context, options, file);
+    }
+
+    pub override func readerType(): string { return "JSON"; }
+
+    pub override func prepareReader(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        let all: JsonGlobalState = globalState as JsonGlobalState;
+        if (all.readsParts) {
+            this.initialize(all.capacity());
+        }
+    }
+
+    pub override func startScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState): bool {
+        let all: JsonGlobalState = globalState as JsonGlobalState;
+        let mine: JsonScanLocalState = localState as JsonScanLocalState;
+        mine.state.resetForNextBuffer();
+        let readsWholeFile = not all.readsParts or this.format != JSON_FORMAT_NEWLINE_DELIMITED;
+        if (readsWholeFile) {
+            if (all.isFileTaken) {
+                return false;
+            }
+            all.takeFile(true);
+        }
+        return this.startState(mine.state, readsWholeFile);
+    }
+
+    pub override func scan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState, chunk: DataChunk): bool {
+        let all: JsonGlobalState = globalState as JsonGlobalState;
+        let mine: JsonScanLocalState = localState as JsonScanLocalState;
+        let count = this.readDocuments(mine.state);
+        if (all.keys.length() > 0 and count > 0) {
+            if (all.data.options.scanType == JSON_SCAN_READ_JSON_OBJECTS) {
+                writeTexts(mine.state, count, chunk.data[0]);
+            } else if (not this.writeColumns(all, mine, count, chunk)) {
+                return false;
+            }
+        }
+        chunk.setCardinality(count);
+        return count > 0;
+    }
+
+    ## ReadJSONFunction, but for the number of rows.
+    func writeColumns(all: JsonGlobalState, mine: JsonScanLocalState, count: int, chunk: DataChunk): bool {
+        let values = mine.state.values(count);
+        let transformer = mine.transformer;
+        var isDone = false;
+        if (all.data.options.recordType == JSON_RECORD_RECORDS) {
+            var results: list[Vector] = [];
+            for (i in 0..this.columnIds.length()) {
+                let vector = chunk.data[i];
+                results.push(vector);
+            }
+            isDone = transformer.objects(values, all.keys, results, all.columns, all.failsForUnknownKey);
+        } else {
+            isDone = transformer.transform(values, chunk.data[0], Some(all.columns[0]));
+        }
+        if (isDone) {
+            return true;
+        }
+        let hint = if (all.data.options.autoDetect) {
+            "\nTry increasing 'sample_size', reducing 'maximum_depth', specifying 'columns', 'format' or 'records' "
+                + "manually, setting 'ignore_errors' to true, or setting 'union_by_name' to true when reading multiple "
+                + "files with a different structure."
+        } else {
+            "\nTry setting 'auto_detect' to true, specifying 'format' or 'records' manually, or setting "
+                + "'ignore_errors' to true."
+        };
+        let options = mine.options;
+        this.addTransformError(mine.state, options.objectIndex, options.errorMessage + hint);
+        return false;
+    }
+
+    pub override func finishFile(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        let all: JsonGlobalState = globalState as JsonGlobalState;
+        all.takeFile(false);
+    }
+
+    pub override func progressInFile(context: ClientContextBase): float { return this.progress(); }
+}
+
+## ReadJSONObjectsFunction
+func writeTexts(state: JsonScanState, count: int, result: Vector) {
+    for (i in 0..count) {
+        if (state.valueAt(i) == 0) {
+            flatSetNull(result, i);
+        } else {
+            addString(result, result.data + i * 16, state.textAt(i), state.textSizeAt(i));
+        }
+    }
+}
+
+# ---- the format
+
+## The columns with names that differ in more than their case.
+func withoutCollisions(names: list[string]): list[string] {
+    var counts: dict[string, int] = {};
+    var out: list[string] = [];
+    for (given in names) {
+        var name = given;
+        while (counts.contains(lower(name))) {
+            let count = (counts.get(lower(name)) ?? 0) + 1;
+            counts[lower(name)] = count;
+            name = name + "_" + count.to_string();
+        }
+        counts[lower(name)] = 0;
+        out.push(name);
+    }
+    return out;
+}
+
+## The readers that have looked for the columns read the files too, if they are all open still.
+func reuseReaders(data: MultiFileBindData, union: list[JsonUnionData], fileCount: int) {
+    if (union.length() < fileCount) {
+        return;
+    }
+    for (one in union) {
+        if (not one.json.isOpen()) {
+            return;
+        }
+    }
+    var readers: list[BaseUnionData] = [];
+    for (one in union) {
+        one.setColumns(data.names, data.types);
+        one.json.setColumns(columnDefinitionsOf(data.names, data.types));
+        one.json.reset();
+        readers.push(one);
+    }
+    let given = data;
+    safe {
+        given.unionReaders = readers;
+    }
+}
+
+func isAddedColumn(added: MultiFileReaderBindData, index: ColumnIndex): bool {
+    let column = index.primaryIndex();
+    if (index.isVirtualColumn() or column == added.filenameColumn) {
+        return true;
+    }
+    for (partition in added.hivePartitions) {
+        if (partition.index == column) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## JSONMultiFileInfo
+pub class JsonFormat : MultiFileFormat {
+    pub func constructor() { super(); }
+
+    pub override func makeOptions(context: ClientContextBase, info: TableFunctionInfo?): BaseFileReaderOptions {
+        let options = JsonReaderOptions();
+        match (info) {
+            Some(given) => {
+                let scan: JsonScanInfo = given as JsonScanInfo;
+                safe {
+                    options.scanType = scan.scanType;
+                    options.format = scan.format;
+                    options.recordType = scan.recordType;
+                    options.autoDetect = scan.autoDetect;
+                    if (scan.scanType == JSON_SCAN_READ_JSON_OBJECTS) {
+                        options.types.push(jsonType());
+                        options.names.push("json");
+                    }
+                }
+            }
+            None => {
+                safe {
+                    options.recordType = JSON_RECORD_RECORDS;
+                }
+            }
+        }
+        return JsonFileReaderOptions(options);
+    }
+
+    pub override func parseCopyOption(context: ClientContextBase, key: string, values: list[Value],
+        options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]): bool {
+        return readCopyOption(key, values, jsonOptionsOf(options));
+    }
+
+    pub override func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        return readOption(context, key, value, jsonOptionsOf(options));
+    }
+
+    pub override func finishCopyOptions(context: ClientContextBase, options: BaseFileReaderOptions,
+        names: list[string], types: list[LogicalType]) {
+        let own = jsonOptionsOf(options);
+        safe {
+            own.names = names;
+            own.types = types;
+            if (own.autoDetect and own.format != JSON_FORMAT_ARRAY) {
+                own.format = JSON_FORMAT_AUTO_DETECT;
+            }
+        }
+    }
+
+    pub override func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        return JsonScanData(jsonOptionsOf(options));
+    }
+
+    pub override func bindReader(context: ClientContextBase, data: MultiFileBindData) {
+        let json = jsonDataOf(data);
+        let options = json.options;
+        checkColumns(options);
+        json.initializeFormats();
+        var names = options.names;
+        var types = options.types;
+        var union: list[JsonUnionData] = [];
+        let files = allFiles(data.files);
+        if (options.autoDetect or options.recordType == JSON_RECORD_AUTO_DETECT) {
+            let hasLimit = not data.options.unionByName and options.maximumSampleFiles < files.length();
+            let looked = if (hasLimit) { options.maximumSampleFiles } else { files.length() };
+            for (i in 0..looked) {
+                let reader = JsonFileReader(context, options, files[i]);
+                union.push(JsonUnionData(files[i], reader));
+            }
+            let found = detectColumns(context, options, json.formats, allCasts(), union, names.length() > 0);
+            json.setDetected(found);
+            options.setRecordType(found.recordType);
+            if (names.length() == 0) {
+                names = found.names;
+                types = found.types;
+            }
+        }
+        json.setKeys(names);
+        bindFileOptions(data, names, types);
+        if (options.autoDetect) {
+            data.setColumns(withoutCollisions(data.names), data.types);
+        }
+        reuseReaders(data, union, files.length());
+    }
+
+    ## MaxThreads
+    pub override func threadLimit(data: MultiFileBindData, state: MultiFileGlobalState, expandResult: int): int {
+        if (expandResult == FILE_EXPAND_MULTIPLE_FILES) {
+            return -1;
+        }
+        let json = jsonDataOf(data);
+        return json.maxThreads;
+    }
+
+    pub override func makeGlobalState(context: ClientContextBase, data: MultiFileBindData,
+        state: MultiFileGlobalState): GlobalTableFunctionState {
+        let json = jsonDataOf(data);
+        let threads = context.taskScheduler().numberOfThreads();
+        let out = JsonGlobalState(json, data.files.getTotalFileCount() < threads);
+        for (index in state.columnIndexes) {
+            if (not isAddedColumn(data.reader, index)) {
+                out.addColumn(json.keys[index.primaryIndex()], index);
+            }
+        }
+        if (out.keys.length() < json.keys.length() or data.options.unionByName) {
+            out.allowUnknownKeys();
+        }
+        return out;
+    }
+
+    pub override func makeLocalState(context: ClientContextBase, globalState: GlobalTableFunctionState):
+        LocalTableFunctionState {
+        let all: JsonGlobalState = globalState as JsonGlobalState;
+        return JsonScanLocalState(all);
+    }
+
+    pub override func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        union: BaseUnionData, data: MultiFileBindData): BaseFileReader {
+        let json = jsonDataOf(data);
+        let reader = JsonFileReader(context, json.options, union.file);
+        reader.setColumns(columnDefinitionsOf(union.names, union.types));
+        return reader;
+    }
+
+    pub override func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        file: OpenFileInfo, fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        let json = jsonDataOf(data);
+        let reader = JsonFileReader(context, json.options, file);
+        reader.setColumns(columnDefinitionsOf(data.names, data.types));
+        return reader;
+    }
+
+    pub override func finishReading(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState) {
+        let mine: JsonScanLocalState = localState as JsonScanLocalState;
+        mine.state.resetForNextBuffer();
+        mine.state.forget();
+    }
+
+    ## GetCardinality; the average number of rows of a file is 42 when it is not known.
+    pub override func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int):
+        NodeStatistics {
+        let json = jsonDataOf(data);
+        let rows = if (json.estimatedRowsOfFile >= 0) { json.estimatedRowsOfFile } else { 42 };
+        return NodeStatistics(true, rows * fileCount);
+    }
+
+    pub override func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_FALLBACK, "json"); }
+}
+
+## The beginning of BindReader.
+func checkColumns(options: JsonReaderOptions) {
+    let count = options.types.length();
+    let own = options;
+    if (options.recordType == JSON_RECORD_AUTO_DETECT and count > 1) {
+        options.setRecordType(JSON_RECORD_RECORDS);
+    }
+    if (count > 0) {
+        safe {
+            own.autoDetect = false;
+        }
+    }
+    if (not options.autoDetect) {
+        if (count == 0) {
+            throw BinderException("When auto_detect=false, read_json requires columns to be specified through the "
+                + "\"columns\" parameter.");
+        }
+        if (options.recordType == JSON_RECORD_VALUES and count != 1) {
+            throw BinderException("read_json requires a single column to be specified through the \"columns\" "
+                + "parameter when \"records\" is set to 'false'.");
+        }
+    }
+}

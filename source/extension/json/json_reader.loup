@@ -1,0 +1,1039 @@
+@mode(host.dual)
+
+# Reads the documents of one file, a chunk at a time.
+# Upstream: extension/json/json_reader.cpp, extension/json/include/json_reader.hpp.
+#
+# A file is read by one thread from the first to the last buffer, or, when its documents are lines, by several threads
+# that each take the next buffer. Then a document can begin in the buffer of one thread and end in that of another:
+# who has the end copies the beginning in front of it. So each buffer has two users, and is there until both are done.
+#
+# Differs from upstream: a buffer does not know its reader, which the state of the thread has. The checks that upstream
+# makes for files that are not on a disk (a handle for each thread) wait for such files (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.exception import (InternalException, InvalidInputException);
+from common.file_open_flags import (FILE_FLAGS_READ, FILE_LOCK_NONE, FileOpenFlags);
+from common.file_system import (FileHandle);
+from common.multi_file.base_file_reader import (BaseFileReader);
+from common.open_file_info import (OpenFileInfo);
+from common.operator.integer_cast_operator import (isSpace);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from extension.json.json_reader_options import (JSON_FORMAT_ARRAY, JSON_FORMAT_AUTO_DETECT,
+    JSON_FORMAT_NEWLINE_DELIMITED, JSON_FORMAT_UNSTRUCTURED, JSON_RECORD_AUTO_DETECT, JSON_RECORD_RECORDS,
+    JSON_RECORD_VALUES, JSON_SCAN_READ_JSON_OBJECTS, JsonReaderOptions);
+from lib.yyjson.json_reader import (JSON_READ_SUCCESS, JsonMemory);
+from lib.yyjson.json_tags import (JSON_READ_IN_PLACE, JSON_READ_STOP, TYPE_ARRAY, TYPE_OBJECT);
+from lib.yyjson.json_value import (jsonFirst, jsonLength, jsonTypeOf);
+from os.memory import (copyMemory, fillMemory, load64, load8, loadString, store64);
+from platform.thread import (AtomicWord, Lock, sleepMicros);
+
+const NEWLINE: int = 10;
+const QUOTE: int = 34;
+const COMMA: int = 44;
+const OPEN_BRACKET: int = 91;
+const BACKSLASH: int = 92;
+const CLOSE_BRACKET: int = 93;
+const OPEN_BRACE: int = 123;
+const CLOSE_BRACE: int = 125;
+
+## How many bytes of 0 the parser wants behind a document (YYJSON_PADDING_SIZE).
+const PADDING: int = 4;
+
+# ---- the file
+
+## JSONFileHandle
+class JsonFile {
+    let handle: FileHandle;
+    pub var isOpen: bool = true;
+    pub let canSeek: bool;
+    pub let isPipe: bool;
+    pub let size: int;
+    var position: int = 0;
+    var requestedReads: int = 0;
+    let actualReads: AtomicWord;
+    pub var isLastRequested: bool = false;
+    ## What a pipe gave: it can be read from the start again.
+    var kept: list[AllocatedData] = [];
+    var keptSize: int = 0;
+
+    pub func constructor(handle: FileHandle) {
+        this.handle = handle;
+        this.canSeek = handle.canSeek();
+        this.isPipe = handle.isPipe();
+        this.size = handle.getFileSize();
+        this.actualReads = AtomicWord(0);
+    }
+
+    pub func remaining(): int { return this.size - this.position; }
+
+    pub safe func close() {
+        let me = this;
+        if (me.isOpen and not me.isPipe) {
+            me.handle.close();
+            me.isOpen = false;
+        }
+    }
+
+    pub safe func reset() {
+        let me = this;
+        me.position = 0;
+        me.requestedReads = 0;
+        me.actualReads.store(0);
+        me.isLastRequested = false;
+        if (me.isOpen and not me.isPipe) {
+            me.handle.reset();
+        }
+    }
+
+    ## GetPositionAndSize: takes the next part for a thread, which reads it later with readAt. The part as position and
+    ## size, or a size below 0 when there is none.
+    pub safe func takePart(wanted: int): (int, int) {
+        let me = this;
+        if (me.isLastRequested) {
+            return (0, -1);
+        }
+        let position = me.position;
+        let left = me.remaining();
+        let size = if (wanted < left) { wanted } else { left };
+        me.position = position + size;
+        me.requestedReads = me.requestedReads + 1;
+        if (size == 0) {
+            me.isLastRequested = true;
+        }
+        return (position, size);
+    }
+
+    ## ReadAtPosition
+    pub safe func readAt(target: int, size: int, position: int) {
+        let me = this;
+        if (me.isPipe) {
+            throw InternalException("ReadAtPosition is not supported for pipes");
+        }
+        if (size != 0) {
+            me.handle.readAt(target, size, position);
+        }
+        let done = me.actualReads.add(1) + 1;
+        if (done > me.requestedReads) {
+            throw InternalException("JSONFileHandle performed more actual reads than requested reads");
+        }
+        if (me.isLastRequested and done == me.requestedReads) {
+            me.close();
+        }
+    }
+
+    ## ReadInternal: less than `size` only at the end.
+    safe func readFully(target: int, size: int): int {
+        let me = this;
+        var total = 0;
+        var isAtEnd = false;
+        while (total < size and not isAtEnd) {
+            let n = me.handle.read(target + total, size - total);
+            total = total + n;
+            isAtEnd = n == 0;
+        }
+        return total;
+    }
+
+    ## ReadFromCache
+    safe func readKept(target: int, wanted: int): int {
+        let me = this;
+        var total = 0;
+        var offset = 0;
+        for (part in me.kept) {
+            if (total < wanted and me.position < offset + part.size) {
+                let within = me.position - offset;
+                let left = part.size - within;
+                let n = if (left < wanted - total) { left } else { wanted - total };
+                copyMemory(target + total, part.address + within, n);
+                total = total + n;
+                me.position = me.position + n;
+            }
+            offset = offset + part.size;
+        }
+        return total;
+    }
+
+    ## Read: what comes next. -1 when the end was reported already, 0 to report it.
+    pub safe func read(target: int, wanted: int): int {
+        let me = this;
+        if (me.isLastRequested) {
+            return -1;
+        }
+        var total = 0;
+        if (me.position < me.keptSize) {
+            total = me.readKept(target, wanted);
+        }
+        let start = target + total;
+        let n = me.readFully(start, wanted - total);
+        if (me.isPipe and n != 0) {
+            let part = defaultAllocator().newData(n);
+            copyMemory(part.address, start, n);
+            me.kept.push(part);
+            me.keptSize = me.keptSize + n;
+        }
+        me.position = me.position + n;
+        total = total + n;
+        if (total == 0) {
+            me.isLastRequested = true;
+        }
+        return total;
+    }
+}
+
+# ---- buffers and the state of a thread
+
+## JSONBufferHandle
+class JsonBuffer {
+    pub let index: int;
+    ## How many threads still need it.
+    pub let users: AtomicWord;
+    pub let data: AllocatedData;
+    ## Where the data ends and starts.
+    pub let size: int;
+    pub let start: int;
+
+    pub func constructor(index: int, users: int, data: AllocatedData, size: int, start: int) {
+        this.index = index;
+        this.users = AtomicWord(users);
+        this.data = data;
+        this.size = size;
+        this.start = start;
+    }
+}
+
+## JSONReaderScanState: what a thread has of a file.
+pub class JsonScanState {
+    pub let memory: JsonMemory;
+    pub let capacity: int;
+    pub var bufferIndex: int = -1;
+    ## Whether the thread reads the file alone, from its beginning to its end.
+    pub var readsWholeFile: bool = false;
+    ## A buffer that nobody needs.
+    pub var free: AllocatedData? = None;
+    pub var needsToRead: bool = false;
+    pub var readPosition: int = 0;
+    pub var readSize: int = 0;
+    ## The documents that were read last. For each: the value or 0, then the address and the size of its text.
+    pub var count: int = 0;
+    let documents: AllocatedData;
+    pub var current: JsonBuffer? = None;
+    pub var reader: JsonReader? = None;
+    ## The current buffer.
+    pub var address: int = 0;
+    pub var size: int = 0;
+    pub var offset: int = 0;
+    ## What was left of the buffer before: a document without its end.
+    pub var remainderSize: int = 0;
+    pub var remainderOffset: int = 0;
+    pub var documentsInBuffer: int = 0;
+    pub var isFirstScan: bool = false;
+    pub var isLast: bool = false;
+
+    pub func constructor(capacity: int) {
+        this.memory = JsonMemory();
+        this.capacity = capacity;
+        this.documents = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 24);
+    }
+
+    pub func valueAt(row: int): int { return load64(this.documents.address + row * 24); }
+    pub func textAt(row: int): int { return load64(this.documents.address + row * 24 + 8); }
+    pub func textSizeAt(row: int): int { return load64(this.documents.address + row * 24 + 16); }
+
+    pub func values(count: int): list[int] {
+        var out: list[int] = [];
+        for (i in 0..count) {
+            out.push(this.valueAt(i));
+        }
+        return out;
+    }
+
+    ## Adds a document.
+    pub safe func add(value: int, text: int, size: int) {
+        let me = this;
+        let a = me.documents.address + me.count * 24;
+        store64(a, value);
+        store64(a + 8, text);
+        store64(a + 16, size);
+        me.count = me.count + 1;
+    }
+
+    pub safe func resetForNextParse() {
+        let me = this;
+        me.memory.reset();
+        me.count = 0;
+    }
+
+    ## ClearBufferHandle: the thread is done with its buffer.
+    pub safe func leaveBuffer() {
+        let me = this;
+        match (me.current) {
+            Some(buffer) => {
+                let reader = me.reader!;
+                me.current = None;
+                if (reader.leaveBuffer(buffer, me.documentsInBuffer)) {
+                    me.free = Some(buffer.data);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe func resetForNextBuffer() {
+        let me = this;
+        me.leaveBuffer();
+        me.bufferIndex = -1;
+        me.size = 0;
+        me.count = 0;
+        me.isLast = false;
+        me.readsWholeFile = false;
+    }
+
+    ## Has a buffer that is no other's, at `address`.
+    pub safe func ensureBuffer() {
+        let me = this;
+        if (me.free.is_none()) {
+            let data = defaultAllocator().newData(me.capacity);
+            me.free = Some(data);
+            me.address = data.address;
+        }
+    }
+
+    pub safe func useBuffer(data: AllocatedData) {
+        let me = this;
+        me.free = Some(data);
+        me.address = data.address;
+    }
+
+    ## The buffer goes to the reader.
+    pub safe func giveBuffer(buffer: JsonBuffer) {
+        let me = this;
+        me.free = None;
+        me.current = Some(buffer);
+    }
+
+    pub safe func start(reader: JsonReader, readsWholeFile: bool) {
+        let me = this;
+        me.reader = Some(reader);
+        me.isFirstScan = true;
+        me.readsWholeFile = readsWholeFile;
+    }
+
+    ## Lets go of the file, once it is read.
+    pub safe func forget() {
+        let me = this;
+        me.current = None;
+        me.reader = None;
+        me.isFirstScan = false;
+    }
+}
+
+# ---- finding documents in a text
+
+## The first place from `offset` on that is no space.
+func afterSpace(data: int, offset: int, size: int): int {
+    var at = offset;
+    while (at < size and isSpace(load8(data + at))) {
+        at = at + 1;
+    }
+    return at;
+}
+
+## NextNewline: its address, or 0.
+func nextNewline(data: int, size: int): int {
+    for (a in data..data + size) {
+        if (load8(a) == NEWLINE) {
+            return a;
+        }
+    }
+    return 0;
+}
+
+## PreviousNewline: the last one before `end`, or the first byte.
+func previousNewline(end: int, size: int): int {
+    let first = end - size;
+    var a = end - 1;
+    while (a > first and load8(a) != NEWLINE) {
+        a = a - 1;
+    }
+    return a;
+}
+
+## NextJSONDefault: behind the object, array or text at `data`.
+func endOfNested(data: int, end: int): int {
+    var a = data;
+    var depth = 0;
+    while (a != end) {
+        let c = load8(a);
+        a = a + 1;
+        var closes = false;
+        if (c == OPEN_BRACE or c == OPEN_BRACKET) {
+            depth = depth + 1;
+        } else if (c == CLOSE_BRACE or c == CLOSE_BRACKET) {
+            depth = depth - 1;
+            closes = true;
+        } else if (c == QUOTE) {
+            closes = true;
+            var isInside = true;
+            while (isInside and a != end) {
+                let inner = load8(a);
+                a = a + 1;
+                if (inner == QUOTE) {
+                    isInside = false;
+                } else if (inner == BACKSLASH and a != end) {
+                    a = a + 1;
+                }
+            }
+        }
+        if (closes and depth == 0) {
+            return a;
+        }
+    }
+    return a;
+}
+
+## NextJSON: behind the document that begins at `data`; 0 when it does not end within `size` bytes.
+func endOfDocument(data: int, size: int): int {
+    let end = data + size;
+    let c = load8(data);
+    var a = data;
+    if (c == OPEN_BRACE or c == OPEN_BRACKET or c == QUOTE) {
+        a = endOfNested(data, end);
+    } else {
+        while (a != end and load8(a) != COMMA and load8(a) != CLOSE_BRACKET) {
+            a = a + 1;
+        }
+    }
+    return if (a == end) { 0 } else { a };
+}
+
+## Whether the array holds records: when it is empty, or its first element is an object.
+func recordTypeOfArray(array: int): int {
+    return if (jsonLength(array) == 0 or jsonTypeOf(jsonFirst(array)) == TYPE_OBJECT) { JSON_RECORD_RECORDS } else {
+        JSON_RECORD_VALUES };
+}
+
+## DetectFormatAndRecordType
+func detectFormat(data: int, size: int): (int, int) {
+    let memory = JsonMemory();
+    let lineEnd = nextNewline(data, size);
+    if (lineEnd != 0) {
+        let lineSize = afterSpace(data, lineEnd - data, size);
+        let document = memory.read(data, lineSize);
+        if (document != 0) {
+            let kind = jsonTypeOf(document);
+            if (kind == TYPE_ARRAY and lineSize == size) {
+                return (JSON_FORMAT_ARRAY, recordTypeOfArray(document));
+            }
+            return (JSON_FORMAT_NEWLINE_DELIMITED, if (kind == TYPE_OBJECT) { JSON_RECORD_RECORDS } else {
+                JSON_RECORD_VALUES });
+        }
+    }
+    let offset = afterSpace(data, 0, size);
+    let remaining = size - offset;
+    if (remaining == 0 or load8(data + offset) == OPEN_BRACE) {
+        return (JSON_FORMAT_UNSTRUCTURED, JSON_RECORD_RECORDS);
+    }
+    if (load8(data + offset) != OPEN_BRACKET) {
+        return (JSON_FORMAT_UNSTRUCTURED, JSON_RECORD_VALUES);
+    }
+    let document = memory.read(data + offset, remaining, JSON_READ_STOP);
+    if (document != 0) {
+        if (afterSpace(data, offset + memory.bytesRead, size) != size) {
+            return (JSON_FORMAT_UNSTRUCTURED, JSON_RECORD_VALUES);
+        }
+        return (JSON_FORMAT_ARRAY, recordTypeOfArray(document));
+    }
+    # The array is broken or larger than the buffer. Upstream looks for the end one byte early.
+    let inside = afterSpace(data, offset + 1, remaining - 1);
+    let isRecords = size == inside or load8(data + inside) == OPEN_BRACE;
+    return (JSON_FORMAT_ARRAY, if (isRecords) { JSON_RECORD_RECORDS } else { JSON_RECORD_VALUES });
+}
+
+## StringUtil::SkipBOM: whether the text begins with a byte order mark.
+func hasByteOrderMark(data: int, size: int): bool {
+    return size >= 3 and load8(data) == 239 and load8(data + 1) == 187 and load8(data + 2) == 191;
+}
+
+# ---- the reader
+
+## JSONReader, up to what the scans of several files want: that is in json_multi_file_info.loup.
+pub abstract class JsonReader : BaseFileReader {
+    let context: ClientContextBase;
+    pub let options: JsonReaderOptions;
+    ## These two begin as the options say, and are found out where those do not.
+    pub var format: int;
+    pub var recordType: int;
+    var opened: JsonFile? = None;
+    pub var isInitialized: bool = false;
+    var buffers: dict[int, JsonBuffer] = {};
+    ## For each buffer how many documents it has, -1 while that is not known.
+    var documentCounts: list[int] = [];
+    var hasThrown: bool = false;
+    ## What was read to find out the format.
+    var detected: AllocatedData? = None;
+    var detectedSize: int = 0;
+    # JSONError: the first error in the file.
+    var errorBuffer: int = -1;
+    var errorDocument: int = 0;
+    var errorMessage: string = "";
+    pub let lock: Lock;
+
+    pub func constructor(context: ClientContextBase, options: JsonReaderOptions, file: OpenFileInfo) {
+        super(file);
+        this.context = context;
+        this.options = options;
+        this.format = options.format;
+        this.recordType = options.recordType;
+        this.lock = Lock();
+    }
+
+    pub func isOpen(): bool {
+        return match (this.opened) { Some(file) => { file.isOpen } None => { false } };
+    }
+
+    func theFile(): JsonFile {
+        return this.opened!;
+    }
+
+    pub func fileSize(): int {
+        let file = this.theFile();
+        return file.size;
+    }
+
+    ## OpenJSONFile
+    safe func open() {
+        let me = this;
+        if (not me.isOpen()) {
+            let flags = FileOpenFlags(FILE_FLAGS_READ, FILE_LOCK_NONE, me.options.compression);
+            let handle = me.context.fileSystem().openFile(me.file.path, flags, None);
+            me.opened = Some(JsonFile(handle));
+        }
+        me.reset();
+    }
+
+    pub safe func reset() {
+        let me = this;
+        me.isInitialized = false;
+        me.buffers = {};
+        me.documentCounts = [];
+        me.detected = None;
+        me.detectedSize = 0;
+        match (me.opened) {
+            Some(file) => { file.reset(); }
+            None => {}
+        }
+    }
+
+    ## GetProgress
+    pub func progress(): float {
+        match (this.opened) {
+            Some(file) => {
+                return if (file.size == 0) { 0.0 } else {
+                    100.0 - 100.0 * (file.remaining() as float) / (file.size as float) };
+            }
+            None => { return 0.0; }
+        }
+    }
+
+    # ---- buffers
+
+    ## GetBufferIndex. The lock of the scan is held when several threads read the file.
+    safe func nextBufferIndex(): int {
+        let me = this;
+        me.lock.acquire();
+        let index = me.documentCounts.length();
+        me.documentCounts.push(-1);
+        me.lock.release();
+        return index;
+    }
+
+    ## InsertBuffer
+    safe func insertBuffer(buffer: JsonBuffer) {
+        let me = this;
+        me.lock.acquire();
+        me.buffers[buffer.index] = buffer;
+        me.lock.release();
+    }
+
+    ## GetBuffer
+    func bufferAt(index: int): JsonBuffer? {
+        this.lock.acquire();
+        let found = this.buffers.get(index);
+        this.lock.release();
+        return found;
+    }
+
+    ## RemoveBuffer
+    safe func removeBuffer(index: int) {
+        let me = this;
+        me.lock.acquire();
+        me.buffers.remove(index);
+        me.lock.release();
+    }
+
+    ## DecrementBufferUsage: whether nobody needs the buffer any more.
+    pub safe func leaveBuffer(buffer: JsonBuffer, documents: int): bool {
+        let me = this;
+        me.lock.acquire();
+        me.documentCounts[buffer.index] = documents;
+        let error = me.errorToThrow();
+        me.lock.release();
+        if (error != "") {
+            throw InvalidInputException(error);
+        }
+        if (buffer.users.add(-1) == 1) {
+            me.removeBuffer(buffer.index);
+            return true;
+        }
+        return false;
+    }
+
+    # ---- errors
+
+    ## AddError, and ThrowErrorsIfPossible. An error is thrown once all buffers before it are read: only then it is
+    ## known in which line it is, and that there is none before it.
+    safe func addError(state: JsonScanState, document: int, message: string) {
+        let me = this;
+        let buffer = state.current!;
+        let index = buffer.index;
+        me.lock.acquire();
+        let isFirst = me.errorBuffer < 0 or index < me.errorBuffer
+            or index == me.errorBuffer and document <= me.errorDocument;
+        if (isFirst) {
+            me.errorBuffer = index;
+            me.errorDocument = document;
+            me.errorMessage = message;
+        }
+        let error = me.errorToThrow();
+        me.lock.release();
+        if (error != "") {
+            throw InvalidInputException(error);
+        }
+    }
+
+    ## TryGetLineNumber and ThrowErrorsIfPossible, up to the throw; "" when there is nothing to throw. The lock is held.
+    safe func errorToThrow(): string {
+        let me = this;
+        if (me.errorBuffer < 0) {
+            return "";
+        }
+        var line = me.errorDocument;
+        for (i in 0..me.errorBuffer) {
+            if (me.documentCounts[i] == -1) {
+                return "";
+            }
+            line = line + me.documentCounts[i];
+        }
+        me.hasThrown = true;
+        return me.errorMessage.replace("{line}", (line + 1).to_string());
+    }
+
+    func unitName(): string {
+        return if (this.options.format == JSON_FORMAT_NEWLINE_DELIMITED) { "line" } else { "record/value" };
+    }
+
+    ## AddParseError
+    safe func addParseError(state: JsonScanState, message: string, position: int, extra: string) {
+        let me = this;
+        let mine = state;
+        me.addError(state, state.documentsInBuffer + 1, "Malformed JSON in file \"" + me.fileName() + "\", at byte "
+            + (position + 1).to_string() + " in " + me.unitName() + " {line}: " + message + ". " + extra);
+        # it cannot be thrown yet: the buffer is done
+        mine.offset = 0;
+        mine.count = 0;
+    }
+
+    ## AddTransformError
+    pub safe func addTransformError(state: JsonScanState, row: int, message: string) {
+        let me = this;
+        let mine = state;
+        me.addError(state, state.documentsInBuffer - state.count + row, "JSON transform error in file \""
+            + me.fileName() + "\", in " + me.unitName() + " {line}: " + message);
+        mine.offset = mine.size;
+        mine.count = 0;
+    }
+
+    ## HasThrown
+    func isGivenUp(): bool {
+        if (this.context.isInterrupted()) {
+            return true;
+        }
+        this.lock.acquire();
+        let out = this.hasThrown;
+        this.lock.release();
+        return out;
+    }
+
+    ## ThrowObjectSizeError
+    func refuseObjectSize(size: int) {
+        throw InvalidInputException("\"maximum_object_size\" of " + this.options.maximumObjectSize.to_string()
+            + " bytes exceeded while reading file \"" + this.fileName() + "\" (>" + size.to_string()
+            + " bytes).\n Try increasing \"maximum_object_size\".");
+    }
+
+    # ---- reading
+
+    ## Initialize: opens the file, and finds out its format unless that is known.
+    pub safe func initialize(capacity: int) {
+        let me = this;
+        if (me.isInitialized) {
+            throw InternalException("JSON InitializeScan called twice on the same reader without resetting");
+        }
+        if (not me.isOpen()) {
+            me.open();
+        }
+        me.isInitialized = true;
+        if (me.recordType == JSON_RECORD_AUTO_DETECT or me.format == JSON_FORMAT_AUTO_DETECT) {
+            me.detect(capacity);
+        }
+    }
+
+    ## AutoDetect
+    safe func detect(capacity: int) {
+        let me = this;
+        let data = defaultAllocator().newData(capacity);
+        let file = me.theFile();
+        let size = file.read(data.address, capacity - PADDING);
+        if (size <= 0) {
+            return;
+        }
+        fillMemory(data.address + size, 0, PADDING);
+        let found = detectFormat(data.address, size);
+        if (me.format == JSON_FORMAT_AUTO_DETECT) {
+            me.format = found.0;
+        }
+        if (me.recordType == JSON_RECORD_AUTO_DETECT) {
+            me.recordType = found.1;
+        }
+        # the first buffer of the scan is this one
+        if (not file.isPipe) {
+            me.detected = Some(data);
+            me.detectedSize = size;
+        } else {
+            file.reset();
+        }
+    }
+
+    ## InitializeScan: whether there is something to read.
+    pub safe func startState(state: JsonScanState, readsWholeFile: bool): bool {
+        let me = this;
+        if (not readsWholeFile and me.format != JSON_FORMAT_NEWLINE_DELIMITED) {
+            throw InternalException("JSON Partial scans are only possible on ND json");
+        }
+        state.start(me, readsWholeFile);
+        return readsWholeFile or me.takeBuffer(state);
+    }
+
+    ## PrepareBufferForRead
+    safe func takeBuffer(state: JsonScanState): bool {
+        let me = this;
+        let mine = state;
+        match (me.detected) {
+            Some(data) => {
+                if (me.documentCounts.length() != 0 or me.detectedSize == 0 or state.remainderSize != 0) {
+                    throw InternalException("Invalid re-use of auto-detect data in JSON");
+                }
+                mine.bufferIndex = me.nextBufferIndex();
+                mine.size = me.detectedSize;
+                mine.useBuffer(data);
+                mine.remainderSize = 0;
+                mine.needsToRead = false;
+                mine.isLast = false;
+                mine.offset = 0;
+                me.detected = None;
+                me.detectedSize = 0;
+                return true;
+            }
+            None => {}
+        }
+        if (not me.isOpen()) {
+            return false;
+        }
+        let file = me.theFile();
+        if (file.isLastRequested) {
+            return false;
+        }
+        if (state.readsWholeFile or not file.canSeek) {
+            return me.readNow(state, file);
+        }
+        # PrepareBufferSeek
+        let part = file.takePart(state.capacity / 2 - state.remainderSize - PADDING);
+        if (part.1 < 0) {
+            return false;
+        }
+        mine.readPosition = part.0;
+        mine.readSize = part.1;
+        mine.bufferIndex = me.nextBufferIndex();
+        mine.isLast = part.1 == 0;
+        mine.needsToRead = true;
+        mine.size = 0;
+        return true;
+    }
+
+    ## PrepareForReadInternal
+    safe func prepareToRead(state: JsonScanState) {
+        state.leaveBuffer();
+        state.ensureBuffer();
+        if (state.readsWholeFile and state.remainderSize > 0) {
+            copyMemory(state.address, state.address + state.remainderOffset, state.remainderSize);
+        }
+    }
+
+    ## ReadNextBufferNoSeek
+    safe func readNow(state: JsonScanState, file: JsonFile): bool {
+        let me = this;
+        let mine = state;
+        # what the thread before has of the first document goes in front
+        let start = if (state.readsWholeFile) { state.remainderSize } else { me.options.maximumObjectSize };
+        mine.bufferIndex = me.nextBufferIndex();
+        me.prepareToRead(state);
+        let size = file.read(state.address + start, state.capacity - start - PADDING);
+        if (size < 0) {
+            return false;
+        }
+        mine.isLast = size == 0;
+        if (mine.isLast) {
+            file.close();
+        }
+        mine.size = start + size;
+        mine.offset = if (state.readsWholeFile) { 0 } else { start };
+        mine.needsToRead = false;
+        mine.remainderSize = 0;
+        return true;
+    }
+
+    ## ReadNextBufferSeek
+    safe func readLater(state: JsonScanState) {
+        let me = this;
+        let mine = state;
+        me.prepareToRead(state);
+        let start = me.options.maximumObjectSize;
+        if (state.readSize > 0) {
+            let file = me.theFile();
+            file.readAt(state.address + start, state.readSize, state.readPosition);
+        }
+        mine.size = start + state.readSize;
+        mine.offset = start;
+        mine.remainderSize = 0;
+    }
+
+    ## SkipOverArrayStart
+    safe func enterArray(state: JsonScanState) {
+        let me = this;
+        let mine = state;
+        let data = state.address;
+        let size = state.size;
+        mine.offset = afterSpace(data, state.offset, size);
+        if (mine.offset == size) {
+            return;
+        }
+        let first = load8(data + mine.offset);
+        if (first != OPEN_BRACKET) {
+            throw InvalidInputException("Expected top-level JSON array with format='array', but first character is '"
+                + loadString(data + mine.offset, 1) + "' in file \"" + me.fileName()
+                + "\".\n Try setting format='auto' or format='newline_delimited'.");
+        }
+        mine.offset = afterSpace(data, mine.offset + 1, size);
+        if (mine.offset >= size) {
+            throw InvalidInputException("Missing closing brace ']' in JSON array with format='array' in file \""
+                + me.fileName() + "\"");
+        }
+        if (load8(data + mine.offset) == CLOSE_BRACKET) {
+            mine.offset = afterSpace(data, mine.offset + 1, size);
+            if (mine.offset != size) {
+                throw InvalidInputException("Empty array with trailing data when parsing JSON array with "
+                    + "format='array' in file \"" + me.fileName() + "\"");
+            }
+        }
+    }
+
+    ## FinalizeBuffer
+    safe func finishBuffer(state: JsonScanState) {
+        let me = this;
+        let mine = state;
+        if (state.needsToRead) {
+            me.readLater(state);
+            mine.needsToRead = false;
+        }
+        if (not state.isLast and state.bufferIndex == 0) {
+            if (hasByteOrderMark(state.address + state.offset, state.size - state.offset)) {
+                mine.offset = state.offset + 3;
+            }
+            if (me.format == JSON_FORMAT_ARRAY) {
+                me.enterArray(state);
+            }
+        }
+        # FinalizeBufferInternal
+        let users = if (state.readsWholeFile or state.isLast) { 1 } else { 2 };
+        let buffer = JsonBuffer(state.bufferIndex, users, state.free!, state.size, state.offset);
+        mine.giveBuffer(buffer);
+        me.insertBuffer(buffer);
+        if (not state.readsWholeFile and state.bufferIndex != 0) {
+            me.copyBeginning(state);
+        }
+        mine.remainderSize = 0;
+        mine.documentsInBuffer = 0;
+        fillMemory(state.address + state.size, 0, PADDING);
+    }
+
+    ## CopyRemainderFromPreviousBuffer: the beginning of the first document.
+    safe func copyBeginning(state: JsonScanState) {
+        let me = this;
+        let mine = state;
+        var before = me.bufferAt(state.bufferIndex - 1);
+        while (before.is_none()) {
+            if (me.isGivenUp()) {
+                return;
+            }
+            sleepMicros(10);
+            before = me.bufferAt(state.bufferIndex - 1);
+        }
+        let buffer = before!;
+        let end = buffer.data.address + buffer.size;
+        let start = previousNewline(end, buffer.size - buffer.start);
+        let size = end - start;
+        if (size > state.offset) {
+            me.refuseObjectSize(size);
+        }
+        copyMemory(state.address + state.offset - size, start, size);
+        if (buffer.users.add(-1) == 1) {
+            me.removeBuffer(buffer.index);
+        }
+        if (size != 1) {
+            mine.offset = state.offset - size;
+        }
+    }
+
+    # ---- documents
+
+    ## PrepareForScan
+    safe func prepareForScan(state: JsonScanState) {
+        let me = this;
+        let mine = state;
+        if (not state.isFirstScan) {
+            state.resetForNextParse();
+            return;
+        }
+        mine.isFirstScan = false;
+        if (state.readsWholeFile) {
+            if (not me.isInitialized) {
+                me.initialize(state.capacity);
+            }
+            return;
+        }
+        if (state.needsToRead or state.free.is_some()) {
+            me.finishBuffer(state);
+        }
+    }
+
+    ## Scan: reads the next documents; how many there are, 0 at the end.
+    pub safe func readDocuments(state: JsonScanState): int {
+        let me = this;
+        me.prepareForScan(state);
+        while (state.count == 0) {
+            while (state.offset >= state.size) {
+                if (not state.readsWholeFile or not me.takeBuffer(state)) {
+                    return 0;
+                }
+                me.finishBuffer(state);
+            }
+            if (not me.parseChunk(state)) {
+                return 0;
+            }
+        }
+        return state.count;
+    }
+
+    ## ParseNextChunk: false after an error.
+    safe func parseChunk(state: JsonScanState): bool {
+        let me = this;
+        let mine = state;
+        let data = state.address;
+        let size = state.size;
+        let isLines = me.format == JSON_FORMAT_NEWLINE_DELIMITED;
+        while (state.count < STANDARD_VECTOR_SIZE) {
+            mine.offset = afterSpace(data, state.offset, size);
+            let start = data + state.offset;
+            let remaining = size - state.offset;
+            if (remaining == 0) {
+                return true;
+            }
+            var end = if (isLines) { nextNewline(start, remaining) } else { endOfDocument(start, remaining) };
+            if (end == 0) {
+                if (remaining > me.options.maximumObjectSize) {
+                    me.refuseObjectSize(remaining);
+                }
+                if (not state.isLast) {
+                    if (state.readsWholeFile) {
+                        mine.remainderSize = remaining;
+                        mine.remainderOffset = state.offset;
+                    }
+                    mine.offset = size;
+                    return true;
+                }
+                end = start + remaining;
+            }
+            let length = end - start;
+            if (not me.parseDocument(state, start, length, remaining)) {
+                return false;
+            }
+            mine.offset = state.offset + length;
+            if (me.format == JSON_FORMAT_ARRAY) {
+                mine.offset = afterSpace(data, state.offset, size);
+                let next = load8(data + state.offset);
+                if (next != COMMA and next != CLOSE_BRACKET) {
+                    me.addParseError(state, "unexpected character", length, "");
+                    return false;
+                }
+                mine.offset = state.offset + 1;
+            }
+            mine.offset = afterSpace(data, state.offset, size);
+        }
+        return true;
+    }
+
+    ## ParseJSON: false after an error that cannot be ignored.
+    safe func parseDocument(state: JsonScanState, start: int, size: int, remaining: int): bool {
+        let me = this;
+        let mine = state;
+        let memory = state.memory;
+        let ignores = me.options.ignoresErrors;
+        # texts that are returned must stay as they are
+        let document = if (me.options.scanType == JSON_SCAN_READ_JSON_OBJECTS) {
+            memory.read(start, size, JSON_READ_STOP) } else { memory.read(start, remaining, JSON_READ_IN_PLACE) };
+        let isParsed = memory.errorCode == JSON_READ_SUCCESS;
+        if (not isParsed) {
+            let isLines = me.format == JSON_FORMAT_NEWLINE_DELIMITED;
+            if (not ignores or not isLines) {
+                let extra = if (ignores) {
+                    "Parse errors cannot be ignored for JSON formats other than 'newline_delimited'" } else { "" };
+                me.addParseError(state, memory.errorMessage, memory.errorPosition, extra);
+                return false;
+            }
+        }
+        let readSize = if (isParsed) { memory.bytesRead } else { 0 };
+        let hint = "Try auto-detecting the JSON format";
+        if (readSize > size) {
+            me.addParseError(state, "unexpected end of data", size, hint);
+            return false;
+        }
+        var value = document;
+        if (readSize < size and afterSpace(start, readSize, size) != size) {
+            if (not ignores) {
+                me.addParseError(state, "unexpected content after document", readSize, hint);
+                return false;
+            }
+            value = 0;
+        }
+        mine.documentsInBuffer = state.documentsInBuffer + 1;
+        # TrimWhitespace
+        let first = afterSpace(start, 0, size);
+        var end = size;
+        while (end > first and isSpace(load8(start + end - 1))) {
+            end = end - 1;
+        }
+        state.add(value, start + first, end - first);
+        return true;
+    }
+}
