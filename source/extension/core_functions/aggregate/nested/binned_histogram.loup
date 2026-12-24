@@ -1,0 +1,402 @@
+@mode(host.dual)
+
+# histogram with bins, histogram_exact and is_histogram_other_bin.
+# Upstream: extension/core_functions/aggregate/nested/binned_histogram.cpp, HistogramFun::GetFunctions of
+# extension/core_functions/aggregate/nested/histogram.cpp.
+#
+# The state is the address of the bins, 0 before the first value: how many bins there are, how many counts (as many as
+# the bins that were given, and one for the rest), then the keys of the bins (16 bytes each), then the counts.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE,
+    LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP,
+    LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_TZ,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_MS, LOGICAL_TYPE_ID_TIMESTAMP_NS,
+    LOGICAL_TYPE_ID_TIMESTAMP_SEC, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_USMALLINT,
+    LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (BinderException, InternalException, NotImplementedException,
+    ParameterNotResolvedException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, mapKeyType, mapType, nestedChildType, structInfo);
+from common.types.nested_vector import (mapKeys, mapValues);
+from common.types.value import (booleanValue, infinityValue, listValue, maximumValue, nullValue, structValue, textValue,
+    Value);
+from common.types.vector import (flatSetNull, listBuffer, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from execution.expression_executor_state import (ExpressionState);
+from extension.core_functions.aggregate.nested.histogram import (histogramFunction);
+from extension.core_functions.aggregate.nested.histogram_map import (HistogramKeys);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (StateFunctions);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_set import (AggregateFunctionSet);
+from function.scalar_function import (ScalarBody, ScalarFunction);
+from os.memory import (copyMemory, fillMemory, load64, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.arena_allocator import (ArenaAllocator);
+
+const HEAD: int = 16;
+
+# ---- the memory
+
+func binCount(bins: int): int { return load64(bins); }
+func countCount(bins: int): int { return load64(bins + 8); }
+func binAt(bins: int, i: int): int { return bins + HEAD + i * 16; }
+
+## The counts follow the room for all bins that were given, one less than the counts.
+func countAt(bins: int, i: int): int { return bins + HEAD + (countCount(bins) - 1) * 16 + i * 8; }
+func memorySize(counts: int): int { return HEAD + (counts - 1) * 16 + counts * 8; }
+
+func createBins(counts: int): int {
+    let bins = allocateBytes(memorySize(counts));
+    fillMemory(bins, 0, memorySize(counts));
+    store64(bins + 8, counts);
+    return bins;
+}
+
+func destroyBins(state: int) {
+    let bins = load64(state);
+    if (bins != 0) {
+        freeBytes(bins, memorySize(countCount(bins)));
+        store64(state, 0);
+    }
+}
+
+## InitializeBins: the bins of one row, sorted and each of them once.
+func binsOfRow(binVector: Vector, count: int, row: int, keys: HistogramKeys, arena: ArenaAllocator): int {
+    let lists = binVector.toUnifiedFormat(count);
+    if (not lists.isValid(row)) {
+        throw BinderException("Histogram bin list cannot be NULL");
+    }
+    let entry = lists.data + lists.index(row) * 16;
+    let first = load64(entry);
+    let length = load64(entry + 8);
+    let holder = listBuffer(binVector);
+    let elements = keys.prepared(holder.child, holder.size);
+    let view = elements.toUnifiedFormat(holder.size);
+    let width = keys.width();
+    var sorted: list[int] = [];
+    for (i in first..first + length) {
+        if (not view.isValid(i)) {
+            throw BinderException("Histogram bin entry cannot be NULL");
+        }
+        sorted.push(keys.read(view.data + view.index(i) * width));
+    }
+    sorted.sort(func(a: int, b: int): int {
+        if (keys.less(a, b)) {
+            return -1;
+        }
+        return if (keys.less(b, a)) { 1 } else { 0 };
+    });
+    let bins = createBins(length + 1);
+    var made = 0;
+    for (word in sorted) {
+        if (made == 0 or not keys.equal(keys.readKey(binAt(bins, made - 1)), word)) {
+            keys.store(binAt(bins, made), word, arena);
+            made = made + 1;
+        }
+    }
+    store64(bins, made);
+    return bins;
+}
+
+## HistogramRange::GetBin and HistogramExact::GetBin
+func binOf(bins: int, keys: HistogramKeys, word: int, isExact: bool): int {
+    let count = binCount(bins);
+    var low = 0;
+    var high = count;
+    while (low < high) {
+        let middle = (low + high) >> 1;
+        if (keys.less(keys.readKey(binAt(bins, middle)), word)) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (isExact and (low == count or not keys.equal(keys.readKey(binAt(bins, low)), word))) {
+        return count;
+    }
+    return low;
+}
+
+func haveSameBins(a: int, b: int, keys: HistogramKeys): bool {
+    if (binCount(a) != binCount(b)) {
+        return false;
+    }
+    for (i in 0..binCount(a)) {
+        if (not keys.equal(keys.readKey(binAt(a, i)), keys.readKey(binAt(b, i)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+# ---- the values that no bin has
+
+## SupportsOtherBucket
+func supportsOtherBucket(t: LogicalType): bool {
+    let id = t.id;
+    if (t.alias() != "") {
+        return false;
+    }
+    return id == LOGICAL_TYPE_ID_TINYINT or id == LOGICAL_TYPE_ID_SMALLINT or id == LOGICAL_TYPE_ID_INTEGER
+        or id == LOGICAL_TYPE_ID_BIGINT or id == LOGICAL_TYPE_ID_HUGEINT or id == LOGICAL_TYPE_ID_DECIMAL
+        or id == LOGICAL_TYPE_ID_UTINYINT or id == LOGICAL_TYPE_ID_USMALLINT or id == LOGICAL_TYPE_ID_UINTEGER
+        or id == LOGICAL_TYPE_ID_UBIGINT or id == LOGICAL_TYPE_ID_UHUGEINT or id == LOGICAL_TYPE_ID_TIME
+        or id == LOGICAL_TYPE_ID_TIME_TZ or id == LOGICAL_TYPE_ID_VARCHAR or id == LOGICAL_TYPE_ID_BLOB
+        or id == LOGICAL_TYPE_ID_STRUCT or id == LOGICAL_TYPE_ID_LIST or hasInfinity(id);
+}
+
+func hasInfinity(id: int): bool {
+    return id == LOGICAL_TYPE_ID_DATE or id == LOGICAL_TYPE_ID_TIMESTAMP or id == LOGICAL_TYPE_ID_TIMESTAMP_TZ
+        or id == LOGICAL_TYPE_ID_TIMESTAMP_SEC or id == LOGICAL_TYPE_ID_TIMESTAMP_MS
+        or id == LOGICAL_TYPE_ID_TIMESTAMP_NS or id == LOGICAL_TYPE_ID_FLOAT or id == LOGICAL_TYPE_ID_DOUBLE;
+}
+
+## OtherBucketValue
+func otherBucketValue(t: LogicalType): Value {
+    if (hasInfinity(t.id)) {
+        return infinityValue(t, false);
+    }
+    if (t.id == LOGICAL_TYPE_ID_VARCHAR) {
+        return textValue(t, "");
+    }
+    if (t.id == LOGICAL_TYPE_ID_BLOB) {
+        return textValue(t, "");
+    }
+    if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+        let info = structInfo(t);
+        var fields: list[Value] = [];
+        for (child in info.childTypes) {
+            fields.push(nullValue(child));
+        }
+        return structValue(info.childNames, fields);
+    }
+    if (t.id == LOGICAL_TYPE_ID_LIST) {
+        let none: list[Value] = [];
+        return listValue(nestedChildType(t, 0), none);
+    }
+    if (not supportsOtherBucket(t)) {
+        throw InternalException("Unsupported type for other bucket");
+    }
+    return maximumValue(t);
+}
+
+# ---- the aggregate
+
+class BinStates : StateFunctions {
+    let keys: HistogramKeys;
+    let isExact: bool;
+
+    pub func constructor(keys: HistogramKeys, isExact: bool) {
+        super();
+        this.keys = keys;
+        this.isExact = isExact;
+    }
+
+    pub override func initialize(state: int) { store64(state, 0); }
+
+    ## HistogramBinUpdateFunction
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let keys = this.keys;
+        let input = keys.prepared(payload[first], count);
+        let values = input.toUnifiedFormat(count);
+        let places = states.toUnifiedFormat(count);
+        let width = keys.width();
+        for (i in 0..count) {
+            if (values.isValid(i)) {
+                let state = load64(places.data + places.index(i) * 8);
+                if (load64(state) == 0) {
+                    store64(state, binsOfRow(payload[first + 1], count, i, keys, data.arena));
+                }
+                let bins = load64(state);
+                let word = keys.read(values.data + values.index(i) * width);
+                let counter = countAt(bins, binOf(bins, keys, word, this.isExact));
+                store64(counter, load64(counter) + 1);
+            }
+        }
+    }
+
+    func combineOne(source: int, target: int, arena: ArenaAllocator) {
+        let from_ = load64(source);
+        if (from_ == 0) {
+            return;
+        }
+        let into = load64(target);
+        if (into == 0) {
+            let copied = createBins(countCount(from_));
+            copyMemory(copied, from_, memorySize(countCount(from_)));
+            for (i in 0..binCount(from_)) {
+                this.keys.store(binAt(copied, i), this.keys.readKey(binAt(from_, i)), arena);
+            }
+            store64(target, copied);
+            return;
+        }
+        if (not haveSameBins(from_, into, this.keys)) {
+            throw NotImplementedException("Histogram - cannot combine histograms with different bin boundaries. "
+                + "Bin boundaries must be the same for all histograms within the same group");
+        }
+        if (countCount(from_) != countCount(into)) {
+            throw InternalException("Histogram combine - bin boundaries are the same but counts are different");
+        }
+        for (i in 0..countCount(into)) {
+            store64(countAt(into, i), load64(countAt(into, i)) + load64(countAt(from_, i)));
+        }
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            this.combineOne(load64(source.data + i * 8), load64(target.data + i * 8), data.arena);
+        }
+    }
+
+    ## HistogramBinFinalizeFunction. As upstream, a bin that was given twice leaves the count of the values without a
+    ## bin where it is not looked for.
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        let places = states.toUnifiedFormat(count);
+        let holder = listBuffer(result);
+        let hasOther = supportsOtherBucket(mapKeyType(result.valueType));
+        var total = holder.size;
+        for (i in 0..count) {
+            let bins = load64(load64(places.data + places.index(i) * 8));
+            if (bins != 0) {
+                total = total + binCount(bins) + 1;
+            }
+        }
+        holder.reserve(total);
+        let keys = mapKeys(result);
+        let counts = mapValues(result);
+        var at = holder.size;
+        for (i in 0..count) {
+            let bins = load64(load64(places.data + places.index(i) * 8));
+            if (bins == 0) {
+                flatSetNull(result, i + offset);
+            } else {
+                let first = at;
+                for (k in 0..binCount(bins)) {
+                    this.keys.write(binAt(bins, k), keys, at);
+                    store64(counts.data + at * 8, load64(countAt(bins, k)));
+                    at = at + 1;
+                }
+                let rest = load64(countAt(bins, countCount(bins) - 1));
+                if (rest > 0 and hasOther) {
+                    let other = otherBucketValue(keys.valueType);
+                    keys.setValue(at, other);
+                    store64(counts.data + at * 8, rest);
+                    at = at + 1;
+                }
+                store64(result.data + (i + offset) * 16, first);
+                store64(result.data + (i + offset) * 16 + 8, at - first);
+            }
+        }
+        holder.setSize(at);
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func destroyAll(states: Vector, data: AggregateInput, count: int) {
+        let places = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            destroyBins(load64(places.data + places.index(i) * 8));
+        }
+    }
+}
+
+class BinBody : AggregateBody {
+    let keys: HistogramKeys;
+    let isExact: bool;
+
+    pub func constructor(physical: int, isExact: bool) {
+        super(if (isExact) { "HistogramExact" } else { "HistogramRange" } + physical.to_string(), 8);
+        this.keys = HistogramKeys(physical);
+        this.isExact = isExact;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        return BinStates(this.keys, this.isExact);
+    }
+}
+
+## HistogramBinBindFunction. Decimals are counted as doubles.
+class BinBinding : AggregateBinding {
+    let isExact: bool;
+
+    pub func constructor(isExact: bool) {
+        super(if (isExact) { "HistogramBinBindFunctionExact" } else { "HistogramBinBindFunctionRange" });
+        this.isExact = isExact;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        for (argument in arguments.items) {
+            if (argument.returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+        }
+        let first = arguments.at(0);
+        let own = if (first.returnType.id == LOGICAL_TYPE_ID_DECIMAL) { LogicalType(LOGICAL_TYPE_ID_DOUBLE) }
+            else { first.returnType };
+        let whole = mapType(own, LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        let name = if (this.isExact) { "histogram_exact" } else { "histogram" };
+        let bound = AggregateFunction(name, [own, listType(own)], whole, BinBody(own.internalType(), this.isExact));
+        let changed = function;
+        safe {
+            changed.become(bound);
+        }
+        return NoFunctionData();
+    }
+}
+
+func binnedFunction(name: string, isExact: bool): AggregateFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    return AggregateFunction(name, [any, listType(any)], LogicalType(LOGICAL_TYPE_ID_MAP), UnboundAggregateBody(),
+        Some(BinBinding(isExact)));
+}
+
+## HistogramFun
+pub func histogramFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("histogram");
+    safe {
+        out.addFunction(binnedFunction("histogram", false));
+        out.addFunction(histogramFunction(true));
+    }
+    return out;
+}
+
+## HistogramExactFun
+pub func histogramExactFunction(): AggregateFunction { return binnedFunction("histogram_exact", true); }
+
+## IsHistogramOtherBinFunction
+class OtherBinBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let input = arguments.data[0];
+        if (not supportsOtherBucket(input.valueType)) {
+            result.referenceValue(booleanValue(false));
+            return;
+        }
+        let other = otherBucketValue(input.valueType);
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        for (row in 0..arguments.count) {
+            let value = input.getValue(row);
+            if (value.isNull) {
+                flatSetNull(result, row);
+            } else {
+                store8(result.data + row, if (value.notDistinctFrom(other)) { 1 } else { 0 });
+            }
+        }
+    }
+}
+
+## IsHistogramOtherBinFun
+pub func isHistogramOtherBinFunction(): ScalarFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    return ScalarFunction("is_histogram_other_bin", [any], LogicalType(LOGICAL_TYPE_ID_BOOLEAN), OtherBinBody());
+}

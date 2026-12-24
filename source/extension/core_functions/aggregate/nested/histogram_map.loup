@@ -1,0 +1,362 @@
+@mode(host.dual)
+
+# The map from a value to how often it came, which histogram, list_distinct and list_unique keep in raw memory.
+# Upstream: extension/core_functions/include/core_functions/aggregate/histogram_helpers.hpp,
+# src/include/duckdb/common/owning_string_map.hpp, and std::unordered_map of libstdc++ (bits/hashtable.h), whose order
+# list_distinct shows. For the ordered map, a std::map, the keys are sorted when the answer is written.
+#
+# A map: where its buckets are, how many there are, how many entries it has, the first entry (8 bytes each).
+# An entry: the next one, its hash, its count (8 bytes each), its key (16 bytes: a number as 8, or a string_t).
+# A bucket holds what comes before its first entry: an entry, or the place in the map that has the first one.
+
+from common.enum_util import (LOGICAL_TYPE_ID_BLOB, ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.numeric import (doubleOfBits, floatOfBits, unsignedLess);
+from common.operator.integer_access import (isSignedInteger, loadSigned, loadUnsigned, storeInteger);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INTERVAL, PHYSICAL_TYPE_UINT128, PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.string_type import (compareStrings, hashStringT, isInlined, setString, stringData, stringSize,
+    stringsEqual);
+from common.types.vector import (addStringT, Vector);
+from common.unordered_order import (BUCKET_COUNTS, standardHashOfWord, unsignedRemainder);
+from function.scalar.create_sort_key import (createSortKey, decodeSortKey, OrderModifiers);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.arena_allocator import (ArenaAllocator);
+
+pub const HISTOGRAM_KEY_INTEGER: int = 0;
+pub const HISTOGRAM_KEY_FLOAT: int = 1;
+pub const HISTOGRAM_KEY_DOUBLE: int = 2;
+pub const HISTOGRAM_KEY_STRING: int = 3;
+## Any other type: its sort key is the key.
+pub const HISTOGRAM_KEY_GENERIC: int = 4;
+
+const MAP_SIZE: int = 32;
+const FIRST: int = 24;
+const ENTRY_SIZE: int = 40;
+const KEY: int = 24;
+
+func modifiers(): OrderModifiers { return OrderModifiers(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_LAST); }
+
+## HistogramFunctor, HistogramStringFunctor and HistogramGenericFunctor: how the keys of a type are read and written.
+pub class HistogramKeys {
+    pub let kind: int;
+    let size: int;
+    let isSigned: bool;
+
+    pub func constructor(physical: int) {
+        let size = physicalTypeSize(physical);
+        this.size = size;
+        this.isSigned = isSignedInteger(physical);
+        if (physical == PHYSICAL_TYPE_FLOAT) {
+            this.kind = HISTOGRAM_KEY_FLOAT;
+        } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+            this.kind = HISTOGRAM_KEY_DOUBLE;
+        } else if (physical == PHYSICAL_TYPE_VARCHAR) {
+            this.kind = HISTOGRAM_KEY_STRING;
+        } else if (physical == PHYSICAL_TYPE_BOOL or (size > 0 and size <= 8 and physical != PHYSICAL_TYPE_INTERVAL
+            and physical != PHYSICAL_TYPE_INT128 and physical != PHYSICAL_TYPE_UINT128)) {
+            this.kind = HISTOGRAM_KEY_INTEGER;
+        } else {
+            this.kind = HISTOGRAM_KEY_GENERIC;
+        }
+    }
+
+    pub func isString(): bool { return this.kind >= HISTOGRAM_KEY_STRING; }
+
+    ## The bytes from one value of `prepared` to the next.
+    pub func width(): int { return if (this.isString()) { 16 } else { this.size }; }
+
+    ## PrepareData: the values, or their sort keys; a NULL stays one.
+    pub func prepared(input: Vector, count: int): Vector {
+        if (this.kind != HISTOGRAM_KEY_GENERIC) {
+            return input;
+        }
+        let keys = Vector(LogicalType(LOGICAL_TYPE_ID_BLOB), true, false, count);
+        createSortKey(input, count, modifiers(), keys);
+        keys.flatten(count);
+        let view = input.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (not view.isValid(i)) {
+                safe {
+                    keys.validity.setInvalid(i);
+                }
+            }
+        }
+        return keys;
+    }
+
+    ## A value as the number that a key holds; for a text, where its string_t is.
+    pub func read(a: int): int {
+        if (this.isString()) {
+            return a;
+        }
+        return if (this.isSigned) { loadSigned(a, this.size) } else { loadUnsigned(a, this.size) };
+    }
+
+    ## The same from a key of an entry.
+    pub func readKey(key: int): int { return if (this.isString()) { key } else { load64(key) }; }
+
+    func number(word: int): float {
+        return if (this.kind == HISTOGRAM_KEY_FLOAT) { floatOfBits(word) } else { doubleOfBits(word) };
+    }
+
+    pub func isNaN(word: int): bool {
+        if (this.kind != HISTOGRAM_KEY_FLOAT and this.kind != HISTOGRAM_KEY_DOUBLE) {
+            return false;
+        }
+        let v = this.number(word);
+        return v != v;
+    }
+
+    ## std::hash, and Hash for a text.
+    pub func hash(word: int): int {
+        if (this.isString()) {
+            return hashStringT(word);
+        }
+        if (this.kind == HISTOGRAM_KEY_INTEGER) {
+            return word;
+        }
+        if (this.number(word) == 0.0) {
+            return 0;
+        }
+        return standardHashOfWord(word, this.size);
+    }
+
+    pub func equal(a: int, b: int): bool {
+        if (this.isString()) {
+            return stringsEqual(a, b);
+        }
+        if (this.kind == HISTOGRAM_KEY_INTEGER) {
+            return a == b;
+        }
+        return this.number(a) == this.number(b);
+    }
+
+    pub func less(a: int, b: int): bool {
+        if (this.isString()) {
+            return compareStrings(a, b) < 0;
+        }
+        if (this.kind == HISTOGRAM_KEY_INTEGER) {
+            return if (this.isSigned) { a < b } else { unsignedLess(a, b) };
+        }
+        return this.number(a) < this.number(b);
+    }
+
+    ## A key of 16 bytes; a text that is not in its string_t is copied to the arena.
+    pub func store(key: int, word: int, arena: ArenaAllocator) {
+        if (not this.isString()) {
+            store64(key, word);
+            store64(key + 8, 0);
+            return;
+        }
+        if (isInlined(word)) {
+            store64(key, load64(word));
+            store64(key + 8, load64(word + 8));
+            return;
+        }
+        let n = stringSize(word);
+        let memory = arena;
+        var place = 0;
+        safe {
+            place = memory.allocate(n);
+        }
+        copyMemory(place, stringData(word), n);
+        setString(key, place, n);
+    }
+
+    ## HistogramFinalize
+    pub func write(key: int, result: Vector, row: int) {
+        if (this.kind == HISTOGRAM_KEY_GENERIC) {
+            decodeSortKey(key, result, row, modifiers());
+        } else if (this.kind == HISTOGRAM_KEY_STRING) {
+            addStringT(result, result.data + row * 16, key);
+        } else {
+            storeInteger(result.data + row * this.size, this.size, load64(key));
+        }
+    }
+}
+
+func createMap(): int {
+    let map = allocateBytes(MAP_SIZE);
+    fillMemory(map, 0, MAP_SIZE);
+    return map;
+}
+
+## Frees the map of a state, if it has one.
+pub func destroyHistogram(state: int) {
+    let map = load64(state);
+    if (map == 0) {
+        return;
+    }
+    var entry = load64(map + FIRST);
+    while (entry != 0) {
+        let next = load64(entry);
+        freeBytes(entry, ENTRY_SIZE);
+        entry = next;
+    }
+    if (load64(map) != 0) {
+        freeBytes(load64(map), load64(map + 8) * 8);
+    }
+    freeBytes(map, MAP_SIZE);
+    store64(state, 0);
+}
+
+pub func histogramSize(state: int): int {
+    let map = load64(state);
+    return if (map == 0) { 0 } else { load64(map + 16) };
+}
+
+## _M_insert_bucket_begin
+func link(map: int, buckets: int, bucketCount: int, entry: int) {
+    let bucket = buckets + unsignedRemainder(load64(entry + 8), bucketCount) * 8;
+    let before = load64(bucket);
+    if (before != 0) {
+        store64(entry, load64(before));
+        store64(before, entry);
+        return;
+    }
+    let next = load64(map + FIRST);
+    store64(entry, next);
+    store64(map + FIRST, entry);
+    if (next != 0) {
+        store64(buckets + unsignedRemainder(load64(next + 8), bucketCount) * 8, entry);
+    }
+    store64(bucket, map + FIRST);
+}
+
+## _M_rehash: the next number of buckets, once there is an entry for each.
+func grow(map: int) {
+    let old = load64(map + 8);
+    var bucketCount = 0;
+    for (n in BUCKET_COUNTS) {
+        if (n > old and n > 1) {
+            bucketCount = n;
+            break;
+        }
+    }
+    let buckets = allocateBytes(bucketCount * 8);
+    fillMemory(buckets, 0, bucketCount * 8);
+    var entry = load64(map + FIRST);
+    store64(map + FIRST, 0);
+    while (entry != 0) {
+        let next = load64(entry);
+        link(map, buckets, bucketCount, entry);
+        entry = next;
+    }
+    if (old != 0) {
+        freeBytes(load64(map), old * 8);
+    }
+    store64(map, buckets);
+    store64(map + 8, bucketCount);
+}
+
+func findEntry(map: int, keys: HistogramKeys, word: int, hash: int): int {
+    let bucketCount = load64(map + 8);
+    if (bucketCount == 0) {
+        return 0;
+    }
+    let bucket = unsignedRemainder(hash, bucketCount);
+    let before = load64(load64(map) + bucket * 8);
+    if (before == 0) {
+        return 0;
+    }
+    var entry = load64(before);
+    while (entry != 0) {
+        let its = load64(entry + 8);
+        if (its == hash) {
+            if (keys.equal(keys.readKey(entry + KEY), word)) {
+                return entry;
+            }
+        } else if (unsignedRemainder(its, bucketCount) != bucket) {
+            return 0;
+        }
+        entry = load64(entry);
+    }
+    return 0;
+}
+
+## The entry that a std::map takes for a NaN, or for anything when it has a NaN: NaN is neither less nor greater, so
+## its search ends at the greatest entry, or at the only one. 0 when the search is the usual one.
+func entryNearNaN(map: int, keys: HistogramKeys, word: int): int {
+    var greatest = load64(map + FIRST);
+    if (greatest == 0 or keys.kind == HISTOGRAM_KEY_INTEGER or keys.isString()) {
+        return 0;
+    }
+    if (keys.isNaN(load64(greatest + KEY))) {
+        return greatest;
+    }
+    if (not keys.isNaN(word)) {
+        return 0;
+    }
+    var entry = load64(greatest);
+    while (entry != 0) {
+        if (keys.less(load64(greatest + KEY), load64(entry + KEY))) {
+            greatest = entry;
+        }
+        entry = load64(entry);
+    }
+    return greatest;
+}
+
+## Counts a value `times` times more. `state` holds the address of its map, or 0.
+pub func addToHistogram(state: int, keys: HistogramKeys, word: int, times: int, isOrdered: bool,
+    arena: ArenaAllocator) {
+    if (load64(state) == 0) {
+        store64(state, createMap());
+    }
+    let map = load64(state);
+    var entry = if (isOrdered) { entryNearNaN(map, keys, word) } else { 0 };
+    let hash = keys.hash(word);
+    if (entry == 0) {
+        entry = findEntry(map, keys, word, hash);
+    }
+    if (entry != 0) {
+        store64(entry + 16, load64(entry + 16) + times);
+        return;
+    }
+    let size = load64(map + 16) + 1;
+    if (size > load64(map + 8)) {
+        grow(map);
+    }
+    let added = allocateBytes(ENTRY_SIZE);
+    store64(added + 8, hash);
+    store64(added + 16, times);
+    keys.store(added + KEY, word, arena);
+    link(map, load64(map), load64(map + 8), added);
+    store64(map + 16, size);
+}
+
+pub func combineHistograms(source: int, target: int, keys: HistogramKeys, isOrdered: bool, arena: ArenaAllocator) {
+    for (entry in histogramEntries(source, keys, isOrdered)) {
+        addToHistogram(target, keys, keys.readKey(entry + KEY), load64(entry + 16), isOrdered, arena);
+    }
+}
+
+## The entries in the order in which upstream walks them.
+pub func histogramEntries(state: int, keys: HistogramKeys, isOrdered: bool): list[int] {
+    var out: list[int] = [];
+    let map = load64(state);
+    if (map == 0) {
+        return out;
+    }
+    var entry = load64(map + FIRST);
+    while (entry != 0) {
+        out.push(entry);
+        entry = load64(entry);
+    }
+    if (isOrdered) {
+        out.sort(func(a: int, b: int): int {
+            let x = keys.readKey(a + KEY);
+            let y = keys.readKey(b + KEY);
+            if (keys.less(x, y)) {
+                return -1;
+            }
+            return if (keys.less(y, x)) { 1 } else { 0 };
+        });
+    }
+    return out;
+}
+
+pub func histogramKey(entry: int): int { return entry + KEY; }
+
+pub func histogramCount(entry: int): int { return load64(entry + 16); }

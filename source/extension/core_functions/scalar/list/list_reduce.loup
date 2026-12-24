@@ -1,0 +1,258 @@
+@mode(host.dual)
+
+# list_reduce: a lambda takes what it gave for the elements before, and the next element.
+# Upstream: extension/core_functions/scalar/list/list_reduce.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_LAMBDA);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, ParameterNotAllowedException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, nestedChildType);
+from common.types.max_logical_type import (tryMaxLogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.value import (integerValue);
+from common.types.vector import (copyAll, flatSetNull, Vector, vectorOfValue, vectorReferring);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.expression_executor_state import (ExpressionState);
+from extension.core_functions.lambda_functions import (answerNullList, bindOfNull, castListArgument, elementTypeOf,
+    lambdaArgument, LambdaInfo, ListLambdaBindData);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from planner.expression.bound_cast_expression import (addCastToType);
+
+func commonElementType(element: LogicalType, initial: LogicalType): LogicalType {
+    if (element.equals(initial)) {
+        return element;
+    }
+    match (tryMaxLogicalType(element, initial)) {
+        Some(common) => { return common; }
+        None => {
+            throw BinderException("The initial value type must be the same as the list child type or a common "
+                + "super type");
+        }
+    }
+}
+
+## ListReduceBind
+class ListReduceBinding : ScalarBinding {
+    pub func constructor() { super("ListReduceBind"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let bound = lambdaArgument(arguments);
+        castListArgument(context, arguments);
+        match (bindOfNull(function, arguments)) {
+            Some(data) => { return data; }
+            None => {}
+        }
+        let casts = context.castFunctions();
+        let list_ = arguments.at(0);
+        var element = nestedChildType(list_.returnType, 0);
+        let hasInitial = arguments.count() == 3;
+        if (hasInitial) {
+            let initial = arguments.at(2);
+            if (not element.equals(initial.returnType)) {
+                let common = commonElementType(element, initial.returnType);
+                element = common;
+                let castList = addCastToType(casts, list_, listType(common));
+                let castInitial = addCastToType(casts, initial, common);
+                let changed = arguments;
+                safe {
+                    changed.set(0, castList);
+                    changed.set(2, castInitial);
+                }
+            }
+        }
+        if (bound.parameterCount < 2 or bound.parameterCount > 3) {
+            throw BinderException("list_reduce expects a function with 2 or 3 arguments");
+        }
+        let expression = addCastToType(casts, bound.lambdaExpr, element);
+        let changed = function;
+        safe {
+            changed.setReturnType(expression.returnType);
+        }
+        return ListLambdaBindData(function.returnType, Some(expression), bound.parameterCount == 3, hasInitial);
+    }
+
+    pub override func hasBindLambda(): bool { return true; }
+
+    ## BindReduceChildren
+    pub override func bindLambda(context: ClientContextBase, childTypes: list[LogicalType],
+        parameter: int): LogicalType {
+        let own = elementTypeOf(childTypes[0]);
+        let element = if (childTypes.length() == 3) { commonElementType(own, childTypes[2]) } else { own };
+        if (parameter == 0 or parameter == 1) {
+            return element;
+        }
+        if (parameter == 2) {
+            return LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        }
+        throw BinderException("This lambda function only supports up to three lambda parameters!");
+    }
+}
+
+## ReduceExecuteInfo: the rows whose list has elements left, and what the lambda gave for each of them last.
+class Reducer {
+    let info: LambdaInfo;
+    let arguments: DataChunk;
+    let result: Vector;
+    let executor: ExpressionExecutor;
+    let input: DataChunk;
+    ## The rows that are not done, in order; row i of `left` belongs to the i-th.
+    var active: list[int] = [];
+    var left: Vector;
+    ## The initial value, of all rows and later of the active ones.
+    let initial: Vector;
+    let firstOther: int;
+
+    pub func constructor(info: LambdaInfo, arguments: DataChunk, result: Vector) {
+        this.info = info;
+        this.arguments = arguments;
+        this.result = result;
+        this.executor = info.executor();
+        let element = info.elements.valueType;
+        this.firstOther = if (info.hasInitial) { 2 } else { 1 };
+        var types: list[LogicalType] = [];
+        if (info.hasIndex) {
+            types.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        }
+        types.push(element);
+        types.push(element);
+        for (i in this.firstOther..arguments.columnCount()) {
+            types.push(arguments.data[i].valueType);
+        }
+        let input = DataChunk();
+        input.initializeEmpty(types);
+        this.input = input;
+        let first = selectionWithRoom(info.rowCount);
+        var active: list[int] = [];
+        for (row in 0..info.rowCount) {
+            if (info.lists.isValid(row)) {
+                let length = info.lengthOf(row);
+                if (length == 0 and not info.hasInitial) {
+                    throw ParameterNotAllowedException("Cannot perform list_reduce on an empty input list");
+                }
+                first.set(active.length(), if (length == 0) { 0 } else { info.offsetOf(row) });
+                active.push(row);
+            } else {
+                flatSetNull(result, row);
+            }
+        }
+        this.active = active;
+        let left = vectorReferring(info.elements);
+        left.slice(first, active.length());
+        this.left = left;
+        this.initial = if (info.hasInitial) { vectorReferring(arguments.data[1]) } else { left };
+    }
+
+    ## ExecuteReduce: one more element of each list. True when no list has one.
+    pub safe func step(loops: int): bool {
+        let me = this;
+        let info = me.info;
+        let element = loops + if (info.hasInitial) { 0 } else { 1 };
+        let rowCount = me.active.length();
+        let rightRows = selectionWithRoom(rowCount);
+        let leftRows = selectionWithRoom(rowCount);
+        let rows = selectionWithRoom(rowCount);
+        var next: list[int] = [];
+        for (i in 0..rowCount) {
+            let row = me.active[i];
+            let length = info.lengthOf(row);
+            if (length > element) {
+                let at = next.length();
+                rightRows.set(at, info.offsetOf(row) + element);
+                leftRows.set(at, i);
+                rows.set(at, row);
+                next.push(row);
+            } else {
+                let source = if (length == 0) { me.arguments.data[1] } else { me.left };
+                let value = source.getValue(if (length == 0) { row } else { i });
+                me.result.setValue(row, value);
+            }
+        }
+        me.active = next;
+        let count = next.length();
+        if (count == 0) {
+            return true;
+        }
+        me.input.setCardinality(count);
+        var column = 0;
+        if (info.hasIndex) {
+            let number = vectorOfValue(integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), element + 1));
+            me.input.data[0].reference(number);
+            column = 1;
+        }
+        let right = vectorReferring(info.elements);
+        right.slice(rightRows, count);
+        me.input.data[column].reference(right);
+        if (loops == 0 and info.hasInitial) {
+            me.initial.slice(rows, count);
+            me.input.data[column + 1].reference(me.initial);
+        } else {
+            me.left.slice(leftRows, count);
+            me.input.data[column + 1].reference(me.left);
+        }
+        me.referenceOthers(column + 2, rows, count);
+        let out = info.resultChunk();
+        out.setCardinality(count);
+        me.executor.execute(me.input, out);
+        let kept = Vector(info.lambdaExpr.returnType, true, false, count);
+        copyAll(out.data[0], kept, count, 0, 0);
+        me.left = kept;
+        return false;
+    }
+
+    ## The columns that the lambda reads from outside. As upstream, whether one of them is constant is asked of the
+    ## column before it when there is an initial value.
+    func referenceOthers(column: int, rows: SelectionVector, count: int) {
+        let from_ = this.firstOther;
+        for (i in 0..this.arguments.columnCount() - from_) {
+            let asked = if (i == 0 and from_ == 2) { this.initial } else { this.arguments.data[1 + i] };
+            let other = vectorReferring(this.arguments.data[from_ + i]);
+            if (not asked.isConstant()) {
+                other.slice(rows, count);
+            }
+            this.input.data[column + i].reference(other);
+        }
+    }
+}
+
+## ListReduceFunction
+class ListReduceBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        if (answerNullList(arguments, result)) {
+            return;
+        }
+        let info = LambdaInfo(arguments, state);
+        let reducer = Reducer(info, arguments, result);
+        var loops = 0;
+        while (not reducer.step(loops)) {
+            loops = loops + 1;
+        }
+        if (info.allConstant and not info.isVolatile) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+## ListReduceFun
+pub func listReduceFunctions(): ScalarFunctionSet {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let lambda = LogicalType(LOGICAL_TYPE_ID_LAMBDA);
+    let out = ScalarFunctionSet("list_reduce");
+    var types: list[LogicalType] = [listType(any), lambda];
+    for (_ in 0..2) {
+        let function = ScalarFunction("", types, any, ListReduceBody(), Some(ListReduceBinding()));
+        safe {
+            function.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+            out.addFunction(function);
+        }
+        types.push(any);
+    }
+    return out;
+}

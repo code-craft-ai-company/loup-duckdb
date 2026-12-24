@@ -1,0 +1,428 @@
+@mode(host.dual)
+
+# What the functions that take a lambda have in common, and list_transform and list_filter.
+# Upstream: extension/core_functions/lambda_functions.cpp, src/include/duckdb/function/lambda_functions.hpp,
+# extension/core_functions/scalar/list/{list_transform,list_filter}.cpp.
+# Not ported here yet: ListLambdaBindData in a serialized plan (E18.50).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_LAMBDA, LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_ARRAY,
+    LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_LAMBDA, LOGICAL_TYPE_ID_LIST,
+    LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_UNKNOWN);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (BinderException, InternalException, ParameterNotResolvedException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, nestedChildType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (constantSetNull, flatSetNull, listBuffer, listChild, UnifiedVectorFormat, Vector,
+    vectorReferring);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load64, load8, store64);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addArrayCastToList, addCastToType);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_lambda_expression import (BoundLambdaExpression);
+
+pub class ListLambdaBindData : FunctionData {
+    pub let returnType: LogicalType;
+    ## None for a list that is NULL.
+    pub let lambdaExpr: Expression?;
+    pub let hasIndex: bool;
+    pub let hasInitial: bool;
+
+    pub func constructor(returnType: LogicalType, lambdaExpr: Expression?, hasIndex: bool = false,
+        hasInitial: bool = false) {
+        super();
+        this.returnType = returnType;
+        this.lambdaExpr = lambdaExpr;
+        this.hasIndex = hasIndex;
+        this.hasInitial = hasInitial;
+    }
+
+    pub func lambda(): Expression {
+        match (this.lambdaExpr) {
+            Some(expression) => { return expression; }
+            None => { throw InternalException("This call has no lambda"); }
+        }
+    }
+
+    pub override func copy(): FunctionData {
+        match (this.lambdaExpr) {
+            Some(expression) => {
+                let copied = expression.copy();
+                return ListLambdaBindData(this.returnType, Some(copied), this.hasIndex, this.hasInitial);
+            }
+            None => { return ListLambdaBindData(this.returnType, None, this.hasIndex, this.hasInitial); }
+        }
+    }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ListLambdaBindData = other as ListLambdaBindData;
+        if (this.hasIndex != o.hasIndex or this.hasInitial != o.hasInitial
+            or not this.returnType.equals(o.returnType)) {
+            return false;
+        }
+        match (this.lambdaExpr) {
+            Some(mine) => {
+                match (o.lambdaExpr) {
+                    Some(its) => { return mine.equals(its); }
+                    None => { return false; }
+                }
+            }
+            None => { return o.lambdaExpr.is_none(); }
+        }
+    }
+
+    pub override func hasVolatileLambda(): bool {
+        match (this.lambdaExpr) {
+            Some(expression) => { return expression.isVolatile(); }
+            None => { return false; }
+        }
+    }
+}
+
+# ---- binding
+
+## DetermineListChildType
+pub func elementTypeOf(t: LogicalType): LogicalType {
+    if (t.id == LOGICAL_TYPE_ID_SQLNULL or t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+        return t;
+    }
+    if (t.id == LOGICAL_TYPE_ID_ARRAY or t.id == LOGICAL_TYPE_ID_LIST) {
+        return nestedChildType(t, 0);
+    }
+    throw InternalException("The first argument must be a list or array type");
+}
+
+## The lambda among the arguments of a call.
+pub func lambdaArgument(arguments: ArgumentList): BoundLambdaExpression {
+    let second = arguments.at(1);
+    if (second.exprClass != EXPRESSION_CLASS_BOUND_LAMBDA) {
+        throw BinderException("Invalid lambda expression!");
+    }
+    let lambda: BoundLambdaExpression = second as BoundLambdaExpression;
+    return lambda;
+}
+
+pub func castListArgument(context: ClientContextBase, arguments: ArgumentList) {
+    let first = arguments.at(0);
+    let casts = context.castFunctions();
+    let list_ = addArrayCastToList(casts, first);
+    let changed = arguments;
+    safe {
+        changed.set(0, list_);
+    }
+}
+
+## ListLambdaPrepareBind: what is bound for a list that is NULL.
+pub func bindOfNull(function: ScalarFunction, arguments: ArgumentList): FunctionData? {
+    let first = arguments.at(0);
+    if (first.returnType.id == LOGICAL_TYPE_ID_SQLNULL) {
+        let nothing = LogicalType(LOGICAL_TYPE_ID_SQLNULL);
+        let changed = function;
+        safe {
+            changed.setArgument(0, nothing);
+            changed.setReturnType(nothing);
+        }
+        let out: FunctionData = ListLambdaBindData(nothing, None);
+        return Some(out);
+    }
+    if (first.returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+        throw ParameterNotResolvedException();
+    }
+    return None;
+}
+
+## ListTransformBind and ListFilterBind.
+class ListLambdaBinding : ScalarBinding {
+    let isFilter: bool;
+
+    pub func constructor(isFilter: bool) {
+        super(if (isFilter) { "ListFilterBind" } else { "ListTransformBind" });
+        this.isFilter = isFilter;
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let bound = lambdaArgument(arguments);
+        var expression = bound.lambdaExpr;
+        if (this.isFilter) {
+            let casts = context.castFunctions();
+            let truth = LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+            let condition = addCastToType(casts, expression, truth);
+            expression = condition;
+        }
+        castListArgument(context, arguments);
+        let first = arguments.at(0);
+        let changed = function;
+        let result = if (this.isFilter) { first.returnType } else { listType(expression.returnType) };
+        safe {
+            changed.setReturnType(result);
+        }
+        match (bindOfNull(function, arguments)) {
+            Some(data) => { return data; }
+            None => {}
+        }
+        return ListLambdaBindData(function.returnType, Some(expression), bound.parameterCount == 2);
+    }
+
+    pub override func hasBindLambda(): bool { return true; }
+
+    ## BindBinaryChildren
+    pub override func bindLambda(context: ClientContextBase, childTypes: list[LogicalType],
+        parameter: int): LogicalType {
+        let element = elementTypeOf(childTypes[0]);
+        if (parameter == 0) {
+            return element;
+        }
+        if (parameter == 1) {
+            return LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        }
+        throw BinderException("This lambda function only supports up to two lambda parameters!");
+    }
+}
+
+# ---- running
+
+## LambdaInfo: the list and what else a lambda gets.
+pub class LambdaInfo {
+    pub let lambdaExpr: Expression;
+    pub let hasIndex: bool;
+    pub let hasInitial: bool;
+    pub let isVolatile: bool;
+    pub let allConstant: bool;
+    pub let rowCount: int;
+    pub let lists: UnifiedVectorFormat;
+    pub let elements: Vector;
+    pub let context: ClientContextBase;
+
+    pub func constructor(arguments: DataChunk, state: ExpressionState) {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let data = call.bindInfo;
+        let info: ListLambdaBindData = data as ListLambdaBindData;
+        let lambda = info.lambda();
+        this.lambdaExpr = lambda;
+        this.hasIndex = info.hasIndex;
+        this.hasInitial = info.hasInitial;
+        this.isVolatile = lambda.isVolatile();
+        this.allConstant = arguments.allConstant();
+        this.rowCount = arguments.count;
+        let lists = arguments.data[0];
+        this.lists = lists.toUnifiedFormat(arguments.count);
+        this.elements = listChild(lists);
+        this.context = state.root.getContext("a lambda function");
+    }
+
+    pub func executor(): ExpressionExecutor {
+        let one: list[Expression] = [this.lambdaExpr];
+        return executorOf(one, Some(this.context));
+    }
+
+    ## A result chunk for the lambda.
+    pub func resultChunk(): DataChunk {
+        let out = DataChunk();
+        let types: list[LogicalType] = [this.lambdaExpr.returnType];
+        out.initialize(types);
+        return out;
+    }
+
+    ## Where the list of a row starts, and how long it is.
+    pub func offsetOf(row: int): int { return load64(this.lists.data + this.lists.index(row) * 16); }
+    pub func lengthOf(row: int): int { return load64(this.lists.data + this.lists.index(row) * 16 + 8); }
+}
+
+## NULL for a list that is NULL by its type: the result is done.
+pub func answerNullList(arguments: DataChunk, result: Vector): bool {
+    let lists = arguments.data[0];
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    if (lists.valueType.id != LOGICAL_TYPE_ID_SQLNULL) {
+        return false;
+    }
+    result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    constantSetNull(result, true);
+    return true;
+}
+
+## LambdaExecuteInfo: up to a vector of elements that wait for the lambda, each with the row that it is from.
+class WaitingElements {
+    let info: LambdaInfo;
+    let arguments: DataChunk;
+    let executor: ExpressionExecutor;
+    let input: DataChunk;
+    let output: DataChunk;
+    let places: SelectionVector;
+    pub let rows: SelectionVector;
+    let numbers: Vector;
+    var count: int = 0;
+
+    pub func constructor(info: LambdaInfo, arguments: DataChunk) {
+        this.info = info;
+        this.arguments = arguments;
+        this.executor = info.executor();
+        let input = DataChunk();
+        var types: list[LogicalType] = [];
+        let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        if (info.hasIndex) {
+            types.push(bigint);
+        }
+        types.push(info.elements.valueType);
+        for (i in 1..arguments.columnCount()) {
+            types.push(arguments.data[i].valueType);
+        }
+        input.initializeEmpty(types);
+        this.input = input;
+        this.output = info.resultChunk();
+        this.places = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.rows = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.numbers = Vector(bigint);
+    }
+
+    pub func isFull(): bool { return this.count == STANDARD_VECTOR_SIZE; }
+
+    pub func size(): int { return this.count; }
+
+    pub safe func add(row: int, place: int, number: int) {
+        let me = this;
+        me.places.set(me.count, place);
+        me.rows.set(me.count, row);
+        store64(me.numbers.data + me.count * 8, number);
+        me.count = me.count + 1;
+    }
+
+    ## ExecuteExpression: what the lambda gives for the elements, which are gone after that.
+    pub safe func run(): Vector {
+        let me = this;
+        let count = me.count;
+        me.output.reset();
+        me.input.setCardinality(count);
+        me.output.setCardinality(count);
+        var column = 0;
+        if (me.info.hasIndex) {
+            me.input.data[0].reference(me.numbers);
+            column = 1;
+        }
+        let some = vectorReferring(me.info.elements);
+        some.slice(me.places, count);
+        me.input.data[column].reference(some);
+        for (i in 1..me.arguments.columnCount()) {
+            let other = vectorReferring(me.arguments.data[i]);
+            if (not other.isConstant()) {
+                other.slice(me.rows, count);
+            }
+            me.input.data[column + i].reference(other);
+        }
+        me.executor.execute(me.input, me.output);
+        return me.output.data[0];
+    }
+
+    ## The elements themselves, in the order in which they were added.
+    pub func elements(): Vector { return this.input.data[if (this.info.hasIndex) { 1 } else { 0 }]; }
+
+    pub safe func clear() {
+        let me = this;
+        me.count = 0;
+    }
+}
+
+## ListTransformFunctor or ListFilterFunctor: the lists of the result grow while the elements go by.
+class ListLambdaBody : ScalarBody {
+    let isFilter: bool;
+
+    pub func constructor(isFilter: bool) {
+        super();
+        this.isFilter = isFilter;
+    }
+
+    ## AppendResult. The lengths of filtered lists, which are 0 at first, count what stays.
+    func append(waiting: WaitingElements, result: Vector) {
+        let count = waiting.size();
+        let answer = waiting.run();
+        let holder = listBuffer(result);
+        let all = SelectionVector();
+        if (not this.isFilter) {
+            holder.append(answer, all, count, 0);
+            waiting.clear();
+            return;
+        }
+        let view = answer.toUnifiedFormat(count);
+        let sel = selectionWithRoom(count);
+        var found = 0;
+        for (i in 0..count) {
+            let place = view.index(i);
+            if (view.isValid(i) and load8(view.data + place) != 0) {
+                sel.set(found, i);
+                found = found + 1;
+                let entry = result.data + waiting.rows.get(i) * 16 + 8;
+                store64(entry, load64(entry) + 1);
+            }
+        }
+        let kept = vectorReferring(waiting.elements());
+        kept.slice(sel, found);
+        holder.append(kept, all, found, 0);
+        waiting.clear();
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        if (answerNullList(arguments, result)) {
+            return;
+        }
+        let info = LambdaInfo(arguments, state);
+        let waiting = WaitingElements(info, arguments);
+        var offset = 0;
+        for (row in 0..info.rowCount) {
+            let entry = result.data + row * 16;
+            if (not info.lists.isValid(row)) {
+                flatSetNull(result, row);
+                store64(entry, 0);
+                store64(entry + 8, 0);
+            } else {
+                let first = info.offsetOf(row);
+                let length = info.lengthOf(row);
+                store64(entry, offset);
+                store64(entry + 8, if (this.isFilter) { 0 } else { length });
+                offset = offset + length;
+                for (i in 0..length) {
+                    if (waiting.isFull()) {
+                        this.append(waiting, result);
+                    }
+                    waiting.add(row, first + i, i + 1);
+                }
+            }
+        }
+        this.append(waiting, result);
+        if (this.isFilter) {
+            offset = 0;
+            for (row in 0..info.rowCount) {
+                store64(result.data + row * 16, offset);
+                offset = offset + load64(result.data + row * 16 + 8);
+            }
+        }
+        if (info.allConstant and not info.isVolatile) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+func listLambdaFunction(isFilter: bool): ScalarFunction {
+    let anyList = listType(LogicalType(LOGICAL_TYPE_ID_ANY));
+    let out = ScalarFunction("", [anyList, LogicalType(LOGICAL_TYPE_ID_LAMBDA)], anyList, ListLambdaBody(isFilter),
+        Some(ListLambdaBinding(isFilter)));
+    safe {
+        out.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return out;
+}
+
+## ListTransformFun
+pub func listTransformFunction(): ScalarFunction { return listLambdaFunction(false); }
+
+## ListFilterFun
+pub func listFilterFunction(): ScalarFunction { return listLambdaFunction(true); }

@@ -1,0 +1,332 @@
+@mode(host.dual)
+
+# list_aggregate, list_distinct and list_unique: an aggregate over the elements of each list.
+# Upstream: extension/core_functions/scalar/list/list_aggregates.cpp.
+# Not ported here yet: ListAggregatesBindData in a serialized plan (E18.50).
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from common.allocator import (defaultAllocator);
+from common.engine_enums import (FUNCTION_ERRORS_CAN_THROW_RUNTIME_ERROR, FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_LIST,
+    LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_POINTER, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, nestedChildType, templateType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.value import (nullValue);
+from common.types.vector import (constantSetNull, flatSetNull, listBuffer, Vector, vectorReferring);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.constant_evaluation import (evaluateConstant);
+from execution.expression_executor_state import (ExpressionState, FunctionLocalState);
+from extension.core_functions.aggregate.nested.histogram import (histogramFunction);
+from extension.core_functions.aggregate.nested.histogram_map import (histogramEntries, histogramKey, HistogramKeys,
+    histogramSize);
+from function.aggregate_function import (AggregateFunction);
+from function.aggregate_state import (StateFunctions);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_binder import (FunctionBinder);
+from function.scalar.struct.struct_pack import (VariableReturnBindData);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load64, store64);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_cast_expression import (addArrayCastToList);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.arena_allocator import (ArenaAllocator);
+
+pub const LIST_AGGREGATE: int = 0;
+pub const LIST_DISTINCT: int = 1;
+pub const LIST_UNIQUE: int = 2;
+
+class ListAggregatesBindData : FunctionData {
+    pub let resultType: LogicalType;
+    pub let aggregate: BoundAggregateExpression;
+
+    pub func constructor(resultType: LogicalType, aggregate: BoundAggregateExpression) {
+        super();
+        this.resultType = resultType;
+        this.aggregate = aggregate;
+    }
+
+    pub override func copy(): FunctionData {
+        let copied = this.aggregate.copy();
+        let own: BoundAggregateExpression = copied as BoundAggregateExpression;
+        return ListAggregatesBindData(this.resultType, own);
+    }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ListAggregatesBindData = other as ListAggregatesBindData;
+        return this.resultType.equals(o.resultType) and this.aggregate.equals(o.aggregate);
+    }
+}
+
+class ListAggregatesLocalState : FunctionLocalState {
+    pub let arena: ArenaAllocator;
+
+    pub func constructor() {
+        super();
+        this.arena = ArenaAllocator(defaultAllocator());
+    }
+}
+
+## ListAggregatesFunction
+class ListAggregatesBody : ScalarBody {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super();
+        this.kind = kind;
+    }
+
+    ## DistinctFunctor and UniqueFunctor
+    func writeHistograms(states: Vector, keys: HistogramKeys, result: Vector, count: int) {
+        if (this.kind == LIST_UNIQUE) {
+            for (i in 0..count) {
+                store64(result.data + i * 8, histogramSize(load64(states.data + i * 8)));
+            }
+            return;
+        }
+        let holder = listBuffer(result);
+        var at = holder.size;
+        for (i in 0..count) {
+            let entries = histogramEntries(load64(states.data + i * 8), keys, false);
+            store64(result.data + i * 16, at);
+            store64(result.data + i * 16 + 8, entries.length());
+            holder.reserve(at + entries.length());
+            for (entry in entries) {
+                keys.write(histogramKey(entry), holder.child, at);
+                at = at + 1;
+            }
+        }
+        holder.setSize(at);
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let count = arguments.count;
+        let lists = arguments.data[0];
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        if (lists.valueType.id == LOGICAL_TYPE_ID_SQLNULL) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(result, true);
+            return;
+        }
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let data = call.bindInfo;
+        let info: ListAggregatesBindData = data as ListAggregatesBindData;
+        let aggregate = info.aggregate;
+        let body = aggregate.function.body;
+        let functions = body.functions(aggregate.bindInfo);
+        let local = state.localState;
+        let mine: ListAggregatesLocalState = local as ListAggregatesLocalState;
+        let arena = mine.arena;
+        safe {
+            arena.reset();
+        }
+        let input = AggregateInput(arena);
+        let holder = listBuffer(lists);
+        holder.child.flatten(holder.size);
+        let entries = lists.toUnifiedFormat(count);
+        let size = (body.stateSize + 7) & -8;
+        let memory = allocateBytes(size * count + 8);
+        let pointer = LogicalType(LOGICAL_TYPE_ID_POINTER);
+        let states = Vector(pointer, true, false, count);
+        for (i in 0..count) {
+            store64(states.data + i * 8, memory + i * size);
+            functions.initialize(memory + i * size);
+        }
+        try {
+            let targets = Vector(pointer);
+            let rows = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            var waiting = 0;
+            for (i in 0..count) {
+                if (not entries.isValid(i)) {
+                    flatSetNull(result, i);
+                } else {
+                    let entry = entries.data + entries.index(i) * 16;
+                    let first = load64(entry);
+                    for (k in first..first + load64(entry + 8)) {
+                        if (waiting == STANDARD_VECTOR_SIZE) {
+                            this.update(functions, holder.child, rows, waiting, targets, input);
+                            waiting = 0;
+                        }
+                        rows.set(waiting, k);
+                        store64(targets.data + waiting * 8, memory + i * size);
+                        waiting = waiting + 1;
+                    }
+                }
+            }
+            if (waiting != 0) {
+                this.update(functions, holder.child, rows, waiting, targets, input);
+            }
+            if (this.kind == LIST_AGGREGATE) {
+                functions.finish(states, input, result, count, 0);
+            } else {
+                let keyType = aggregate.function.arguments[0];
+                this.writeHistograms(states, HistogramKeys(keyType.internalType()), result, count);
+            }
+        } finally {
+            if (functions.hasDestructor()) {
+                functions.destroyAll(states, input, count);
+            }
+            freeBytes(memory, size * count + 8);
+        }
+        if (arguments.allConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+
+    func update(functions: StateFunctions, elements: Vector, rows: SelectionVector, count: int, targets: Vector,
+        input: AggregateInput) {
+        let some = vectorReferring(elements);
+        some.slice(rows, count);
+        functions.update([some], 0, 1, targets, input, count);
+    }
+}
+
+## ListAggregatesBind
+class ListAggregatesBinding : ScalarBinding {
+    let isAggregate: bool;
+
+    pub func constructor(isAggregate: bool) {
+        super(if (isAggregate) { "ListAggregateBind" } else { "ListAggregatesBind" });
+        this.isAggregate = isAggregate;
+    }
+
+    pub override func initLocalState(state: ExpressionState, expr: Expression, bindData: FunctionData):
+        FunctionLocalState {
+        return ListAggregatesLocalState();
+    }
+
+    ## ListAggregatesBindFunction
+    func bindAggregate(context: ClientContextBase, function: ScalarFunction, element: LogicalType,
+        aggregate: AggregateFunction, arguments: ArgumentList): FunctionData {
+        let changed = function;
+        let given = arguments;
+        var children: list[Expression] = [];
+        let nothing = BoundConstantExpression(nullValue(element));
+        children.push(nothing);
+        for (i in 2..arguments.count()) {
+            let argument = arguments.at(i);
+            children.push(argument);
+        }
+        safe {
+            given.shorten(2);
+        }
+        let binder = FunctionBinder(context);
+        let bound = binder.bindAggregateFunction(aggregate, children);
+        let own = bound.function;
+        safe {
+            changed.setArgument(0, listType(own.arguments[0]));
+            if (this.isAggregate) {
+                changed.setReturnType(own.returnType);
+            }
+        }
+        if (bound.children.length() > 1) {
+            throw InvalidInputException("Aggregate function " + bound.toString()
+                + " is not supported for list_aggr: extra arguments were not removed during bind");
+        }
+        return ListAggregatesBindData(function.returnType, bound);
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let changed = function;
+        let given = arguments;
+        let casts = context.castFunctions();
+        let lists = addArrayCastToList(casts, arguments.at(0));
+        safe {
+            given.set(0, lists);
+        }
+        let own = lists.returnType;
+        let nothing = LogicalType(LOGICAL_TYPE_ID_SQLNULL);
+        if (own.id == LOGICAL_TYPE_ID_SQLNULL) {
+            safe {
+                changed.setArgument(0, nothing);
+                changed.setReturnType(nothing);
+            }
+            return VariableReturnBindData(nothing);
+        }
+        let isParameter = own.id == LOGICAL_TYPE_ID_UNKNOWN;
+        if (not isParameter and own.id != LOGICAL_TYPE_ID_LIST and own.id != LOGICAL_TYPE_ID_MAP) {
+            throw InvalidInputException("First argument of list aggregate must be a list, map or array");
+        }
+        var name = "histogram";
+        if (this.isAggregate) {
+            let second = arguments.at(1);
+            if (not second.isFoldable()) {
+                throw InvalidInputException("Aggregate function name must be a constant");
+            }
+            let value = evaluateConstant(second);
+            name = value.toString();
+        }
+        let binder = FunctionBinder(context);
+        let found = binder.systemEntry(CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, name);
+        let entry: AggregateFunctionCatalogEntry = found as AggregateFunctionCatalogEntry;
+        if (isParameter) {
+            safe {
+                changed.setArgument(0, LogicalType(LOGICAL_TYPE_ID_UNKNOWN));
+                changed.setReturnType(nothing);
+            }
+            return NoFunctionData();
+        }
+        let element = nestedChildType(own, 0);
+        var types: list[LogicalType] = [element];
+        for (i in 2..arguments.count()) {
+            types.push(arguments.at(i).returnType);
+        }
+        let choice = binder.bindFunctionFromTypes(entry.name, entry.functions.overloads(), types);
+        if (not choice.isValid()) {
+            match (choice.error) {
+                Some(error) => {
+                    throw BinderException("No matching aggregate function\n" + errorOf(error).message);
+                }
+                None => {}
+            }
+        }
+        if (not this.isAggregate) {
+            return this.bindAggregate(context, function, element, histogramFunction(false), arguments);
+        }
+        let best = entry.functions.functionAt(choice.index);
+        if (best.errors == FUNCTION_ERRORS_CAN_THROW_RUNTIME_ERROR) {
+            safe {
+                changed.setFallible();
+            }
+        }
+        return this.bindAggregate(context, function, element, best, arguments);
+    }
+}
+
+## ListAggregateFun
+pub func listAggregateScalarFunction(): ScalarFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let out = ScalarFunction("", [listType(any), LogicalType(LOGICAL_TYPE_ID_VARCHAR)], any,
+        ListAggregatesBody(LIST_AGGREGATE), Some(ListAggregatesBinding(true)), Some(any));
+    safe {
+        out.setFallible();
+        out.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return out;
+}
+
+## ListDistinctFun
+pub func listDistinctFunction(): ScalarFunction {
+    let whole = listType(templateType("T"));
+    return ScalarFunction("", [whole], whole, ListAggregatesBody(LIST_DISTINCT), Some(ListAggregatesBinding(false)));
+}
+
+## ListUniqueFun
+pub func listUniqueFunction(): ScalarFunction {
+    let whole = listType(LogicalType(LOGICAL_TYPE_ID_ANY));
+    return ScalarFunction("", [whole], LogicalType(LOGICAL_TYPE_ID_UBIGINT), ListAggregatesBody(LIST_UNIQUE),
+        Some(ListAggregatesBinding(false)));
+}
