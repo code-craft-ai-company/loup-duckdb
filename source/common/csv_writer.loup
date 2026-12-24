@@ -1,0 +1,303 @@
+@mode(host.dual)
+
+# Writing CSV: COPY TO, and what other formats write through it.
+# Upstream: src/common/csv_writer.cpp, src/include/duckdb/common/csv_writer.hpp.
+
+from common.file_open_flags import (FILE_FLAGS_FILE_CREATE_NEW, FILE_FLAGS_WRITE, FILE_LOCK_WRITE, FileOpenFlags);
+from common.file_system import (FileSystem);
+from common.serializer.buffered_file_io import (BufferedFileWriter);
+from common.serializer.memory_stream import (ByteStream, DEFAULT_INITIAL_CAPACITY, MemoryStream, newMemoryStream);
+from common.types.data_chunk import (DataChunk);
+from common.types.string_type import (stringData, stringSize);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from lib.fmt.text_buffer import (TextBuffer);
+from os.memory import (load8, store8);
+from platform.thread import (Lock);
+
+## CSVWriterOptions::flush_size: so many bytes are kept back before they go to the file.
+pub const CSV_FLUSH_SIZE: int = 32768;
+
+const LINE_FEED: int = 10;
+const CARRIAGE_RETURN: int = 13;
+const HASH_SIGN: int = 35;
+
+## CSVWriterState: the lines that a thread has made.
+pub class CsvWriterState {
+    pub let flushSize: int;
+    pub let stream: MemoryStream;
+    pub var writtenAnything: bool = false;
+    pub var needsManualFlush: bool = false;
+
+    pub func constructor(flushSize: int = DEFAULT_INITIAL_CAPACITY) {
+        this.flushSize = flushSize;
+        this.stream = newMemoryStream(flushSize);
+    }
+
+    pub safe func setWritten() { let me = this; me.writtenAnything = true; }
+
+    pub safe func reset() {
+        let me = this;
+        me.stream.rewind();
+        me.writtenAnything = false;
+    }
+}
+
+safe func writeText(stream: ByteStream, text: string) {
+    let myStream = stream;
+    let bytes = TextBuffer();
+    bytes.addText(text);
+    myStream.writeData(bytes.address, text.byteLength());
+}
+
+pub class CsvWriter {
+    pub let options: CsvReaderOptions;
+    pub let newline: string;
+    ## Whether lines end with a newline, as a terminal wants it; otherwise one stands between two of them.
+    pub var newlineAfter: bool = false;
+    ## The file, if the writer has opened it.
+    let file: BufferedFileWriter?;
+    let stream: ByteStream;
+    ## For each byte whether a text with it needs quotes: 256 bytes of 0 or 1.
+    let quoted: TextBuffer;
+    ## The text for NULL, and the first byte of the delimiter.
+    let nullText: TextBuffer;
+    let delimiter: int;
+    let quote: int;
+    let escape: int;
+    let newlineBytes: TextBuffer;
+    let lock: Lock;
+    var shouldInitialize: bool = true;
+    pub var writtenAnything: bool = false;
+    var bytesWritten: int = 0;
+
+    pub func constructor(options: CsvReaderOptions, stream: ByteStream, file: BufferedFileWriter? = None) {
+        this.options = options;
+        this.stream = stream;
+        this.file = file;
+        this.lock = Lock();
+        let machine = options.dialect.machine;
+        let delimiter = machine.delimiter.text;
+        this.delimiter = if (delimiter == "") { 0 } else { delimiter.byteAt(0) };
+        this.quote = machine.quote.number;
+        this.escape = machine.escape.number;
+        let written = options.writeNewline;
+        this.newline = if (written == "") { "\n" } else { written.replace("\\r", "\r").replace("\\n", "\n") };
+        this.newlineBytes = TextBuffer();
+        this.newlineBytes.addText(this.newline);
+        this.nullText = TextBuffer();
+        this.nullText.addText(options.nullTexts[0]);
+        this.quoted = TextBuffer();
+        for (byte in 0..256) {
+            let needsQuotes = byte == LINE_FEED or byte == CARRIAGE_RETURN or byte == HASH_SIGN
+                or byte == this.delimiter or byte == this.quote;
+            this.quoted.addByte(if (needsQuotes) { 1 } else { 0 });
+        }
+    }
+
+    pub safe func setNewlineAfter() { let me = this; me.newlineAfter = true; }
+
+    # ---- texts
+
+    func writeByte(stream: MemoryStream, byte: int) {
+        let myStream = stream;
+        if (byte != 0) {
+            safe {
+                myStream.growCapacity(1);
+                store8(stream.address + stream.position, byte);
+                myStream.setPosition(myStream.position + 1);
+            }
+        }
+    }
+
+    func writeBytes(stream: MemoryStream, a: int, n: int) {
+        let myStream = stream;
+        safe {
+            myStream.writeData(a, n);
+        }
+    }
+
+    ## RequiresQuotes
+    func needsQuotes(a: int, n: int): bool {
+        let nulls = this.options.nullTexts[0].byteLength();
+        if (n == nulls) {
+            var isSame = true;
+            for (i in 0..n) {
+                if (load8(a + i) != load8(this.nullText.address + i)) {
+                    isSame = false;
+                    break;
+                }
+            }
+            if (isSame) {
+                return true;
+            }
+        }
+        let flags = this.quoted.address;
+        for (i in 0..n) {
+            if (load8(flags + load8(a + i)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## WriteQuotedString
+    func writeQuotedText(stream: MemoryStream, a: int, n: int, forceQuote: bool) {
+        let quote = this.quote;
+        if (quote == 0 or not (forceQuote or this.needsQuotes(a, n))) {
+            this.writeBytes(stream, a, n);
+            return;
+        }
+        this.writeByte(stream, quote);
+        let escape = this.escape;
+        var from1 = 0;
+        if (escape != 0) {
+            for (i in 0..n) {
+                let byte = load8(a + i);
+                if (byte == quote or byte == escape) {
+                    this.writeBytes(stream, a + from1, i - from1);
+                    this.writeByte(stream, escape);
+                    from1 = i;
+                }
+            }
+        }
+        this.writeBytes(stream, a + from1, n - from1);
+        this.writeByte(stream, quote);
+    }
+
+    # ---- rows
+
+    ## WriteChunk: rows of flat columns that are texts.
+    pub func writeChunk(input: DataChunk, state: CsvWriterState) {
+        let stream = state.stream;
+        let newline = this.newlineBytes.address;
+        let newlineSize = this.newline.byteLength();
+        let nullSize = this.options.nullTexts[0].byteLength();
+        let forced = this.options.forceQuote;
+        let columnCount = input.columnCount();
+        for (row in 0..input.count) {
+            if (row == 0 and not state.writtenAnything) {
+                state.setWritten();
+            } else if (not this.newlineAfter) {
+                this.writeBytes(stream, newline, newlineSize);
+            }
+            for (i in 0..columnCount) {
+                if (i != 0) {
+                    this.writeByte(stream, this.delimiter);
+                }
+                let column = input.data[i];
+                if (not column.validity.rowIsValid(row)) {
+                    this.writeBytes(stream, this.nullText.address, nullSize);
+                    continue;
+                }
+                let a = column.data + row * 16;
+                this.writeQuotedText(stream, stringData(a), stringSize(a), forced[i]);
+            }
+            if (this.newlineAfter) {
+                this.writeBytes(stream, newline, newlineSize);
+            }
+        }
+        if (not state.needsManualFlush and stream.position >= state.flushSize) {
+            this.flush(state);
+        }
+    }
+
+    ## WriteHeader
+    func writeHeader() {
+        let state = CsvWriterState();
+        for ((i, name) in this.options.nameList.enumerate()) {
+            if (i != 0) {
+                this.writeByte(state.stream, this.delimiter);
+            }
+            let bytes = TextBuffer();
+            bytes.addText(name);
+            this.writeQuotedText(state.stream, bytes.address, name.byteLength(), this.options.forceQuote[i]);
+        }
+        state.setWritten();
+        this.flush(state);
+    }
+
+    ## Initialize: what comes before the first row.
+    pub safe func initialize(isForced: bool = false) {
+        let me = this;
+        if (not isForced and not me.shouldInitialize) {
+            return;
+        }
+        if (me.options.prefix != "") {
+            me.writeRaw(me.options.prefix);
+        }
+        let header = me.options.dialect.header;
+        if (not (header.isSetByUser and not header.isTrue())) {
+            me.writeHeader();
+        }
+        me.shouldInitialize = false;
+    }
+
+    ## WriteRawString, at once.
+    pub safe func writeRaw(text: string) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            me.bytesWritten = me.bytesWritten + text.byteLength();
+            writeText(me.stream, text);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## WriteRawString, with the lines of a thread.
+    pub func writeRawTo(text: string, state: CsvWriterState) {
+        writeText(state.stream, text);
+        if (not state.needsManualFlush and state.stream.position >= CSV_FLUSH_SIZE) {
+            this.flush(state);
+        }
+    }
+
+    ## Flush: the lines of a thread go to the file.
+    pub safe func flush(state: CsvWriterState) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (state.writtenAnything) {
+                if (me.writtenAnything and not me.newlineAfter) {
+                    me.stream.writeData(me.newlineBytes.address, me.newline.byteLength());
+                }
+                me.writtenAnything = true;
+                me.bytesWritten = me.bytesWritten + state.stream.position;
+                me.stream.writeData(state.stream.address, state.stream.position);
+                state.reset();
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## Reset, but for what is in the file.
+    pub safe func reset() {
+        let me = this;
+        me.writtenAnything = false;
+        me.bytesWritten = 0;
+    }
+
+    pub safe func close() {
+        match (this.file) {
+            Some(file) => { file.close(); }
+            None => {}
+        }
+    }
+
+    ## FileSize
+    pub func fileSize(): int {
+        return match (this.file) {
+            Some(file) => { file.getFileSize() }
+            None => { this.bytesWritten }
+        };
+    }
+}
+
+## A writer of a new file. `compression`: FILE_COMPRESSION_*
+pub func csvFileWriter(options: CsvReaderOptions, files: FileSystem, path: string, compression: int): CsvWriter {
+    let flags = FileOpenFlags(FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE_NEW, FILE_LOCK_WRITE, compression);
+    let handle = files.openFile(path, flags, None);
+    let file = BufferedFileWriter(handle);
+    return CsvWriter(options, file, Some(file));
+}

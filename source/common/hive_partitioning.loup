@@ -1,0 +1,274 @@
+@mode(host.dual)
+
+# Partitions as Hive names them, "folder/year=2020/month=1/data.csv": reading the names, and rows by their partition.
+# Upstream: src/common/hive_partitioning.cpp, src/include/duckdb/common/hive_partitioning.hpp.
+# Not ported here yet: ApplyFiltersToFileList (E21.20).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InvalidInputException);
+from common.string_util import (ciEquals, upper, urlDecode, urlEncode);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.column.partitioned_column_data import (partitionAllocators, PartitionedColumnData,
+    PartitionedColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (nullValue, Value, varcharValue);
+from common.types.vector import (Vector);
+from execution.memory_configuration import (managerOf);
+from function.cast.value_cast import (tryCastValue);
+from lib.fmt.text_buffer import (TextBuffer);
+from os.memory import (load64, load8, loadString, store64);
+from platform.thread import (Lock);
+
+pub const HIVE_NULL_PARTITION: string = "__HIVE_DEFAULT_PARTITION__";
+
+pub func escapeHive(text: string): string { return urlEncode(text); }
+
+pub func unescapeHive(text: string): string { return urlDecode(text); }
+
+## IsNull
+pub func isHiveNull(text: string): bool { return ciEquals(text, "NULL") or text == HIVE_NULL_PARTITION; }
+
+## A partition in the name of a file.
+pub class HivePartitionName {
+    pub let key: string;
+    pub let value: string;
+
+    pub func constructor(key: string, value: string) {
+        this.key = key;
+        this.value = value;
+    }
+}
+
+func comparePartitions(a: HivePartitionName, b: HivePartitionName): int {
+    return if (a.key < b.key) { -1 } else if (b.key < a.key) { 1 } else { 0 };
+}
+
+const NEWLINE: int = 10;
+const SLASH: int = 47;
+const EQUALS_SIGN: int = 61;
+const QUESTION_MARK: int = 63;
+const BACKSLASH: int = 92;
+
+## Parse: the partitions in a name, sorted by their keys; the first one counts when a key comes twice.
+pub func hivePartitionsOf(filename: string): list[HivePartitionName] {
+    let bytes = TextBuffer();
+    bytes.addText(filename);
+    let a = bytes.address;
+    var out: list[HivePartitionName] = [];
+    var seen: dict[string, bool] = {};
+    var start = 0;
+    var equality = 0;
+    var isCandidate = true;
+    for (at in 0..filename.byteLength()) {
+        let c = load8(a + at);
+        if (c == QUESTION_MARK or c == NEWLINE) {
+            # a parameter of a GET request, or a newline
+            isCandidate = false;
+        }
+        if (c == BACKSLASH or c == SLASH) {
+            if (isCandidate and equality > start) {
+                let key = loadString(a + start, equality - start);
+                if (not seen.containsKey(key)) {
+                    seen[key] = true;
+                    let value = loadString(a + equality + 1, at - equality - 1);
+                    out.push(HivePartitionName(key, value));
+                }
+            }
+            start = at + 1;
+            isCandidate = true;
+        } else if (c == EQUALS_SIGN) {
+            if (equality > start) {
+                # several equality signs
+                isCandidate = false;
+            }
+            equality = at;
+        }
+    }
+    out.sort(comparePartitions);
+    return out;
+}
+
+## GetValue: the value of a partition in the type of its column.
+pub func hiveValueOf(context: ClientContextBase, key: string, text: string, valueType: LogicalType): Value {
+    if (isHiveNull(text)) {
+        return nullValue(valueType);
+    }
+    let plain = unescapeHive(text);
+    if (valueType.id == LOGICAL_TYPE_ID_VARCHAR) {
+        return varcharValue(plain);
+    }
+    if (text == "") {
+        return nullValue(valueType);
+    }
+    match (tryCastValue(varcharValue(plain), valueType)) {
+        Some(value) => { return value; }
+        None => {
+            throw InvalidInputException("Unable to cast '" + plain + "' (from hive partition column '" + upper(key)
+                + "') to: '" + valueType.toString() + "'");
+        }
+    }
+}
+
+# ---- rows by partition
+
+## HivePartitionKey, with the number of its partition.
+pub class HivePartition {
+    pub let values: list[Value];
+    pub let index: int;
+
+    pub func constructor(values: list[Value], index: int) {
+        this.values = values;
+        this.index = index;
+    }
+
+    func hasValues(values: list[Value]): bool {
+        for ((i, value) in this.values.enumerate()) {
+            let other = values[i];
+            if (not value.notDistinctFrom(other)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+## The partitions by the hash of their values.
+class HivePartitionMap {
+    var byHash: dict[int, list[HivePartition]] = {};
+    pub var count: int = 0;
+
+    pub func constructor() {}
+
+    pub func find(hash: int, values: list[Value]): HivePartition? {
+        if (not this.byHash.containsKey(hash)) {
+            return None;
+        }
+        let same = this.byHash[hash];
+        for (partition in same) {
+            if (partition.hasValues(values)) {
+                return Some(partition);
+            }
+        }
+        return None;
+    }
+
+    pub safe func add(hash: int, partition: HivePartition) {
+        let me = this;
+        var same: list[HivePartition] = [];
+        if (me.byHash.containsKey(hash)) {
+            same = me.byHash[hash];
+        }
+        same.push(partition);
+        me.byHash[hash] = same;
+        me.count = me.count + 1;
+    }
+}
+
+## GlobalHivePartitionState: the numbers of the partitions, which all threads share.
+pub class GlobalHivePartitions {
+    let lock: Lock;
+    let partitions: HivePartitionMap;
+
+    pub func constructor() {
+        this.lock = Lock();
+        this.partitions = HivePartitionMap();
+    }
+
+    ## The partition of these values, a new one if there is none.
+    pub func partitionOf(hash: int, values: list[Value]): HivePartition {
+        this.lock.acquire();
+        try {
+            match (this.partitions.find(hash, values)) {
+                Some(partition) => { return partition; }
+                None => {
+                    let made = HivePartition(values, this.partitions.count);
+                    this.partitions.add(hash, made);
+                    return made;
+                }
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+}
+
+## HivePartitionedColumnData: the rows of one thread. Partitions come up as rows of them are appended.
+pub class HivePartitionedColumnData : PartitionedColumnData {
+    let shared_: GlobalHivePartitions;
+    let columns: list[int];
+    let hashes: Vector;
+    let local: HivePartitionMap;
+    ## The partitions that this thread has rows of, by their numbers.
+    var known: list[HivePartition?] = [];
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], columns: list[int],
+        shared_: GlobalHivePartitions) {
+        let manager = managerOf(context);
+        super(manager, types, partitionAllocators(manager, 1), 128);
+        this.columns = columns;
+        this.shared_ = shared_;
+        this.hashes = Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        this.local = HivePartitionMap();
+    }
+
+    ## The partition with this number, or None when this thread has no rows of it.
+    pub func partitionAt(index: int): HivePartition? {
+        return if (index < this.known.length()) { this.known[index] } else { None };
+    }
+
+    ## AddNewPartition: makes room for the rows of the partition, and of those before it that others have found.
+    safe func makeRoom(state: PartitionedColumnDataAppendState, partition: HivePartition) {
+        let me = this;
+        if (me.partitions.length() <= partition.index) {
+            var partitions: list[ColumnDataCollection] = me.partitions;
+            var buffers: list[DataChunk] = state.buffers;
+            var appendStates: list[ColumnDataAppendState] = state.appendStates;
+            while (partitions.length() <= partition.index) {
+                let rows = ColumnDataCollection(me.allocators[0], me.types);
+                let appendState = ColumnDataAppendState();
+                rows.initializeAppend(appendState);
+                let buffer = DataChunk();
+                buffer.initialize(me.types, me.bufferSize);
+                partitions.push(rows);
+                buffers.push(buffer);
+                appendStates.push(appendState);
+                me.known.push(None);
+            }
+            me.setPartitions(partitions);
+            state.usePartitions(buffers, appendStates);
+        }
+        me.known[partition.index] = Some(partition);
+    }
+
+    safe func indexOf(state: PartitionedColumnDataAppendState, hash: int, values: list[Value]): int {
+        let me = this;
+        match (me.local.find(hash, values)) {
+            Some(partition) => { return partition.index; }
+            None => {
+                let partition = me.shared_.partitionOf(hash, values);
+                me.local.add(hash, partition);
+                me.makeRoom(state, partition);
+                return partition.index;
+            }
+        }
+    }
+
+    ## ComputePartitionIndices
+    override func indicesOfChunk(state: PartitionedColumnDataAppendState, input: DataChunk) {
+        let count = input.count;
+        input.hashColumns(this.columns, this.hashes);
+        this.hashes.flatten(count);
+        let indices = state.indices.address;
+        for (row in 0..count) {
+            var values: list[Value] = [];
+            for (column in this.columns) {
+                let value = input.getValue(column, row);
+                values.push(value);
+            }
+            store64(indices + row * 8, this.indexOf(state, load64(this.hashes.data + row * 8), values));
+        }
+    }
+}

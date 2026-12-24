@@ -1,0 +1,954 @@
+@mode(host.dual)
+
+# COPY … TO: writes the rows into a file, or into several: one for each thread, one for each partition, or a new one
+# once a file is large enough.
+# Upstream: src/execution/operator/persistent/physical_copy_to_file.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS,
+    COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST, COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS,
+    COPY_OVERWRITE_MODE_COPY_APPEND, COPY_OVERWRITE_MODE_COPY_OVERWRITE, COPY_OVERWRITE_MODE_COPY_OVERWRITE_OR_IGNORE,
+    PHYSICAL_OPERATOR_TYPE_COPY_TO_FILE, SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InternalException, IOException);
+from common.file_system import (FileSystem, isRemoteFile, joinPath);
+from common.filename_pattern import (FilenamePattern);
+from common.hive_partitioning import (escapeHive, GlobalHivePartitions, HIVE_NULL_PARTITION, HivePartitionedColumnData);
+from common.string_util import (getFileName, getFilePath);
+from common.types.column.partitioned_column_data import (PartitionedColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, mapType);
+from common.types.value import (integerValue, listValue, mapValue, sqlNull, Value, varcharValue);
+from common.unordered_order import (unorderedOrder);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.physical_operator import (Pipeline, ExecutionContext, PhysicalOperator);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, OperatorSinkInput,
+    OperatorSourceInput);
+from function.copy_function import (ColumnFileStatistics, CopyFileStatistics, CopyFunction, CopyGlobalData,
+    CopyLocalData);
+from function.function import (FunctionData);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.operator.logical_copy_to_file import (LogicalCopyToFile, typesWithoutPartitions);
+from platform.thread import (AtomicWord, Lock);
+from storage.storage_lock import (StorageLock);
+
+const SLASH: int = 47;
+
+## CopyToFileInfo: a file that was written.
+class CopiedFile {
+    pub let path: string;
+    pub let statistics: CopyFileStatistics?;
+    pub var partitionKeys: Value;
+
+    pub func constructor(path: string, statistics: CopyFileStatistics?) {
+        this.path = path;
+        this.statistics = statistics;
+        this.partitionKeys = sqlNull();
+    }
+
+    pub safe func setPartitionKeys(keys: Value) { let me = this; me.partitionKeys = keys; }
+}
+
+## PartitionWriteInfo: the open file of a partition.
+class PartitionWrite {
+    pub let hash: int;
+    pub let values: list[Value];
+    pub let data: CopyGlobalData;
+    ## How many threads write into it now.
+    pub var writers: int = 1;
+
+    pub func constructor(hash: int, values: list[Value], data: CopyGlobalData) {
+        this.hash = hash;
+        this.values = values;
+        this.data = data;
+    }
+
+    pub safe func addWriters(count: int) { let me = this; me.writers = me.writers + count; }
+}
+
+## The number of files that a partition had which are closed by now.
+class ClosedPartition {
+    pub let values: list[Value];
+    pub var files: int = 1;
+
+    pub func constructor(values: list[Value]) { this.values = values; }
+
+    pub safe func addFile() { let me = this; me.files = me.files + 1; }
+}
+
+func sameValues(a: list[Value], b: list[Value]): bool {
+    for ((i, value) in a.enumerate()) {
+        let other = b[i];
+        if (not value.notDistinctFrom(other)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## VectorOfValuesHashFunction
+func hashOfValues(values: list[Value]): int {
+    var out = 0;
+    for (value in values) {
+        out = out ^ value.hash();
+    }
+    return out;
+}
+
+## CopyToFunctionGlobalState
+class CopyGlobalState : GlobalSinkState implements Finalizable {
+    let files: FileSystem;
+    let maxOpenFiles: int;
+    ## `lock` there: only ever held by one.
+    pub let fileLock: Lock;
+    var isFinalized: bool = false;
+    var isInitialized: bool = false;
+    var createdFiles: list[string] = [];
+    var createdDirectories: dict[string, bool] = {};
+    pub let rowsCopied: AtomicWord;
+    var fileCount: int = 0;
+    ## The file that all threads write into.
+    pub var data: CopyGlobalData? = None;
+    ## file_write_lock_if_rotating: threads share it while they write into the file, and who closes it has it alone.
+    pub var writeLock: StorageLock;
+    pub let partitions: GlobalHivePartitions;
+    pub var written: list[CopiedFile] = [];
+    var open: list[PartitionWrite] = [];
+    var closed: dict[int, list[ClosedPartition]] = {};
+    var partitionFiles: int = 0;
+
+    pub func constructor(context: ClientContextBase) {
+        super();
+        this.files = context.fileSystem();
+        let limit = context.requireSetting("partitioned_write_max_open_files");
+        this.maxOpenFiles = limit.number;
+        this.fileLock = Lock();
+        this.rowsCopied = AtomicWord();
+        this.writeLock = StorageLock();
+        this.partitions = GlobalHivePartitions();
+    }
+
+    ## A query that failed leaves no files.
+    pub func finalize() {
+        if (this.isFinalized or not this.isInitialized) {
+            return;
+        }
+        for (path in this.createdFiles) {
+            try {
+                this.files.tryRemoveFile(path);
+            } catch (Exception as e) {
+                # there is nobody to tell
+            }
+        }
+    }
+
+    pub safe func setFinalized() { let me = this; me.isFinalized = true; }
+
+    pub safe func setData(data: CopyGlobalData?) { let me = this; me.data = data; }
+
+    pub safe func renewWriteLock() { let me = this; me.writeLock = StorageLock(); }
+
+    ## AddFile
+    safe func addFile(op: PhysicalCopyToFile, path: string): CopiedFile {
+        let me = this;
+        var statistics: CopyFileStatistics? = None;
+        if (op.returnType == COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS) {
+            statistics = Some(CopyFileStatistics());
+        }
+        let file = CopiedFile(path, statistics);
+        me.written.push(file);
+        return file;
+    }
+
+    func beginFile(context: ClientContextBase, op: PhysicalCopyToFile, path: string): CopyGlobalData {
+        return op.function.body.initGlobal(context, op.bindData, path);
+    }
+
+    func watchFile(context: ClientContextBase, op: PhysicalCopyToFile, file: CopiedFile, data: CopyGlobalData) {
+        match (file.statistics) {
+            Some(statistics) => {
+                op.function.body.setWrittenStatistics(context, op.bindData, data, statistics);
+            }
+            None => {}
+        }
+    }
+
+    ## Initialize: begins the one file.
+    pub safe func initialize(context: ClientContextBase, op: PhysicalCopyToFile) {
+        let me = this;
+        if (me.isInitialized) {
+            return;
+        }
+        me.fileLock.acquire();
+        try {
+            if (not me.isInitialized) {
+                me.createdFiles.push(op.filePath);
+                let data = me.beginFile(context, op, op.filePath);
+                me.data = Some(data);
+                let file = me.addFile(op, op.filePath);
+                me.watchFile(context, op, file, data);
+                me.isInitialized = true;
+            }
+        } finally {
+            me.fileLock.release();
+        }
+    }
+
+    ## CreateFileState: begins the next of several files. The caller has `fileLock`.
+    pub safe func nextFile(context: ClientContextBase, op: PhysicalCopyToFile): CopyGlobalData {
+        let me = this;
+        let number = me.fileCount;
+        me.fileCount = number + 1;
+        let path = op.filenamePattern.filenameIn(op.filePath, op.fileExtension, number);
+        me.createdFiles.push(path);
+        if (op.returnType == COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS) {
+            return me.beginFile(context, op, path);
+        }
+        let file = me.addFile(op, path);
+        let data = me.beginFile(context, op, path);
+        me.watchFile(context, op, file, data);
+        return data;
+    }
+
+    ## The same, for a caller that has no lock.
+    pub func nextFileLocked(context: ClientContextBase, op: PhysicalCopyToFile): CopyGlobalData {
+        this.fileLock.acquire();
+        try {
+            return this.nextFile(context, op);
+        } finally {
+            this.fileLock.release();
+        }
+    }
+
+    # ---- partitions
+
+    ## CreateDir
+    safe func createDirectory(path: string) {
+        let me = this;
+        if (me.createdDirectories.containsKey(path)) {
+            return;
+        }
+        if (not me.files.directoryExists(path, None)) {
+            me.files.createDirectory(path, None);
+        }
+        me.createdDirectories[path] = true;
+    }
+
+    ## GetOrCreateDirectory
+    func directoryOf(op: PhysicalCopyToFile, values: list[Value]): string {
+        var path = op.trimmedPath();
+        this.createDirectory(path);
+        if (not op.hiveFilePattern) {
+            return path;
+        }
+        for ((i, column) in op.partitionColumns.enumerate()) {
+            let value = values[i];
+            let text = if (value.isNull) { HIVE_NULL_PARTITION } else { escapeHive(value.toString()) };
+            path = joinPath(path, escapeHive(op.names[column]) + "=" + text);
+            this.createDirectory(path);
+        }
+        return path;
+    }
+
+    func closedPartition(hash: int, values: list[Value]): ClosedPartition? {
+        if (not this.closed.containsKey(hash)) {
+            return None;
+        }
+        let same = this.closed[hash];
+        for (partition in same) {
+            if (sameValues(partition.values, values)) {
+                return Some(partition);
+            }
+        }
+        return None;
+    }
+
+    ## Closes a file into which nobody writes now, as there are too many open ones.
+    safe func closeOne(context: ClientContextBase, op: PhysicalCopyToFile) {
+        let me = this;
+        var hashes: list[int] = [];
+        for (write in me.open) {
+            hashes.push(write.hash);
+        }
+        for (place in unorderedOrder(hashes)) {
+            let write = me.open[place];
+            if (write.writers != 0) {
+                continue;
+            }
+            op.function.body.finish(context, op.bindData, write.data);
+            match (me.closedPartition(write.hash, write.values)) {
+                Some(partition) => { partition.addFile(); }
+                None => {
+                    var same: list[ClosedPartition] = [];
+                    if (me.closed.containsKey(write.hash)) {
+                        same = me.closed[write.hash];
+                    }
+                    same.push(ClosedPartition(write.values));
+                    me.closed[write.hash] = same;
+                }
+            }
+            var kept: list[PartitionWrite] = [];
+            for ((i, other) in me.open.enumerate()) {
+                if (i != place) {
+                    kept.push(other);
+                }
+            }
+            me.open = kept;
+            return;
+        }
+    }
+
+    ## The name of the next file of the partition.
+    func pathOf(op: PhysicalCopyToFile, values: list[Value], number: int): string {
+        let folder = this.directoryOf(op, values);
+        var path = op.filenamePattern.filenameIn(folder, op.fileExtension, number);
+        if (op.overwriteMode == COPY_OVERWRITE_MODE_COPY_APPEND) {
+            while (this.files.fileExists(path, None)) {
+                if (not op.filenamePattern.hasUuid()) {
+                    throw InternalException("CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists");
+                }
+                path = op.filenamePattern.filenameIn(folder, op.fileExtension, number);
+            }
+        }
+        return path;
+    }
+
+    func partitionKeysOf(op: PhysicalCopyToFile, values: list[Value]): Value {
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        var keys: list[Value] = [];
+        var texts: list[Value] = [];
+        for ((i, column) in op.partitionColumns.enumerate()) {
+            let value = values[i];
+            keys.push(varcharValue(op.names[column]));
+            let shown = value.defaultCastAs(text);
+            texts.push(shown);
+        }
+        return mapValue(text, text, keys, texts);
+    }
+
+    ## GetPartitionWriteInfo, for a caller that has the lock.
+    safe func openPartition(context: ClientContextBase, op: PhysicalCopyToFile, values: list[Value]): PartitionWrite {
+        let me = this;
+        let hash = hashOfValues(values);
+        for (write in me.open) {
+            if (write.hash == hash and sameValues(write.values, values)) {
+                write.addWriters(1);
+                return write;
+            }
+        }
+        if (me.open.length() >= me.maxOpenFiles) {
+            me.closeOne(context, op);
+        }
+        var number = 0;
+        if (op.hiveFilePattern) {
+            match (me.closedPartition(hash, values)) {
+                Some(partition) => { number = partition.files; }
+                None => {}
+            }
+        } else {
+            number = me.partitionFiles;
+            me.partitionFiles = number + 1;
+        }
+        let path = me.pathOf(op, values, number);
+        me.createdFiles.push(path);
+        var file: CopiedFile? = None;
+        if (op.returnType != COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS) {
+            file = Some(me.addFile(op, path));
+        }
+        let data = me.beginFile(context, op, path);
+        match (file) {
+            Some(written) => {
+                me.watchFile(context, op, written, data);
+                let keys = me.partitionKeysOf(op, values);
+                written.setPartitionKeys(keys);
+            }
+            None => {}
+        }
+        let write = PartitionWrite(hash, values, data);
+        me.open.push(write);
+        return write;
+    }
+
+    pub func beginPartition(context: ClientContextBase, op: PhysicalCopyToFile, values: list[Value]): PartitionWrite {
+        this.fileLock.acquire();
+        try {
+            return this.openPartition(context, op, values);
+        } finally {
+            this.fileLock.release();
+        }
+    }
+
+    ## FinishPartitionWrite
+    pub func endPartition(write: PartitionWrite) {
+        this.fileLock.acquire();
+        write.addWriters(-1);
+        this.fileLock.release();
+    }
+
+    ## FinalizePartitions
+    pub safe func finishPartitions(context: ClientContextBase, op: PhysicalCopyToFile) {
+        let me = this;
+        for (write in me.open) {
+            op.function.body.finish(context, op.bindData, write.data);
+        }
+        me.open = [];
+    }
+}
+
+## CopyToFunctionLocalState
+class CopyLocalState : LocalSinkState {
+    pub let local: CopyLocalData?;
+    ## The file of this thread, for PER_THREAD_OUTPUT.
+    pub var data: CopyGlobalData? = None;
+    pub var rowCount: int = 0;
+    let flushThreshold: int;
+    ## The rows by their partitions until they are written.
+    var rows: HivePartitionedColumnData? = None;
+    var appendState: PartitionedColumnDataAppendState;
+    var waiting: int = 0;
+
+    pub func constructor(context: ClientContextBase, local: CopyLocalData?) {
+        super();
+        this.local = local;
+        let threshold = context.requireSetting("partitioned_write_flush_threshold");
+        this.flushThreshold = threshold.number;
+        this.appendState = PartitionedColumnDataAppendState();
+    }
+
+    pub func localData(): CopyLocalData {
+        match (this.local) {
+            Some(local) => { return local; }
+            None => { throw InternalException("Partitions are written with states of their own"); }
+        }
+    }
+
+    pub safe func addRows(count: int) { let me = this; me.rowCount = me.rowCount + count; }
+
+    pub safe func setData(data: CopyGlobalData?) { let me = this; me.data = data; }
+
+    ## InitializeAppendState
+    safe func rowsToAppend(context: ClientContextBase, op: PhysicalCopyToFile, all: CopyGlobalState):
+        HivePartitionedColumnData {
+        let me = this;
+        match (me.rows) {
+            Some(rows) => { return rows; }
+            None => {
+                let rows = HivePartitionedColumnData(context, op.expectedTypes, op.partitionColumns, all.partitions);
+                let state = PartitionedColumnDataAppendState();
+                rows.initializeAppend(state);
+                me.appendState = state;
+                me.rows = Some(rows);
+                me.waiting = 0;
+                return rows;
+            }
+        }
+    }
+
+    ## AppendToPartition
+    pub safe func append(context: ClientContextBase, op: PhysicalCopyToFile, all: CopyGlobalState, chunk: DataChunk) {
+        let me = this;
+        let rows = me.rowsToAppend(context, op, all);
+        rows.append(me.appendState, chunk);
+        me.waiting = me.waiting + chunk.count;
+        if (me.waiting >= me.flushThreshold) {
+            me.flushPartitions(context, op, all);
+        }
+    }
+
+    ## FlushPartitions
+    pub safe func flushPartitions(context: ClientContextBase, op: PhysicalCopyToFile, all: CopyGlobalState) {
+        let me = this;
+        match (me.rows) {
+            Some(rows) => {
+                rows.flushAppendState(me.appendState);
+                for (i in 0..rows.partitions.length()) {
+                    match (rows.partitionAt(i)) {
+                        Some(partition) => { this.flushPartition(context, op, all, rows, i, partition.values); }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        me.rows = None;
+        me.waiting = 0;
+    }
+
+    func flushPartition(context: ClientContextBase, op: PhysicalCopyToFile, all: CopyGlobalState,
+        rows: HivePartitionedColumnData, index: int, values: list[Value]) {
+        let write = all.beginPartition(context, op, values);
+        let body = op.function.body;
+        let local = body.initLocal(context, op.bindData);
+        let partition = rows.partitions[index];
+        let chunk = DataChunk();
+        partition.initializeChunk(chunk);
+        let part = DataChunk();
+        if (not op.writePartitionColumns) {
+            part.initializeEmpty(typesWithoutPartitions(op.expectedTypes, op.partitionColumns, false));
+        }
+        for (i in 0..partition.chunkCount()) {
+            partition.fetchChunk(i, chunk);
+            if (op.writePartitionColumns) {
+                body.sink(context, op.bindData, write.data, local, chunk);
+            } else {
+                part.referenceColumns(chunk, op.writtenColumns());
+                body.sink(context, op.bindData, write.data, local, part);
+            }
+        }
+        body.combine(context, op.bindData, write.data, local);
+        all.endPartition(write);
+    }
+}
+
+class CopySourceState : GlobalSourceState {
+    pub var offset: int = 0;
+
+    pub func constructor() { super(); }
+
+    pub safe func setOffset(offset: int) { let me = this; me.offset = offset; }
+}
+
+## GetNonTmpFile
+pub func withoutTmp(path: string): string {
+    let folder = getFilePath(path);
+    let base = getFileName(path);
+    let name = if (base.starts_with("tmp_")) { base.substring(4, base.length()) } else { base };
+    return joinPath(folder, name);
+}
+
+## CheckDirectory: what is to become of files that are there.
+func checkDirectory(files: FileSystem, path: string, overwriteMode: int) {
+    if (overwriteMode == COPY_OVERWRITE_MODE_COPY_OVERWRITE_OR_IGNORE
+        or overwriteMode == COPY_OVERWRITE_MODE_COPY_APPEND) {
+        return;
+    }
+    var found: list[string] = [];
+    var directories: list[string] = [path];
+    var next = 0;
+    while (next < directories.length()) {
+        let directory = directories[next];
+        next = next + 1;
+        let listing = files.listFiles(directory, None);
+        for (info in listing.files) {
+            let full = joinPath(directory, info.path);
+            if (info.isDirectory()) {
+                directories.push(full);
+            } else {
+                found.push(full);
+            }
+        }
+    }
+    if (found.length() == 0) {
+        return;
+    }
+    if (overwriteMode != COPY_OVERWRITE_MODE_COPY_OVERWRITE) {
+        throw IOException("Directory \"" + path + "\" is not empty! Enable OVERWRITE option to overwrite files");
+    }
+    files.removeFiles(found);
+}
+
+func compareNames(a: string, b: string): int { return if (a < b) { -1 } else if (b < a) { 1 } else { 0 }; }
+
+## CreateColumnStatistics: the statistics by the names of the columns, all sorted by name.
+func columnStatisticsValue(columns: list[ColumnFileStatistics]): Value {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    let inner = mapType(text, text);
+    var byName: dict[string, ColumnFileStatistics] = {};
+    for (column in columns) {
+        byName[column.column] = column;
+    }
+    var names = byName.keys();
+    names.sort(compareNames);
+    var keys: list[Value] = [];
+    var values: list[Value] = [];
+    for (name in names) {
+        let column = byName[name];
+        var given: dict[string, Value] = {};
+        for ((i, statistic) in column.names.enumerate()) {
+            let value = column.values[i];
+            given[statistic] = value;
+        }
+        var statistics = given.keys();
+        statistics.sort(compareNames);
+        var innerKeys: list[Value] = [];
+        var innerValues: list[Value] = [];
+        for (statistic in statistics) {
+            innerKeys.push(varcharValue(statistic));
+            let value = given[statistic];
+            innerValues.push(value);
+        }
+        keys.push(varcharValue(name));
+        values.push(mapValue(text, text, innerKeys, innerValues));
+    }
+    return mapValue(text, inner, keys, values);
+}
+
+pub class PhysicalCopyToFile : PhysicalOperator {
+    pub let function: CopyFunction;
+    pub let bindData: FunctionData;
+    pub let filePath: string;
+    pub let useTmpFile: bool;
+    pub let filenamePattern: FilenamePattern;
+    pub let fileExtension: string;
+    ## COPY_OVERWRITE_MODE_*
+    pub let overwriteMode: int;
+    pub let isParallel: bool;
+    pub let perThreadOutput: bool;
+    ## -1 for no limit.
+    pub let fileSizeBytes: int;
+    pub let rotate: bool;
+    ## COPY_FUNCTION_RETURN_TYPE_*
+    pub let returnType: int;
+    pub let partitionOutput: bool;
+    pub let writePartitionColumns: bool;
+    pub let writeEmptyFile: bool;
+    pub let hiveFilePattern: bool;
+    pub let partitionColumns: list[int];
+    pub let names: list[string];
+    pub let expectedTypes: list[LogicalType];
+
+    pub func constructor(op: LogicalCopyToFile, filePath: string, isParallel: bool) {
+        super(PHYSICAL_OPERATOR_TYPE_COPY_TO_FILE, op.types, op.estimatedCardinality);
+        this.function = op.function;
+        this.bindData = op.bindData;
+        this.filePath = filePath;
+        this.useTmpFile = op.useTmpFile;
+        this.filenamePattern = op.filenamePattern;
+        this.fileExtension = op.fileExtension;
+        this.overwriteMode = op.overwriteMode;
+        this.isParallel = isParallel;
+        this.perThreadOutput = op.perThreadOutput;
+        this.fileSizeBytes = op.fileSizeBytes;
+        this.rotate = op.rotate;
+        this.returnType = op.returnType;
+        this.partitionOutput = op.partitionOutput;
+        this.writePartitionColumns = op.writePartitionColumns;
+        this.writeEmptyFile = op.writeEmptyFile;
+        this.hiveFilePattern = op.hiveFilePattern;
+        this.partitionColumns = op.partitionColumns;
+        this.names = op.names;
+        this.expectedTypes = op.expectedTypes;
+    }
+
+    ## GetTrimmedPath
+    pub func trimmedPath(): string {
+        let path = this.filePath;
+        var end = path.byteLength();
+        var cut = 0;
+        while (end > 0 and path.byteAt(end - 1) == SLASH) {
+            end = end - 1;
+            cut = cut + 1;
+        }
+        return path.substring(0, path.length() - cut);
+    }
+
+    ## The columns that are not of PARTITION_BY.
+    pub func writtenColumns(): list[int] {
+        var out: list[int] = [];
+        for (i in 0..this.expectedTypes.length()) {
+            if (not this.partitionColumns.contains(i)) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+
+    # ---- as a sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func sinkOrderDependent(): bool { return true; }
+
+    pub override func parallelSink(): bool {
+        return this.perThreadOutput or this.partitionOutput or this.isParallel;
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let client = context.client;
+        if (this.partitionOutput) {
+            return CopyLocalState(client, None);
+        }
+        let local = this.function.body.initLocal(client, this.bindData);
+        return CopyLocalState(client, Some(local));
+    }
+
+    ## Makes the folder ready for several files.
+    func prepareFolder(context: ClientContextBase) {
+        let files = context.fileSystem();
+        let path = this.filePath;
+        if (not isRemoteFile(path) and files.fileExists(path, None)) {
+            if (this.overwriteMode != COPY_OVERWRITE_MODE_COPY_OVERWRITE) {
+                throw IOException("Cannot write to \"" + path + "\" - it exists and is a file, not a directory! "
+                    + "Enable OVERWRITE option to overwrite the file");
+            }
+            files.removeFile(path, None);
+        }
+        if (files.directoryExists(path, None)) {
+            checkDirectory(files, path, this.overwriteMode);
+        } else {
+            files.createDirectory(path, None);
+        }
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        if (this.partitionOutput or this.perThreadOutput or this.rotate) {
+            this.prepareFolder(context);
+            let state = CopyGlobalState(context);
+            if (not this.perThreadOutput and this.rotate and this.writeEmptyFile) {
+                let data = state.nextFileLocked(context, this);
+                state.setData(Some(data));
+            }
+            return state;
+        }
+        let state = CopyGlobalState(context);
+        if (this.writeEmptyFile) {
+            state.initialize(context, this);
+        }
+        return state;
+    }
+
+    ## What WriteRotateInternal does with the file: writes the rows, or what the thread has kept back when there is no
+    ## chunk.
+    func writeTo(context: ClientContextBase, data: CopyGlobalData, local: CopyLocalData, chunk: DataChunk?) {
+        match (chunk) {
+            Some(rows) => { this.function.body.sink(context, this.bindData, data, local, rows); }
+            None => { this.function.body.combine(context, this.bindData, data, local); }
+        }
+    }
+
+    ## Closes the file once those that still write into it are done. The caller has `fileLock`, which this releases.
+    func rotateFile(context: ClientContextBase, all: CopyGlobalState, full: CopyGlobalData) {
+        let oldLock = all.writeLock;
+        try {
+            all.setData(None);
+            let next = all.nextFile(context, this);
+            all.setData(Some(next));
+            all.renewWriteLock();
+        } finally {
+            all.fileLock.release();
+        }
+        let key = oldLock.exclusive();
+        try {
+            this.function.body.finish(context, this.bindData, full);
+        } finally {
+            key.release();
+        }
+    }
+
+    ## One turn of WriteRotateInternal: whether it has written.
+    func tryWriteRotating(context: ClientContextBase, all: CopyGlobalState, local: CopyLocalData, chunk: DataChunk?):
+        bool {
+        all.fileLock.acquire();
+        var isHeld = true;
+        try {
+            let data = this.currentFile(context, all);
+            if (this.rotate and this.function.body.rotateNextFile(data, this.bindData, this.fileSizeBytes)) {
+                isHeld = false;
+                this.rotateFile(context, all, data);
+                return false;
+            }
+            let writeLock = all.writeLock;
+            let key = writeLock.shared_();
+            isHeld = false;
+            all.fileLock.release();
+            try {
+                this.writeTo(context, data, local, chunk);
+            } finally {
+                key.release();
+            }
+            return true;
+        } finally {
+            if (isHeld) {
+                all.fileLock.release();
+            }
+        }
+    }
+
+    func currentFile(context: ClientContextBase, all: CopyGlobalState): CopyGlobalData {
+        match (all.data) {
+            Some(data) => { return data; }
+            None => {
+                let data = all.nextFile(context, this);
+                all.setData(Some(data));
+                return data;
+            }
+        }
+    }
+
+    ## WriteRotateInternal
+    func writeRotating(context: ClientContextBase, all: CopyGlobalState, local: CopyLocalData, chunk: DataChunk?) {
+        var isDone = false;
+        while (not isDone) {
+            isDone = this.tryWriteRotating(context, all, local, chunk);
+        }
+    }
+
+    ## The file of the thread, a new one when it has none yet or that is full.
+    func threadFile(context: ClientContextBase, all: CopyGlobalState, mine: CopyLocalState): CopyGlobalData {
+        match (mine.data) {
+            Some(data) => {
+                if (not (this.rotate and this.function.body.rotateNextFile(data, this.bindData, this.fileSizeBytes))) {
+                    return data;
+                }
+                this.function.body.finish(context, this.bindData, data);
+            }
+            None => {}
+        }
+        let next = all.nextFileLocked(context, this);
+        mine.setData(Some(next));
+        return next;
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let client = context.client;
+        let all: CopyGlobalState = input.globalState as CopyGlobalState;
+        let mine: CopyLocalState = input.localState as CopyLocalState;
+        if (not this.writeEmptyFile and not this.rotate) {
+            # now there are rows
+            all.initialize(client, this);
+        }
+        mine.addRows(chunk.count);
+        if (this.partitionOutput) {
+            mine.append(client, this, all, chunk);
+            return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let local = mine.localData();
+        if (this.perThreadOutput) {
+            let data = this.threadFile(client, all, mine);
+            this.function.body.sink(client, this.bindData, data, local, chunk);
+        } else if (this.fileSizeBytes < 0 and not this.rotate) {
+            let data = this.currentFile(client, all);
+            this.function.body.sink(client, this.bindData, data, local, chunk);
+        } else {
+            this.writeRotating(client, all, local, Some(chunk));
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let client = context.client;
+        let all: CopyGlobalState = input.globalState as CopyGlobalState;
+        let mine: CopyLocalState = input.localState as CopyLocalState;
+        if (mine.rowCount == 0) {
+            return SINK_COMBINE_RESULT_TYPE_FINISHED;
+        }
+        all.rowsCopied.add(mine.rowCount);
+        if (this.partitionOutput) {
+            mine.flushPartitions(client, this, all);
+            return SINK_COMBINE_RESULT_TYPE_FINISHED;
+        }
+        let local = mine.localData();
+        if (this.perThreadOutput) {
+            match (mine.data) {
+                Some(data) => {
+                    this.function.body.combine(client, this.bindData, data, local);
+                    this.function.body.finish(client, this.bindData, data);
+                }
+                None => {}
+            }
+        } else if (this.rotate) {
+            this.writeRotating(client, all, local, None);
+        } else {
+            match (all.data) {
+                Some(data) => { this.function.body.combine(client, this.bindData, data, local); }
+                None => {}
+            }
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    ## FinalizeInternal
+    func finishFiles(context: ClientContextBase, all: CopyGlobalState) {
+        if (this.partitionOutput) {
+            all.finishPartitions(context, this);
+            return;
+        }
+        if (this.perThreadOutput) {
+            if (all.rowsCopied.load() == 0) {
+                # no rows: a file with nothing but the names
+                let data = all.nextFileLocked(context, this);
+                this.function.body.finish(context, this.bindData, data);
+            }
+            return;
+        }
+        match (all.data) {
+            Some(data) => {
+                this.function.body.finish(context, this.bindData, data);
+                if (this.useTmpFile) {
+                    let files = context.fileSystem();
+                    files.moveFile(this.filePath, withoutTmp(this.filePath), None);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: CopyGlobalState = state as CopyGlobalState;
+        this.finishFiles(context, all);
+        all.setFinalized();
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- as a source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return CopySourceState();
+    }
+
+    func shownPath(path: string): string { return if (this.useTmpFile) { withoutTmp(path) } else { path }; }
+
+    ## ReturnStatistics
+    func showStatistics(chunk: DataChunk, row: int, file: CopiedFile) {
+        let size = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        chunk.setValue(0, row, varcharValue(this.shownPath(file.path)));
+        chunk.setValue(5, row, file.partitionKeys);
+        match (file.statistics) {
+            Some(statistics) => {
+                chunk.setValue(1, row, integerValue(size, statistics.rowCount));
+                chunk.setValue(2, row, integerValue(size, statistics.fileSizeBytes));
+                chunk.setValue(3, row, statistics.footerSizeBytes);
+                let columns = columnStatisticsValue(statistics.columns);
+                chunk.setValue(4, row, columns);
+            }
+            None => { throw InternalException("A file without statistics"); }
+        }
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let state = this.sinkState();
+        let all: CopyGlobalState = state as CopyGlobalState;
+        if (this.returnType == COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS) {
+            let source: CopySourceState = input.globalState as CopySourceState;
+            let total = all.written.length();
+            let rest = total - source.offset;
+            let count = if (rest < STANDARD_VECTOR_SIZE) { rest } else { STANDARD_VECTOR_SIZE };
+            for (i in 0..count) {
+                let file = all.written[source.offset + i];
+                this.showStatistics(chunk, i, file);
+            }
+            chunk.setCardinality(count);
+            source.setOffset(source.offset + count);
+            return if (source.offset < total) {
+                SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT
+            } else {
+                SOURCE_RESULT_TYPE_FINISHED
+            };
+        }
+        chunk.setCardinality(1);
+        chunk.setValue(0, 0, integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), all.rowsCopied.load()));
+        if (this.returnType == COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST) {
+            var names: list[Value] = [];
+            for (file in all.written) {
+                names.push(varcharValue(this.shownPath(file.path)));
+            }
+            chunk.setValue(1, 0, listValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR), names));
+        }
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+}
