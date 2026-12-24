@@ -1,0 +1,404 @@
+@mode(host.dual)
+
+# Writes the row groups of a table, and makes fewer of those that have lost many of their rows.
+# Upstream: RowGroupCollection::Checkpoint with its vacuum, in src/storage/table/row_group_collection.cpp.
+# The tasks run one after another. Not ported here yet: tables with indexes (E16), the log lines (E03), what
+# debug_verify_blocks checks of each row group.
+
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from platform.thread import (sleepMicros);
+from storage.block_pointer import (isMetaBlockPointer);
+from storage.checkpoint.checkpoint_options import (CONCURRENT_CHECKPOINT, VACUUM_ONLY);
+from storage.checkpoint.table_data_writer import (RowGroupWriter, TableDataWriter);
+from storage.storage_index import (StorageIndex);
+from storage.table.column_data import (COLUMN_DATA_TYPE_MAIN_TABLE);
+from storage.table.row_group import (ROW_GROUP_WRITE_ACTION_REUSE_EXISTING, RowGroup, RowGroupList, RowGroupNode,
+    RowGroupWriteData);
+from storage.table.row_group_collection import (RowGroupCollection, TableAppendState);
+from storage.table.scan_options import (TABLE_SCAN_COMMITTED_ROWS);
+from storage.table.scan_state import (TableScanState);
+from storage.table.table_statistics import (TableStatistics);
+
+const MAX_MERGE_COUNT: int = 3;
+const NO_LIMIT: int = 4611686018427387903;
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+## `mergeCount` row groups from `index` on, which become `targetCount`; or the one at `index`, if that is 0.
+struct WriteTask {
+    index: int;
+    mergeCount: int;
+    targetCount: int;
+    rows: int;
+}
+
+## Upstream: CollectionCheckpointState and VacuumState
+class CollectionCheckpoint {
+    let collection: RowGroupCollection;
+    let writer: TableDataWriter;
+    let stats: TableStatistics;
+    let groups: RowGroupList;
+    let count: int;
+    ## By row group. None: dropped, or part of another one now.
+    var nodes: list[Option[RowGroupNode]] = [];
+    var writers: list[Option[RowGroupWriter]] = [];
+    var written: list[Option[RowGroupWriteData]] = [];
+    ## How many rows are left; -1 if this one cannot be touched.
+    var counts: list[int] = [];
+    var canVacuum: bool = true;
+    var nextVacuum: int = 0;
+    var tasks: list[WriteTask] = [];
+
+    pub func constructor(collection: RowGroupCollection, writer: TableDataWriter, stats: TableStatistics) {
+        this.collection = collection;
+        this.writer = writer;
+        this.stats = stats;
+        this.groups = collection.groups();
+        let all = this.groups.all();
+        this.count = all.length();
+        for (i in 0..all.length()) {
+            let node = all[i];
+            this.nodes.push(Some(node));
+            this.writers.push(None);
+            this.written.push(None);
+        }
+    }
+
+    # ---- vacuum
+
+    safe func drop_(index: int) {
+        let me = this;
+        me.nodes[index] = None;
+    }
+
+    ## InitializeVacuumState
+    safe func initializeVacuum() {
+        let me = this;
+        if (me.writer.options.kind == CONCURRENT_CHECKPOINT) {
+            me.canVacuum = false;
+            return;
+        }
+        if (me.writer.rowGroupCount > me.count) {
+            # there are row groups of commits that are at work
+            me.canVacuum = false;
+            return;
+        }
+        let keepsIds = me.collection.info.hasIndexes();
+        var hasDropped = false;
+        for (i in 0..me.count) {
+            let group = me.nodes[i]!.rowGroup;
+            let left = group.committedCount();
+            if (keepsIds and left != group.count) {
+                me.counts.push(-1);
+                continue;
+            }
+            me.counts.push(left);
+            if (left == 0) {
+                group.dropNow();
+                me.drop_(i);
+                hasDropped = true;
+            } else if (hasDropped) {
+                me.writer.setRowIdsChanged();
+            }
+        }
+    }
+
+    ## ScheduleVacuumTasks: whether the row group at `index` becomes part of a new one.
+    safe func planVacuum(index: int, maySchedule: bool): bool {
+        let me = this;
+        if (not me.canVacuum) {
+            return false;
+        }
+        if (index < me.nextVacuum) {
+            return true;
+        }
+        if (me.counts[index] == 0 or not maySchedule) {
+            return false;
+        }
+        let size = me.collection.info.rowGroupSize;
+        for (target in 1..MAX_MERGE_COUNT + 1) {
+            let room = target * size;
+            var merged = 0;
+            var rows = 0;
+            var next = index;
+            while (next < me.count) {
+                let left = me.counts[next];
+                if (left < 0 or left > 0 and rows + left > room) {
+                    break;
+                }
+                if (left > 0) {
+                    rows = rows + left;
+                    merged = merged + 1;
+                }
+                next = next + 1;
+            }
+            if (next == me.count) {
+                # small appends would write the row group before them again and again
+                let least = smaller(me.counts[index] * 2, size) * target;
+                if (rows >= STANDARD_VECTOR_SIZE and rows < least) {
+                    continue;
+                }
+            }
+            if (target < merged) {
+                me.tasks.push(WriteTask(index = index, mergeCount = merged, targetCount = target, rows = rows));
+                me.nextVacuum = next;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## VacuumTask::ExecuteTask
+    safe func vacuum(task: WriteTask) {
+        let me = this;
+        let info = me.collection.info;
+        let size = info.rowGroupSize;
+        let types = me.collection.types;
+        var made: list[RowGroup] = [];
+        var counts: list[int] = [];
+        var left = task.rows;
+        for (i in 0..task.targetCount) {
+            let rows = smaller(left, size);
+            let group = RowGroup(info, rows);
+            group.initializeEmpty(types, COLUMN_DATA_TYPE_MAIN_TABLE);
+            made.push(group);
+            counts.push(0);
+            left = left - rows;
+        }
+        let chunk = DataChunk();
+        chunk.initialize(types);
+        var columns: list[StorageIndex] = [];
+        for (i in 0..types.length()) {
+            columns.push(StorageIndex(i));
+        }
+        let appendState = TableAppendState();
+        let rowState = appendState.rowGroupState;
+        var current = 0;
+        let first = made[0];
+        first.initializeAppend(rowState);
+        let scan = TableScanState(columns);
+        let state = scan.tableState;
+        state.initialize(types, None);
+        state.maxRow = NO_LIMIT;
+        var merged = 0;
+        var rowStart = -1;
+        var at = task.index;
+        while (merged < task.mergeCount and at < me.count) {
+            if (me.counts[at] == 0) {
+                at = at + 1;
+                continue;
+            }
+            merged = merged + 1;
+            let node = me.nodes[at]!;
+            if (rowStart < 0) {
+                rowStart = node.rowStart;
+            }
+            let source = node.rowGroup;
+            source.initializeScan(state, node);
+            while (true) {
+                chunk.reset();
+                source.scanAll(state, chunk, TABLE_SCAN_COMMITTED_ROWS);
+                if (chunk.count == 0) {
+                    break;
+                }
+                chunk.flatten();
+                var remaining = chunk.count;
+                while (remaining > 0) {
+                    let part = smaller(remaining, size - counts[current]);
+                    let target = made[current];
+                    target.append(rowState, chunk, part);
+                    counts[current] = counts[current] + part;
+                    remaining = remaining - part;
+                    if (remaining > 0 or counts[current] == size and current + 1 < made.length()) {
+                        current = current + 1;
+                        let following = made[current];
+                        following.initializeAppend(rowState);
+                        chunk.sliceRange(part, remaining);
+                    }
+                }
+            }
+            source.dropNow();
+            me.drop_(at);
+            at = at + 1;
+        }
+        var total = 0;
+        for (i in 0..task.targetCount) {
+            let index = task.index + i;
+            let node = RowGroupNode(rowStart + total, made[i], index);
+            me.nodes[index] = Some(node);
+            total = total + counts[i];
+        }
+        if (total != task.rows) {
+            throw InternalException("Mismatch in row group count " + task.rows.to_string() + " vs verify count "
+                + total.to_string() + " in RowGroupCollection::Checkpoint");
+        }
+        for (i in 0..task.targetCount) {
+            if (not me.isOfCheckpoint(task.index + i)) {
+                throw InternalException("Failed to get checkpoint task for row group we just merged");
+            }
+            me.writeRowGroup(task.index + i);
+        }
+    }
+
+    # ---- writing
+
+    func isOfCheckpoint(index: int): bool {
+        let limit = this.writer.rowGroupCount;
+        return limit < 0 or index < limit;
+    }
+
+    ## CheckpointTask::ExecuteTask
+    safe func writeRowGroup(index: int) {
+        let me = this;
+        let group = me.nodes[index]!.rowGroup;
+        let writer = me.writer.rowGroupWriter();
+        me.writers[index] = Some(writer);
+        let data = group.writeToDisk(writer);
+        me.written[index] = Some(data);
+    }
+
+    safe func schedule() {
+        let me = this;
+        let lowest = me.collection.info.database.lowestActiveStart();
+        var vacuums = 0;
+        for (i in 0..me.count) {
+            if (me.planVacuum(i, vacuums < me.writer.settings.maxVacuumTasks)) {
+                vacuums = vacuums + 1;
+                me.writer.setRowIdsChanged();
+                continue;
+            }
+            match (me.nodes[i]) {
+                Some(node) => {
+                    let group = node.rowGroup;
+                    group.compressVersions(lowest);
+                    if (me.writer.options.kind != VACUUM_ONLY and me.isOfCheckpoint(i)) {
+                        me.tasks.push(WriteTask(index = i, mergeCount = 0, targetCount = 0, rows = 0));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## Whether all row groups are as they are in the file.
+    func isUnchanged(): bool {
+        if (not this.writer.settings.reusesMetadata or not isMetaBlockPointer(this.collection.metadataPointer)) {
+            return false;
+        }
+        for (i in 0..this.count) {
+            if (this.nodes[i].is_none()) {
+                return false;
+            }
+            match (this.written[i]) {
+                Some(data) => {
+                    if (data.action != ROW_GROUP_WRITE_ACTION_REUSE_EXISTING) {
+                        return false;
+                    }
+                }
+                None => { return false; }
+            }
+        }
+        return true;
+    }
+
+    safe func keepTable() {
+        let me = this;
+        let metadata = me.writer.metadataManager();
+        for (i in 0..me.count) {
+            let group = me.nodes[i]!.rowGroup;
+            metadata.clearModifiedBlocks(group.columnPointers);
+            metadata.clearModifiedBlocks(group.extraPointers());
+            metadata.clearModifiedBlocks(group.persistedDeletes());
+        }
+        me.writer.writeUnchangedTable(me.collection.metadataPointer, me.collection.metadataBlocks(),
+            me.collection.totalRows);
+        let copied = me.collection.stats.copy();
+        me.stats.replaceBy(copied);
+    }
+
+    ## Writes where the row groups are, and puts the new ones into the table.
+    safe func finish() {
+        let me = this;
+        let made = RowGroupList(me.groups.baseRowId);
+        me.stats.initializeEmptyLike(me.collection.stats);
+        var total = 0;
+        var incomplete: list[int] = [];
+        for (i in 0..me.count) {
+            match (me.nodes[i]) {
+                Some(node) => {
+                    let existing = node.rowGroup;
+                    match (me.writers[i]) {
+                        Some(writer) => {
+                            let data = me.written[i]!;
+                            var group = existing;
+                            match (data.result) {
+                                Some(result) => { group = result; }
+                                None => {}
+                            }
+                            let pointer = group.checkpoint(data, writer, me.stats, total);
+                            for (column in writer.unloadedColumns) {
+                                if (not incomplete.contains(column)) {
+                                    incomplete.push(column);
+                                }
+                            }
+                            me.writer.addRowGroup(pointer);
+                            total = total + group.count;
+                            made.append(group);
+                        }
+                        None => {
+                            made.append(existing);
+                            total = total + existing.count;
+                            existing.mergeInto(me.stats);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if (incomplete.length() > 0) {
+            let before = me.collection.stats;
+            me.stats.lock.acquire();
+            before.lock.acquire();
+            for (column in incomplete) {
+                let own = before.columns[column];
+                me.stats.mergeColumn(column, own.statistics);
+            }
+            before.lock.release();
+            me.stats.lock.release();
+        }
+        # this tells the segments where they are, which must not happen when others read them
+        me.writer.flushPartialBlocks();
+        me.collection.replaceGroups(made, total);
+    }
+
+    pub safe func run() {
+        let me = this;
+        me.initializeVacuum();
+        me.schedule();
+        for (i in 0..me.tasks.length()) {
+            let task = me.tasks[i];
+            if (task.mergeCount > 0) {
+                me.vacuum(task);
+            } else {
+                me.writeRowGroup(task.index);
+            }
+        }
+        let sleep = me.writer.settings.scanSleep;
+        if (sleep > 0) {
+            sleepMicros(sleep * 1000);
+        }
+        if (me.isUnchanged()) {
+            me.keepTable();
+            return;
+        }
+        me.finish();
+    }
+}
+
+## RowGroupCollection::Checkpoint. `stats` gets the statistics of what is written.
+pub func checkpointCollection(collection: RowGroupCollection, writer: TableDataWriter, stats: TableStatistics) {
+    let checkpoint = CollectionCheckpoint(collection, writer, stats);
+    checkpoint.run();
+}

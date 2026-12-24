@@ -5,15 +5,17 @@
 # src/include/duckdb/storage/table/segment_tree.hpp for row groups, and CollectionScanState of
 # src/storage/table/scan_state.cpp and src/include/duckdb/storage/table/scan_state.hpp.
 # A row group does not know which collection it is in (docs/design/storage.md).
-# Not ported here yet: what a checkpoint writes and reads, with columns that are loaded when they are needed (E13.24,
-# E13.35), and the order of row groups for ORDER BY with LIMIT (src/storage/table/row_group_reorderer.cpp).
+# Not ported here yet: the order of row groups for ORDER BY with LIMIT (src/storage/table/row_group_reorderer.cpp).
 
 from common.constants import (MAX_TRANSACTION_ID);
 from common.engine_enums import (FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE,
     FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE, STATISTICS_TYPE_NUMERIC_STATS, STATISTICS_TYPE_STRING_STATS,
     TABLE_FILTER_TYPE_OPTIONAL_FILTER);
-from common.exception import (InternalException);
+from common.enum_util import (LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (DuckDBException, IOException, InternalException);
 from common.random_engine import (RandomEngine);
+from common.serializer.binary_deserializer import (BinaryDeserializer);
+from common.serializer.binary_serializer import (BinarySerializer);
 from common.types.data_chunk import (DataChunk);
 from common.types.logical_type import (LogicalType);
 from common.types.selection_vector import (SelectionVector, selectionWithRoom);
@@ -23,20 +25,31 @@ from execution.expression_executor import (ExpressionExecutor);
 from function.partition_stats import (PartitionRowGroup, PartitionStatistics);
 from os.memory import (load64, store64);
 from platform.allocator import (allocateBytes, freeBytes);
-from platform.thread import (Lock);
+from platform.thread import (AtomicWord, Lock);
+from storage.block_pointer import (MetaBlockPointer, noMetaBlockPointer);
+from storage.checkpoint.table_data_writer import (RowGroupWriter, TableDataWriter);
+from storage.metadata.metadata_manager import (MetaBlockPointers, MetadataManager, metadataOf);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.serialization.serialize_persistent_data import (readRowGroupPointer, writePersistentColumn);
 from storage.statistics.base_statistics import (BaseStatistics);
 from storage.statistics.pushdown_extract import (extractedStatistics);
 from storage.statistics.string_stats import (maxText, minText);
 from storage.storage_index import (StorageIndex);
+from storage.table.column_checkpoint_state import (ColumnCheckpointInfo, ColumnCheckpointState, RowGroupWriteInfo);
 from storage.table.column_data import (COLUMN_DATA_TYPE_MAIN_TABLE, ColumnData, SegmentInfoList);
 from storage.table.column_data_factory import (createColumn);
+from storage.table.column_loading import (columnFrom, persistentDataOf, readColumn);
 from storage.table.column_scan import (initializeScanOf, ScanCasts);
 from storage.table.column_segment import (ColumnAppendState, ColumnFetchState, ColumnScanState, PrefetchState,
     UPDATE_SCAN_TYPE_DISALLOW_UPDATES);
+from storage.table.column_slot import (ColumnSlot, slotOf);
 from storage.table.commit_drop_state import (CommitDropState);
 from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.geometry_checkpoint import (checkpointColumn);
+from storage.table.persistent_column_data import (PersistentRowGroupData);
+from storage.table.row_group_pointer import (PerColumnMetadataBlocks, RowGroupPointer, mergedColumnBlocks);
 from storage.table.row_id_column_data import (RowIdColumnData);
-from storage.table.row_version_manager import (RowVersionManager);
+from storage.table.row_version_manager import (readVersionInfo, RowVersionManager);
 from storage.table.scan_options import (DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED, DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES,
     INSERTED_SCAN_TYPE_ALL_ROWS, ScanOptions, TABLE_SCAN_ALL_ROWS, TABLE_SCAN_COMMITTED_ROWS);
 from storage.table.scan_settings import (ScanSettings);
@@ -51,9 +64,18 @@ pub class RowGroup {
     ## Held while the row ids or the versions are made.
     let lock: Lock;
     ## A version of the table after an ALTER has the columns of the one before it.
-    var columns: list[ColumnData] = [];
+    var columns: list[ColumnSlot] = [];
     var rowIds: ColumnData? = None;
     var versions: RowVersionManager? = None;
+    ## Where the deletes are in the file, which are read when they are needed.
+    var deletePointers: list[MetaBlockPointer] = [];
+    let deletesLoaded: AtomicWord;
+    ## Where the columns are in the file; none if this is not there.
+    pub var columnPointers: list[MetaBlockPointer] = [];
+    var hasExtraBlocks: bool = false;
+    var extraBlocks: list[int] = [];
+    var hasColumnBlocks: bool = false;
+    var columnBlocks: PerColumnMetadataBlocks;
     ## The bytes of all columns in memory.
     pub var allocationSize: int = 0;
     ## Whether a checkpoint has to write this, even if no column says so.
@@ -63,14 +85,52 @@ pub class RowGroup {
         this.info = info;
         this.count = count;
         this.lock = Lock();
+        this.deletesLoaded = AtomicWord();
+        this.columnBlocks = PerColumnMetadataBlocks();
+    }
+
+    ## Of a file.
+    pub safe func initializeFrom(types: list[LogicalType], pointer: RowGroupPointer) {
+        let me = this;
+        if (pointer.columnPointers.length() != types.length()) {
+            throw IOException("Row group column count is unaligned with table column count. Corrupt file?");
+        }
+        me.columnPointers = pointer.columnPointers;
+        for (i in 0..types.length()) {
+            let slot = ColumnSlot(me.info, i, types[i], pointer.columnPointers[i], None);
+            me.columns.push(slot);
+        }
+        me.deletePointers = pointer.deletePointers;
+        me.takeBlocks(pointer);
+    }
+
+    safe func takeBlocks(pointer: RowGroupPointer) {
+        let me = this;
+        me.hasExtraBlocks = pointer.hasExtraBlocks;
+        me.extraBlocks = pointer.extraBlocks;
+        me.hasColumnBlocks = pointer.hasColumnBlocks;
+        me.columnBlocks = pointer.columnBlocks;
+    }
+
+    ## Of rows that were written before their commit.
+    pub func initializePersistent(types: list[LogicalType], data: PersistentRowGroupData) {
+        for (i in 0..types.length()) {
+            let made = columnFrom(this.info, i, types[i], data.columns[i]);
+            this.addSlot(made);
+        }
+    }
+
+    safe func addSlot(column: ColumnData) {
+        let me = this;
+        let slot = slotOf(column, noMetaBlockPointer());
+        me.columns.push(slot);
     }
 
     ## InitializeEmpty. `dataType`: COLUMN_DATA_TYPE_...
     pub safe func initializeEmpty(types: list[LogicalType], dataType: int) {
-        let me = this;
         for (i in 0..types.length()) {
-            let made = createColumn(me.info, i, types[i], dataType);
-            me.columns.push(made);
+            let made = createColumn(this.info, i, types[i], dataType);
+            this.addSlot(made);
         }
     }
 
@@ -79,22 +139,40 @@ pub class RowGroup {
         let me = this;
         me.isChanged = true;
         for (i in 0..me.columns.length()) {
-            let column = me.columns[i];
-            column.setDataType(COLUMN_DATA_TYPE_MAIN_TABLE);
+            if (me.columnIsLoaded(i)) {
+                let column = me.column(i);
+                column.setDataType(COLUMN_DATA_TYPE_MAIN_TABLE);
+            }
         }
     }
 
     pub func columnCount(): int { return this.columns.length(); }
 
     ## GetColumn
-    pub func column(index: int): ColumnData { return this.columns[index]; }
+    pub func column(index: int): ColumnData {
+        let slot = this.columns[index];
+        return slot.get(this.count);
+    }
+
+    ## ColumnIsLoaded
+    pub func columnIsLoaded(index: int): bool {
+        let slot = this.columns[index];
+        return slot.isLoaded();
+    }
+
+    ## GetColumns
+    func loadAll() {
+        for (i in 0..this.columns.length()) {
+            this.column(i);
+        }
+    }
 
     ## GetColumn, also for the row ids.
     pub func columnOf(index: StorageIndex): ColumnData {
         if (index.isRowIdColumn()) {
             return this.rowIdColumn();
         }
-        return this.columns[index.index];
+        return this.column(index.index);
     }
 
     ## LoadRowIdColumnData
@@ -408,11 +486,57 @@ pub class RowGroup {
     # ---- versions
 
     ## GetVersionInfo
-    pub func versionInfo(): RowVersionManager? { return this.versions; }
+    pub func versionInfo(): RowVersionManager? {
+        if (this.hasUnloadedDeletes()) {
+            this.loadDeletes();
+        }
+        return this.versions;
+    }
+
+    pub func hasUnloadedDeletes(): bool {
+        return this.deletePointers.length() > 0 and this.deletesLoaded.load() == 0;
+    }
+
+    safe func loadDeletes() {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.hasUnloadedDeletes()) {
+                let blocks = me.info.blockManager;
+                let loaded = readVersionInfo(metadataOf(blocks), me.deletePointers[0]);
+                me.versions = loaded;
+                me.deletesLoaded.store(1);
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## GetPersistedDeletePointers
+    pub func persistedDeletes(): list[MetaBlockPointer] {
+        if (this.hasUnloadedDeletes()) {
+            return this.deletePointers;
+        }
+        match (this.versions) {
+            Some(versions) => { return versions.pointers(); }
+            None => { return []; }
+        }
+    }
+
+    ## CompressVersionInfo
+    pub func compressVersions(lowestActiveStart: int) {
+        if (this.hasUnloadedDeletes()) {
+            return;
+        }
+        match (this.versions) {
+            Some(versions) => { versions.compress(lowestActiveStart); }
+            None => {}
+        }
+    }
 
     ## GetOrCreateVersionInfo
     pub safe func versionInfoToWrite(): RowVersionManager {
-        match (this.versions) {
+        match (this.versionInfo()) {
             Some(found) => { return found; }
             None => {}
         }
@@ -433,7 +557,7 @@ pub class RowGroup {
             and options.deleteType == DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED) {
             return maxCount;
         }
-        match (this.versions) {
+        match (this.versionInfo()) {
             Some(versions) => { return versions.selectVisible(options, vectorIndex, sel, maxCount); }
             None => { return maxCount; }
         }
@@ -441,7 +565,7 @@ pub class RowGroup {
 
     ## GetCommittedRowCount
     pub func committedCount(): int {
-        match (this.versions) {
+        match (this.versionInfo()) {
             Some(versions) => { return this.count - versions.committedDeletedCount(this.count); }
             None => { return this.count; }
         }
@@ -452,7 +576,7 @@ pub class RowGroup {
         if (row > this.count) {
             throw InternalException("RowGroup::Fetch - row_id out of range for row group");
         }
-        match (this.versions) {
+        match (this.versionInfo()) {
             Some(versions) => { return versions.isVisible(transaction, row); }
             None => { return true; }
         }
@@ -500,7 +624,7 @@ pub class RowGroup {
         let versions = this.versionInfoToWrite();
         versions.revertAppend(newCount);
         for (i in 0..this.columns.length()) {
-            let column = this.columns[i];
+            let column = this.column(i);
             column.revertAppend(newCount);
         }
         this.setCount(newCount);
@@ -512,7 +636,7 @@ pub class RowGroup {
         target.offset = this.count;
         target.columns = [];
         for (i in 0..this.columns.length()) {
-            let column = this.columns[i];
+            let column = this.column(i);
             let made = ColumnAppendState();
             column.initializeAppend(made);
             target.columns.push(made);
@@ -524,7 +648,7 @@ pub class RowGroup {
         let me = this;
         let target = state;
         for (i in 0..me.columns.length()) {
-            let column = me.columns[i];
+            let column = me.column(i);
             let before = column.allocationSize;
             let columnState = target.columns[i];
             let values = chunk.data[i];
@@ -542,7 +666,7 @@ pub class RowGroup {
         count: int, columns: list[int], rowGroupStart: int) {
         for (i in 0..columns.length()) {
             let index = columns[i];
-            let column = this.columns[index];
+            let column = this.column(index);
             let values = valuesFrom(updates.data[i], offset, count);
             column.update(transaction, table, index, values, ids + offset * 8, count, rowGroupStart);
             this.mergeUpdateStatistics(column);
@@ -552,7 +676,7 @@ pub class RowGroup {
     ## UpdateColumn: of a part of a column.
     pub func updateColumn(transaction: TransactionData, table: StoredTable, updates: DataChunk, ids: int, offset: int,
         count: int, path: list[int], rowGroupStart: int) {
-        let column = this.columns[path[0]];
+        let column = this.column(path[0]);
         let values = valuesFrom(updates.data[0], offset, count);
         column.updateColumn(transaction, table, path, values, ids + offset * 8, count, 1, rowGroupStart);
         this.mergeUpdateStatistics(column);
@@ -619,6 +743,8 @@ pub class RowGroup {
     safe func copyWithout(): RowGroup {
         let out = RowGroup(this.info, this.count);
         out.versions = this.versions;
+        out.deletePointers = this.deletePointers;
+        out.deletesLoaded.store(this.deletesLoaded.load());
         out.isChanged = true;
         return out;
     }
@@ -643,10 +769,15 @@ pub class RowGroup {
             executor.executeOnly(chunk, values);
             column.appendRows(appendState, values, chunk.count);
         }
+        this.loadAll();
         let out = this.copyWithout();
         for (i in 0..this.columns.length()) {
-            let kept = if (i == changed) { column } else { this.columns[i] };
-            out.columns.push(kept);
+            if (i == changed) {
+                out.addSlot(column);
+            } else {
+                let kept = this.columns[i];
+                out.columns.push(kept);
+            }
         }
         return out;
     }
@@ -667,16 +798,18 @@ pub class RowGroup {
                 row = row + STANDARD_VECTOR_SIZE;
             }
         }
+        this.loadAll();
         let out = this.copyWithout();
         for (i in 0..this.columns.length()) {
             let kept = this.columns[i];
             out.columns.push(kept);
         }
-        out.columns.push(column);
+        out.addSlot(column);
         return out;
     }
 
     pub safe func removeColumn(removed: int): RowGroup {
+        this.loadAll();
         let out = this.copyWithout();
         for (i in 0..this.columns.length()) {
             if (i != removed) {
@@ -689,7 +822,7 @@ pub class RowGroup {
 
     ## CommitDropColumn: its blocks are free after the commit.
     pub func dropColumn(index: int, dropped: CommitDropState) {
-        let column = this.columns[index];
+        let column = this.column(index);
         column.visitBlockIds(dropped);
     }
 
@@ -698,6 +831,13 @@ pub class RowGroup {
         for (i in 0..this.columns.length()) {
             this.dropColumn(i, dropped);
         }
+    }
+
+    ## CommitDrop: its blocks are free now.
+    pub func dropNow() {
+        let dropped = CommitDropState(Some(this.info.blockManager));
+        this.drop_(dropped);
+        dropped.finalizeCommit();
     }
 
     # ---- what others ask
@@ -715,7 +855,7 @@ pub class RowGroup {
 
     ## MergeIntoStatistics of one column.
     pub func mergeColumnInto(index: int, stats: BaseStatistics) {
-        let column = this.columns[index];
+        let column = this.column(index);
         column.mergeInto(stats);
     }
 
@@ -742,9 +882,11 @@ pub class RowGroup {
             None => {}
         }
         for (i in 0..this.columns.length()) {
-            let column = this.columns[i];
-            if (column.hasAnyChanges()) {
-                return true;
+            if (this.columnIsLoaded(i)) {
+                let column = this.column(i);
+                if (column.hasAnyChanges()) {
+                    return true;
+                }
             }
         }
         return false;
@@ -752,7 +894,7 @@ pub class RowGroup {
 
     pub func isPersistent(): bool {
         for (i in 0..this.columns.length()) {
-            let column = this.columns[i];
+            let column = this.column(i);
             if (not column.isPersistent()) {
                 return false;
             }
@@ -760,12 +902,291 @@ pub class RowGroup {
         return true;
     }
 
+    ## SerializeRowGroupInfo: all is written already.
+    pub func persistentData(types: list[LogicalType], rowStart: int): PersistentRowGroupData {
+        let out = PersistentRowGroupData(types, rowStart, this.count);
+        for (i in 0..this.columns.length()) {
+            let column = this.column(i);
+            out.addColumn(persistentDataOf(column));
+        }
+        return out;
+    }
+
+    # ---- checkpoints
+
+    ## CanReuseMetadata
+    func canReuseMetadata(writer: TableDataWriter): bool {
+        if (not writer.settings.reusesMetadata or this.columnPointers.length() == 0) {
+            return false;
+        }
+        return not (writer.needsStartRow() and writer.rowIdsChanged);
+    }
+
+    ## ComputePerColumnMetadataBlocks: from the file.
+    func readColumnBlocks(): PerColumnMetadataBlocks {
+        let out = PerColumnMetadataBlocks();
+        let blocks = this.info.blockManager;
+        let metadata = metadataOf(blocks);
+        for (i in 0..this.columnPointers.length()) {
+            let start = this.columnPointers[i];
+            let read = MetaBlockPointers();
+            let reader = MetadataReader(metadata, start, Some(read));
+            let slot = this.columns[i];
+            readColumn(this.info, i, slot.valueType, reader);
+            out.addColumn(i, otherBlocks(read.items, start));
+        }
+        return out;
+    }
+
+    ## GetExtraMetadataBlockPointers
+    pub func extraPointers(): list[MetaBlockPointer] {
+        return pointersOf(if (this.hasColumnBlocks) { this.columnBlocks.blockIds() } else { this.extraBlocks });
+    }
+
+    ## Whether all of it can stay as it is in the file.
+    safe func staysAsItIs(perColumn: bool): bool {
+        let me = this;
+        if (perColumn) {
+            if (not me.hasColumnBlocks) {
+                me.columnBlocks = me.readColumnBlocks();
+                me.hasColumnBlocks = true;
+            }
+            return true;
+        }
+        if (me.hasExtraBlocks) {
+            return true;
+        }
+        if (not me.hasColumnBlocks) {
+            let blocks = me.readColumnBlocks();
+            me.extraBlocks = blocks.blockIds();
+            me.hasExtraBlocks = true;
+            return true;
+        }
+        # a file with the blocks of each column, which are not written any more
+        return false;
+    }
+
+    ## WriteToDisk
+    pub safe func writeToDisk(writer: RowGroupWriter): RowGroupWriteData {
+        let table = writer.table;
+        let perColumn = table.writesPerColumn();
+        let canReuse = this.canReuseMetadata(table);
+        if (canReuse and not this.hasChanges() and this.staysAsItIs(perColumn)) {
+            return RowGroupWriteData(ROW_GROUP_WRITE_ACTION_REUSE_EXISTING, None);
+        }
+        let reusesSome = canReuse and this.hasColumnBlocks and perColumn;
+        let made = RowGroup(this.info, this.count);
+        made.versions = this.versions;
+        made.deletePointers = this.deletePointers;
+        made.deletesLoaded.store(this.deletesLoaded.load());
+        let out = RowGroupWriteData(if (reusesSome) { ROW_GROUP_WRITE_ACTION_REUSE_COLUMNS } else {
+            ROW_GROUP_WRITE_ACTION_WRITE_ALL
+        }, Some(made));
+        let info = table.writeInfo();
+        for (i in 0..this.columns.length()) {
+            let slot = this.columns[i];
+            if (reusesSome and not (slot.isLoaded() and this.column(i).hasAnyChanges())) {
+                out.states.push(None);
+                made.columns.push(slot);
+                made.columnPointers.push(this.columnPointers[i]);
+                made.columnBlocks.addColumn(i, this.columnBlocks.blocksOf(i));
+                continue;
+            }
+            let column = this.column(i);
+            if (column.count != this.count) {
+                throw InternalException("Corrupted in-memory column - column with index " + i.to_string()
+                    + " has misaligned count (row group has " + this.count.to_string() + " rows, column has "
+                    + column.count.to_string() + ")");
+            }
+            let state = this.writeColumn(i, info);
+            let result = state.result();
+            let stats = state.statistics();
+            result.mergeIn(stats);
+            made.addSlot(result);
+            made.columnPointers.push(noMetaBlockPointer());
+            out.states.push(Some(state));
+        }
+        made.hasColumnBlocks = reusesSome;
+        return out;
+    }
+
+    ## CheckpointColumn
+    func writeColumn(index: int, info: RowGroupWriteInfo): ColumnCheckpointState {
+        let column = this.column(index);
+        let state = checkpointColumn(column, ColumnCheckpointInfo(info, index));
+        return state;
+    }
+
+    ## CheckpointDeletes
+    func writeDeletes(writer: RowGroupWriter, metadata: MetadataManager): list[MetaBlockPointer] {
+        if (this.hasUnloadedDeletes()) {
+            metadata.clearModifiedBlocks(this.deletePointers);
+            return this.deletePointers;
+        }
+        match (this.versions) {
+            Some(versions) => { return versions.checkpoint(metadata, writer.table.options.transactionId); }
+            None => { return []; }
+        }
+    }
+
+    ## The statistics of a column that stays, if it is loaded.
+    func keepStatistics(index: int, writer: RowGroupWriter, stats: TableStatistics) {
+        if (not this.columnIsLoaded(index) and this.columns[index].valueType.id != LOGICAL_TYPE_ID_VARIANT) {
+            writer.setHasUnloadedColumn(index);
+            return;
+        }
+        this.mergeColumnInto(index, stats.columns[index].statistics);
+    }
+
+    func pointerOfUnchanged(writer: RowGroupWriter, rowStart: int): RowGroupPointer {
+        let out = RowGroupPointer(rowStart, this.count);
+        safe {
+            out.columnPointers = this.columnPointers;
+            out.hasExtraBlocks = this.hasExtraBlocks;
+            out.extraBlocks = this.extraBlocks;
+            out.hasColumnBlocks = this.hasColumnBlocks;
+            out.columnBlocks = this.columnBlocks;
+        }
+        match (writer.metadataManager()) {
+            Some(metadata) => {
+                safe {
+                    out.deletePointers = this.writeDeletes(writer, metadata);
+                }
+                metadata.clearModifiedBlocks(this.columnPointers);
+                metadata.clearModifiedBlocks(this.extraPointers());
+            }
+            None => {}
+        }
+        return out;
+    }
+
+    ## Checkpoint: writes where the columns are. Of the row group that writeToDisk made, or of this one if it stays.
+    pub safe func checkpoint(data: RowGroupWriteData, writer: RowGroupWriter, stats: TableStatistics,
+        rowStart: int): RowGroupPointer {
+        let me = this;
+        if (data.action == ROW_GROUP_WRITE_ACTION_REUSE_EXISTING) {
+            let out = me.pointerOfUnchanged(writer, rowStart);
+            stats.lock.acquire();
+            try {
+                for (i in 0..me.columns.length()) {
+                    me.keepStatistics(i, writer, stats);
+                }
+            } finally {
+                stats.lock.release();
+            }
+            return out;
+        }
+        stats.lock.acquire();
+        try {
+            for (i in 0..me.columns.length()) {
+                match (data.states[i]) {
+                    Some(state) => {
+                        let own = state.statistics();
+                        stats.mergeColumn(i, own);
+                    }
+                    None => { me.keepStatistics(i, writer, stats); }
+                }
+            }
+        } finally {
+            stats.lock.release();
+        }
+        let out = RowGroupPointer(rowStart, me.count);
+        let written = PerColumnMetadataBlocks();
+        var kept: list[MetaBlockPointer] = [];
+        for (i in 0..me.columns.length()) {
+            match (data.states[i]) {
+                Some(state) => {
+                    let start = writer.metaPointer();
+                    out.columnPointers.push(start);
+                    if (not writer.metadataManager().is_none()) {
+                        let blocks = MetaBlockPointers();
+                        writer.startWriting(blocks);
+                        writeColumnState(state, writer, rowStart);
+                        writer.finishWriting();
+                        written.addColumn(i, otherBlocks(blocks.items, start));
+                    }
+                }
+                None => {
+                    let pointer = me.columnPointers[i];
+                    out.columnPointers.push(pointer);
+                    kept.push(pointer);
+                }
+            }
+        }
+        if (writer.table.writesPerColumn()) {
+            out.hasColumnBlocks = true;
+            out.columnBlocks = mergedColumnBlocks(me.columnBlocks, written, me.columns.length());
+            for (id in me.columnBlocks.blockIds()) {
+                kept.push(MetaBlockPointer(position = id, offset = 0));
+            }
+        } else {
+            out.hasExtraBlocks = true;
+            out.extraBlocks = written.blockIds();
+        }
+        match (writer.metadataManager()) {
+            Some(metadata) => {
+                out.deletePointers = me.writeDeletes(writer, metadata);
+                metadata.clearModifiedBlocks(kept);
+            }
+            None => {}
+        }
+        me.columnPointers = out.columnPointers;
+        me.takeBlocks(out);
+        return out;
+    }
+
     ## GetColumnSegmentInfo
     pub func addSegmentInfo(rowGroupIndex: int, out: SegmentInfoList) {
         for (i in 0..this.columns.length()) {
-            let column = this.columns[i];
+            let column = this.column(i);
             column.addSegmentInfo(rowGroupIndex, [i], out);
         }
+    }
+}
+
+safe func writeColumnState(state: ColumnCheckpointState, writer: RowGroupWriter, rowStart: int) {
+    let serializer = BinarySerializer(writer.payload(), writer.table.storageVersion);
+    let data = state.persistentData();
+    serializer.begin();
+    writePersistentColumn(serializer, data, rowStart);
+    serializer.end();
+}
+
+## The blocks but for the one of `start`.
+func otherBlocks(pointers: list[MetaBlockPointer], start: MetaBlockPointer): list[int] {
+    var out: list[int] = [];
+    for (pointer in pointers) {
+        if (pointer.position != start.position) {
+            out.push(pointer.position);
+        }
+    }
+    return out;
+}
+
+func pointersOf(blocks: list[int]): list[MetaBlockPointer] {
+    var out: list[MetaBlockPointer] = [];
+    for (id in blocks) {
+        out.push(MetaBlockPointer(position = id, offset = 0));
+    }
+    return out;
+}
+
+## Upstream: RowGroupWriteAction
+pub const ROW_GROUP_WRITE_ACTION_WRITE_ALL: int = 0;
+pub const ROW_GROUP_WRITE_ACTION_REUSE_EXISTING: int = 1;
+pub const ROW_GROUP_WRITE_ACTION_REUSE_COLUMNS: int = 2;
+
+pub class RowGroupWriteData {
+    ## ROW_GROUP_WRITE_ACTION_...
+    pub let action: int;
+    ## None when the row group stays as it is.
+    pub let result: RowGroup?;
+    ## By column; None for one that stays.
+    pub var states: list[Option[ColumnCheckpointState]] = [];
+
+    pub func constructor(action: int, result: RowGroup?) {
+        this.action = action;
+        this.result = result;
     }
 }
 
@@ -839,15 +1260,49 @@ pub class RowGroupNode {
     ## RowGroup::GetPartitionStats
     pub func partition(): PartitionStatistics {
         let group = this.rowGroup;
-        let isExact = group.versionInfo().is_none();
+        let isExact = not group.hasUnloadedDeletes() and group.versionInfo().is_none();
         let partition: PartitionRowGroup = TablePartition(group, isExact);
         return PartitionStatistics(this.rowStart, group.count, isExact, Some(partition));
     }
 }
 
-## Upstream: RowGroupSegmentTree
+## Upstream: what RowGroupSegmentTree has for LoadSegment
+pub class RowGroupLoader {
+    let info: DataTableInfo;
+    let types: list[LogicalType];
+    let reader: MetadataReader;
+    let count: int;
+
+    pub func constructor(info: DataTableInfo, types: list[LogicalType], reader: MetadataReader, count: int) {
+        this.info = info;
+        this.types = types;
+        this.reader = reader;
+        this.count = count;
+    }
+
+    pub func load(): list[RowGroup] {
+        var out: list[RowGroup] = [];
+        for (i in 0..this.count) {
+            let deserializer = BinaryDeserializer(this.reader);
+            safe {
+                deserializer.begin();
+                let pointer = readRowGroupPointer(deserializer);
+                deserializer.end();
+                let group = RowGroup(this.info, pointer.count);
+                group.initializeFrom(this.types, pointer);
+                out.push(group);
+            }
+        }
+        return out;
+    }
+}
+
+## Upstream: RowGroupSegmentTree. Upstream reads row groups one by one from the file, and here all are read when the
+## first is needed: this is only where they are.
 pub class RowGroupList {
     let lock: Lock;
+    var loader: RowGroupLoader? = None;
+    let isPending: AtomicWord;
     ## The id of the first row: MAX_ROW_ID for the rows of a transaction.
     pub let baseRowId: int;
     var nodes: list[RowGroupNode] = [];
@@ -855,11 +1310,43 @@ pub class RowGroupList {
     pub func constructor(baseRowId: int) {
         this.lock = Lock();
         this.baseRowId = baseRowId;
+        this.isPending = AtomicWord();
+    }
+
+    pub safe func setLoader(loader: RowGroupLoader) {
+        let me = this;
+        me.loader = Some(loader);
+        me.isPending.store(1);
+    }
+
+    ## LoadAllSegments. The lock is held.
+    safe func load() {
+        if (this.isPending.load() == 0) {
+            return;
+        }
+        let me = this;
+        let loader = me.loader!;
+        var loaded: list[RowGroup] = [];
+        try {
+            loaded = loader.load();
+        } catch (DuckDBException as e) {
+            me.lock.release();
+            throw e;
+        }
+        var start = me.baseRowId;
+        for (i in 0..loaded.length()) {
+            let group = loaded[i];
+            me.nodes.push(RowGroupNode(start, group, i));
+            start = start + group.count;
+        }
+        me.loader = None;
+        me.isPending.store(0);
     }
 
     ## GetSegmentCount
     pub func length(): int {
         this.lock.acquire();
+        this.load();
         let out = this.nodes.length();
         this.lock.release();
         return out;
@@ -868,6 +1355,7 @@ pub class RowGroupList {
     ## GetSegmentByIndex; None behind the last one.
     pub func at(index: int): RowGroupNode? {
         this.lock.acquire();
+        this.load();
         let out: RowGroupNode? = if (index >= 0 and index < this.nodes.length()) { Some(this.nodes[index]) }
             else { None };
         this.lock.release();
@@ -880,6 +1368,7 @@ pub class RowGroupList {
     ## GetLastSegment
     pub func last(): RowGroupNode? {
         this.lock.acquire();
+        this.load();
         let count = this.nodes.length();
         let out: RowGroupNode? = if (count > 0) { Some(this.nodes[count - 1]) } else { None };
         this.lock.release();
@@ -892,6 +1381,7 @@ pub class RowGroupList {
     ## SegmentNodes: those that there are now.
     pub func all(): list[RowGroupNode] {
         this.lock.acquire();
+        this.load();
         let out = this.nodes;
         this.lock.release();
         return out;
@@ -901,6 +1391,7 @@ pub class RowGroupList {
     pub safe func takeAll(): list[RowGroupNode] {
         let me = this;
         me.lock.acquire();
+        me.load();
         let out = me.nodes;
         me.nodes = [];
         me.lock.release();
@@ -910,6 +1401,7 @@ pub class RowGroupList {
     ## TryGetSegmentIndex: the one that the row is in, if any.
     pub func find(row: int): RowGroupNode? {
         this.lock.acquire();
+        this.load();
         var out: RowGroupNode? = None;
         var lower = 0;
         var upper = this.nodes.length() - 1;
@@ -950,6 +1442,7 @@ pub class RowGroupList {
     pub safe func append(rowGroup: RowGroup, rowStart: int = -1) {
         let me = this;
         me.lock.acquire();
+        me.load();
         let count = me.nodes.length();
         var start = rowStart;
         if (start < 0) {

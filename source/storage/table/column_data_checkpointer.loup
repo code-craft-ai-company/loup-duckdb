@@ -1,0 +1,377 @@
+@mode(host.dual)
+
+# Writes a column of a row group anew: looks at all values to find the way to store that needs the least, then stores
+# them. A column without changes only tells where it is.
+# Upstream: src/storage/table/column_data_checkpointer.cpp, the Checkpoint functions of
+# src/storage/table/*_column_data.cpp, and CompressionFunctionSet::GetCompressionFunctions of
+# src/function/compression_config.cpp.
+# Not ported here yet: VARIANT; the log line of the way that was chosen (E03).
+
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_AUTO, COMPRESSION_TYPE_COMPRESSION_EMPTY,
+    COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VALIDITY);
+from common.exception import (FatalException, InternalException, NotImplementedException);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BIT, PHYSICAL_TYPE_LIST);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.compression_config import (candidateFunctions, compressionFunctionOf);
+from storage.buffer.block_handle import (BlockManager);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.statistics_operations import (mergeStatistics);
+from storage.table.array_column_data import (ArrayColumnData);
+from storage.table.column_checkpoint_state import (ArrayCheckpointState, ColumnCheckpointInfo, ColumnCheckpointState,
+    ListCheckpointState, StandardCheckpointState, StructCheckpointState, ValidityCheckpointState);
+from storage.table.column_data import (ColumnData);
+from storage.table.column_segment import (AnalyzeState, BlockIdVisitor, ColumnScanState, CompressionFunction,
+    SegmentCompressor);
+from storage.table.list_column_data import (ListColumnData);
+from storage.table.standard_column_data import (StandardColumnData);
+from storage.table.struct_column_data import (StructColumnData);
+from storage.table.validity_column_data import (ValidityColumnData);
+
+## CheckpointBlockIdDropper: the blocks are free after the checkpoint, unless others use them.
+class BlockIdDropper : BlockIdVisitor {
+    let manager: BlockManager;
+
+    pub func constructor(manager: BlockManager) { super(); this.manager = manager; }
+
+    pub override func visit(blockId: int) { this.manager.markBlockAsModified(blockId); }
+}
+
+class BlockIdMarker : BlockIdVisitor {
+    let manager: BlockManager;
+
+    pub func constructor(manager: BlockManager) { super(); this.manager = manager; }
+
+    pub override func visit(blockId: int) { this.manager.markBlockAsCheckpointed(blockId); }
+}
+
+## What gets each vector of the column.
+abstract class VectorConsumer {
+    pub func constructor() {}
+    pub abstract func take(data: Vector, count: int);
+}
+
+## The ways that one of the columns could be stored in.
+class Candidates : VectorConsumer {
+    pub let compressionType: int;
+    var functions: list[CompressionFunction] = [];
+    var states: list[AnalyzeState] = [];
+
+    ## ForceCompression: `forced` alone, and as they are, if the type can be stored in this way.
+    pub func constructor(physicalType: int, disabled: list[int], forced: int, blockSize: int) {
+        super();
+        let all = candidateFunctions(physicalType, disabled);
+        var found = COMPRESSION_TYPE_COMPRESSION_AUTO;
+        for (i in 0..all.length()) {
+            let function = all[i];
+            if (forced != COMPRESSION_TYPE_COMPRESSION_AUTO and function.compressionType == forced) {
+                found = forced;
+            }
+        }
+        this.compressionType = found;
+        for (i in 0..all.length()) {
+            let function = all[i];
+            let way = function.compressionType;
+            if (found == COMPRESSION_TYPE_COMPRESSION_AUTO or way == found
+                or way == COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED) {
+                let state = function.initAnalyze(blockSize);
+                this.functions.push(function);
+                this.states.push(state);
+            }
+        }
+    }
+
+    pub override safe func take(data: Vector, count: int) {
+        let me = this;
+        var functions: list[CompressionFunction] = [];
+        var states: list[AnalyzeState] = [];
+        for (i in 0..me.functions.length()) {
+            let function = me.functions[i];
+            let state = me.states[i];
+            if (state.analyze(data, count)) {
+                functions.push(function);
+                states.push(state);
+            }
+        }
+        if (functions.length() != me.functions.length()) {
+            me.functions = functions;
+            me.states = states;
+        }
+    }
+
+    ## Which one it is. DetectBestCompressionMethod
+    pub func best(typeName: string): int {
+        var best = -1;
+        var bestScore = -1;
+        for (i in 0..this.functions.length()) {
+            let function = this.functions[i];
+            let state = this.states[i];
+            let isForced = function.compressionType == this.compressionType;
+            let score = state.finalAnalyze();
+            if (score == -1) {
+                continue;
+            }
+            if (best == -1 or score < bestScore or isForced) {
+                best = i;
+                bestScore = score;
+            }
+            if (isForced) {
+                break;
+            }
+        }
+        if (best == -1) {
+            throw FatalException("No suitable compression/storage method found to store column of type " + typeName);
+        }
+        return best;
+    }
+
+    pub func functionAt(i: int): CompressionFunction { return this.functions[i]; }
+    pub func stateAt(i: int): AnalyzeState { return this.states[i]; }
+}
+
+class CompressorConsumer : VectorConsumer {
+    pub let compressor: SegmentCompressor;
+
+    pub func constructor(compressor: SegmentCompressor) { super(); this.compressor = compressor; }
+
+    pub override func take(data: Vector, count: int) { this.compressor.compress(data, count); }
+}
+
+## The columns of `states`: a column alone, or one with its validity. All go by the rows of the first.
+class ColumnDataCheckpointer {
+    let states: list[ColumnCheckpointState];
+    let info: ColumnCheckpointInfo;
+    let blocks: BlockManager;
+
+    pub func constructor(states: list[ColumnCheckpointState], info: ColumnCheckpointInfo) {
+        this.states = states;
+        this.info = info;
+        this.blocks = info.partialBlocks().blockManager;
+    }
+
+    func newVector(): Vector {
+        let t = this.states[0].valueType;
+        if (t.id == LOGICAL_TYPE_ID_VALIDITY) {
+            return Vector(LogicalType(LOGICAL_TYPE_ID_BOOLEAN), true, true);
+        }
+        if (t.internalType() == PHYSICAL_TYPE_LIST) {
+            return Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT), true, false);
+        }
+        return Vector(t, true, false);
+    }
+
+    ## ScanSegments
+    func scan(consumers: list[VectorConsumer]) {
+        let column = this.states[0].original;
+        let intermediate = this.newVector();
+        let data = Vector(intermediate.valueType, false, false);
+        for (i in 0..column.segments.length()) {
+            let node = column.segments.at(i)!;
+            let segment = node.segment;
+            let state = ColumnScanState();
+            state.moveTo(Some(node), node.rowStart, node.rowStart);
+            segment.initializeScan(state);
+            var base = 0;
+            while (base < segment.count) {
+                data.reference(intermediate);
+                let left = segment.count - base;
+                let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+                let offset = node.rowStart + base;
+                state.moveTo(Some(node), offset, offset);
+                column.checkpointScan(segment, state, offset, count, data);
+                for (c in 0..consumers.length()) {
+                    let consumer = consumers[c];
+                    consumer.take(data, count);
+                }
+                base = base + STANDARD_VECTOR_SIZE;
+            }
+        }
+    }
+
+    func write() {
+        let settings = this.info.info.settings;
+        let asked = this.info.compressionType();
+        let forced = if (asked != COMPRESSION_TYPE_COMPRESSION_AUTO) { asked } else { settings.forceCompression };
+        var all: list[Candidates] = [];
+        var consumers: list[VectorConsumer] = [];
+        for (i in 0..this.states.length()) {
+            let state = this.states[i];
+            let candidates = Candidates(state.valueType.internalType(), settings.disabledCompression, forced,
+                this.blocks.blockSize());
+            state.setRewritten();
+            all.push(candidates);
+            consumers.push(candidates);
+        }
+        this.scan(consumers);
+        var compressors: list[SegmentCompressor] = [];
+        var targets: list[VectorConsumer] = [];
+        var hasValidity = false;
+        for (i in 0..this.states.length()) {
+            let state = this.states[i];
+            let candidates = all[i];
+            let best = candidates.best(state.valueType.toString());
+            var function = candidates.functionAt(best);
+            if (i == 1 and hasValidity) {
+                # the values tell which are NULL
+                function = compressionFunctionOf(COMPRESSION_TYPE_COMPRESSION_EMPTY, PHYSICAL_TYPE_BIT);
+            }
+            hasValidity = not function.needsValidity();
+            let analyzed = candidates.stateAt(best);
+            let compressor = function.initCompression(state, analyzed);
+            compressors.push(compressor);
+            targets.push(CompressorConsumer(compressor));
+        }
+        this.scan(targets);
+        for (i in 0..compressors.length()) {
+            let compressor = compressors[i];
+            compressor.finalizeCompress();
+        }
+        this.dropSegments();
+    }
+
+    ## DropSegments: nobody needs what the file has of the old ones.
+    func dropSegments() {
+        let dropper = BlockIdDropper(this.blocks);
+        for (i in 0..this.states.length()) {
+            let column = this.states[i].original;
+            for (j in 0..column.segments.length()) {
+                let node = column.segments.at(j)!;
+                let segment = node.segment;
+                segment.visitBlockIds(dropper);
+            }
+        }
+    }
+
+    ## WritePersistentSegments
+    func keepSegments(state: ColumnCheckpointState) {
+        let column = state.original;
+        var row = 0;
+        for (i in 0..column.segments.length()) {
+            let node = column.segments.at(i)!;
+            let segment = node.segment;
+            if (node.rowStart != row) {
+                throw InternalException("Failure in RowGroup::Checkpoint - column data pointer is unaligned with row "
+                    + "group start\nCurrent row: " + row.to_string() + "\nSegment start: " + node.rowStart.to_string()
+                    + "\nColumn index: " + column.columnIndex.to_string() + "\nColumn type: "
+                    + column.valueType.toString() + "\nTable: " + column.info.schemaName() + "."
+                    + column.info.tableName());
+            }
+            let pointer = segment.dataPointer(row);
+            row = row + segment.count;
+            let segmentStats = segment.stats;
+            mergeStatistics(state.stats, segmentStats);
+            state.addPointer(pointer);
+        }
+    }
+
+    ## Checkpoint and FinalizeCheckpoint
+    pub func checkpoint() {
+        for (i in 0..this.states.length()) {
+            let column = this.states[i].original;
+            if (column.hasChanges()) {
+                this.write();
+                return;
+            }
+        }
+        if (not this.blocks.inMemory()) {
+            let marker = BlockIdMarker(this.blocks);
+            for (i in 0..this.states.length()) {
+                let column = this.states[i].original;
+                column.visitBlockIds(marker);
+            }
+        }
+        for (i in 0..this.states.length()) {
+            let state = this.states[i];
+            this.keepSegments(state);
+        }
+    }
+}
+
+## ColumnData::Checkpoint: of the segments of this column alone.
+func checkpointSegments(state: ColumnCheckpointState, info: ColumnCheckpointInfo) {
+    let column = state.original;
+    if (column.segments.isEmpty()) {
+        return;
+    }
+    var states: list[ColumnCheckpointState] = [state];
+    let checkpointer = ColumnDataCheckpointer(states, info);
+    checkpointer.checkpoint();
+}
+
+func checkpointValidity(column: ValidityColumnData, info: ColumnCheckpointInfo): ColumnCheckpointState {
+    let partialBlocks = info.partialBlocks();
+    let out = ValidityCheckpointState(column, partialBlocks);
+    checkpointSegments(out, info);
+    return out;
+}
+
+## The value and its validity go together: the validity is read with the values.
+func checkpointStandard(column: StandardColumnData, info: ColumnCheckpointInfo): ColumnCheckpointState {
+    let partialBlocks = info.partialBlocks();
+    let out = StandardCheckpointState(column, partialBlocks);
+    let validity = ValidityCheckpointState(column.validity, partialBlocks);
+    out.addChild(validity);
+    if (column.segments.isEmpty()) {
+        return out;
+    }
+    var states: list[ColumnCheckpointState] = [out, validity];
+    let checkpointer = ColumnDataCheckpointer(states, info);
+    checkpointer.checkpoint();
+    return out;
+}
+
+## The columns whose way to be written depends on their values: GEOMETRY and VARIANT.
+pub abstract class SpecialColumns {
+    pub func constructor() {}
+    pub abstract func handles(column: ColumnData): bool;
+    pub abstract func checkpoint(column: ColumnData, info: ColumnCheckpointInfo,
+        stats: BaseStatistics): ColumnCheckpointState;
+}
+
+## ColumnData::Checkpoint. `stats`: those of the column before.
+pub func checkpointWith(column: ColumnData, info: ColumnCheckpointInfo, stats: BaseStatistics,
+    special: SpecialColumns): ColumnCheckpointState {
+    if (special.handles(column)) {
+        return special.checkpoint(column, info, stats);
+    }
+    let partialBlocks = info.partialBlocks();
+    if (column is ValidityColumnData) {
+        let own: ValidityColumnData = column as ValidityColumnData;
+        return checkpointValidity(own, info);
+    }
+    if (column is StandardColumnData) {
+        let own: StandardColumnData = column as StandardColumnData;
+        return checkpointStandard(own, info);
+    }
+    if (column is ListColumnData) {
+        let own: ListColumnData = column as ListColumnData;
+        let out = ListCheckpointState(own, partialBlocks);
+        checkpointSegments(out, info);
+        out.addChild(checkpointValidity(own.validity, info));
+        let elementStats = stats.elements();
+        out.addChild(checkpointWith(own.child, info, elementStats, special));
+        return out;
+    }
+    if (column is ArrayColumnData) {
+        let own: ArrayColumnData = column as ArrayColumnData;
+        let out = ArrayCheckpointState(own, partialBlocks);
+        out.addChild(checkpointValidity(own.validity, info));
+        let elementStats = stats.elements();
+        out.addChild(checkpointWith(own.child, info, elementStats, special));
+        return out;
+    }
+    if (column is StructColumnData) {
+        let own: StructColumnData = column as StructColumnData;
+        let out = StructCheckpointState(own, partialBlocks);
+        out.addChild(checkpointValidity(own.validity, info));
+        for (i in 0..own.fields.length()) {
+            let field = own.fields[i];
+            let fieldStats = stats.child(i);
+            out.addChild(checkpointWith(field, info, fieldStats, special));
+        }
+        return out;
+    }
+    throw NotImplementedException("Checkpoints of columns of type " + column.valueType.toString()
+        + " are not supported yet");
+}

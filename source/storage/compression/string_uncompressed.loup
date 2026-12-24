@@ -4,8 +4,7 @@
 # ones have a mark there that says where they are: in a block of their own in memory, or in one of the file.
 # Upstream: src/storage/compression/string_uncompressed.cpp, src/include/duckdb/storage/string_uncompressed.hpp,
 # src/include/duckdb/storage/segment/uncompressed.hpp, src/include/duckdb/storage/checkpoint/string_checkpoint_state.hpp
-# and UncompressedStringSegmentState of src/storage/checkpoint/write_overflow_strings_to_disk.cpp. Not ported here yet:
-# the analyzing and compressing half (E13.35).
+# and src/storage/checkpoint/write_overflow_strings_to_disk.cpp. The compressing half is in uncompressed.loup.
 
 from common.engine_enums import (MEMORY_TAG_OVERFLOW_STRINGS, STATISTICS_TYPE_GEOMETRY_STATS);
 from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED);
@@ -16,15 +15,17 @@ from common.types.string_type import (finalizeString, setString, stringData, str
 from common.types.validity_mask import (rowIsValid);
 from common.types.vector import (addStringBuffer, emptyString, UnifiedVectorFormat, Vector);
 from common.types.vector_buffer import (VECTOR_BUFFER_TYPE_OPAQUE_BUFFER, VectorBuffer);
-from os.memory import (copyMemory, load32, load64, loadSigned32, store32, store64);
+from os.memory import (copyMemory, fillMemory, load32, load64, loadSigned32, store32, store64);
 from platform.thread import (Lock);
 from storage.buffer.block_handle import (BlockHandle, BlockManager, BufferHandle);
+from storage.compression.uncompressed import (UncompressedCompressor);
+from storage.partial_block_manager import (PartialBlockManager);
 from storage.statistics.base_statistics import (BaseStatistics);
 from storage.statistics.string_stats import (updateString);
 from storage.storage_info import (INVALID_BLOCK, MAXIMUM_BLOCK);
-from storage.table.column_segment import (BlockIdVisitor, ColumnFetchState, ColumnScanState, ColumnSegment,
-    ColumnSegmentState, CompressedSegmentState, CompressionAppendState, CompressionFunction, pinBlock, PrefetchState,
-    SegmentScanState);
+from storage.table.column_segment import (AnalyzeState, SegmentCompressor, SegmentTarget, BlockIdVisitor,
+    ColumnFetchState, ColumnScanState, ColumnSegment, ColumnSegmentState, CompressedSegmentState,
+    CompressionAppendState, CompressionFunction, pinBlock, PrefetchState, SegmentScanState);
 
 ## The size of the texts, and where they end.
 pub const DICTIONARY_HEADER_SIZE: int = 8;
@@ -44,11 +45,81 @@ pub struct OverflowPlace {
     pub offset: int;
 }
 
-## Writes long texts of a segment that goes to the file.
-pub abstract class OverflowStringWriter {
-    pub func constructor() {}
-    pub abstract func writeString(state: UncompressedStringSegmentState, data: int, size: int): OverflowPlace;
-    pub abstract func flush();
+## Writes the long texts of a segment to blocks of the file: first the size, then the text. What does not fit goes on in
+## another block, whose id is at the end of this one. Upstream: WriteOverflowStringsToDisk.
+pub class OverflowStringWriter {
+    let partialBlocks: PartialBlockManager;
+    var handle: BufferHandle? = None;
+    var blockId: int;
+    var offset: int = 0;
+
+    pub func constructor(partialBlocks: PartialBlockManager) {
+        this.partialBlocks = partialBlocks;
+        this.blockId = INVALID_BLOCK;
+    }
+
+    ## GetStringSpace: what a block has for texts.
+    func stringSpace(): int { return this.partialBlocks.blockManager.blockSize() - 8; }
+
+    ## AllocateNewBlock
+    safe func nextBlock(state: UncompressedStringSegmentState) {
+        let me = this;
+        let next = me.partialBlocks.newBlockId();
+        if (me.blockId != INVALID_BLOCK) {
+            let handle = me.handle!;
+            store64(handle.ptr() + me.stringSpace(), next);
+            me.flush();
+        }
+        me.offset = 0;
+        me.blockId = next;
+        state.addBlock(me.partialBlocks.blockManager, next);
+    }
+
+    pub safe func writeString(state: UncompressedStringSegmentState, data: int, size: int): OverflowPlace {
+        let me = this;
+        let blocks = me.partialBlocks.blockManager;
+        if (me.handle.is_none()) {
+            let made = blocks.bufferManager.allocateBlock(MEMORY_TAG_OVERFLOW_STRINGS, blocks, true);
+            me.handle = Some(made);
+        }
+        let space = me.stringSpace();
+        if (me.blockId == INVALID_BLOCK or me.offset + 8 >= space) {
+            me.nextBlock(state);
+        }
+        let place = OverflowPlace(blockId = me.blockId, offset = me.offset);
+        let handle = me.handle!;
+        let to = handle.ptr();
+        store32(to + me.offset, size);
+        me.offset = me.offset + 4;
+        var done = 0;
+        while (done < size) {
+            let left = size - done;
+            let room = space - me.offset;
+            let count = if (left < room) { left } else { room };
+            copyMemory(to + me.offset, data + done, count);
+            me.offset = me.offset + count;
+            done = done + count;
+            if (done < size) {
+                me.nextBlock(state);
+            }
+        }
+        return place;
+    }
+
+    pub safe func flush() {
+        let me = this;
+        if (me.blockId != INVALID_BLOCK and me.offset > 0) {
+            let handle = me.handle!;
+            let space = me.stringSpace();
+            if (me.offset < space) {
+                fillMemory(handle.ptr() + me.offset, 0, space - me.offset);
+            }
+            let buffer = handle.fileBuffer();
+            me.partialBlocks.blockManager.writeBlock(buffer, me.blockId);
+        }
+        me.blockId = INVALID_BLOCK;
+        me.offset = 0;
+    }
 }
 
 pub class UncompressedStringSegmentState : CompressedSegmentState {
@@ -247,6 +318,65 @@ pub func readOverflowString(segment: ColumnSegment, result: Vector, out: int, bl
     }
 }
 
+## StringAnalyzeState
+class StringAnalyzeState : AnalyzeState {
+    let limit: int;
+    var count: int = 0;
+    var totalSize: int = 0;
+    var longStrings: int = 0;
+
+    pub func constructor(blockSize: int) {
+        super();
+        this.limit = stringBlockLimit(blockSize);
+    }
+
+    pub override safe func analyze(data: Vector, count: int): bool {
+        let me = this;
+        let values = data.toUnifiedFormat(count);
+        let words = values.validity.words;
+        me.count = me.count + count;
+        for (i in 0..count) {
+            let row = values.index(i);
+            if (rowIsValid(words, row)) {
+                let size = stringSize(values.data + row * 16);
+                me.totalSize = me.totalSize + size;
+                if (size >= me.limit) {
+                    me.longStrings = me.longStrings + 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub override func finalAnalyze(): int {
+        return this.count * 4 + this.totalSize + this.longStrings * BIG_STRING_MARKER_SIZE;
+    }
+}
+
+class StringCompressor : UncompressedCompressor {
+    pub func constructor(target: SegmentTarget, function: CompressionFunction) { super(target, function); }
+
+    ## The long texts go to the file, if there is one.
+    pub override func prepareSegment(segment: ColumnSegment) {
+        let partialBlocks = this.target.partialBlocks;
+        let blocks = partialBlocks.blockManager;
+        if (not blocks.inMemory()) {
+            let state = stringStateOf(segment);
+            let writer = OverflowStringWriter(partialBlocks);
+            state.setWriter(Some(writer), Some(blocks));
+        }
+    }
+
+    pub override safe func finishSegment(segment: ColumnSegment) {
+        let state = stringStateOf(segment);
+        match (state.writer) {
+            Some(writer) => { writer.flush(); }
+            None => {}
+        }
+        state.writer = None;
+    }
+}
+
 func absolute(v: int): int { return if (v < 0) { -v } else { v }; }
 
 ## FetchStringFromDict: `base` is where the segment is, `end` where its texts end, from `base`.
@@ -267,6 +397,12 @@ pub class StringUncompressed : CompressionFunction {
 
     pub override func appends(): bool { return true; }
     pub override func selects(): bool { return true; }
+
+    pub override func initAnalyze(blockSize: int): AnalyzeState { return StringAnalyzeState(blockSize); }
+
+    pub override func initCompression(target: SegmentTarget, analyzed: AnalyzeState): SegmentCompressor {
+        return StringCompressor(target, this);
+    }
 
     pub override func initPrefetch(segment: ColumnSegment, prefetch: PrefetchState) {
         let block = segment.block!;

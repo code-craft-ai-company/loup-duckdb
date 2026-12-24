@@ -1,0 +1,343 @@
+@mode(host.dual)
+
+# What a checkpoint makes of a column: new segments with where they are in the file, or, when nothing has changed, the
+# column as it was.
+# Upstream: src/storage/table/column_checkpoint_state.cpp, src/include/duckdb/storage/table/column_checkpoint_state.hpp,
+# the checkpoint states of the kinds of columns of src/storage/table/*_column_data.cpp, and ColumnCheckpointInfo and
+# RowGroupWriteInfo of src/storage/table/row_group.cpp.
+# The new column is made at the end with all its parts; until then the state has its segments. PartialBlockForCheckpoint
+# is in partial_block_for_checkpoint.loup.
+
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_CONSTANT, GEOMETRY_STORAGE_TYPE_SPATIAL);
+from common.engine_enums import (EXTRA_PERSISTENT_COLUMN_DATA_TYPE_GEOMETRY);
+from common.exception import (InternalException);
+from function.compression_config import (compressionFunctionOf);
+from storage.checkpoint.checkpoint_options import (CheckpointOptions, StorageSettings);
+from storage.partial_block_manager import (PartialBlockManager);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.statistics_operations import (isConstant, mergeStatistics);
+from storage.storage_info import (INVALID_BLOCK);
+from storage.table.array_column_data import (ArrayColumnData);
+from storage.table.column_data import (COLUMN_DATA_TYPE_MAIN_TABLE, ColumnData);
+from storage.table.column_segment import (ColumnSegment, DataPointer, SegmentTarget);
+from storage.table.geo_column_data import (GeoColumnData);
+from storage.table.list_column_data import (ListColumnData);
+from storage.table.partial_block_for_checkpoint import (partialBlockFor, SegmentBlock);
+from storage.table.persistent_column_data import (PersistentColumnData);
+from storage.table.standard_column_data import (StandardColumnData);
+from storage.table.struct_column_data import (StructColumnData);
+from storage.table.validity_column_data import (ValidityColumnData);
+
+pub class RowGroupWriteInfo {
+    let partialBlocks: PartialBlockManager;
+    ## The way to store of each column that the table asks for: COMPRESSION_TYPE_...
+    pub let compressionTypes: list[int];
+    pub let options: CheckpointOptions;
+    pub let settings: StorageSettings;
+    ## The serialization version of the file.
+    pub let storageVersion: int;
+    ## Of an OptimisticDataWriter: each column has blocks of its own.
+    let columnManagers: list[PartialBlockManager];
+
+    pub func constructor(partialBlocks: PartialBlockManager, compressionTypes: list[int], options: CheckpointOptions,
+        settings: StorageSettings, storageVersion: int, columnManagers: list[PartialBlockManager] = []) {
+        this.partialBlocks = partialBlocks;
+        this.compressionTypes = compressionTypes;
+        this.options = options;
+        this.settings = settings;
+        this.storageVersion = storageVersion;
+        this.columnManagers = columnManagers;
+    }
+
+    ## GetPartialBlockManager
+    pub func blocksOf(column: int): PartialBlockManager {
+        if (this.columnManagers.length() > 0) {
+            return this.columnManagers[column];
+        }
+        return this.partialBlocks;
+    }
+}
+
+pub class ColumnCheckpointInfo {
+    pub let columnIndex: int;
+    pub let info: RowGroupWriteInfo;
+
+    pub func constructor(info: RowGroupWriteInfo, columnIndex: int) {
+        this.info = info;
+        this.columnIndex = columnIndex;
+    }
+
+    pub func partialBlocks(): PartialBlockManager { return this.info.blocksOf(this.columnIndex); }
+
+    pub func compressionType(): int { return this.info.compressionTypes[this.columnIndex]; }
+}
+
+pub class ColumnCheckpointState : SegmentTarget {
+    pub let original: ColumnData;
+    ## global_stats
+    pub let stats: BaseStatistics;
+    pub var pointers: list[DataPointer] = [];
+    ## Those of the parts, the validity first.
+    pub var children: list[ColumnCheckpointState] = [];
+    ## Whether there is a result column: with the segments that follow, or with other parts.
+    pub var isRewritten: bool = false;
+    var segments: list[ColumnSegment] = [];
+
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) {
+        super(original.valueType, partialBlocks);
+        this.original = original;
+        this.stats = emptyStatistics(original.valueType);
+    }
+
+    pub safe func addChild(child: ColumnCheckpointState) { let me = this; me.children.push(child); }
+
+    pub safe func setRewritten() { let me = this; me.isRewritten = true; }
+
+    pub safe func addPointer(pointer: DataPointer) { let me = this; me.pointers.push(pointer); }
+
+    # ---- segments
+
+    ## Puts the data of the segment into a block that goes to the file.
+    func placeSegment(segment: ColumnSegment, size: int): tuple[int, int] {
+        let manager = this.partialBlocks;
+        manager.lock.acquire();
+        try {
+            safe {
+                let allocation = manager.allocate(size);
+                let state = allocation.state;
+                match (allocation.block) {
+                    Some(found) => {
+                        let shared_: SegmentBlock = found as SegmentBlock;
+                        shared_.copySegment(segment, state.offset, size);
+                        shared_.addSegment(segment, state.offset);
+                    }
+                    None => {
+                        let blockSize = manager.blockManager.blockSize();
+                        if (segment.size != blockSize) {
+                            segment.resize(blockSize);
+                        }
+                        let made = partialBlockFor(manager, state, segment);
+                        allocation.setBlock(made);
+                    }
+                }
+                manager.register(allocation);
+                return (state.blockId, state.offset);
+            }
+        } finally {
+            manager.lock.release();
+        }
+    }
+
+    ## FlushSegmentInternal
+    pub override safe func flushSegment(segment: ColumnSegment, size: int) {
+        let me = this;
+        let target = segment;
+        let blocks = me.partialBlocks.blockManager;
+        if (size > blocks.blockSize()) {
+            throw InternalException("segment size exceeds block size in ColumnCheckpointState::FlushSegmentInternal");
+        }
+        if (target.count == 0) {
+            return;
+        }
+        let segmentStats = target.stats;
+        mergeStatistics(me.stats, segmentStats);
+        var blockId = INVALID_BLOCK;
+        var offset = 0;
+        if (isConstant(segmentStats)) {
+            let constant = compressionFunctionOf(COMPRESSION_TYPE_COMPRESSION_CONSTANT, me.valueType.internalType());
+            target.convertToPersistent(blocks, INVALID_BLOCK, constant);
+        } else if (size != 0) {
+            let place = me.placeSegment(target, size);
+            blockId = place.0;
+            offset = place.1;
+        } else {
+            target.dropBlock();
+        }
+        var rowStart = 0;
+        let before = me.pointers.length();
+        if (before > 0) {
+            let last = me.pointers[before - 1];
+            rowStart = last.rowStart + last.count;
+        }
+        let function = target.function;
+        let copied = segmentStats.copy();
+        let segmentState = function.serializeState(target);
+        let pointer = DataPointer(rowStart, target.count, blockId, offset, function.compressionType, copied,
+            segmentState);
+        me.segments.push(target);
+        me.pointers.push(pointer);
+    }
+
+    # ---- the result
+
+    ## The new column with the segments. `children`: its parts.
+    pub func makeColumn(children: list[ColumnData]): ColumnData {
+        throw InternalException("CreateEmptyColumnData not implemented for this column checkpoint state");
+    }
+
+    ## GetFinalResult
+    pub func result(): ColumnData {
+        if (not this.isRewritten) {
+            return this.original;
+        }
+        var parts: list[ColumnData] = [];
+        for (i in 0..this.children.length()) {
+            let child = this.children[i];
+            let part = child.result();
+            parts.push(part);
+        }
+        let out = this.makeColumn(parts);
+        for (i in 0..this.segments.length()) {
+            let segment = this.segments[i];
+            out.appendSegment(segment);
+        }
+        out.setCount(this.original.count);
+        return out;
+    }
+
+    ## GetStatistics
+    pub func statistics(): BaseStatistics { return this.stats; }
+
+    ## The statistics with those of the validity.
+    pub func withValidity(): BaseStatistics {
+        let validity = this.children[0].statistics();
+        mergeStatistics(this.stats, validity);
+        return this.stats;
+    }
+
+    ## ToPersistentData
+    pub func persistentData(): PersistentColumnData {
+        let out = PersistentColumnData(this.valueType, this.pointers);
+        for (i in 0..this.children.length()) {
+            let child = this.children[i];
+            let data = child.persistentData();
+            out.addChild(data);
+        }
+        return out;
+    }
+}
+
+func validityPartOf(parts: list[ColumnData]): ValidityColumnData {
+    let first = parts[0];
+    return first as ValidityColumnData;
+}
+
+pub class ValidityCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) { super(original, partialBlocks); }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        return ValidityColumnData(old.info, old.columnIndex, COLUMN_DATA_TYPE_MAIN_TABLE);
+    }
+}
+
+pub class StandardCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) { super(original, partialBlocks); }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let validity = validityPartOf(children);
+        return StandardColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(),
+            validity);
+    }
+
+    pub override func statistics(): BaseStatistics { return this.withValidity(); }
+}
+
+pub class ListCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) { super(original, partialBlocks); }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let validity = validityPartOf(children);
+        let child = children[1];
+        return ListColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(),
+            validity, child);
+    }
+
+    pub override func statistics(): BaseStatistics {
+        let out = this.withValidity();
+        let child = this.children[1].statistics();
+        out.setChild(0, Some(child));
+        return out;
+    }
+}
+
+pub class ArrayCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) {
+        super(original, partialBlocks);
+        this.isRewritten = true;
+    }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let validity = validityPartOf(children);
+        let child = children[1];
+        return ArrayColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(),
+            validity, child);
+    }
+
+    pub override func statistics(): BaseStatistics {
+        let out = this.withValidity();
+        let child = this.children[1].statistics();
+        out.setChild(0, Some(child));
+        return out;
+    }
+}
+
+pub class StructCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: ColumnData, partialBlocks: PartialBlockManager) {
+        super(original, partialBlocks);
+        this.isRewritten = true;
+    }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let validity = validityPartOf(children);
+        var fields: list[ColumnData] = [];
+        for (i in 1..children.length()) {
+            let field = children[i];
+            fields.push(field);
+        }
+        return StructColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(),
+            validity, fields);
+    }
+
+    pub override func statistics(): BaseStatistics {
+        let out = this.withValidity();
+        for (i in 1..this.children.length()) {
+            let child = this.children[i].statistics();
+            out.setChild(i - 1, Some(child));
+        }
+        return out;
+    }
+}
+
+## Its one child is the column that has the geometries in some form.
+pub class GeoCheckpointState : ColumnCheckpointState {
+    ## GEOMETRY_STORAGE_TYPE_...
+    pub var storageType: int;
+
+    pub func constructor(original: GeoColumnData, partialBlocks: PartialBlockManager) {
+        super(original, partialBlocks);
+        this.storageType = original.storageType;
+        this.isRewritten = true;
+    }
+
+    pub safe func setStorageType(storageType: int) { let me = this; me.storageType = storageType; }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let base = children[0];
+        return GeoColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(), base,
+            this.storageType);
+    }
+
+    pub override func persistentData(): PersistentColumnData {
+        let out = this.children[0].persistentData();
+        if (this.storageType != GEOMETRY_STORAGE_TYPE_SPATIAL) {
+            out.setExtra(EXTRA_PERSISTENT_COLUMN_DATA_TYPE_GEOMETRY, this.storageType, None);
+        }
+        return out;
+    }
+}
