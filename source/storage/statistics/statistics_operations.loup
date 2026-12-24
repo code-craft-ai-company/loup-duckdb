@@ -1,0 +1,449 @@
+@mode(host.dual)
+
+# What is done with statistics of any type: merging those of two parts of a column, making them of a constant, their
+# text, and checking the rows of a vector against them.
+# Upstream: src/storage/statistics/base_statistics.cpp, and Merge, ToString and Verify of numeric_stats.cpp,
+# string_stats.cpp, list_stats.cpp, struct_stats.cpp, array_stats.cpp, geometry_stats.cpp and variant_stats.cpp there.
+
+from common.engine_enums import (STATISTICS_TYPE_ARRAY_STATS, STATISTICS_TYPE_GEOMETRY_STATS,
+    STATISTICS_TYPE_LIST_STATS, STATISTICS_TYPE_NUMERIC_STATS, STATISTICS_TYPE_STRING_STATS,
+    STATISTICS_TYPE_STRUCT_STATS, STATISTICS_TYPE_VARIANT_STATS, VARIANT_STATS_SHREDDING_STATE_INCONSISTENT,
+    VARIANT_STATS_SHREDDING_STATE_NOT_SHREDDED, VARIANT_STATS_SHREDDING_STATE_SHREDDED,
+    VARIANT_STATS_SHREDDING_STATE_UNINITIALIZED, variantStatsShreddingStateToChars);
+from common.enum_util import (LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_VALIDITY);
+from common.exception import (InternalException);
+from common.string_util import (lower);
+from common.types.logical_type import (arraySize, listType, LogicalType, PHYSICAL_TYPE_BOOL, structInfo, structType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.string_type import (stringData, stringSize);
+from common.types.value import (dataOf, nestedValue, nullValue, Value);
+from common.types.vector import (arrayChild, listChild, structChild, UnifiedVectorFormat, Vector);
+from os.memory import (load64);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.numeric_stats import (mergeNumbers, numberLess, statisticsNumber, numbersAreConstant,
+    numbersToString, setMax, setMin);
+from storage.statistics.string_stats import (mergeStrings, stringMismatch, stringsToString, updateString);
+from storage.statistics.variant_stats import (fieldOrder, isFullyShredded, isShredded, setShreddedStats, shreddedStats,
+    structuredTypeOf, typedStats, untypedStats);
+
+# ---- merging
+
+## BaseStatistics::Merge
+pub safe func mergeStatistics(stats: BaseStatistics, other: BaseStatistics) {
+    let target = stats;
+    target.hasNull = target.hasNull or other.hasNull;
+    target.hasNoNull = target.hasNoNull or other.hasNoNull;
+    let kind = target.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        mergeNumbers(target, other);
+    } else if (kind == STATISTICS_TYPE_STRING_STATS) {
+        mergeStrings(target, other);
+    } else if (other.valueType.id == LOGICAL_TYPE_ID_VALIDITY) {
+        return;
+    } else if (kind == STATISTICS_TYPE_GEOMETRY_STATS) {
+        mergeGeometries(target, other);
+    } else if (kind == STATISTICS_TYPE_VARIANT_STATS) {
+        mergeVariants(target, other);
+    } else {
+        for (i in 0..target.children.length()) {
+            mergeStatistics(target.children[i], other.children[i]);
+        }
+    }
+}
+
+safe func mergeGeometries(stats: BaseStatistics, other: BaseStatistics) {
+    match (stats.geometry) {
+        Some(target) => {
+            match (other.geometry) {
+                Some(source) => { target.merge(source); }
+                # of an untyped NULL
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+safe func mergeVariants(stats: BaseStatistics, other: BaseStatistics) {
+    let target = stats;
+    mergeStatistics(target.children[0], other.children[0]);
+    let state = target.shreddingState;
+    let otherState = other.shreddingState;
+    if (otherState == VARIANT_STATS_SHREDDING_STATE_UNINITIALIZED
+        or state == VARIANT_STATS_SHREDDING_STATE_INCONSISTENT) {
+        return;
+    }
+    if (state == VARIANT_STATS_SHREDDING_STATE_UNINITIALIZED) {
+        if (otherState == VARIANT_STATS_SHREDDING_STATE_SHREDDED) {
+            let source = shreddedStats(other);
+            setShreddedStats(target, source);
+        }
+        target.shreddingState = otherState;
+        return;
+    }
+    if (state == VARIANT_STATS_SHREDDING_STATE_NOT_SHREDDED
+        and otherState == VARIANT_STATS_SHREDDING_STATE_NOT_SHREDDED) {
+        return;
+    }
+    if (state == VARIANT_STATS_SHREDDING_STATE_SHREDDED and otherState == VARIANT_STATS_SHREDDING_STATE_SHREDDED) {
+        let own = shreddedStats(target);
+        let its = shreddedStats(other);
+        match (mergedShredding(own, its)) {
+            Some(merged) => {
+                target.shredded = Some(merged);
+                return;
+            }
+            None => {}
+        }
+    }
+    target.shreddingState = VARIANT_STATS_SHREDDING_STATE_INCONSISTENT;
+    target.shredded = None;
+}
+
+func mergedUntyped(stats: BaseStatistics, other: BaseStatistics): BaseStatistics? {
+    match (untypedStats(stats)) {
+        Some(own) => {
+            let out = own.copy();
+            match (untypedStats(other)) {
+                Some(its) => { mergeStatistics(out, its); }
+                None => {}
+            }
+            return Some(out);
+        }
+        None => {}
+    }
+    match (untypedStats(other)) {
+        Some(its) => { return Some(its.copy()); }
+        None => { return None; }
+    }
+}
+
+## WrapTypedValue
+func wrapTypedValue(typed: BaseStatistics, untyped: BaseStatistics?): BaseStatistics {
+    var names = ["typed_value"];
+    var types = [typed.valueType];
+    match (untyped) {
+        Some(index) => {
+            names.push("untyped_value_index");
+            types.push(index.valueType);
+        }
+        None => {
+            if (not typed.valueType.isNested()) {
+                return typed;
+            }
+        }
+    }
+    let t = structType(names, types);
+    let out = emptyStatistics(t);
+    out.setChild(0, Some(typed));
+    match (untyped) {
+        Some(index) => { out.setChild(1, Some(index)); }
+        None => {}
+    }
+    return out;
+}
+
+func placeOfField(names: list[string], key: string): int {
+    let wanted = lower(key);
+    for ((i, name) in names.enumerate()) {
+        if (lower(name) == wanted) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## MergeShredding: None when the two shredded parts have nothing in common.
+func mergedShredding(stats: BaseStatistics, other: BaseStatistics): BaseStatistics? {
+    let own = typedStats(stats);
+    let its = typedStats(other);
+    let id = own.valueType.id;
+    if (id != its.valueType.id) {
+        return None;
+    }
+    let untyped = mergedUntyped(stats, other);
+    if (id == LOGICAL_TYPE_ID_STRUCT) {
+        let ownFields = structInfo(own.valueType);
+        let itsFields = structInfo(its.valueType);
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        var kept: list[BaseStatistics] = [];
+        for ((i, name) in ownFields.childNames.enumerate()) {
+            let at = placeOfField(itsFields.childNames, name);
+            if (at < 0 or itsFields.childTypes[at].id != ownFields.childTypes[i].id) {
+                continue;
+            }
+            match (mergedShredding(own.children[i], its.children[at])) {
+                Some(child) => {
+                    names.push(name);
+                    types.push(child.valueType);
+                    kept.push(child);
+                }
+                None => {}
+            }
+        }
+        if (kept.length() == 0) {
+            return None;
+        }
+        let t = structType(names, types);
+        let typed = emptyStatistics(t);
+        for (i in 0..kept.length()) {
+            typed.setChild(i, Some(kept[i]));
+        }
+        typed.combineValidity(own, its);
+        return Some(wrapTypedValue(typed, untyped));
+    }
+    if (id == LOGICAL_TYPE_ID_LIST) {
+        match (mergedShredding(own.children[0], its.children[0])) {
+            Some(child) => {
+                let t = listType(child.valueType);
+                let typed = emptyStatistics(t);
+                typed.combineValidity(own, its);
+                typed.setChild(0, Some(child));
+                return Some(wrapTypedValue(typed, untyped));
+            }
+            None => { return None; }
+        }
+    }
+    let typed = own.copy();
+    mergeStatistics(typed, its);
+    return Some(wrapTypedValue(typed, untyped));
+}
+
+# ---- constants
+
+## BaseStatistics::FromConstant
+pub func statisticsOfConstant(value: Value): BaseStatistics {
+    let out = emptyStatistics(value.valueType);
+    let kind = out.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        setMin(out, value);
+        setMax(out, value);
+    } else if (kind == STATISTICS_TYPE_STRUCT_STATS) {
+        fillFields(out, value);
+    } else if (kind == STATISTICS_TYPE_VARIANT_STATS) {
+        let parts = out.children[0];
+        let content = if (value.isNull) { nullValue(parts.valueType) } else {
+            nestedValue(parts.valueType, value.children)
+        };
+        let child = statisticsOfConstant(content);
+        out.children[0].copyFrom(child);
+    } else if (not value.isNull) {
+        if (kind == STATISTICS_TYPE_LIST_STATS or kind == STATISTICS_TYPE_ARRAY_STATS) {
+            for (i in 0..value.children.length()) {
+                let element = statisticsOfConstant(value.children[i]);
+                mergeStatistics(out.children[0], element);
+            }
+        } else if (kind == STATISTICS_TYPE_STRING_STATS) {
+            let data = dataOf(value);
+            updateString(out, data.address, data.size);
+        } else if (kind == STATISTICS_TYPE_GEOMETRY_STATS) {
+            let data = dataOf(value);
+            match (out.geometry) {
+                Some(target) => { target.update(data.address, data.size); }
+                None => {}
+            }
+        }
+    }
+    out.setDistinctCount(1);
+    if (value.isNull) {
+        out.setHasNull();
+        out.setCannotHaveNoNull();
+    } else {
+        out.setCannotHaveNull();
+        out.setHasNoNull();
+    }
+    return out;
+}
+
+func fillFields(out: BaseStatistics, value: Value) {
+    for (i in 0..out.children.length()) {
+        let field = if (value.isNull) { nullValue(out.children[i].valueType) } else { value.children[i] };
+        let child = statisticsOfConstant(field);
+        out.children[i].copyFrom(child);
+    }
+}
+
+## BaseStatistics::IsConstant: whether all values are the same.
+pub func isConstant(stats: BaseStatistics): bool {
+    if (stats.valueType.id == LOGICAL_TYPE_ID_VALIDITY) {
+        return stats.hasNull != stats.hasNoNull;
+    }
+    return stats.kind == STATISTICS_TYPE_NUMERIC_STATS and numbersAreConstant(stats);
+}
+
+# ---- text
+
+## BaseStatistics::ToString
+pub func statisticsToString(stats: BaseStatistics): string {
+    let count = if (stats.distinctCount == 0) { "" } else {
+        # upstream prints it as a signed number
+        "[Approx Unique: " + stats.distinctCount.to_string() + "]"
+    };
+    return contentToString(stats) + "[Has Null: " + stats.hasNull.to_string() + ", Has No Null: "
+        + stats.hasNoNull.to_string() + "]" + count;
+}
+
+func contentToString(stats: BaseStatistics): string {
+    let kind = stats.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        return numbersToString(stats);
+    }
+    if (kind == STATISTICS_TYPE_STRING_STATS) {
+        return stringsToString(stats);
+    }
+    if (kind == STATISTICS_TYPE_LIST_STATS or kind == STATISTICS_TYPE_ARRAY_STATS) {
+        return "[" + statisticsToString(stats.children[0]) + "]";
+    }
+    if (kind == STATISTICS_TYPE_STRUCT_STATS) {
+        let info = structInfo(stats.valueType);
+        var fields: list[string] = [];
+        for ((i, name) in info.childNames.enumerate()) {
+            fields.push(name + ": " + statisticsToString(stats.children[i]));
+        }
+        return " {" + fields.join(", ") + "}";
+    }
+    if (kind == STATISTICS_TYPE_VARIANT_STATS) {
+        return variantToString(stats);
+    }
+    match (stats.geometry) {
+        Some(data) => { return data.toString(); }
+        None => { return ""; }
+    }
+}
+
+func variantToString(stats: BaseStatistics): string {
+    let state = "shredding_state: " + variantStatsShreddingStateToChars(stats.shreddingState);
+    if (not isShredded(stats)) {
+        return state;
+    }
+    let shredded = shreddedStats(stats);
+    let t = structuredTypeOf(shredded.valueType);
+    return state + ", shredding: {typed_value_type: " + t.toString() + ", stats: {" + shreddingToString(shredded)
+        + "}}";
+}
+
+func shreddingToString(stats: BaseStatistics): string {
+    let start = "fully_shredded: " + isFullyShredded(stats).to_string();
+    let typed = typedStats(stats);
+    let id = typed.valueType.id;
+    if (id == LOGICAL_TYPE_ID_LIST) {
+        return start + ", child: " + shreddingToString(typed.children[0]);
+    }
+    if (id != LOGICAL_TYPE_ID_STRUCT) {
+        return start;
+    }
+    let info = structInfo(typed.valueType);
+    var fields: list[string] = [];
+    for (i in fieldOrder(info.childNames)) {
+        fields.push(info.childNames[i] + ": " + shreddingToString(typed.children[i]));
+    }
+    return start + ", children: {" + fields.join(", ") + "}";
+}
+
+# ---- checking
+
+func mismatch(stats: BaseStatistics, v: Vector, count: int, what: string): InternalException {
+    return InternalException("Statistics mismatch: " + what + "\nStatistics: " + statisticsToString(stats)
+        + "\nVector: " + v.toText(count));
+}
+
+## BaseStatistics::Verify: throws when the rows of a vector are not as the statistics say.
+pub func verifyStatistics(stats: BaseStatistics, v: Vector, sel: SelectionVector, count: int,
+    ignoreNulls: bool = false) {
+    let format = v.toUnifiedFormat(count);
+    let kind = stats.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        verifyNumbers(stats, v, format, sel, count);
+    } else if (kind == STATISTICS_TYPE_STRING_STATS) {
+        verifyStrings(stats, v, format, sel, count);
+    } else if (kind == STATISTICS_TYPE_STRUCT_STATS) {
+        for (i in 0..stats.children.length()) {
+            let child = structChild(v, i);
+            verifyStatistics(stats.children[i], child, sel, count, true);
+        }
+    } else if (kind == STATISTICS_TYPE_LIST_STATS or kind == STATISTICS_TYPE_ARRAY_STATS) {
+        verifyElements(stats, v, format, sel, count);
+    }
+    if (stats.hasNull and stats.hasNoNull) {
+        return;
+    }
+    for (i in 0..count) {
+        if (format.isValid(sel.get(i))) {
+            if (not stats.hasNoNull) {
+                throw InternalException("Statistics mismatch: vector labeled as having only NULL values, but vector "
+                    + "contains valid values: " + v.toText(count));
+            }
+        } else if (not stats.hasNull and not ignoreNulls) {
+            throw InternalException("Statistics mismatch: vector labeled as not having NULL values, but vector "
+                + "contains null values: " + v.toText(count));
+        }
+    }
+}
+
+func verifyNumbers(stats: BaseStatistics, v: Vector, format: UnifiedVectorFormat, sel: SelectionVector, count: int) {
+    let physical = stats.valueType.internalType();
+    if (physical == PHYSICAL_TYPE_BOOL) {
+        return;
+    }
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (not format.isValid(row)) {
+            continue;
+        }
+        let value = v.getValue(row);
+        let number = statisticsNumber(value);
+        if (stats.hasMin and numberLess(physical, number, stats.least)) {
+            throw mismatch(stats, v, count, "value is smaller than min.");
+        }
+        if (stats.hasMax and numberLess(physical, stats.largest, number)) {
+            throw mismatch(stats, v, count, "value is bigger than max.");
+        }
+    }
+}
+
+func verifyStrings(stats: BaseStatistics, v: Vector, format: UnifiedVectorFormat, sel: SelectionVector, count: int) {
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (not format.isValid(row)) {
+            continue;
+        }
+        let at = format.data + format.index(row) * 16;
+        let wrong = stringMismatch(stats, stringData(at), stringSize(at));
+        if (wrong == "invalid") {
+            throw InternalException("Invalid unicode detected in vector: " + v.toText(count));
+        }
+        if (wrong != "") {
+            throw mismatch(stats, v, count, wrong);
+        }
+    }
+}
+
+func verifyElements(stats: BaseStatistics, v: Vector, format: UnifiedVectorFormat, sel: SelectionVector, count: int) {
+    let isList = stats.kind == STATISTICS_TYPE_LIST_STATS;
+    let size = if (isList) { 0 } else { arraySize(stats.valueType) };
+    var total = 0;
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (format.isValid(row)) {
+            total = total + if (isList) { load64(format.data + format.index(row) * 16 + 8) } else { size };
+        }
+    }
+    let elements = selectionWithRoom(total);
+    var at = 0;
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (not format.isValid(row)) {
+            continue;
+        }
+        let place = format.index(row);
+        let first = if (isList) { load64(format.data + place * 16) } else { place * size };
+        let length = if (isList) { load64(format.data + place * 16 + 8) } else { size };
+        for (k in 0..length) {
+            elements.set(at, first + k);
+            at = at + 1;
+        }
+    }
+    let child = if (isList) { listChild(v) } else { arrayChild(v) };
+    verifyStatistics(stats.children[0], child, elements, total);
+}

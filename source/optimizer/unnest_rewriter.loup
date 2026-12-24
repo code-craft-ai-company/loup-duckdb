@@ -1,0 +1,356 @@
+@mode(host.dual)
+
+# Makes an UNNEST of the columns on the left of a DELIM_JOIN an UNNEST right above them, without the join.
+# Upstream: src/optimizer/unnest_rewriter.cpp, src/include/duckdb/optimizer/unnest_rewriter.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST, LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, JOIN_TYPE_INNER);
+from common.types.logical_type import (LogicalType);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer, ReplacementBinding);
+from planner.binder.expression.qualify_function import (isUnnestFunction);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_unnest_expression import (BoundUnnestExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_delim_get import (LogicalDelimGet);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_unnest import (LogicalUnnest);
+
+## UnnestRewriterPlanUpdater: the first replacement that names a column counts, unlike in ColumnBindingReplacer.
+class UnnestPlanUpdater : LogicalOperatorVisitor {
+    var replacements: list[ReplacementBinding] = [];
+
+    pub func constructor() { super(); }
+
+    pub modifier func add(old: ColumnBinding, replacement: ColumnBinding) {
+        this.replacements.push(ReplacementBinding(old, replacement));
+    }
+
+    pub override modifier func visitExpression(expression: Expression): Expression {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            for (one in this.replacements) {
+                if (column.binding.equals(one.old)) {
+                    safe {
+                        column.setBinding(one.replacement);
+                    }
+                    break;
+                }
+            }
+        }
+        this.visitExpressionChildren(expression);
+        return expression;
+    }
+}
+
+## LHSBinding: a column below the DELIM_JOIN on the left.
+class PassedColumn {
+    pub let columnType: LogicalType;
+    pub let alias: string;
+    pub var binding: ColumnBinding;
+
+    pub func constructor(binding: ColumnBinding, columnType: LogicalType, alias: string) {
+        this.binding = binding;
+        this.columnType = columnType;
+        this.alias = alias;
+    }
+
+    pub safe func setBinding(binding: ColumnBinding) {
+        let me = this;
+        me.binding = binding;
+    }
+}
+
+func isProjection(op: LogicalOperator): bool { return op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION; }
+
+## The operator below all projections.
+func belowProjections(op: LogicalOperator): LogicalOperator {
+    if (not isProjection(op)) {
+        return op;
+    }
+    let child = op.children[0];
+    return belowProjections(child);
+}
+
+func delimSide(join: LogicalComparisonJoin): int { return if (join.delimFlipped) { 1 } else { 0 }; }
+
+## An unnest() in FROM above a projection of the duplicate-eliminated columns becomes an UNNEST below that projection.
+## False when it has another form.
+safe func unnestBelowProjection(root: LogicalOperator, join: LogicalComparisonJoin, side: int): bool {
+    let scan = join.children[side];
+    let get: LogicalGet = scan as LogicalGet;
+    if (not isUnnestFunction(get.function.name) or get.ordinalityIndex >= 0) {
+        return false;
+    }
+    let below = scan.children[0];
+    if (not isProjection(below)) {
+        return false;
+    }
+    let delimGet = below.children[0];
+    if (delimGet.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET) {
+        return false;
+    }
+    let projection: LogicalProjection = below as LogicalProjection;
+    scan.resolveOperatorTypes();
+    let columns = scan.columnBindings();
+    let tableIndex = get.tableIndex;
+    # a path into a struct cannot be rewritten
+    for (column in columns) {
+        if (column.tableIndex == tableIndex) {
+            let source = projection.expressions[column.columnIndex];
+            if (source.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+                return false;
+            }
+        }
+    }
+    let replacer = ColumnBindingReplacer();
+    let unnest = LogicalUnnest(tableIndex);
+    unnest.addChild(delimGet);
+    let changedJoin = join;
+    changedJoin.setChildAt(side, projection);
+    var types = projection.types;
+    for (i in 0..columns.length()) {
+        let column = columns[i];
+        if (column.tableIndex != tableIndex) {
+            continue;
+        }
+        let source = projection.expressions[column.columnIndex];
+        let sourceColumn: BoundColumnRefExpression = source as BoundColumnRefExpression;
+        let columnType = scan.types[i];
+        let place = ColumnBinding(tableIndex, unnest.expressions.length());
+        let unnestCall = BoundUnnestExpression(columnType, source.copy());
+        unnest.addExpression(unnestCall);
+        let unnested = BoundColumnRefExpression(sourceColumn.alias, columnType, place, sourceColumn.depth);
+        projection.setExpression(column.columnIndex, unnested);
+        types[column.columnIndex] = columnType;
+        let moved = ColumnBinding(projection.tableIndex, column.columnIndex);
+        replacer.add(column, moved, Some(columnType));
+    }
+    projection.setTypes(types);
+    projection.setChildAt(0, unnest);
+    replacer.stopAt(projection);
+    replacer.visitOperator(root);
+    return true;
+}
+
+## FindCandidates, for one operator
+func isCandidate(root: LogicalOperator, op: LogicalOperator): bool {
+    if (op.children.length() != 1) {
+        return false;
+    }
+    let child = op.children[0];
+    if (child.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+        return false;
+    }
+    let join: LogicalComparisonJoin = child as LogicalComparisonJoin;
+    if (join.joinType != JOIN_TYPE_INNER or join.conditions.length() != 1) {
+        return false;
+    }
+    let delim = delimSide(join);
+    let left = join.children[delim];
+    if (left.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW) {
+        return false;
+    }
+    let right = join.children[1 - delim];
+    let last = belowProjections(right);
+    if (last.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST) {
+        let source = last.children[0];
+        if (source.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET) {
+            return true;
+        }
+    }
+    return right.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET and unnestBelowProjection(root, join, 1 - delim);
+}
+
+class UnnestCandidates {
+    pub var items: list[LogicalOperator] = [];
+
+    pub func constructor() {}
+
+    ## FindCandidates: the lowest ones first.
+    pub safe func collect(root: LogicalOperator, op: LogicalOperator) {
+        let me = this;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            me.collect(root, child);
+        }
+        if (isCandidate(root, op)) {
+            me.items.push(op);
+        }
+    }
+}
+
+## GetLHSExpressions
+safe func passedColumns(op: LogicalOperator): list[PassedColumn] {
+    let source = op;
+    source.resolveOperatorTypes();
+    let bindings = source.columnBindings();
+    let hasNames = isProjection(op) and op.expressions.length() == op.types.length();
+    var out: list[PassedColumn] = [];
+    for (i in 0..bindings.length()) {
+        var alias = "";
+        if (hasNames) {
+            let expression = op.expressions[i];
+            alias = expression.alias;
+        }
+        let binding = bindings[i];
+        let columnType = op.types[i];
+        let made = PassedColumn(binding, columnType, alias);
+        out.push(made);
+    }
+    return out;
+}
+
+func canHaveUnnestBelow(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST;
+}
+
+## GetDelimColumns
+func delimColumns(join: LogicalComparisonJoin): list[ColumnBinding] {
+    var out: list[ColumnBinding] = [];
+    for (i in 0..join.duplicateEliminatedColumns.length()) {
+        let expression = join.duplicateEliminatedColumns[i];
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        out.push(column.binding);
+    }
+    return out;
+}
+
+## UpdateBoundUnnestBindings: the UNNEST named the duplicate-eliminated columns, and now names what they come from.
+safe func updateUnnests(unnest: LogicalOperator, columns: list[ColumnBinding], oldTable: int) {
+    let updater = UnnestPlanUpdater();
+    let source = unnest.children[0];
+    var available = source.columnBindings();
+    for (i in 0..columns.length()) {
+        var rest: list[ColumnBinding] = [];
+        var isFound = false;
+        for (one in available) {
+            if (not isFound and one.tableIndex == columns[i].tableIndex) {
+                let old = ColumnBinding(oldTable, i);
+                updater.add(old, columns[i]);
+                isFound = true;
+            } else {
+                rest.push(one);
+            }
+        }
+        available = rest;
+    }
+    for (i in 0..unnest.expressions.length()) {
+        let expression = unnest.expressions[i];
+        updater.visitExpression(expression);
+    }
+}
+
+class ProjectionList {
+    pub var items: list[LogicalProjection] = [];
+
+    pub func constructor() {}
+
+    ## The projections from this operator down.
+    pub safe func collect(op: LogicalOperator) {
+        if (not isProjection(op)) {
+            return;
+        }
+        let me = this;
+        me.items.push(op as LogicalProjection);
+        let child = op.children[0];
+        me.collect(child);
+    }
+}
+
+## UpdateRHSBindings: the projections above the UNNEST get the columns on the left as their first ones, in place of the
+## duplicate-eliminated ones at their end.
+safe func updateProjections(plan: LogicalOperator, top: LogicalOperator, columns: list[PassedColumn], delimCount: int) {
+    let first = top.children[0];
+    let found = ProjectionList();
+    found.collect(first);
+    let projections = found.items;
+    let shifts = UnnestPlanUpdater();
+    for (projection in projections) {
+        var kept: list[Expression] = [];
+        for (i in 0..projection.expressions.length() - delimCount) {
+            let expression = projection.expressions[i];
+            kept.push(expression);
+            let old = ColumnBinding(projection.tableIndex, i);
+            let shifted = ColumnBinding(projection.tableIndex, i + columns.length());
+            shifts.add(old, shifted);
+        }
+        projection.setExpressions(kept);
+    }
+    let changedPlan = plan;
+    shifts.visitOperator(changedPlan);
+
+    # what is above the UNNEST finds the columns in the topmost projection
+    let moves = UnnestPlanUpdater();
+    for (i in 0..columns.length()) {
+        let place = ColumnBinding(projections[0].tableIndex, i);
+        moves.add(columns[i].binding, place);
+    }
+    let unnest = belowProjections(first);
+    let unnestExpressions = unnest.expressions;
+    let unnestChildren = unnest.children;
+    unnest.setExpressions([]);
+    unnest.setChildren([]);
+    moves.visitOperator(changedPlan);
+    unnest.setExpressions(unnestExpressions);
+    unnest.setChildren(unnestChildren);
+
+    var p = projections.length() - 1;
+    while (p >= 0) {
+        let projection = projections[p];
+        var expressions: list[Expression] = [];
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            expressions.push(BoundColumnRefExpression(column.alias, column.columnType, column.binding));
+            let place = ColumnBinding(projection.tableIndex, i);
+            column.setBinding(place);
+        }
+        for (i in 0..projection.expressions.length()) {
+            let expression = projection.expressions[i];
+            expressions.push(expression);
+        }
+        projection.setExpressions(expressions);
+        p = p - 1;
+    }
+}
+
+## RewriteCandidate, and what follows it
+safe func rewriteCandidate(plan: LogicalOperator, top: LogicalOperator) {
+    if (not canHaveUnnestBelow(top.operatorType)) {
+        return;
+    }
+    let child = top.children[0];
+    let join: LogicalComparisonJoin = child as LogicalComparisonJoin;
+    let columns = delimColumns(join);
+    let delim = delimSide(join);
+    let window = join.children[delim];
+    let source = window.children[0];
+    let passed = passedColumns(source);
+    let right = join.children[1 - delim];
+    let unnest = belowProjections(right);
+    let scan = unnest.children[0];
+    let delimGet: LogicalDelimGet = scan as LogicalDelimGet;
+    unnest.setChildAt(0, source);
+    let changedTop = top;
+    changedTop.setChildAt(0, right);
+    updateUnnests(unnest, columns, delimGet.tableIndex);
+    updateProjections(plan, top, passed, delimGet.chunkTypes.length());
+}
+
+## Optimize
+pub func rewriteUnnests(plan: LogicalOperator) {
+    let candidates = UnnestCandidates();
+    candidates.collect(plan, plan);
+    for (candidate in candidates.items) {
+        rewriteCandidate(plan, candidate);
+    }
+}

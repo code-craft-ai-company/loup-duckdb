@@ -1,0 +1,220 @@
+@mode(host.dual)
+
+# A hash table for groups that are few small integers: the place of a group is computed from its values, so that there
+# is nothing to look for and no group has to be stored.
+# Upstream: src/execution/perfect_aggregate_hashtable.cpp, src/include/duckdb/execution/perfect_aggregate_hashtable.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (Allocator);
+from common.enum_util import (LOGICAL_TYPE_ID_POINTER);
+from common.exception import (InvalidInputException);
+from common.numeric import (addWrap, subWrap, uint64ToString);
+from common.operator.integer_access import (isSignedInteger, loadSigned, loadUnsigned, storeInteger);
+from common.row_operations.row_aggregate import (combineRowStates, destroyRowStates, finalizeRowStates,
+    initializeRowStates, updateRowStates);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, physicalTypeSize);
+from common.types.row.tuple_data_layout import (TupleDataLayout, tupleDataLayout);
+from common.types.selection_vector import (selectedRow);
+from common.types.vector import (flatSetNull, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_operations.null_operations import (addInPlace);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.aggregate.aggregate_filter import (AggregateFilterDataSet, updateFilteredRowStates);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from os.memory import (fillMemory, load8, load64, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.arena_allocator import (ArenaAllocator);
+
+func pointers(): Vector { return Vector(LogicalType(LOGICAL_TYPE_ID_POINTER)); }
+
+pub class PerfectAggregateHashTable implements Finalizable {
+    let layout: TupleDataLayout;
+    let filters: AggregateFilterDataSet;
+    ## How many bits of a place each group column has, and the smallest value of each: place 0 is NULL, 1 the smallest.
+    let requiredBits: list[int];
+    let minima: list[int];
+    let totalBits: int;
+    let totalGroups: int;
+    ## tuple_size: a row has only the states.
+    let width: int;
+    let rows: int;
+    ## group_is_set: a byte for each place.
+    let isSet: int;
+    let arena: ArenaAllocator;
+    var storedArenas: list[ArenaAllocator] = [];
+    ## The addresses of a vector of rows.
+    let addresses: Vector;
+
+    ## `minima` are the bits of the smallest values.
+    pub func constructor(context: ClientContextBase, allocator: Allocator, payloadTypes: list[LogicalType],
+        aggregates: list[AggregateObject], minima: list[int], requiredBits: list[int]) {
+        var total = 0;
+        for (bits in requiredBits) {
+            total = total + bits;
+        }
+        let layout = tupleDataLayout([], aggregates, true);
+        this.layout = layout;
+        this.filters = AggregateFilterDataSet(context, aggregates, payloadTypes);
+        this.requiredBits = requiredBits;
+        this.minima = minima;
+        this.totalBits = total;
+        this.totalGroups = 1 << total;
+        this.width = layout.rowWidth;
+        this.arena = ArenaAllocator(allocator);
+        this.addresses = pointers();
+        this.rows = allocateBytes(this.width * this.totalGroups + 8);
+        this.isSet = allocateBytes(this.totalGroups);
+        fillMemory(this.isSet, 0, this.totalGroups);
+        var next = 0;
+        while (next < this.totalGroups) {
+            let left = this.totalGroups - next;
+            let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+            this.addressesFrom(next, count);
+            initializeRowStates(layout, this.addresses.data, 0, count);
+            next = next + count;
+        }
+    }
+
+    ## The addresses of the rows at so many places from this one on.
+    func addressesFrom(first: int, count: int) {
+        for (i in 0..count) {
+            store64(this.addresses.data + i * 8, this.rows + (first + i) * this.width);
+        }
+    }
+
+    ## ComputeGroupLocation: NULL adds nothing.
+    func addLocations(group: Vector, least: int, shift: int, count: int) {
+        let format = group.toUnifiedFormat(count);
+        let physical = group.valueType.internalType();
+        let size = physicalTypeSize(physical);
+        let signed = isSignedInteger(physical);
+        let places = this.addresses.data;
+        for (i in 0..count) {
+            if (format.isValid(i)) {
+                let row = selectedRow(format.rows, i);
+                let at = format.data + row * size;
+                let value = if (signed) { loadSigned(at, size) } else { loadUnsigned(at, size) };
+                let place = places + i * 8;
+                store64(place, addWrap(load64(place), addWrap(subWrap(value, least), 1) << shift));
+            }
+        }
+    }
+
+    pub func addChunk(groups: DataChunk, payload: DataChunk) {
+        let count = groups.count;
+        let addresses = this.addresses.data;
+        fillMemory(addresses, 0, count * 8);
+        var shift = this.totalBits;
+        for (i in 0..groups.columnCount()) {
+            shift = shift - this.requiredBits[i];
+            this.addLocations(groups.data[i], this.minima[i], shift, count);
+        }
+        for (i in 0..count) {
+            let group = load64(addresses + i * 8);
+            if (group < 0 or group >= this.totalGroups) {
+                throw InvalidInputException("Perfect hash aggregate: aggregate group " + uint64ToString(group)
+                    + " exceeded total groups " + this.totalGroups.to_string()
+                    + ". This likely means that the statistics in your data source are corrupt.\n"
+                    + "* PRAGMA disable_optimizer to disable optimizations that rely on correct statistics");
+            }
+            store8(this.isSet + group, 1);
+            store64(addresses + i * 8, this.rows + group * this.width);
+        }
+        var first = 0;
+        let data = AggregateInput(this.arena);
+        for (i in 0..this.layout.aggregates.length()) {
+            let aggregate = this.layout.aggregates[i];
+            if (aggregate.filter == None) {
+                updateRowStates(aggregate, this.addresses, payload, first, payload.count, data);
+            } else {
+                let filter = this.filters.filterOf(i);
+                updateFilteredRowStates(filter, aggregate, this.addresses, payload, first, data);
+            }
+            first = first + aggregate.inputCount;
+            addInPlace(this.addresses, aggregate.payloadSize, payload.count);
+        }
+    }
+
+    ## Combine: the groups of the other table, which can be of another thread, go into this one.
+    pub safe func combine(other: PerfectAggregateHashTable) {
+        let me = this;
+        let sources = pointers();
+        let targets = pointers();
+        let data = AggregateInput(me.arena);
+        var count = 0;
+        for (i in 0..me.totalGroups) {
+            if (load8(other.isSet + i) == 0) {
+                continue;
+            }
+            store8(me.isSet + i, 1);
+            store64(sources.data + count * 8, other.rows + i * me.width);
+            store64(targets.data + count * 8, me.rows + i * me.width);
+            count = count + 1;
+            if (count == STANDARD_VECTOR_SIZE) {
+                combineRowStates(me.layout, sources.data, targets.data, count, data);
+                count = 0;
+            }
+        }
+        combineRowStates(me.layout, sources.data, targets.data, count, data);
+        me.storedArenas.push(other.arena);
+    }
+
+    ## Scan: the groups from place `position` on go into the chunk; the place to go on at.
+    pub func scan(position: int, result: DataChunk): int {
+        var at = position;
+        var count = 0;
+        var places: list[int] = [];
+        while (at < this.totalGroups and count < STANDARD_VECTOR_SIZE) {
+            if (load8(this.isSet + at) != 0) {
+                store64(this.addresses.data + count * 8, this.rows + at * this.width);
+                places.push(at);
+                count = count + 1;
+            }
+            at = at + 1;
+        }
+        if (count == 0) {
+            return at;
+        }
+        var shift = this.totalBits;
+        for (i in 0..this.requiredBits.length()) {
+            shift = shift - this.requiredBits[i];
+            this.writeGroups(places, i, shift, result.data[i]);
+        }
+        result.setCardinality(count);
+        let data = AggregateInput(this.arena);
+        finalizeRowStates(this.layout, this.addresses.data, result, this.requiredBits.length(), data);
+        return at;
+    }
+
+    ## ReconstructGroupVector: the values of a column, from the places of the groups.
+    func writeGroups(places: list[int], column: int, shift: int, result: Vector) {
+        let size = physicalTypeSize(result.valueType.internalType());
+        let mask = (1 << this.requiredBits[column]) - 1;
+        let least = this.minima[column];
+        for (i in 0..places.length()) {
+            let index = (places[i] >> shift) & mask;
+            if (index == 0) {
+                flatSetNull(result, i);
+            } else {
+                storeInteger(result.data + i * size, size, addWrap(least, index - 1));
+            }
+        }
+    }
+
+    pub func finalize() {
+        if (this.layout.hasDestructor()) {
+            let data = AggregateInput(this.arena);
+            var next = 0;
+            while (next < this.totalGroups) {
+                let left = this.totalGroups - next;
+                let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+                this.addressesFrom(next, count);
+                destroyRowStates(this.layout, this.addresses.data, count, data);
+                next = next + count;
+            }
+        }
+        freeBytes(this.rows, this.width * this.totalGroups + 8);
+        freeBytes(this.isSet, this.totalGroups);
+    }
+}

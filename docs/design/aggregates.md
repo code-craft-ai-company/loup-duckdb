@@ -37,13 +37,40 @@ vectors is a subclass of `StateFunctions`: `count`, the nested types in `min` an
 sort keys), `min(x, n)` (`HeapFunctions`).
 
 `updateOne` is upstream's `simple_update`, all rows into one state. By default it calls `update` with a constant vector
-of states.
+of states. `AggregateBody.hasSimpleUpdate` says whether upstream has that callback: the planner takes the ungrouped
+aggregate only when every function has it.
 
 ## Order of results
 
 `min(x, n)` keeps the values in a heap, and which of several equal ones stay depends on how the heap moves them. So
 `AggregateHeap` does what libstdc++'s `push_heap`, `pop_heap` and `sort_heap` do, step by step. Sums of DOUBLE add in
 the order of the rows. Changes in this order are changes in results.
+
+## Hash tables (E10)
+
+`GroupedAggregateHashTable` keeps a row for each group in a `PartitionedTupleData`: the values of the group, its hash,
+and the states. The table itself has an entry of 8 bytes for each place, 16 bits of the hash and 48 of the address of
+the row (`ht_entry.loup`). When it grows only the entries are made again. The order in which groups come out depends on
+the hashes, on the width of a row and on when the table grew or was left; all of that is upstream's, so results without
+an ORDER BY come in upstream's order. `aggregate_queries_test` compares it.
+
+`RadixPartitionedHashTable` is the global part: each thread fills a table of its own; the rows go into partitions by
+bits of their hash, and each partition is combined by one task. `TemporaryMemoryManager` tells how much memory it may
+use before it asks for more partitions ("external").
+
+| Operator | When |
+| --- | --- |
+| `PhysicalUngroupedAggregate` | no groups, and every function has a simple update |
+| `PhysicalPerfectHashAggregate` | the statistics of the groups give at most 2^12 combinations |
+| `PhysicalHashAggregate` | everything else: GROUP BY, grouping sets, DISTINCT |
+
+DISTINCT aggregates first put their arguments in a radix table of their own (`DistinctAggregateData`; those with the
+same arguments share one) and update the states from that at the end. DISTINCT and UNION are hash aggregates with
+`first(…)` of the columns that are not compared. A recursive CTE with UNION or USING KEY has one
+`GroupedAggregateHashTable` that lives as long as the query.
+
+A state that needs a destructor is destroyed once: when its row was read, when it went into another table, or in
+`destroyStates` when the table goes.
 
 ## Bound calls
 
@@ -59,7 +86,8 @@ upstream's `SortedAggregateFunction`, which is not ported yet.
 ## Not there yet
 
 The callbacks for the frames of windows (`window`, `window_init`: E12), statistics (E08), exported states
-(`EXPORT_STATE`: E19.3), ordered aggregates at run time (E19.2).
+(`EXPORT_STATE`: E19.3), ordered aggregates at run time (E10.9, E19.2), the aggregate over partitions that the
+source already has (E10.11).
 
 ## Tests
 
@@ -67,3 +95,7 @@ The callbacks for the frames of windows (`window`, `window_init`: E12), statisti
 answers: rows spread over four states, all rows in one state, and the states of two halves combined; with flat and
 with dictionary vectors, NULLs and all types (`tests/harness/aggregate_calls.loup` describes the data). It also compares
 the size of a state. A new function gets lines there.
+
+`tests/unit/execution/aggregate_hashtable_test.lpscr` fills hash tables by themselves and counts the states that are
+made and destroyed. `aggregate_queries_test.lpscr` runs whole queries, with and without the optimizer
+(`aggregate_queries.tsv`: the answers of the reference).

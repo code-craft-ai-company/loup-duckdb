@@ -1,0 +1,462 @@
+@mode(host.dual)
+
+# E09.31: operators for the tests of pipelines and tasks: sources, operators and sinks of whole numbers that work in
+# parallel, in batches, keep rows back, have more output, fail and block.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, META_PIPELINE_TYPE_JOIN_BUILD,
+    OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_EXTENSION,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY,
+    SINK_RESULT_TYPE_BLOCKED, SINK_RESULT_TYPE_FINISHED, SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_BLOCKED,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector);
+from common.types.value import (integerValue);
+from execution.physical_operator import (CachingOperatorState, CachingPhysicalOperator, ExecutionContext, MetaPipeline,
+    PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState, LocalSinkState,
+    LocalSourceState, OperatorPartitionData, OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput,
+    OperatorState);
+from parallel.async_result import (AsyncResult, AsyncTask, SleepAsyncTask, ThrowAsyncTask);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from platform.thread import (AtomicWord, Lock);
+
+pub func bigints(): list[LogicalType] {
+    let t = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    return [t];
+}
+
+## Work that takes a moment, or fails.
+func waitingTasks(count: int, fails: bool): AsyncResult {
+    var tasks: list[AsyncTask] = [];
+    for (i in 0..count) {
+        let task = SleepAsyncTask(i % 2);
+        tasks.push(task);
+    }
+    if (fails) {
+        let task = ThrowAsyncTask(0);
+        tasks.push(task);
+    }
+    let out = AsyncResult();
+    out.setTasks(tasks);
+    return out;
+}
+
+## Has the operator called again once `work` is done.
+func startWork(context: ExecutionContext, work: AsyncResult, interrupt: InterruptState) {
+    match (context.pipeline) {
+        Some(pipeline) => { work.scheduleTasks(interrupt, pipeline.executor); }
+        None => { throw InternalException("An operator outside a pipeline"); }
+    }
+}
+
+# ---- source
+
+class NumbersGlobalState : GlobalSourceState {
+    pub let next: AtomicWord;
+    let threads: int;
+
+    pub func constructor(threads: int) {
+        super();
+        this.next = AtomicWord();
+        this.threads = threads;
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+}
+
+class NumbersLocalState : LocalSourceState {
+    pub var batch: int = 0;
+    ## Whether the call before this one blocked.
+    pub var waited: bool = false;
+
+    pub func constructor() { super(); }
+
+    pub safe func setBatch(batch: int) {
+        let me = this;
+        me.batch = batch;
+    }
+
+    pub safe func setWaited(waited: bool) {
+        let me = this;
+        me.waited = waited;
+    }
+}
+
+## `chunks` chunks of `rows` rows with the numbers from `first` on. A chunk is a batch.
+pub class NumbersSource : PhysicalOperator {
+    let first: int;
+    let chunks: int;
+    let rows: int;
+    let threads: int;
+    ## It waits before every chunk.
+    pub var blocks: bool = false;
+    ## and the work it waits for fails
+    pub var fails: bool = false;
+
+    pub func constructor(first: int, chunks: int, rows: int, threads: int) {
+        super(PHYSICAL_OPERATOR_TYPE_EXTENSION, bigints(), chunks * rows);
+        this.first = first;
+        this.chunks = chunks;
+        this.rows = rows;
+        this.threads = threads;
+    }
+
+    pub safe func setBlocks(blocks: bool, fails: bool) {
+        let me = this;
+        me.blocks = blocks;
+        me.fails = fails;
+    }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSource(): bool { return this.threads > 1; }
+
+    pub override func supportsPartitioning(info: OperatorPartitionInfo): bool {
+        return not info.requiresPartitionColumns();
+    }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return NumbersGlobalState(this.threads);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        return NumbersLocalState();
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let all: NumbersGlobalState = input.globalState as NumbersGlobalState;
+        let own: NumbersLocalState = input.localState as NumbersLocalState;
+        if (this.blocks and not own.waited) {
+            own.setWaited(true);
+            let work = waitingTasks(3, this.fails);
+            startWork(context, work, input.interrupt);
+            return SOURCE_RESULT_TYPE_BLOCKED;
+        }
+        own.setWaited(false);
+        let batch = all.next.add(1);
+        if (batch >= this.chunks) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        own.setBatch(batch);
+        let start = this.first + batch * this.rows;
+        let type_ = chunk.data[0].valueType;
+        for (row in 0..this.rows) {
+            chunk.setValue(0, row, integerValue(type_, start + row));
+        }
+        chunk.setCardinality(this.rows);
+        return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    pub override func partitionData(context: ExecutionContext, chunk: DataChunk, globalState: GlobalSourceState,
+        localState: LocalSourceState, info: OperatorPartitionInfo): OperatorPartitionData {
+        let own: NumbersLocalState = localState as NumbersLocalState;
+        return OperatorPartitionData(own.batch);
+    }
+}
+
+# ---- operators
+
+class RepeatState : OperatorState {
+    pub var done: int = 0;
+
+    pub func constructor() { super(); }
+
+    pub safe func setDone(done: int) {
+        let me = this;
+        me.done = done;
+    }
+}
+
+## Every chunk so many times.
+pub class RepeatOperator : PhysicalOperator {
+    let times: int;
+
+    pub func constructor(child: PhysicalOperator, times: int) {
+        super(PHYSICAL_OPERATOR_TYPE_EXTENSION, bigints(), 0);
+        this.times = times;
+        this.addChild(child);
+    }
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState { return RepeatState(); }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: RepeatState = state as RepeatState;
+        chunk.reference(input);
+        own.setDone(own.done + 1);
+        if (own.done < this.times) {
+            return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        own.setDone(0);
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+}
+
+## The multiples of a number. Fails at `failAt`.
+pub class MultiplesOperator : CachingPhysicalOperator {
+    let of: int;
+    let failAt: int;
+
+    pub func constructor(child: PhysicalOperator, of: int, failAt: int = -1) {
+        super(PHYSICAL_OPERATOR_TYPE_EXTENSION, bigints(), 0);
+        this.of = of;
+        this.failAt = failAt;
+        this.addChild(child);
+    }
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState { return CachingOperatorState(); }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let sel = SelectionVector();
+        safe {
+            sel.initialize(input.count);
+        }
+        var count = 0;
+        for (row in 0..input.count) {
+            let number = input.getValue(0, row).number;
+            if (number == this.failAt) {
+                throw InvalidInputException("reached " + number.to_string());
+            }
+            if (number % this.of == 0) {
+                sel.set(count, row);
+                count = count + 1;
+            }
+        }
+        chunk.sliceOf(input, sel, count);
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+}
+
+class SumGlobalState : GlobalSinkState {
+    pub let sum: AtomicWord;
+    pub let rows: AtomicWord;
+
+    pub func constructor() {
+        super();
+        this.sum = AtomicWord();
+        this.rows = AtomicWord();
+    }
+}
+
+## A join's shape: sums the rows of its second child, then adds the sum to those of the first.
+pub class AddSumOperator : PhysicalOperator {
+    pub func constructor(probe: PhysicalOperator, build: PhysicalOperator) {
+        super(PHYSICAL_OPERATOR_TYPE_EXTENSION, bigints(), 0);
+        this.addChild(probe);
+        this.addChild(build);
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState { return SumGlobalState(); }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: SumGlobalState = input.globalState as SumGlobalState;
+        for (row in 0..chunk.count) {
+            all.sum.add(chunk.getValue(0, row).number);
+        }
+        all.rows.add(chunk.count);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## Without rows nothing comes out of the join.
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: SumGlobalState = state as SumGlobalState;
+        return if (all.rows.load() == 0) { SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE } else { SINK_FINALIZE_TYPE_READY };
+    }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let built = this.sinkState();
+        let all: SumGlobalState = built as SumGlobalState;
+        if (all.rows.load() == 0) {
+            return OPERATOR_RESULT_TYPE_FINISHED;
+        }
+        let sum = all.sum.load();
+        let type_ = chunk.data[0].valueType;
+        for (row in 0..input.count) {
+            let number = input.getValue(0, row).number;
+            chunk.setValue(0, row, integerValue(type_, number + sum));
+        }
+        chunk.setCardinality(input.count);
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        this.setOperatorState(None);
+        this.setSinkState(None);
+        current.addOperator(this);
+        let probe = this.children[0];
+        let build = this.children[1];
+        let below = metaPipeline.createChildMetaPipeline(current, this, META_PIPELINE_TYPE_JOIN_BUILD);
+        below.build(build);
+        probe.buildPipelines(current, metaPipeline);
+    }
+}
+
+# ---- sink
+
+pub class NumbersOfBatch {
+    pub let batch: int;
+    pub var numbers: list[int] = [];
+
+    pub func constructor(batch: int) { this.batch = batch; }
+
+    pub safe func add(number: int) {
+        let me = this;
+        me.numbers.push(number);
+    }
+}
+
+func compareBatches(a: NumbersOfBatch, b: NumbersOfBatch): int { return a.batch - b.batch; }
+
+class CollectGlobalState : GlobalSinkState {
+    let lock: Lock;
+    pub var batches: list[NumbersOfBatch] = [];
+
+    pub func constructor() {
+        super();
+        this.lock = Lock();
+    }
+
+    pub safe func take(batches: list[NumbersOfBatch]) {
+        let me = this;
+        me.lock.acquire();
+        for (i in 0..batches.length()) {
+            let batch = batches[i];
+            me.batches.push(batch);
+        }
+        me.lock.release();
+    }
+}
+
+class CollectLocalState : LocalSinkState {
+    pub var batches: list[NumbersOfBatch] = [];
+    pub var waited: bool = false;
+
+    pub func constructor() { super(); }
+
+    pub safe func batchOf(index: int): NumbersOfBatch {
+        let me = this;
+        let count = me.batches.length();
+        if (count > 0) {
+            let last = me.batches[count - 1];
+            if (last.batch == index) {
+                return last;
+            }
+        }
+        let made = NumbersOfBatch(index);
+        me.batches.push(made);
+        return made;
+    }
+
+    pub safe func setWaited(waited: bool) {
+        let me = this;
+        me.waited = waited;
+    }
+}
+
+pub const COLLECT_ALONE: int = 0;
+pub const COLLECT_ANY_ORDER: int = 1;
+pub const COLLECT_BATCHES: int = 2;
+
+## The root of a plan: keeps the numbers, of one thread, of many, or of many in the order of their batches.
+pub class CollectNumbers : PhysicalOperator {
+    let kind: int;
+    ## It waits before every chunk it takes.
+    pub var blocks: bool = false;
+    ## Takes no more chunks after so many; -1 for all.
+    pub var limit: int = -1;
+    let taken: AtomicWord;
+
+    pub func constructor(child: PhysicalOperator, kind: int) {
+        super(PHYSICAL_OPERATOR_TYPE_EXTENSION, bigints(), 0);
+        this.kind = kind;
+        this.taken = AtomicWord();
+        this.addChild(child);
+    }
+
+    pub safe func setBlocks(blocks: bool) {
+        let me = this;
+        me.blocks = blocks;
+    }
+
+    pub safe func setLimit(limit: int) {
+        let me = this;
+        me.limit = limit;
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSink(): bool { return this.kind != COLLECT_ALONE; }
+
+    pub override func sinkOrderDependent(): bool { return this.kind == COLLECT_ALONE; }
+
+    pub override func requiredPartitionInfo(): OperatorPartitionInfo {
+        return OperatorPartitionInfo(this.kind == COLLECT_BATCHES);
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState { return CollectGlobalState(); }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState { return CollectLocalState(); }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let own: CollectLocalState = input.localState as CollectLocalState;
+        if (this.blocks and not own.waited) {
+            own.setWaited(true);
+            let work = waitingTasks(2, false);
+            startWork(context, work, input.interrupt);
+            return SINK_RESULT_TYPE_BLOCKED;
+        }
+        own.setWaited(false);
+        if (this.limit >= 0 and this.taken.add(1) >= this.limit) {
+            return SINK_RESULT_TYPE_FINISHED;
+        }
+        let index: int = if (this.kind == COLLECT_BATCHES) { own.partitionInfo.batchIndex } else { 0 };
+        let batch = own.batchOf(index);
+        for (row in 0..chunk.count) {
+            batch.add(chunk.getValue(0, row).number);
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: CollectGlobalState = input.globalState as CollectGlobalState;
+        let own: CollectLocalState = input.localState as CollectLocalState;
+        all.take(own.batches);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    ## Once the plan has run.
+    pub func numbers(): list[int] {
+        let state = this.sinkState();
+        let all: CollectGlobalState = state as CollectGlobalState;
+        var batches = all.batches;
+        batches.sort(compareBatches);
+        var out: list[int] = [];
+        for (i in 0..batches.length()) {
+            for (number in batches[i].numbers) {
+                out.push(number);
+            }
+        }
+        return out;
+    }
+}

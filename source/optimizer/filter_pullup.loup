@@ -1,0 +1,345 @@
+@mode(host.dual)
+
+# Takes filters and the conditions of joins up, as far as they go, for the filter pushdown to bring them down again on
+# all sides.
+# Upstream: src/optimizer/filter_pullup.cpp, src/include/duckdb/optimizer/filter_pullup.hpp and
+# src/optimizer/pullup/{pullup_both_side,pullup_filter,pullup_from_left,pullup_projection,pullup_set_operation}.cpp.
+
+from common.engine_enums import (DISTINCT_TYPE_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT,
+    JOIN_TYPE_SEMI);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_any_join import (LogicalAnyJoin);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cross_product import (LogicalCrossProduct);
+from planner.operator.logical_distinct import (LogicalDistinct);
+from planner.operator.logical_filter import (LogicalFilter);
+from planner.operator.logical_join import (LogicalJoin);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+
+## Conditions on their way up, or those of a projection.
+class ExpressionBag {
+    pub var items: list[Expression] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(expression: Expression) {
+        let me = this;
+        me.items.push(expression);
+    }
+
+    pub safe func addAll(expressions: list[Expression]) {
+        for (expression in expressions) {
+            this.add(expression);
+        }
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.items = [];
+    }
+}
+
+## GeneratePullupFilter
+func filterAbove(child: LogicalOperator, expressions: list[Expression]): LogicalOperator {
+    let filter = LogicalFilter();
+    safe {
+        for (expression in expressions) {
+            filter.addExpression(expression);
+        }
+        filter.addChild(child);
+    }
+    return filter;
+}
+
+safe func placeChild(op: LogicalOperator, index: int, child: LogicalOperator) {
+    let changed = op;
+    changed.setChildAt(index, child);
+}
+
+## ReplaceExpressionBinding: the columns of a filter below a projection become those of the projection, which gets
+## new ones where they are missing.
+func throughProjection(columns: ExpressionBag, expression: Expression, tableIndex: int) {
+    if (expression.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        for (i in 0..expression.childCount()) {
+            let child = expression.childAt(i);
+            throughProjection(columns, child, tableIndex);
+        }
+        return;
+    }
+    let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+    let count = columns.items.length();
+    var place = count;
+    for (i in 0..count) {
+        let item = columns.items[i];
+        if (item.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF and column.equals(item)) {
+            place = i;
+            break;
+        }
+    }
+    if (place == count) {
+        columns.add(column.copy());
+    }
+    safe {
+        let moved = ColumnBinding(tableIndex, place);
+        column.setBinding(moved);
+    }
+}
+
+## ReplaceFilterTableIndex: the same columns, but of the operation with sets.
+func throughSetOperation(expression: Expression, tableIndex: int) {
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        let place = column.binding.columnIndex;
+        safe {
+            let moved = ColumnBinding(tableIndex, place);
+            column.setBinding(moved);
+        }
+        return;
+    }
+    for (i in 0..expression.childCount()) {
+        let child = expression.childAt(i);
+        throughSetOperation(child, tableIndex);
+    }
+}
+
+func isJoin(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN;
+}
+
+pub class FilterPullup {
+    ## Filters go up only where the plan has a fork.
+    var canPullUp: bool;
+    ## Not below INTERSECT and EXCEPT.
+    var canAddColumn: bool;
+    let filters: ExpressionBag;
+
+    pub func constructor(canPullUp: bool = false, canAddColumn: bool = false) {
+        this.canPullUp = canPullUp;
+        this.canAddColumn = canAddColumn;
+        this.filters = ExpressionBag();
+    }
+
+    ## Rewrite: what belongs in the place of the operator.
+    pub modifier func rewritten(op: LogicalOperator): LogicalOperator {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            return this.fromFilter(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            return this.fromProjection(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            return this.fromBothSides(op);
+        }
+        if (isJoin(kind)) {
+            return this.fromJoin(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT) {
+            return this.fromSetOperation(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY) {
+            return this.fromChild(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT) {
+            let distinct: LogicalDistinct = op as LogicalDistinct;
+            if (distinct.distinctType == DISTINCT_TYPE_DISTINCT) {
+                return this.fromChild(op);
+            }
+        }
+        return this.finished(op);
+    }
+
+    modifier func fromChild(op: LogicalOperator): LogicalOperator {
+        let child = op.children[0];
+        let better = this.rewritten(child);
+        placeChild(op, 0, better);
+        return op;
+    }
+
+    ## FinishPullup: here the filters stop.
+    func finished(op: LogicalOperator): LogicalOperator {
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            let below = FilterPullup();
+            safe {
+                let better = below.rewritten(child);
+                placeChild(op, i, better);
+            }
+        }
+        if (this.filters.items.length() == 0) {
+            return op;
+        }
+        let out = filterAbove(op, this.filters.items);
+        this.filters.clear();
+        return out;
+    }
+
+    ## PullupBothSide
+    func fromBothSides(op: LogicalOperator): LogicalOperator {
+        let left = FilterPullup(true, this.canAddColumn);
+        let right = FilterPullup(true, this.canAddColumn);
+        let first = op.children[0];
+        let second = op.children[1];
+        safe {
+            let betterFirst = left.rewritten(first);
+            placeChild(op, 0, betterFirst);
+            let betterSecond = right.rewritten(second);
+            placeChild(op, 1, betterSecond);
+        }
+        left.filters.addAll(right.filters.items);
+        if (left.filters.items.length() == 0) {
+            return op;
+        }
+        return filterAbove(op, left.filters.items);
+    }
+
+    ## PullupFromLeft
+    func fromLeft(op: LogicalOperator): LogicalOperator {
+        let left = FilterPullup(true, this.canAddColumn);
+        let right = FilterPullup(false, this.canAddColumn);
+        let first = op.children[0];
+        let second = op.children[1];
+        safe {
+            let betterFirst = left.rewritten(first);
+            placeChild(op, 0, betterFirst);
+            let betterSecond = right.rewritten(second);
+            placeChild(op, 1, betterSecond);
+        }
+        # upstream loses the filters of the left side here when the right side has some; it never does
+        if (left.filters.items.length() > 0 and right.filters.items.length() == 0) {
+            return filterAbove(op, left.filters.items);
+        }
+        return op;
+    }
+
+    ## PullupFilter
+    modifier func fromFilter(op: LogicalOperator): LogicalOperator {
+        if (not this.canPullUp or op.hasProjectionMap()) {
+            return this.fromChild(op);
+        }
+        let child = op.children[0];
+        let better = this.rewritten(child);
+        this.filters.addAll(op.expressions);
+        return better;
+    }
+
+    ## PullupJoin
+    func fromJoin(op: LogicalOperator): LogicalOperator {
+        let join: LogicalJoin = op as LogicalJoin;
+        let joinType = join.joinType;
+        if (joinType == JOIN_TYPE_INNER and op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN) {
+            return this.fromInnerJoin(op);
+        }
+        if (joinType == JOIN_TYPE_INNER or joinType == JOIN_TYPE_LEFT or joinType == JOIN_TYPE_ANTI
+            or joinType == JOIN_TYPE_SEMI) {
+            return this.fromLeft(op);
+        }
+        return this.finished(op);
+    }
+
+    ## PullupInnerJoin: a cross product, and all conditions above it.
+    func fromInnerJoin(op: LogicalOperator): LogicalOperator {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+            return op;
+        }
+        let better = this.fromBothSides(op);
+        let found = ExpressionBag();
+        if (better.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            found.addAll(better.expressions);
+        } else if (not this.canPullUp) {
+            return better;
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+            for (i in 0..join.conditions.length()) {
+                let condition = join.conditions[i];
+                let comparison = condition.asExpression();
+                found.add(comparison);
+            }
+        } else {
+            let join: LogicalAnyJoin = op as LogicalAnyJoin;
+            found.add(join.condition);
+        }
+        let left = op.children[0];
+        let right = op.children[1];
+        let product = LogicalCrossProduct(left, right);
+        if (this.canPullUp) {
+            this.filters.addAll(found.items);
+            return product;
+        }
+        return filterAbove(product, found.items);
+    }
+
+    ## PullupSetOperation
+    modifier func fromSetOperation(op: LogicalOperator): LogicalOperator {
+        this.canAddColumn = false;
+        this.canPullUp = true;
+        let out = if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT) { this.fromBothSides(op) } else {
+            this.fromLeft(op) };
+        if (out.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            let sets: LogicalSetOperation = op as LogicalSetOperation;
+            for (i in 0..out.expressions.length()) {
+                let expression = out.expressions[i];
+                throughSetOperation(expression, sets.tableIndex);
+            }
+        }
+        return out;
+    }
+
+    ## PullupProjection
+    modifier func fromProjection(op: LogicalOperator): LogicalOperator {
+        this.fromChild(op);
+        if (this.filters.items.length() == 0) {
+            return op;
+        }
+        let projection: LogicalProjection = op as LogicalProjection;
+        let columns = ExpressionBag();
+        let had = projection.expressions.length();
+        if (this.canAddColumn) {
+            columns.addAll(projection.expressions);
+            for (filter in this.filters.items) {
+                throughProjection(columns, filter, projection.tableIndex);
+            }
+            safe {
+                for (i in had..columns.items.length()) {
+                    projection.addExpression(columns.items[i]);
+                }
+            }
+            return op;
+        }
+        this.throughFixedProjection(projection);
+        return op;
+    }
+
+    ## ProjectSetOperation: with another column INTERSECT or EXCEPT would give something else, so then the filters stay.
+    func throughFixedProjection(projection: LogicalProjection) {
+        let columns = ExpressionBag();
+        columns.addAll(projection.expressions);
+        let changed = ExpressionBag();
+        for (filter in this.filters.items) {
+            let copied = filter.copy();
+            throughProjection(columns, copied, projection.tableIndex);
+            changed.add(copied);
+        }
+        if (columns.items.length() > projection.expressions.length()) {
+            let child = projection.children[0];
+            let filter = filterAbove(child, this.filters.items);
+            this.filters.clear();
+            placeChild(projection, 0, filter);
+            return;
+        }
+        this.filters.clear();
+        this.filters.addAll(changed.items);
+    }
+}

@@ -1,0 +1,410 @@
+@mode(host.dual)
+
+# Estimates how many rows a set of joined relations has: the product of the rows of the relations, divided by the
+# numbers of distinct values of the columns that they are joined on
+# (https://blobs.duckdb.org/papers/tom-ebergen-msc-thesis-join-order-optimization-with-almost-no-statistics.pdf).
+# Upstream: src/optimizer/join_order/cardinality_estimator.cpp,
+# src/include/duckdb/optimizer/join_order/cardinality_estimator.hpp, src/optimizer/join_order/cost_model.cpp,
+# src/include/duckdb/optimizer/join_order/cost_model.hpp.
+# Left out: the names of columns, which only a debug build prints.
+
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_NOTEQUAL, EXPRESSION_TYPE_INVALID,
+    JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_SEMI);
+from common.numeric import (UINT64_MAX, unsignedLess, unsignedToDouble);
+from common.standard_sort import (ElementOrder, standardOrder);
+from common.types.hugeint import (doubleToUnsigned);
+from core.math import (pow);
+from optimizer.join_order.filter_info import (FilterInfo);
+from optimizer.join_order.join_relation import (JoinRelationSet, JoinRelationSetManager);
+from optimizer.join_order.relation_statistics_helper import (RelationStats, unsignedMax, unsignedMin);
+from planner.column_binding import (ColumnBinding);
+
+## CardinalityEstimator::DEFAULT_SEMI_ANTI_SELECTIVITY
+pub const DEFAULT_SEMI_ANTI_SELECTIVITY: float = 5.0;
+
+const TWO_TO_64: float = 18446744073709551616.0;
+
+func isSemiOrAnti(joinType: int): bool { return joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_ANTI; }
+
+## RelationsSetToStats: columns that the conditions make equal, with their number of distinct values ("total domain").
+class EquivalentColumns {
+    pub var columns: list[ColumnBinding] = [];
+    ## The largest number that a HyperLogLog counted, and the smallest one that is a guess. Unsigned.
+    pub var counted: int = 0;
+    pub var guessed: int = UINT64_MAX;
+    pub var isCounted: bool = false;
+    pub var filters: list[FilterInfo] = [];
+
+    pub func constructor() {}
+
+    pub func contains(column: ColumnBinding): bool {
+        for (known in this.columns) {
+            if (known.equals(column)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub safe func addColumn(column: ColumnBinding) {
+        let me = this;
+        if (not me.contains(column)) {
+            me.columns.push(column);
+        }
+    }
+
+    pub safe func addFilter(filter: FilterInfo) {
+        let me = this;
+        me.filters.push(filter);
+    }
+
+    pub safe func addColumnsOf(filter: FilterInfo) {
+        this.addColumn(filter.leftBinding);
+        this.addColumn(filter.rightBinding);
+        this.addFilter(filter);
+    }
+
+    ## The columns of another set, which has none after that.
+    pub safe func takeColumnsOf(other: EquivalentColumns) {
+        for (column in other.columns) {
+            this.addColumn(column);
+        }
+        let empty = other;
+        empty.columns = [];
+    }
+
+    pub safe func addCount(count: int, isCounted: bool) {
+        let me = this;
+        if (isCounted) {
+            me.counted = if (me.isCounted) { unsignedMax(me.counted, count) } else { count };
+            me.isCounted = true;
+        } else {
+            me.guessed = unsignedMin(count, me.guessed);
+        }
+    }
+
+    pub func distinctCount(): int { return if (this.isCounted) { this.counted } else { this.guessed }; }
+}
+
+## SortTdoms: the largest number first.
+class DomainOrder : ElementOrder {
+    let sets: list[EquivalentColumns];
+
+    pub func constructor(sets: list[EquivalentColumns]) {
+        super();
+        this.sets = sets;
+    }
+
+    pub override func isLess(a: int, b: int): bool {
+        let first = this.sets[a];
+        let second = this.sets[b];
+        return unsignedLess(second.distinctCount(), first.distinctCount());
+    }
+}
+
+## FilterInfoWithTotalDomains
+class DomainEdge {
+    pub let filter: FilterInfo;
+    pub let domain: EquivalentColumns;
+
+    pub func constructor(filter: FilterInfo, domain: EquivalentColumns) {
+        this.filter = filter;
+        this.domain = domain;
+    }
+
+    pub func distinctCount(): float { return unsignedToDouble(this.domain.distinctCount()); }
+}
+
+## Subgraph2Denominator: relations that conditions connect.
+class Subgraph {
+    pub var relations: JoinRelationSet;
+    ## Those whose rows count: not the right side of a SEMI or ANTI join.
+    pub var counted: JoinRelationSet;
+    pub var denominator: float = 1.0;
+
+    pub func constructor(relations: JoinRelationSet) {
+        this.relations = relations;
+        this.counted = relations;
+    }
+
+    pub safe func setRelations(relations: JoinRelationSet) {
+        let me = this;
+        me.relations = relations;
+    }
+
+    pub safe func setCounted(counted: JoinRelationSet) {
+        let me = this;
+        me.counted = counted;
+    }
+
+    pub safe func setDenominator(denominator: float) {
+        let me = this;
+        me.denominator = denominator;
+    }
+}
+
+## The indexes of the subgraphs that an edge connects (SubgraphsConnectedByEdge): two, one or none.
+func connectedSubgraphs(edge: DomainEdge, subgraphs: list[Subgraph]): list[int] {
+    let filter = edge.filter;
+    var out: list[int] = [];
+    for (i in 0..subgraphs.length()) {
+        if (filter.touches(subgraphs[i].relations)) {
+            out.push(i);
+            if (out.length() == 2) {
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+## CalculateUpdatedDenom
+func joinedDenominator(left: Subgraph, right: Subgraph, edge: DomainEdge): float {
+    let filter = edge.filter;
+    let both = left.denominator * right.denominator;
+    if (filter.joinType == JOIN_TYPE_INNER) {
+        let comparison = filter.comparison;
+        if (comparison == EXPRESSION_TYPE_INVALID or comparison == EXPRESSION_TYPE_COMPARE_EQUAL
+            or comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+            return both * edge.distinctCount();
+        }
+        if (comparison == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO or comparison == EXPRESSION_TYPE_COMPARE_LESSTHAN
+            or comparison == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO
+            or comparison == EXPRESSION_TYPE_COMPARE_GREATERTHAN or comparison == EXPRESSION_TYPE_COMPARE_NOTEQUAL
+            or comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) {
+            # many rows pass, but the number of distinct values says a bit about it
+            return both * pow(edge.distinctCount(), 2.0 / 3.0);
+        }
+        return both;
+    }
+    if (isSemiOrAnti(filter.joinType)) {
+        let rest = if (filter.fits(left.relations, right.relations)) { left.denominator } else { right.denominator };
+        return rest * DEFAULT_SEMI_ANTI_SELECTIVITY;
+    }
+    return both;
+}
+
+pub class CardinalityEstimator {
+    let sets: JoinRelationSetManager;
+    var domains: list[EquivalentColumns] = [];
+    ## The estimated rows of a set, by its number. A double, as rounding would hide which of two orders is better.
+    var cardinalities: dict[int, float] = {};
+
+    pub func constructor(sets: JoinRelationSetManager) { this.sets = sets; }
+
+    ## The sets of columns that one of the sides belongs to (DetermineMatchingEquivalentSets).
+    func domainsOf(filter: FilterInfo): list[EquivalentColumns] {
+        var out: list[EquivalentColumns] = [];
+        for (domain in this.domains) {
+            if (domain.contains(filter.leftBinding) or domain.contains(filter.rightBinding)) {
+                out.push(domain);
+            }
+        }
+        return out;
+    }
+
+    ## AddRelationStats: a filter of one relation.
+    modifier func addSingleColumn(filter: FilterInfo) {
+        for (domain in this.domains) {
+            if (domain.contains(filter.leftBinding)) {
+                return;
+            }
+        }
+        let own = EquivalentColumns();
+        own.addColumn(filter.leftBinding);
+        this.domains.push(own);
+    }
+
+    ## AddToEquivalenceSets
+    modifier func addEquivalence(filter: FilterInfo) {
+        let known = this.domainsOf(filter);
+        if (known.length() == 0) {
+            let own = EquivalentColumns();
+            own.addColumnsOf(filter);
+            this.domains.push(own);
+        } else if (known.length() == 1) {
+            known[0].addColumnsOf(filter);
+        } else {
+            known[0].takeColumnsOf(known[1]);
+            known[0].addFilter(filter);
+        }
+    }
+
+    ## InitEquivalentRelations
+    pub modifier func setFilters(filters: list[FilterInfo]) {
+        for (filter in filters) {
+            if (filter.hasSides() and (filter.relations.count() > 1 or isSemiOrAnti(filter.joinType))) {
+                this.addEquivalence(filter);
+            } else if (not filter.hasNoSide()) {
+                this.addSingleColumn(filter);
+            }
+        }
+        var rest: list[EquivalentColumns] = [];
+        for (domain in this.domains) {
+            if (domain.columns.length() > 0) {
+                rest.push(domain);
+            }
+        }
+        this.domains = rest;
+    }
+
+    ## InitCardinalityEstimatorProps: what is known of one relation.
+    pub modifier func addRelation(relation: JoinRelationSet, stats: RelationStats) {
+        this.cardinalities[relation.number] = unsignedToDouble(stats.cardinality);
+        # UpdateTotalDomains
+        for (i in 0..stats.distinctCounts.length()) {
+            let column = ColumnBinding(relation.relations[0], i);
+            for (domain in this.domains) {
+                if (domain.contains(column)) {
+                    domain.addCount(stats.distinctCounts[i], stats.areCounted[i]);
+                    break;
+                }
+            }
+        }
+        let order = DomainOrder(this.domains);
+        var sorted: list[EquivalentColumns] = [];
+        for (i in standardOrder(order, this.domains.length())) {
+            sorted.push(this.domains[i]);
+        }
+        this.domains = sorted;
+    }
+
+    ## GetNumerator
+    func numerator(joined: JoinRelationSet): float {
+        var out = 1.0;
+        for (relation in joined.relations) {
+            let own = this.sets.single(relation);
+            let rows = if (this.cardinalities.containsKey(own.number)) { this.cardinalities[own.number] } else { 0.0 };
+            out = out * if (rows == 0.0) { 1.0 } else { rows };
+        }
+        return out;
+    }
+
+    ## GetEdges: the conditions within a set, those with the most distinct values first.
+    func edgesOf(joined: JoinRelationSet): list[DomainEdge] {
+        var out: list[DomainEdge] = [];
+        for (domain in this.domains) {
+            for (filter in domain.filters) {
+                if (joined.includes(filter.relations)) {
+                    let edge = DomainEdge(filter, domain);
+                    out.push(edge);
+                }
+            }
+        }
+        return out;
+    }
+
+    ## UpdateNumeratorRelations
+    func countedRelations(left: Subgraph, right: Subgraph, filter: FilterInfo): JoinRelationSet {
+        if (isSemiOrAnti(filter.joinType)) {
+            return if (filter.fits(left.relations, right.relations)) { left.counted } else { right.counted };
+        }
+        return this.sets.union(left.counted, right.counted);
+    }
+
+    ## Puts what an edge adds to a subgraph into it.
+    func extend(subgraph: Subgraph, edge: DomainEdge) {
+        let filter = edge.filter;
+        let left = filter.left!;
+        let right = filter.right!;
+        if (subgraph.relations.includes(left) and subgraph.relations.includes(right)) {
+            return;
+        }
+        let added = Subgraph(if (subgraph.relations.includes(right)) { left } else { right });
+        subgraph.setCounted(this.countedRelations(subgraph, added, filter));
+        subgraph.setRelations(this.sets.union(subgraph.relations, added.relations));
+        subgraph.setDenominator(joinedDenominator(subgraph, added, edge));
+    }
+
+    func newSubgraph(edge: DomainEdge): Subgraph {
+        let filter = edge.filter;
+        let left = Subgraph(filter.left!);
+        let right = Subgraph(filter.right!);
+        left.setCounted(this.countedRelations(left, right, filter));
+        left.setRelations(filter.relations);
+        left.setDenominator(joinedDenominator(left, right, edge));
+        return left;
+    }
+
+    func merge(first: Subgraph, second: Subgraph, edge: DomainEdge) {
+        first.setRelations(this.sets.union(first.relations, second.relations));
+        first.setCounted(this.countedRelations(first, second, edge.filter));
+        first.setDenominator(joinedDenominator(first, second, edge));
+    }
+
+    ## GetDenominator, and the division: the edges join the relations one after another until all of them are together.
+    func estimated(joined: JoinRelationSet): float {
+        var subgraphs: list[Subgraph] = [];
+        var unusedCounts: list[int] = [];
+        for (edge in this.edgesOf(joined)) {
+            if (subgraphs.length() == 1 and subgraphs[0].relations.number == joined.number) {
+                let domain = edge.domain;
+                if (domain.isCounted and not unusedCounts.contains(domain.counted)) {
+                    unusedCounts.push(domain.counted);
+                }
+                continue;
+            }
+            let connected = connectedSubgraphs(edge, subgraphs);
+            if (connected.length() == 0) {
+                let created = this.newSubgraph(edge);
+                subgraphs.push(created);
+            } else if (connected.length() == 1) {
+                this.extend(subgraphs[connected[0]], edge);
+            } else {
+                this.merge(subgraphs[connected[0]], subgraphs[connected[1]], edge);
+                var rest: list[Subgraph] = [];
+                for (i in 0..subgraphs.length()) {
+                    if (i != connected[1]) {
+                        rest.push(subgraphs[i]);
+                    }
+                }
+                subgraphs = rest;
+            }
+        }
+        if (subgraphs.length() == 0) {
+            return this.numerator(joined);
+        }
+        # Upstream multiplies what several subgraphs have, as their relations are joined by cross products, but forgets
+        # the result: only the first one's denominator counts.
+        let first = subgraphs[0];
+        if (first.relations.count() != joined.count()) {
+            for (relation in joined.relations) {
+                let own = this.sets.single(relation);
+                if (not first.relations.includes(own)) {
+                    first.setCounted(this.sets.union(first.counted, own));
+                    first.setRelations(this.sets.union(first.relations, own));
+                }
+            }
+        }
+        if (first.denominator == 0.0) {
+            return this.numerator(joined);
+        }
+        # slightly fewer rows for conditions that were not needed
+        let denominator = first.denominator * (1.0 + unusedCounts.length() as float);
+        return this.numerator(first.counted) / denominator;
+    }
+
+    ## EstimateCardinalityWithSet<double>
+    pub modifier func cardinality(joined: JoinRelationSet): float {
+        if (this.cardinalities.containsKey(joined.number)) {
+            return this.cardinalities[joined.number];
+        }
+        let out = this.estimated(joined);
+        this.cardinalities[joined.number] = out;
+        return out;
+    }
+
+    ## EstimateCardinalityWithSet<idx_t>
+    pub modifier func rows(joined: JoinRelationSet): int {
+        let out = this.cardinality(joined);
+        return if (out >= TWO_TO_64) { UINT64_MAX } else { doubleToUnsigned(out) };
+    }
+
+    ## CostModel::ComputeCost of joining what costs `left` and `right`: the rows that come out.
+    pub modifier func cost(joined: JoinRelationSet, left: float, right: float): float {
+        return this.cardinality(joined) + left + right;
+    }
+}

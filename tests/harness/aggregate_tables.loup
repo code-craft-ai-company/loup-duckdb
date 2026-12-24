@@ -1,0 +1,247 @@
+@mode(host.dual)
+
+# E10.13: a hash table with a sum for each key, which counts the states that it makes and destroys.
+
+from catalog.catalog_entry import (Catalog, CatalogTransaction, ClientContextBase);
+from catalog.catalog_search_path import (CatalogSearchPath);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectedRow, selectionWithRoom);
+from common.types.value import (integerValue, Value, varcharValue);
+from common.types.vector import (dictionaryBuffer, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.aggregate_hashtable import (AggregateScanState, GroupedAggregateHashTable, HT_INITIAL_CAPACITY);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from function.aggregate_state import (StateFunctions);
+from os.memory import (load64, store32, store64);
+from parallel.task_scheduler import (TaskScheduler);
+from platform.thread import (AtomicWord);
+from row_samples import (makeManager);
+from storage.buffer.block_handle import (BufferManager);
+from storage.standard_buffer_manager import (StandardBufferManager);
+
+pub class TableContext : ClientContextBase {
+    let manager: StandardBufferManager;
+    let scheduler: TaskScheduler;
+
+    pub func constructor() {
+        super();
+        this.manager = makeManager(1 << 28, "");
+        this.scheduler = TaskScheduler();
+    }
+
+    pub override func findCatalog(name: string): Catalog? { return None; }
+
+    pub override func catalogTransaction(catalog: Catalog): CatalogTransaction {
+        throw InternalException("No catalog");
+    }
+
+    pub override func searchPath(): CatalogSearchPath { throw InternalException("No catalog"); }
+
+    pub override func bufferManager(): BufferManager? {
+        let manager: BufferManager = this.manager;
+        return Some(manager);
+    }
+
+    pub override func taskScheduler(): TaskScheduler { return this.scheduler; }
+}
+
+## Sums of BIGINT, whose states have nothing to destroy but say so.
+class SumFunctions : StateFunctions {
+    let made: AtomicWord;
+    let destroyed: AtomicWord;
+
+    pub func constructor(made: AtomicWord, destroyed: AtomicWord) {
+        super();
+        this.made = made;
+        this.destroyed = destroyed;
+    }
+
+    pub override func initialize(state: int) {
+        store64(state, 0);
+        this.made.add(1);
+    }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let values = payload[first].toUnifiedFormat(count);
+        let targets = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            let state = load64(targets.data + selectedRow(targets.rows, i) * 8);
+            store64(state, load64(state) + load64(values.data + selectedRow(values.rows, i) * 8));
+        }
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            let to = load64(target.data + i * 8);
+            store64(to, load64(to) + load64(load64(source.data + i * 8)));
+        }
+    }
+
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        for (i in 0..count) {
+            store64(result.data + (offset + i) * 8, load64(load64(states.data + i * 8)));
+        }
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func destroyAll(states: Vector, data: AggregateInput, count: int) { this.destroyed.add(count); }
+}
+
+## Every third key is longer than what fits into a string_t.
+pub func keyText(key: int): string {
+    return if (key % 3 == 0) { "the key with the number " + key.to_string() } else { "k" + key.to_string() };
+}
+
+func bigint(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_BIGINT); }
+
+pub class CountedSums {
+    let keyType: LogicalType;
+    let madeStates: AtomicWord;
+    let destroyedStates: AtomicWord;
+
+    pub func constructor(keyType: LogicalType) {
+        this.keyType = keyType;
+        this.madeStates = AtomicWord();
+        this.destroyedStates = AtomicWord();
+    }
+
+    pub func made(): int { return this.madeStates.load(); }
+
+    pub func destroyed(): int { return this.destroyedStates.load(); }
+
+    pub func newTable(context: ClientContextBase, radixBits: int = 0): GroupedAggregateHashTable {
+        let functions = SumFunctions(this.madeStates, this.destroyedStates);
+        let object = AggregateObject(8, true, Some(functions), 1);
+        let keyTypes: list[LogicalType] = [this.keyType];
+        let payloadTypes: list[LogicalType] = [bigint()];
+        let objects: list[AggregateObject] = [object];
+        return GroupedAggregateHashTable(context, keyTypes, payloadTypes, objects, HT_INITIAL_CAPACITY, radixBits);
+    }
+
+    func keyValue(key: int): Value {
+        if (this.keyType.id == LOGICAL_TYPE_ID_VARCHAR) {
+            return varcharValue(keyText(key));
+        }
+        return integerValue(this.keyType, key);
+    }
+
+    ## Adds the rows from..to: row i has the key i % keys and the value i.
+    pub func fill(table: GroupedAggregateHashTable, first: int, end: int, keys: int) {
+        let groups = DataChunk();
+        let keyTypes: list[LogicalType] = [this.keyType];
+        groups.initialize(keyTypes);
+        let payload = DataChunk();
+        let payloadTypes: list[LogicalType] = [bigint()];
+        payload.initialize(payloadTypes);
+        var row = first;
+        while (row < end) {
+            groups.reset();
+            payload.reset();
+            var count = 0;
+            while (row < end and count < STANDARD_VECTOR_SIZE) {
+                let key = this.keyValue(row % keys);
+                groups.setValue(0, count, key);
+                store64(payload.data[0].data + count * 8, row);
+                count = count + 1;
+                row = row + 1;
+            }
+            groups.setCardinality(count);
+            payload.setCardinality(count);
+            table.addChunk(groups, payload, [0]);
+        }
+    }
+
+    ## The values 0..count.
+    func numbers(count: int): DataChunk {
+        let payload = DataChunk();
+        let payloadTypes: list[LogicalType] = [bigint()];
+        payload.initialize(payloadTypes);
+        for (i in 0..count) {
+            store64(payload.data[0].data + i * 8, i);
+        }
+        payload.setCardinality(count);
+        return payload;
+    }
+
+    ## Rows that all have this key, with the values 0..count.
+    pub func addConstant(table: GroupedAggregateHashTable, key: int, count: int) {
+        let groups = DataChunk();
+        let keyTypes: list[LogicalType] = [this.keyType];
+        groups.initialize(keyTypes);
+        let value = this.keyValue(key);
+        let vector = groups.data[0];
+        vector.referenceValue(value);
+        groups.setCardinality(count);
+        table.addChunk(groups, this.numbers(count), [0]);
+    }
+
+    ## Rows with the keys 0..keys in turn, as a dictionary that may have a name, with the values 0..count.
+    pub func addDictionary(table: GroupedAggregateHashTable, keys: int, count: int, id: string) {
+        let groups = DataChunk();
+        let keyTypes: list[LogicalType] = [this.keyType];
+        groups.initialize(keyTypes);
+        for (key in 0..keys) {
+            let value = this.keyValue(key);
+            groups.setValue(0, key, value);
+        }
+        let selection = selectionWithRoom(count);
+        for (i in 0..count) {
+            store32(selection.rows + i * 4, i % keys);
+        }
+        let vector = groups.data[0];
+        vector.dictionary(keys, selection, count);
+        if (id != "") {
+            let buffer = dictionaryBuffer(vector);
+            safe {
+                buffer.setDictionary(keys, id);
+            }
+        }
+        groups.setCardinality(count);
+        table.addChunk(groups, this.numbers(count), [0]);
+    }
+
+    ## The sum of each key.
+    pub func results(table: GroupedAggregateHashTable): dict[string, int] {
+        var out: dict[string, int] = {};
+        let state = AggregateScanState();
+        table.initializeScan(state);
+        let groups = DataChunk();
+        let keyTypes: list[LogicalType] = [this.keyType];
+        groups.initialize(keyTypes);
+        let sums = DataChunk();
+        let sumTypes: list[LogicalType] = [bigint()];
+        sums.initialize(sumTypes);
+        while (table.scan(state, groups, sums)) {
+            for (i in 0..groups.count) {
+                let key = groups.getValue(0, i);
+                let text = key.toString();
+                out[text] = load64(sums.data[0].data + i * 8) + if (out.containsKey(text)) { 1 << 50 } else { 0 };
+            }
+        }
+        return out;
+    }
+
+    ## What is wrong with the sums after `fill` with the rows 0..rows.
+    pub func wrongGroups(table: GroupedAggregateHashTable, rows: int, keys: int): string {
+        let found = this.results(table);
+        if (found.length() != keys) {
+            return found.length().to_string() + " groups";
+        }
+        for (key in 0..keys) {
+            let count = (rows - key + keys - 1) / keys;
+            let want = key * count + keys * (count * (count - 1) / 2);
+            let value = this.keyValue(key);
+            let text = value.toString();
+            if (not found.containsKey(text) or found[text] != want) {
+                return "the key " + text;
+            }
+        }
+        return "";
+    }
+}

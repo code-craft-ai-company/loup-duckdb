@@ -1,0 +1,387 @@
+@mode(host.dual)
+
+# Casts from a nested type to another one: their elements or fields are cast as whole vectors.
+# Upstream: src/function/cast/list_casts.cpp, src/function/cast/struct_cast.cpp, src/function/cast/array_casts.cpp,
+# src/function/cast/map_cast.cpp.
+# Not ported here yet (E18.8): what a cast keeps from its binding, so that the fields of a STRUCT are matched for each
+# vector anew; the casts to text, whose values go one by one (value_cast.loup).
+
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (BinderException, NotImplementedException, TypeMismatchException);
+from common.string_util import (lower);
+from common.types.logical_type import (arraySize, isUnnamedStruct, LogicalType, mapKeyType, mapValueType,
+    nestedChildType, structInfo);
+from common.types.nested_vector import (mapKeys, mapValues);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.vector import (addText, arrayChild, constantIsNull, constantSetNull, copyAll, copyVector, flatIsNull,
+    flatSetNull, listBuffer, structChild, Vector);
+from function.cast.default_casts import (CastParameters);
+from os.memory import (load64, store64);
+
+## The cast of the vectors inside.
+pub abstract class ChildCaster {
+    pub func constructor() {}
+    ## Whether every row has a counterpart; the others are NULL.
+    pub abstract func cast(source: Vector, result: Vector, count: int, parameters: CastParameters): bool;
+
+    ## The same for a vector inside another one: its errors do not name the column.
+    pub func castChild(source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+        let before = parameters.enter(true);
+        let isWhole = this.cast(source, result, count, parameters);
+        parameters.enter(before);
+        return isWhole;
+    }
+}
+
+func isListLike(id: int): bool { return id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_ARRAY; }
+
+## Whether both are nested and one can become the other.
+pub func hasNestedCast(source: LogicalType, target: LogicalType): bool {
+    if (isListLike(source.id)) {
+        return isListLike(target.id);
+    }
+    if (source.id == LOGICAL_TYPE_ID_STRUCT) {
+        return target.id == LOGICAL_TYPE_ID_STRUCT or target.id == LOGICAL_TYPE_ID_MAP;
+    }
+    return source.id == LOGICAL_TYPE_ID_MAP and target.id == LOGICAL_TYPE_ID_MAP;
+}
+
+pub func isNestedType(t: LogicalType): bool {
+    return isListLike(t.id) or t.id == LOGICAL_TYPE_ID_STRUCT or t.id == LOGICAL_TYPE_ID_MAP;
+}
+
+## Which field of the source goes into each field of the target; -1 for those that become NULL.
+func matchFields(source: LogicalType, target: LogicalType, queryLocation: int): list[int] {
+    let own = structInfo(source);
+    let wanted = structInfo(target);
+    let ownCount = own.childTypes.length();
+    let count = wanted.childTypes.length();
+    var out: list[int] = [];
+    if (ownCount == 0 or count == 0 or isUnnamedStruct(source) or isUnnamedStruct(target)) {
+        if (ownCount != count) {
+            throw TypeMismatchException(source.toString(), target.toString(), "Cannot cast STRUCTs of different size",
+                queryLocation);
+        }
+        for (i in 0..count) {
+            out.push(i);
+        }
+        return out;
+    }
+    var places: dict[string, int] = {};
+    for (i in 0..count) {
+        let name = lower(wanted.childNames[i]);
+        if (places.containsKey(name)) {
+            throw NotImplementedException("Error while casting - duplicate name \"" + wanted.childNames[i]
+                + "\" in struct");
+        }
+        places[name] = i;
+        out.push(-1);
+    }
+    var matches = 0;
+    for (i in 0..ownCount) {
+        let name = lower(own.childNames[i]);
+        if (places.containsKey(name)) {
+            out[places[name]] = i;
+            places.remove(name);
+            matches = matches + 1;
+        }
+    }
+    if (matches == 0) {
+        throw BinderException("STRUCT to STRUCT cast must have at least one matching member");
+    }
+    return out;
+}
+
+## What binding the cast finds wrong, down to the types inside.
+pub func checkNestedCast(source: LogicalType, target: LogicalType, queryLocation: int) {
+    if (source.equals(target) or not hasNestedCast(source, target)) {
+        return;
+    }
+    if (source.id == LOGICAL_TYPE_ID_MAP) {
+        checkNestedCast(mapKeyType(source), mapKeyType(target), queryLocation);
+        checkNestedCast(mapValueType(source), mapValueType(target), queryLocation);
+    } else if (source.id != LOGICAL_TYPE_ID_STRUCT) {
+        checkNestedCast(nestedChildType(source, 0), nestedChildType(target, 0), queryLocation);
+    } else if (target.id == LOGICAL_TYPE_ID_MAP) {
+        if (isUnnamedStruct(source)) {
+            throw TypeMismatchException(source.toString(), target.toString(), "Cannot cast unnamed STRUCTs to MAP",
+                queryLocation);
+        }
+        for (child in structInfo(source).childTypes) {
+            checkNestedCast(child, mapValueType(target), queryLocation);
+        }
+    } else {
+        let fields = matchFields(source, target, queryLocation);
+        for (i in 0..fields.length()) {
+            if (fields[i] >= 0) {
+                checkNestedCast(nestedChildType(source, fields[i]), nestedChildType(target, i), queryLocation);
+            }
+        }
+    }
+}
+
+func setSize(list_: Vector, size: int) {
+    let buffer = listBuffer(list_);
+    safe {
+        buffer.setSize(size);
+    }
+}
+
+## ListToListCast, also for a MAP: the places of the lists stay, and all elements are cast.
+func listToList(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        let isNull = constantIsNull(source);
+        constantSetNull(result, isNull);
+        if (not isNull) {
+            store64(result.data, load64(source.data));
+            store64(result.data + 8, load64(source.data + 8));
+        }
+    } else {
+        source.flatten(count);
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        safe {
+            result.validity.initializeFrom(source.validity);
+        }
+        for (i in 0..2 * count) {
+            store64(result.data + 8 * i, load64(source.data + 8 * i));
+        }
+    }
+    let from_ = listBuffer(source);
+    let to = listBuffer(result);
+    to.reserve(from_.size);
+    let isWhole = caster.castChild(from_.child, to.child, from_.size, parameters);
+    setSize(result, from_.size);
+    return isWhole;
+}
+
+func lengthError(length: int, size: int): string {
+    return "Cannot cast list with length " + length.to_string() + " to array with length " + size.to_string();
+}
+
+func constantListToArray(caster: ChildCaster, source: Vector, result: Vector, size: int,
+    parameters: CastParameters): bool {
+    result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    if (constantIsNull(source)) {
+        constantSetNull(result);
+        return true;
+    }
+    let offset = load64(source.data);
+    let length = load64(source.data + 8);
+    if (length != size) {
+        parameters.assignError(lengthError(length, size));
+        constantSetNull(result);
+        return false;
+    }
+    let elements = listBuffer(source).child;
+    let target = arrayChild(result);
+    if (offset == 0) {
+        return caster.castChild(elements, target, size, parameters);
+    }
+    let part = Vector(elements.valueType, true, false, size);
+    copyAll(elements, part, offset + size, offset, 0);
+    return caster.castChild(part, target, size, parameters);
+}
+
+## ListToArrayCast. Upstream casts all elements at once when no list is NULL, else list by list.
+func listToArray(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+    let size = arraySize(result.valueType);
+    if (source.isConstant()) {
+        return constantListToArray(caster, source, result, size, parameters);
+    }
+    source.flatten(count);
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    let elements = listBuffer(source).child;
+    let target = arrayChild(result);
+    let places = selectionWithRoom(size * count);
+    var isWhole = true;
+    var hasNulls = false;
+    for (i in 0..count) {
+        let offset = load64(source.data + 16 * i);
+        let length = load64(source.data + 16 * i + 8);
+        var isNull = flatIsNull(source, i);
+        if (not isNull and length != size) {
+            if (isWhole) {
+                isWhole = false;
+                parameters.assignError(lengthError(length, size));
+            }
+            isNull = true;
+        }
+        if (isNull) {
+            hasNulls = true;
+            flatSetNull(result, i);
+        }
+        for (k in 0..size) {
+            places.set(i * size + k, if (isNull) { 0 } else { offset + k });
+        }
+    }
+    if (not hasNulls) {
+        # so many elements, though more may be there, as upstream
+        let cast = Vector(target.valueType, true, false, size * count);
+        if (not caster.castChild(elements, cast, size * count, parameters)) {
+            isWhole = false;
+        }
+        copyVector(cast, target, places, size * count, 0, 0, size * count);
+        return isWhole;
+    }
+    for (i in 0..count) {
+        if (flatIsNull(result, i)) {
+            continue;
+        }
+        let offset = load64(source.data + 16 * i);
+        let part = Vector(elements.valueType, true, false, size);
+        let cast = Vector(target.valueType, true, false, size);
+        copyAll(elements, part, offset + size, offset, 0);
+        if (not caster.castChild(part, cast, size, parameters)) {
+            isWhole = false;
+        }
+        copyAll(cast, target, size, 0, i * size);
+    }
+    return isWhole;
+}
+
+func arrayToArray(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+    let size = arraySize(source.valueType);
+    let wanted = arraySize(result.valueType);
+    if (size != wanted) {
+        parameters.assignError("Cannot cast array of size " + size.to_string() + " to array of size "
+            + wanted.to_string());
+        if (not parameters.strict) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(result);
+            return false;
+        }
+    }
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        if (constantIsNull(source)) {
+            constantSetNull(result);
+            return true;
+        }
+        return caster.castChild(arrayChild(source), arrayChild(result), size, parameters);
+    }
+    source.flatten(count);
+    result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    safe {
+        result.validity.initializeFrom(source.validity);
+    }
+    return caster.castChild(arrayChild(source), arrayChild(result), count * size, parameters);
+}
+
+func arrayToList(caster: ChildCaster, source: Vector, result: Vector, count: int, parameters: CastParameters): bool {
+    source.flatten(count);
+    let size = arraySize(source.valueType);
+    let to = listBuffer(result);
+    to.reserve(count * size);
+    setSize(result, count * size);
+    let isWhole = caster.castChild(arrayChild(source), to.child, count * size, parameters);
+    for (i in 0..count) {
+        if (flatIsNull(source, i)) {
+            flatSetNull(result, i);
+        } else {
+            store64(result.data + 16 * i, i * size);
+            store64(result.data + 16 * i + 8, size);
+        }
+    }
+    if (count == 1) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+    }
+    return isWhole;
+}
+
+func structToStruct(caster: ChildCaster, source: Vector, result: Vector, count: int,
+    parameters: CastParameters): bool {
+    let fields = matchFields(source.valueType, result.valueType, parameters.queryLocation);
+    var isWhole = true;
+    for (i in 0..fields.length()) {
+        let target = structChild(result, i);
+        if (fields[i] < 0) {
+            target.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(target);
+        } else if (not caster.castChild(structChild(source, fields[i]), target, count, parameters)) {
+            isWhole = false;
+        }
+    }
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        constantSetNull(result, constantIsNull(source));
+        return isWhole;
+    }
+    source.flatten(count);
+    safe {
+        result.validity.initializeFrom(source.validity);
+    }
+    return isWhole;
+}
+
+## StructToMapCast: the names of the fields are the keys.
+func structToMap(caster: ChildCaster, source: Vector, result: Vector, rows: int, parameters: CastParameters): bool {
+    var count = rows;
+    if (source.isConstant()) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        count = 1;
+        if (constantIsNull(source)) {
+            constantSetNull(result);
+            return true;
+        }
+    }
+    let info = structInfo(source.valueType);
+    let fieldCount = info.childTypes.length();
+    let total = count * fieldCount;
+    let to = listBuffer(result);
+    to.reserve(total);
+    let nameType = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    let names = Vector(nameType, true, false, total);
+    for (row in 0..count) {
+        for (field in 0..fieldCount) {
+            addText(names, names.data + 16 * (row * fieldCount + field), info.childNames[field]);
+        }
+    }
+    var isWhole = caster.castChild(names, mapKeys(result), total, parameters);
+    let values = mapValues(result);
+    for (field in 0..fieldCount) {
+        let cast = Vector(values.valueType, true, false, count);
+        if (not caster.castChild(structChild(source, field), cast, count, parameters)) {
+            isWhole = false;
+        }
+        for (row in 0..count) {
+            copyAll(cast, values, row + 1, row, row * fieldCount + field);
+        }
+    }
+    let format = source.toUnifiedFormat(count);
+    for (i in 0..count) {
+        if (format.isValid(i)) {
+            store64(result.data + 16 * i, i * fieldCount);
+            store64(result.data + 16 * i + 8, fieldCount);
+        } else {
+            flatSetNull(result, i);
+        }
+    }
+    setSize(result, total);
+    return isWhole;
+}
+
+## The cast of a vector of a nested type to one that hasNestedCast allows.
+pub func castNested(caster: ChildCaster, source: Vector, result: Vector, count: int,
+    parameters: CastParameters): bool {
+    let own = source.valueType.id;
+    let wanted = result.valueType.id;
+    if (own == LOGICAL_TYPE_ID_STRUCT) {
+        if (wanted == LOGICAL_TYPE_ID_MAP) {
+            return structToMap(caster, source, result, count, parameters);
+        }
+        return structToStruct(caster, source, result, count, parameters);
+    }
+    if (own == LOGICAL_TYPE_ID_ARRAY) {
+        if (wanted == LOGICAL_TYPE_ID_ARRAY) {
+            return arrayToArray(caster, source, result, count, parameters);
+        }
+        return arrayToList(caster, source, result, count, parameters);
+    }
+    if (wanted == LOGICAL_TYPE_ID_ARRAY) {
+        return listToArray(caster, source, result, count, parameters);
+    }
+    return listToList(caster, source, result, count, parameters);
+}

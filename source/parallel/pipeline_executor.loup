@@ -1,0 +1,441 @@
+@mode(host.dual)
+
+# Runs a pipeline in one thread: takes chunks from the source, pushes them through the operators and into the sink.
+# Upstream: src/parallel/pipeline_executor.cpp, src/include/duckdb/parallel/pipeline_executor.hpp.
+# Not ported here yet: what the profiler takes from a source at the end (E24); the build option
+# DUCKDB_DEBUG_ASYNC_SINK_SOURCE, whose blocking the unit tests do with operators of their own.
+
+from common.engine_enums import (OPERATOR_FINALIZE_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_BLOCKED,
+    OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT,
+    SINK_COMBINE_RESULT_TYPE_BLOCKED, SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_NEXT_BATCH_TYPE_BLOCKED,
+    SINK_RESULT_TYPE_BLOCKED, SINK_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_BLOCKED, SOURCE_RESULT_TYPE_FINISHED,
+    SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.exception import (InternalException, InterruptException);
+from common.types.data_chunk import (DataChunk);
+from execution.physical_operator import (BATCH_INCREMENT, ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (ColumnPartitionData, LocalSinkState, LocalSourceState,
+    OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from parallel.interrupt import (InterruptState);
+from parallel.task import (EngineTask);
+from parallel.thread_context import (ThreadContext);
+
+# PipelineExecuteResult
+## All that was to be done is done.
+pub const PIPELINE_EXECUTE_FINISHED: int = 0;
+## The budget of chunks is used up.
+pub const PIPELINE_EXECUTE_NOT_FINISHED: int = 1;
+## A source or a sink blocks: it will be called again when its InterruptState is.
+pub const PIPELINE_EXECUTE_INTERRUPTED: int = 2;
+
+const EVERY_OPERATOR: int = 2147483647;
+## Execute without a limit
+const NO_LIMIT: int = 9223372036854775807;
+
+## ExecutionBudget
+class ExecutionBudget {
+    var left: int;
+
+    pub func constructor(maximum: int) { this.left = maximum; }
+
+    pub safe func next(): bool {
+        let me = this;
+        if (me.left == 0) {
+            return false;
+        }
+        me.left = me.left - 1;
+        return true;
+    }
+}
+
+pub class PipelineExecutor {
+    let pipeline: Pipeline;
+    let context: ExecutionContext;
+    let operatorCount: int;
+    let source: PhysicalOperator;
+    let sink: PhysicalOperator;
+    ## The input of each operator; the first is what the source fills.
+    var chunks: list[DataChunk] = [];
+    var states: list[OperatorState] = [];
+    let localSource: LocalSourceState;
+    let localSink: LocalSinkState;
+    var interrupt: InterruptState;
+    ## What goes into the sink.
+    let finalChunk: DataChunk;
+    ## The operators, counted from 1, that have more output for the input they had.
+    var inProcess: list[int] = [];
+    var finalized: bool = false;
+    ## The operator, counted from 1, that needs no more input; -1 while all do.
+    var finishedAt: int = -1;
+    let required: OperatorPartitionInfo;
+    var exhaustedSource: bool = false;
+    ## The source or an operator has nothing more to give.
+    var exhausted: bool = false;
+    var startedFlushing: bool = false;
+    var doneFlushing: bool = false;
+    ## The sink blocked: it gets `finalChunk` again.
+    var remainingSinkChunk: bool = false;
+    ## NextBatch blocked: it is called again before the chunk of the source goes on.
+    var nextBatchBlocked: bool = false;
+    var flushingIndex: int = 0;
+    ## Whether the operator at `flushingIndex` has more to flush.
+    var flushCurrent: bool = true;
+
+    pub func constructor(pipeline: Pipeline) {
+        this.pipeline = pipeline;
+        let thread = ThreadContext();
+        let context = ExecutionContext(pipeline.context(), thread, Some(pipeline));
+        this.context = context;
+        let source = pipeline.sourceOperator();
+        let sink = pipeline.sinkOperator();
+        this.source = source;
+        this.sink = sink;
+        this.operatorCount = pipeline.operators.length();
+        this.interrupt = InterruptState();
+        let localSink = sink.makeLocalSinkState(context);
+        this.localSink = localSink;
+        this.required = sink.requiredPartitionInfo();
+        if (this.required.anyRequired()) {
+            # there is no index yet: one before anything is fetched
+            let index = pipeline.registerNewBatchIndex();
+            safe {
+                localSink.partitionInfo.setBatchIndex(index);
+                localSink.partitionInfo.setMinBatchIndex(index);
+            }
+        }
+        this.localSource = source.makeLocalSourceState(context, pipeline.sourceState());
+        let finalChunk = DataChunk();
+        this.finalChunk = finalChunk;
+        var types = source.types;
+        var nothingToDo = false;
+        for (i in 0..pipeline.operators.length()) {
+            let op = pipeline.operators[i];
+            let chunk = DataChunk();
+            chunk.initialize(types);
+            this.chunks.push(chunk);
+            let state = op.makeOperatorState(context);
+            this.states.push(state);
+            if (op.isSink() and op.sinkState().state == SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE) {
+                nothingToDo = true;
+            }
+            types = op.types;
+        }
+        finalChunk.initialize(types);
+        if (nothingToDo) {
+            this.finishProcessing(EVERY_OPERATOR);
+        }
+    }
+
+    ## SetTaskForInterrupts
+    pub safe func setTask(task: EngineTask) {
+        let me = this;
+        me.interrupt = InterruptState(Some(task));
+    }
+
+    pub func hasRemainingSinkChunk(): bool { return this.remainingSinkChunk; }
+
+    ## Where the source, or an operator with this number counted from 1, puts its rows.
+    func chunkAt(index: int): DataChunk {
+        if (index >= this.operatorCount) {
+            return this.finalChunk;
+        }
+        return this.chunks[index];
+    }
+
+    func checkInterrupted() {
+        if (this.context.client.isInterrupted()) {
+            throw InterruptException();
+        }
+    }
+
+    func startOperator() {
+        this.checkInterrupted();
+        this.context.thread.profiler.startOperator();
+    }
+
+    func endOperator(rows: int) { this.context.thread.profiler.endOperator(rows); }
+
+    ## Execute: until the source is exhausted, or it has given so many chunks.
+    pub safe func execute(maximum: int = NO_LIMIT): int {
+        let me = this;
+        let sourceChunk = this.chunkAt(0);
+        let budget = ExecutionBudget(maximum);
+        while (true) {
+            this.checkInterrupted();
+            var result = OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+            if (me.exhausted and me.doneFlushing and not me.remainingSinkChunk and not me.nextBatchBlocked
+                and me.inProcess.length() == 0) {
+                break;
+            } else if (me.remainingSinkChunk) {
+                # the sink blocked: once more with the same chunk
+                result = this.pushFrom(-1, budget);
+                me.remainingSinkChunk = false;
+            } else if (me.inProcess.length() > 0 and not me.startedFlushing) {
+                # an operator has more output for the same input
+                result = this.pushFrom(0, budget);
+            } else if (me.exhausted and not me.nextBatchBlocked and not me.doneFlushing) {
+                if (not this.flushOperators(budget)) {
+                    return if (me.remainingSinkChunk) {
+                        PIPELINE_EXECUTE_INTERRUPTED
+                    } else {
+                        PIPELINE_EXECUTE_NOT_FINISHED
+                    };
+                }
+                me.doneFlushing = true;
+                break;
+            } else {
+                var sourceResult = SOURCE_RESULT_TYPE_BLOCKED;
+                if (not me.nextBatchBlocked) {
+                    sourceChunk.reset();
+                    sourceResult = this.fetchFromSource(sourceChunk);
+                    if (sourceResult == SOURCE_RESULT_TYPE_BLOCKED) {
+                        return PIPELINE_EXECUTE_INTERRUPTED;
+                    }
+                    if (sourceResult == SOURCE_RESULT_TYPE_FINISHED) {
+                        me.exhaustedSource = true;
+                        me.exhausted = true;
+                    }
+                }
+                if (me.required.anyRequired()) {
+                    let hasMore = sourceResult == SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+                    me.nextBatchBlocked = this.startNextBatch(sourceChunk, hasMore) == SINK_NEXT_BATCH_TYPE_BLOCKED;
+                    if (me.nextBatchBlocked) {
+                        return PIPELINE_EXECUTE_INTERRUPTED;
+                    }
+                }
+                if (not me.exhausted or sourceChunk.count > 0) {
+                    result = this.pushFrom(0, budget);
+                }
+            }
+            if (result == OPERATOR_RESULT_TYPE_BLOCKED) {
+                me.remainingSinkChunk = true;
+                return PIPELINE_EXECUTE_INTERRUPTED;
+            }
+            if (result == OPERATOR_RESULT_TYPE_FINISHED) {
+                me.exhausted = true;
+            }
+            if (not budget.next()) {
+                break;
+            }
+        }
+        if ((not me.exhausted or not me.doneFlushing) and me.finishedAt < 0) {
+            return PIPELINE_EXECUTE_NOT_FINISHED;
+        }
+        return this.pushFinalize();
+    }
+
+    ## TryFlushCachingOperators: gives on what the operators hold back; false when the sink blocks or the budget is used
+    ## up. Then it is called again.
+    safe func flushOperators(budget: ExecutionBudget): bool {
+        let me = this;
+        if (not me.startedFlushing) {
+            me.startedFlushing = true;
+            me.flushingIndex = if (me.finishedAt >= 0) { me.finishedAt } else { 0 };
+        }
+        while (me.flushingIndex < me.operatorCount) {
+            let op = me.pipeline.operators[me.flushingIndex];
+            if (not op.requiresFinalExecute()) {
+                me.flushingIndex = me.flushingIndex + 1;
+                continue;
+            }
+            if (not me.flushCurrent and me.inProcess.length() == 0) {
+                me.flushCurrent = true;
+                me.flushingIndex = me.flushingIndex + 1;
+                continue;
+            }
+            # operators in process mean that an earlier push was not completed: go on with that one
+            if (me.inProcess.length() == 0) {
+                let chunk = this.chunkAt(me.flushingIndex + 1);
+                chunk.reset();
+                this.startOperator();
+                let state = me.states[me.flushingIndex];
+                let flushed = op.finalExecute(me.context, chunk, op.operatorState(), state);
+                this.endOperator(chunk.count);
+                me.flushCurrent = flushed == OPERATOR_FINALIZE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            let pushed = this.pushFrom(me.flushingIndex + 1, budget);
+            if (pushed == OPERATOR_RESULT_TYPE_BLOCKED) {
+                me.remainingSinkChunk = true;
+                return false;
+            }
+            if (pushed == OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## NextBatch: tells the sink when a new batch starts.
+    safe func startNextBatch(sourceChunk: DataChunk, hasMore: bool): int {
+        let me = this;
+        let pipeline = me.pipeline;
+        let highest = pipeline.baseBatchIndex + BATCH_INCREMENT - 1;
+        let info = me.localSink.partitionInfo;
+        let current = info.batchIndex;
+        var next = highest;
+        var data: list[ColumnPartitionData] = [];
+        if (sourceChunk.count > 0) {
+            let found = me.source.partitionData(me.context, sourceChunk, pipeline.sourceState(), me.localSource,
+                me.required);
+            next = pipeline.baseBatchIndex + found.batchIndex + 1;
+            data = found.partitionData;
+            if (next >= highest) {
+                throw InternalException("Pipeline batch index - invalid batch index " + found.batchIndex.to_string()
+                    + " returned by source operator");
+            }
+        } else if (hasMore) {
+            next = current;
+        }
+        if (next == current) {
+            return 0;
+        }
+        if (current > next) {
+            throw InternalException("Pipeline batch index - gotten lower batch index " + next.to_string()
+                + " (down from previous batch index of " + current.to_string() + ")");
+        }
+        info.setBatchIndex(next);
+        info.setPartitionData(data);
+        let input = OperatorSinkInput(me.sink.sinkState(), me.localSink, me.interrupt);
+        # before the lowest index changes, so that it can write out the batch before
+        let result = me.sink.nextBatch(me.context, input);
+        if (result == SINK_NEXT_BATCH_TYPE_BLOCKED) {
+            info.setBatchIndex(current);
+            return result;
+        }
+        info.setMinBatchIndex(pipeline.updateBatchIndex(current, next));
+        return result;
+    }
+
+    ## FinishProcessing: no operator before the one with this number needs more input.
+    safe func finishProcessing(operatorIndex: int) {
+        let me = this;
+        me.finishedAt = operatorIndex;
+        me.inProcess = [];
+        let source = me.pipeline.sourceState();
+        source.acquire();
+        source.preventBlocking();
+        source.unblockTasks();
+        source.release();
+        let sink = me.sink.sinkState();
+        sink.acquire();
+        sink.preventBlocking();
+        sink.unblockTasks();
+        sink.release();
+    }
+
+    ## ExecutePushInternal: pushes the chunk at `start` through the operators after it and into the sink, as often as
+    ## they have more output for it and the budget allows. With -1 the final chunk goes into the sink.
+    func pushFrom(start: int, budget: ExecutionBudget): int {
+        let isFinal = start < 0 or start >= this.operatorCount;
+        let input: DataChunk = if (isFinal) { this.finalChunk } else { this.chunkAt(start) };
+        if (input.count == 0) {
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        while (true) {
+            var result = OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+            if (not isFinal) {
+                this.finalChunk.reset();
+                result = this.runOperators(input, start);
+                if (result == OPERATOR_RESULT_TYPE_FINISHED) {
+                    return result;
+                }
+            }
+            if (this.finalChunk.count > 0) {
+                this.startOperator();
+                let sinkInput = OperatorSinkInput(this.sink.sinkState(), this.localSink, this.interrupt);
+                let taken = this.sink.sink(this.context, this.finalChunk, sinkInput);
+                this.endOperator(-1);
+                if (taken == SINK_RESULT_TYPE_BLOCKED) {
+                    return OPERATOR_RESULT_TYPE_BLOCKED;
+                }
+                if (taken == SINK_RESULT_TYPE_FINISHED) {
+                    this.finishProcessing(EVERY_OPERATOR);
+                    return OPERATOR_RESULT_TYPE_FINISHED;
+                }
+            }
+            if (result == OPERATOR_RESULT_TYPE_NEED_MORE_INPUT or not budget.next()) {
+                return result;
+            }
+        }
+    }
+
+    ## PushFinalize: the source is exhausted.
+    safe func pushFinalize(): int {
+        let me = this;
+        if (me.finalized) {
+            throw InternalException("Calling PushFinalize on a pipeline that has been finalized already");
+        }
+        let input = OperatorSinkInput(me.sink.sinkState(), me.localSink, me.interrupt);
+        if (me.sink.combine(me.context, input) == SINK_COMBINE_RESULT_TYPE_BLOCKED) {
+            return PIPELINE_EXECUTE_INTERRUPTED;
+        }
+        me.finalized = true;
+        for (i in 0..me.states.length()) {
+            let state = me.states[i];
+            state.finish();
+        }
+        return PIPELINE_EXECUTE_FINISHED;
+    }
+
+    ## GoToSource: back to the start, unless an operator has more output: then to the last of those.
+    safe func goBack(start: int): int {
+        let me = this;
+        let count = me.inProcess.length();
+        if (count == 0) {
+            return start;
+        }
+        let last = me.inProcess[count - 1];
+        me.inProcess.pop();
+        return last;
+    }
+
+    ## Execute(input, result, initial_idx): one chunk out of the last operator, in the final chunk.
+    safe func runOperators(input: DataChunk, start: int): int {
+        let me = this;
+        var current = this.goBack(start);
+        if (current == start) {
+            current = current + 1;
+        }
+        while (true) {
+            this.checkInterrupted();
+            if (current == start) {
+                # back at the start: it needs more input
+                return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+            }
+            let chunk = this.chunkAt(current);
+            chunk.reset();
+            let before: DataChunk = if (current == start + 1) { input } else { this.chunkAt(current - 1) };
+            let op = me.pipeline.operators[current - 1];
+            let state = me.states[current - 1];
+            this.startOperator();
+            let result = op.execute(me.context, before, chunk, op.operatorState(), state);
+            this.endOperator(chunk.count);
+            if (result == OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT) {
+                me.inProcess.push(current);
+            } else if (result == OPERATOR_RESULT_TYPE_FINISHED) {
+                this.finishProcessing(current);
+                return result;
+            }
+            if (chunk.count == 0) {
+                current = this.goBack(start);
+            } else {
+                current = current + 1;
+                if (current > me.operatorCount) {
+                    break;
+                }
+            }
+        }
+        return if (me.inProcess.length() == 0) {
+            OPERATOR_RESULT_TYPE_NEED_MORE_INPUT
+        } else {
+            OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT
+        };
+    }
+
+    func fetchFromSource(chunk: DataChunk): int {
+        this.startOperator();
+        let input = OperatorSourceInput(this.pipeline.sourceState(), this.localSource, this.interrupt);
+        let result = this.source.getData(this.context, chunk, input);
+        this.endOperator(chunk.count);
+        return result;
+    }
+}

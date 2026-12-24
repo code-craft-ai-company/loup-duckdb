@@ -1,0 +1,665 @@
+@mode(host.dual)
+
+# Takes a plan apart into the relations that joins may put in another order, and the conditions between them. What lies
+# below such a relation is a join order of its own.
+# Upstream: src/optimizer/join_order/relation_manager.cpp,
+# src/include/duckdb/optimizer/join_order/relation_manager.hpp.
+# Left out: PrintRelationStats. Upstream also keeps the parent of each relation, to take the relation out of it.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LIMIT_NODE_TYPE_CONSTANT_VALUE, LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_DUMMY_SCAN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT, LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EXPRESSION_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_UNION, LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST, LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_BOUND_REF, EXPRESSION_TYPE_CONJUNCTION_AND, JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT,
+    JOIN_TYPE_MARK, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI,
+    JOIN_TYPE_SINGLE);
+from common.exception import (InternalException, NotImplementedException);
+from common.numeric import (addWrap, mulWrap, uint64ToString, unsignedToDouble);
+from common.types.hugeint import (doubleToUnsigned);
+from optimizer.join_order.cardinality_estimator import (DEFAULT_SEMI_ANTI_SELECTIVITY);
+from optimizer.join_order.filter_info import (FilterInfo);
+from optimizer.join_order.join_relation import (JoinRelationSet, JoinRelationSetManager, RelationNumbers);
+from optimizer.join_order.relation_statistics_helper import (RelationStats, statsOfAggregate, statsOfEmptyResult,
+    statsOfFixedOperator, statsOfGet, statsOfProjection, statsOfRows, statsOfWindow, unsignedMax, unsignedMin);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_conjunction_expression import (BoundConjunctionExpression);
+from planner.expression_iterator import (ExpressionAction, visitExpressionClass);
+from planner.expression_map import (ExpressionMap);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (estimateBelow, LogicalOperator);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cte import (LogicalCTE);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_join import (tableReferences);
+from planner.operator.logical_limit import (LogicalLimit);
+
+## What a join order knows of the plan around it: the fields of JoinOrderOptimizer.
+pub class JoinOrderState {
+    pub let context: ClientContextBase;
+    pub var depth: int = 1;
+    ## By the table index of the CTE.
+    pub var cteStats: dict[int, RelationStats] = {};
+    pub var recursiveCtes: dict[int, bool] = {};
+    pub var delimStats: RelationStats? = None;
+
+    pub func constructor(context: ClientContextBase) { this.context = context; }
+
+    ## CreateChildOptimizer
+    pub func child(): JoinOrderState {
+        let out = JoinOrderState(this.context);
+        out.inherit(this);
+        return out;
+    }
+
+    safe func inherit(parent: JoinOrderState) {
+        let me = this;
+        me.depth = parent.depth + 1;
+        me.cteStats = parent.cteStats;
+        me.recursiveCtes = parent.recursiveCtes;
+        me.delimStats = parent.delimStats;
+    }
+
+    pub safe func addCteStats(index: int, stats: RelationStats) {
+        let me = this;
+        if (not me.cteStats.containsKey(index)) {
+            me.cteStats[index] = stats;
+        }
+    }
+
+    pub safe func addRecursiveCte(index: int) {
+        let me = this;
+        me.recursiveCtes[index] = true;
+    }
+
+    pub safe func setDelimStats(stats: RelationStats) {
+        let me = this;
+        me.delimStats = Some(stats);
+    }
+
+    ## GetMaterializedCTEStats
+    pub func statsOfCte(index: int): RelationStats {
+        if (not this.cteStats.containsKey(index)) {
+            throw InternalException("Unable to find materialized CTE stats with index " + uint64ToString(index));
+        }
+        return this.cteStats[index];
+    }
+
+    ## GetDelimScanStats
+    pub func statsOfDelimScan(): RelationStats {
+        match (this.delimStats) {
+            Some(stats) => { return stats; }
+            None => { throw InternalException("Unable to find delim scan stats!"); }
+        }
+    }
+}
+
+## JoinOrderOptimizer::Optimize for a part of a plan, whose statistics go into `stats`.
+pub abstract class SubplanOptimizer {
+    pub func constructor() {}
+
+    pub abstract func optimized(plan: LogicalOperator, state: JoinOrderState, stats: RelationStats): LogicalOperator;
+}
+
+func needsRelation(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXPRESSION_GET
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE;
+}
+
+func isNonReorderable(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN;
+}
+
+func isSemiOrAnti(joinType: int): bool { return joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_ANTI; }
+
+class ColumnSeen : ExpressionAction {
+    pub var isSeen: bool = false;
+
+    pub func constructor() { super(); }
+
+    pub override modifier func apply(expression: Expression) { this.isSeen = true; }
+}
+
+func hasColumn(expression: Expression): bool {
+    let seen = ColumnSeen();
+    visitExpressionClass(expression, EXPRESSION_CLASS_BOUND_COLUMN_REF, seen);
+    return seen.isSeen;
+}
+
+## JoinIsReorderable, of a comparison join: whether a condition has columns on both sides.
+func isReorderable(op: LogicalOperator): bool {
+    let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+    if (join.joinType != JOIN_TYPE_INNER and not isSemiOrAnti(join.joinType)) {
+        return false;
+    }
+    for (condition in join.conditions) {
+        if (hasColumn(condition.left) and hasColumn(condition.right)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func hasNonReorderableChild(op: LogicalOperator): bool {
+    var below = op;
+    while (below.children.length() == 1) {
+        if (needsRelation(below.operatorType) or isNonReorderable(below.operatorType)) {
+            return true;
+        }
+        let child = below.children[0];
+        below = child;
+        if (child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN and not isReorderable(child)) {
+            return true;
+        }
+    }
+    return below.children.length() == 0;
+}
+
+## The operators between a relation and the join above it.
+class RelationPath {
+    ## The highest one, which moves with the relation.
+    pub let top: LogicalOperator;
+    pub var op: LogicalOperator;
+    ## The number of filters that say something about the relation itself.
+    pub var filterCount: int = 0;
+    ## The rows of the lowest LIMIT, unsigned; none without a constant.
+    pub var limit: int = -1;
+
+    pub func constructor(top: LogicalOperator) {
+        this.top = top;
+        this.op = top;
+    }
+
+    pub modifier func goDown() {
+        let op = this.op;
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER and hasNonReorderableChild(op)) {
+            this.filterCount = this.filterCount + 1;
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT) {
+            let limit: LogicalLimit = op as LogicalLimit;
+            let isConstant = limit.limit.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE;
+            this.limit = if (isConstant) { limit.limit.constantValue() } else { -1 };
+        }
+        this.op = op.children[0];
+    }
+
+    ## Takes the filters above into account.
+    pub func applyFilters(stats: RelationStats, least: float = 0.0) {
+        if (this.filterCount > 0) {
+            stats.applyDefaultSelectivity(least);
+        }
+    }
+
+    ## ModifyStatsIfLimit
+    pub func applyLimit(stats: RelationStats) { stats.setCardinality(unsignedMin(this.limit, stats.cardinality)); }
+}
+
+func setEstimate(op: LogicalOperator, cardinality: int) {
+    let changed = op;
+    safe {
+        changed.setEstimatedCardinality(cardinality);
+    }
+}
+
+pub class RelationManager {
+    let optimizer: SubplanOptimizer;
+    let state: JoinOrderState;
+    pub var relations: list[LogicalOperator] = [];
+    pub var stats: list[RelationStats] = [];
+    ## Whether a cross product may be put next to a relation: not next to the right side of a SEMI or ANTI join.
+    pub var allowed: list[bool] = [];
+    ## The relation of each table of the plan, by its index.
+    var mapping: dict[int, int] = {};
+    ## The filters and joins that have conditions.
+    var filterOperators: list[LogicalOperator] = [];
+
+    pub func constructor(optimizer: SubplanOptimizer, state: JoinOrderState) {
+        this.optimizer = optimizer;
+        this.state = state;
+    }
+
+    pub func count(): int { return this.relations.length(); }
+
+    modifier func addToList(op: LogicalOperator, stats: RelationStats) {
+        this.relations.push(op);
+        this.stats.push(stats);
+        this.allowed.push(true);
+        setEstimate(op, stats.cardinality);
+    }
+
+    ## AddAggregateOrWindowRelation
+    modifier func addByBindings(op: LogicalOperator, stats: RelationStats) {
+        let relation = this.count();
+        for (table in tableReferences(op)) {
+            if (not this.mapping.containsKey(table)) {
+                this.mapping[table] = relation;
+            }
+        }
+        this.addToList(op, stats);
+    }
+
+    ## AddRelation
+    modifier func addRelation(op: LogicalOperator, stats: RelationStats) {
+        let relation = this.count();
+        let kind = op.operatorType;
+        var hasOneTable = kind != LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST
+            and not (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET and op.children.length() > 0);
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+            hasOneTable = join.joinType != JOIN_TYPE_MARK;
+        }
+        var tables = op.tableIndexes();
+        if (not hasOneTable or tables.length() == 0) {
+            tables = tableReferences(op);
+        } else {
+            tables = [tables[0]];
+        }
+        for (table in tables) {
+            this.mapping[table] = relation;
+        }
+        this.addToList(op, stats);
+    }
+
+    func childStats(op: LogicalOperator, child: int, state: JoinOrderState): RelationStats {
+        let parent = op;
+        let out = RelationStats();
+        let below = op.children[child];
+        let better = this.optimizer.optimized(below, state, out);
+        safe {
+            parent.setChildAt(child, better);
+        }
+        return out;
+    }
+
+    ## Optimizes a child on its own, and says what is known of it.
+    func optimizeChild(op: LogicalOperator, child: int): RelationStats {
+        let state = this.state.child();
+        return this.childStats(op, child, state);
+    }
+
+    ## A set operation, or a join that has to stay where it is.
+    modifier func addFixedOperator(path: RelationPath) {
+        let op = path.op;
+        var children: list[RelationStats] = [];
+        for (i in 0..op.children.length()) {
+            let own = this.optimizeChild(op, i);
+            children.push(own);
+        }
+        let stats = statsOfFixedOperator(op, children);
+        setEstimate(op, stats.cardinality);
+        path.applyFilters(stats, 1.0);
+        let top = path.top;
+        this.addRelation(top, stats);
+    }
+
+    ## AddRelationWithChildren
+    modifier func addWithChildren(path: RelationPath) {
+        let op = path.op;
+        let stats = this.optimizeChild(op, 0);
+        path.applyFilters(stats);
+        path.applyLimit(stats);
+        let top = path.top;
+        this.addRelation(top, stats);
+    }
+
+    modifier func addAggregate(path: RelationPath) {
+        let op = path.op;
+        let child = this.optimizeChild(op, 0);
+        let stats = statsOfAggregate(op as LogicalAggregate, child);
+        setEstimate(op, stats.cardinality);
+        path.applyFilters(stats);
+        let top = path.top;
+        this.addByBindings(top, stats);
+    }
+
+    modifier func addWindow(path: RelationPath) {
+        let op = path.op;
+        let child = this.optimizeChild(op, 0);
+        let stats = statsOfWindow(op, child);
+        setEstimate(op, stats.cardinality);
+        path.applyFilters(stats);
+        let top = path.top;
+        this.addByBindings(top, stats);
+    }
+
+    modifier func addGet(path: RelationPath) {
+        if (path.op.children.length() > 0) {
+            this.addWithChildren(path);
+            return;
+        }
+        let get: LogicalGet = path.op as LogicalGet;
+        let stats = statsOfGet(get, this.state.context);
+        path.applyFilters(stats, 1.0);
+        path.applyLimit(stats);
+        let top = path.top;
+        this.addRelation(top, stats);
+    }
+
+    modifier func addProjection(path: RelationPath) {
+        let op = path.op;
+        let child = this.optimizeChild(op, 0);
+        let stats = statsOfProjection(op, child);
+        setEstimate(op, stats.cardinality);
+        path.applyLimit(stats);
+        let top = path.top;
+        this.addRelation(top, stats);
+    }
+
+    ## The two parts of a common table expression, neither of which goes into this join order.
+    func optimizeCte(op: LogicalOperator) {
+        let cte: LogicalCTE = op as LogicalCTE;
+        let isRecursive = op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE;
+        let table = cte.tableIndex;
+        let first = this.optimizeChild(op, 0);
+        let firstRows = if (first.isInitialized) { first.cardinality } else { 0 };
+        let state = this.state.child();
+        state.addCteStats(table, first);
+        if (isRecursive) {
+            state.addRecursiveCte(table);
+        }
+        let second = this.childStats(op, 1, state);
+        let secondRows = if (second.isInitialized) { second.cardinality } else { 0 };
+        # nobody knows how often a recursive one runs: 1000 times
+        setEstimate(op, if (isRecursive) { addWrap(firstRows, mulWrap(secondRows, 1000)) } else { secondRows });
+    }
+
+    modifier func addDelimJoin(path: RelationPath) {
+        let op = path.op;
+        let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+        let left = this.optimizeChild(op, 0);
+        # the duplicates are eliminated as an aggregate does it
+        let nothing: list[Expression] = [];
+        let distinct = LogicalAggregate(-2, -1, nothing);
+        var groups: list[Expression] = [];
+        var grouping: list[int] = [];
+        for (i in 0..join.duplicateEliminatedColumns.length()) {
+            let column = join.duplicateEliminatedColumns[i];
+            let copied = column.copy();
+            groups.push(copied);
+            grouping.push(i);
+        }
+        safe {
+            distinct.setGroups(groups);
+            distinct.setGroupings(-1, [grouping], []);
+        }
+        let state = this.state.child();
+        state.setDelimStats(statsOfAggregate(distinct, left));
+        let right = this.childStats(op, 1, state);
+        let kind = join.joinType;
+        let stats = RelationStats();
+        if (kind == JOIN_TYPE_LEFT or kind == JOIN_TYPE_INNER or kind == JOIN_TYPE_OUTER or kind == JOIN_TYPE_SINGLE
+            or kind == JOIN_TYPE_MARK or isSemiOrAnti(kind)) {
+            stats.become(left);
+        } else if (kind == JOIN_TYPE_RIGHT or kind == JOIN_TYPE_RIGHT_SEMI or kind == JOIN_TYPE_RIGHT_ANTI) {
+            stats.become(right);
+        } else {
+            throw NotImplementedException("Unsupported join type");
+        }
+        if (isSemiOrAnti(kind) or kind == JOIN_TYPE_RIGHT_SEMI or kind == JOIN_TYPE_RIGHT_ANTI) {
+            let rest = unsignedToDouble(stats.cardinality) / DEFAULT_SEMI_ANTI_SELECTIVITY;
+            stats.setCardinality(unsignedMax(doubleToUnsigned(rest), 1));
+        }
+        let top = path.top;
+        this.addByBindings(top, stats);
+    }
+
+    ## Of a SEMI or ANTI join only the left side takes part in the order: the columns of the right side are gone after
+    ## it, so the whole right side is one relation.
+    modifier func extractJoin(op: LogicalOperator): bool {
+        let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+        let left = op.children[0];
+        let isLeftReorderable = this.extract(left);
+        if (not isSemiOrAnti(join.joinType)) {
+            let right = op.children[1];
+            return this.extract(right) and isLeftReorderable;
+        }
+        let stats = this.optimizeChild(op, 1);
+        let relation = this.count();
+        let right = op.children[1];
+        this.addRelation(right, stats);
+        this.allowed[relation] = false;
+        for (table in tableReferences(right)) {
+            this.mapping[table] = relation;
+        }
+        return isLeftReorderable;
+    }
+
+    ## ExtractJoinRelations: false when the joins above cannot be reordered.
+    pub modifier func extract(top: LogicalOperator): bool {
+        let path = RelationPath(top);
+        safe {
+            while (path.op.children.length() == 1 and not needsRelation(path.op.operatorType)) {
+                if (path.op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+                    let filter = path.op;
+                    this.filterOperators.push(filter);
+                }
+                path.goDown();
+            }
+        }
+        let op = path.op;
+        let kind = op.operatorType;
+        if (isNonReorderable(kind)) {
+            this.addFixedOperator(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            if (not isReorderable(op)) {
+                this.addFixedOperator(path);
+                return true;
+            }
+            this.filterOperators.push(op);
+            return this.extractJoin(op);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            let left = op.children[0];
+            let isLeftReorderable = this.extract(left);
+            let right = op.children[1];
+            return this.extract(right) and isLeftReorderable;
+        }
+        return this.addSource(path);
+    }
+
+    ## What has no joins to reorder.
+    modifier func addSource(path: RelationPath): bool {
+        let op = path.op;
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            this.addAggregate(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW) {
+            this.addWindow(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST) {
+            this.addWithChildren(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DUMMY_SCAN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXPRESSION_GET) {
+            let stats = statsOfRows(op, estimateBelow(op));
+            let top = path.top;
+            this.addRelation(top, stats);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            this.addGet(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            this.addProjection(path);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT) {
+            let stats = statsOfEmptyResult(op);
+            setEstimate(op, stats.cardinality);
+            let top = path.top;
+            this.addRelation(top, stats);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE
+            or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE) {
+            this.optimizeCte(op);
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+            let reference: LogicalCTERef = op as LogicalCTERef;
+            let stats = this.state.statsOfCte(reference.cteIndex);
+            setEstimate(op, stats.cardinality);
+            let top = path.top;
+            this.addRelation(top, stats);
+            return not this.state.recursiveCtes.containsKey(reference.cteIndex);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+            this.addDelimJoin(path);
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET) {
+            let stats = this.state.statsOfDelimScan();
+            setEstimate(op, stats.cardinality);
+            let top = path.top;
+            this.addByBindings(top, stats);
+            return true;
+        }
+        return false;
+    }
+
+    ## The relation of a table: the first one for a table that nobody knows, which is known from then on, as upstream's
+    ## `relation_mapping[table]` has it.
+    pub modifier func relationOf(table: int): int {
+        if (not this.mapping.containsKey(table)) {
+            this.mapping[table] = 0;
+        }
+        return this.mapping[table];
+    }
+
+    ## ExtractBindings: adds the relations that an expression has columns of; false when it has to stay where it is.
+    pub func findRelations(expression: Expression, out: RelationNumbers): bool {
+        if (expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            # The column of a subquery without correlated columns is not in the mapping: its filter goes back to the
+            # top.
+            let table = column.binding.tableIndex;
+            if (this.mapping.containsKey(table)) {
+                out.add(this.mapping[table]);
+            }
+        }
+        if (expression.exprType == EXPRESSION_TYPE_BOUND_REF) {
+            out.clear();
+            return false;
+        }
+        var isMovable = true;
+        for (i in 0..expression.childCount()) {
+            let child = expression.childAt(i);
+            if (not this.findRelations(child, out)) {
+                isMovable = false;
+            }
+        }
+        return isMovable;
+    }
+
+    pub func relationsIn(expression: Expression): RelationNumbers {
+        let out = RelationNumbers();
+        this.findRelations(expression, out);
+        return out;
+    }
+
+    ## The conditions of a SEMI or ANTI join as one, which needs all relations of its left side at once.
+    func filterOfSemiJoin(join: LogicalComparisonJoin, sets: JoinRelationSetManager): FilterInfo {
+        var comparisons: list[Expression] = [];
+        let left = RelationNumbers();
+        let right = RelationNumbers();
+        for (condition in join.conditions) {
+            let comparison = condition.asExpression();
+            comparisons.push(comparison);
+            let leftSide = condition.left;
+            let leftRelations = this.relationsIn(leftSide);
+            for (relation in leftRelations.relations) {
+                left.add(relation);
+            }
+            let rightSide = condition.right;
+            let rightRelations = this.relationsIn(rightSide);
+            for (relation in rightRelations.relations) {
+                right.add(relation);
+            }
+        }
+        let all = BoundConjunctionExpression(EXPRESSION_TYPE_CONJUNCTION_AND, comparisons);
+        let leftSet = sets.setOf(left.relations);
+        let rightSet = sets.setOf(right.relations);
+        let out = FilterInfo(all, sets.union(leftSet, rightSet), join.joinType);
+        out.setLeft(leftSet);
+        out.setRight(rightSet);
+        return out;
+    }
+
+    ## ExtractEdges: takes the conditions out of the plan, each once.
+    pub func takeFilters(sets: JoinRelationSetManager): list[FilterInfo] {
+        var out: list[FilterInfo] = [];
+        let seen = ExpressionMap();
+        for (op in this.filterOperators) {
+            if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+                let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+                if (isSemiOrAnti(join.joinType)) {
+                    let filter = this.filterOfSemiJoin(join, sets);
+                    out.push(filter);
+                } else {
+                    for (condition in join.conditions) {
+                        let comparison = condition.asExpression();
+                        var isNew = false;
+                        safe {
+                            isNew = seen.addKey(comparison);
+                        }
+                        if (isNew) {
+                            let relations = sets.setOf(this.relationsIn(comparison).relations);
+                            let filter = FilterInfo(comparison, relations, join.joinType);
+                            out.push(filter);
+                        }
+                    }
+                }
+                let none: list[JoinCondition] = [];
+                safe {
+                    join.setConditions(none);
+                }
+                continue;
+            }
+            var rest: list[Expression] = [];
+            for (expression in op.expressions) {
+                var isNew = false;
+                safe {
+                    isNew = seen.addKey(expression);
+                }
+                if (not isNew) {
+                    continue;
+                }
+                let relations = this.relationsIn(expression);
+                if (relations.isEmpty()) {
+                    # on a column that no relation has, such as the row number of a LIMIT
+                    rest.push(expression);
+                    continue;
+                }
+                let filter = FilterInfo(expression, sets.setOf(relations.relations));
+                out.push(filter);
+            }
+            let changed = op;
+            safe {
+                changed.setExpressions(rest);
+            }
+        }
+        return out;
+    }
+}

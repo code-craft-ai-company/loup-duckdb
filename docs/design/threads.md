@@ -19,6 +19,9 @@ with the kernel's futex. So the port uses real threads as upstream does, with th
   its class is `Sendable`, which allows no plain `var` field. The one place that starts threads hands over a
   `Sendable` box with the object inside. Everything beyond that is upstream's discipline: the same data has the same
   lock.
+- **Open until Loup fixes it (ask A14):** some releases of a list or dict with objects in it are not atomic, so threads
+  that only read the same `list` field of a shared object can free it. Programs with more than one worker thread are
+  only reliable with a runtime that has the fix; `tests/unit/parallel/pipelines_test.lpscr` shows whether it has.
 - **Lists and strings are values.** A list in a shared object is replaced or changed under the lock of that object.
 - **Errors.** A task catches what it throws and hands it to the executor (upstream's `ErrorManager` path, E09). A
   thread body never lets an exception out: it would end the thread and lose the error.

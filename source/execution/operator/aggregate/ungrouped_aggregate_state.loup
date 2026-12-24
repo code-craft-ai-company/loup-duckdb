@@ -1,0 +1,184 @@
+@mode(host.dual)
+
+# The states of aggregates of all rows: one state for each, without a hash table.
+# Upstream: src/include/duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp and its functions in
+# src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (Allocator);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.operator.aggregate.aggregate_filter import (AggregateFilterDataSet, aggregateObjectsOf);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from execution.operator.aggregate.grouped_aggregate_data import (aggregateAt);
+from function.aggregate_state import (constantState);
+from planner.expression import (Expression);
+from platform.allocator import (allocateBytes, freeBytes);
+from platform.thread import (Lock);
+from storage.arena_allocator import (ArenaAllocator);
+
+## UngroupedAggregateState
+pub class UngroupedStates implements Finalizable {
+    pub let objects: list[AggregateObject];
+    ## The address of the first state, and where the others are after it.
+    let address: int;
+    let size: int;
+    let offsets: list[int];
+    ## What the states have elsewhere.
+    pub let arena: ArenaAllocator;
+
+    pub func constructor(objects: list[AggregateObject], allocator: Allocator) {
+        var offsets: list[int] = [];
+        var size = 0;
+        for (i in 0..objects.length()) {
+            offsets.push(size);
+            size = size + objects[i].payloadSize;
+        }
+        this.objects = objects;
+        this.offsets = offsets;
+        this.size = size + 8;
+        this.address = allocateBytes(size + 8);
+        this.arena = ArenaAllocator(allocator);
+        for (i in 0..objects.length()) {
+            let functions = objects[i].calls();
+            functions.initialize(this.address + offsets[i]);
+        }
+    }
+
+    pub func stateAt(i: int): int { return this.address + this.offsets[i]; }
+
+    ## Sink: the arguments of aggregate `i` are the columns of the payload from `first` on.
+    pub func update(i: int, payload: DataChunk, first: int) {
+        let object = this.objects[i];
+        let functions = object.calls();
+        let data = AggregateInput(this.arena);
+        functions.updateOne(payload.data, first, object.inputCount, this.stateAt(i), data, payload.count);
+    }
+
+    ## The state of aggregate `i` of the other one goes into the one here.
+    pub func combine(i: int, other: UngroupedStates) {
+        let functions = this.objects[i].calls();
+        let source = constantState(other.stateAt(i));
+        let target = constantState(this.stateAt(i));
+        source.flatten(1);
+        target.flatten(1);
+        let data = AggregateInput(this.arena, true);
+        functions.combine(source, target, data, 1);
+    }
+
+    ## GlobalUngroupedAggregateState::Finalize: a row with the results, from this column on.
+    pub func finish(result: DataChunk, firstColumn: int = 0) {
+        result.setCardinality(1);
+        for (i in 0..this.objects.length()) {
+            let functions = this.objects[i].calls();
+            let state = constantState(this.stateAt(i));
+            let data = AggregateInput(this.arena);
+            functions.finish(state, data, result.data[firstColumn + i], 1, 0);
+        }
+    }
+
+    pub func finalize() {
+        for (i in 0..this.objects.length()) {
+            if (this.objects[i].hasStateDestructor) {
+                let functions = this.objects[i].calls();
+                let state = constantState(this.stateAt(i));
+                let data = AggregateInput(this.arena);
+                functions.destroyAll(state, data, 1);
+            }
+        }
+        freeBytes(this.address, this.size);
+    }
+}
+
+## GlobalUngroupedAggregateState: the states that those of all threads go into.
+pub class GlobalUngroupedStates {
+    let guard: Lock;
+    let allocator: Allocator;
+    pub let states: UngroupedStates;
+    ## The states of threads that are done: what is in their arenas may be used here.
+    var combined: list[UngroupedStates] = [];
+
+    pub func constructor(aggregates: list[Expression], allocator: Allocator) {
+        let objects = aggregateObjectsOf(aggregates);
+        this.guard = Lock();
+        this.allocator = allocator;
+        this.states = UngroupedStates(objects, allocator);
+    }
+
+    ## LocalUngroupedAggregateState
+    pub func makeLocal(): UngroupedStates { return UngroupedStates(this.states.objects, this.allocator); }
+
+    ## Combine for the aggregates that are not DISTINCT, and CombineDistinct for the others.
+    pub safe func combine(other: UngroupedStates, isDistinct: bool) {
+        let me = this;
+        me.guard.acquire();
+        try {
+            for (i in 0..me.states.objects.length()) {
+                if (me.states.objects[i].isDistinct() == isDistinct) {
+                    me.states.combine(i, other);
+                }
+            }
+            me.combined.push(other);
+        } finally {
+            me.guard.release();
+        }
+    }
+}
+
+## UngroupedAggregateExecuteState: computes the arguments.
+pub class UngroupedExecution {
+    let aggregates: list[Expression];
+    let executor: ExpressionExecutor;
+    let payload: DataChunk;
+    pub let filters: AggregateFilterDataSet;
+
+    pub func constructor(context: ClientContextBase, aggregates: list[Expression], inputTypes: list[LogicalType]) {
+        let executor = ExpressionExecutor(Some(context));
+        var types: list[LogicalType] = [];
+        for (i in 0..aggregates.length()) {
+            let aggregate = aggregateAt(aggregates, i);
+            for (k in 0..aggregate.children.length()) {
+                let child = aggregate.children[k];
+                types.push(child.returnType);
+                executor.addExpression(child);
+            }
+        }
+        let payload = DataChunk();
+        payload.initialize(types);
+        let objects = aggregateObjectsOf(aggregates);
+        this.aggregates = aggregates;
+        this.executor = executor;
+        this.payload = payload;
+        this.filters = AggregateFilterDataSet(context, objects, inputTypes);
+    }
+
+    ## Reset, and Sink: the rows go into all states but those of DISTINCT aggregates.
+    pub func sink(states: UngroupedStates, input: DataChunk) {
+        let payload = this.payload;
+        payload.reset();
+        var next = 0;
+        for (i in 0..this.aggregates.length()) {
+            let aggregate = aggregateAt(this.aggregates, i);
+            let first = next;
+            next = next + aggregate.children.length();
+            if (aggregate.isDistinct()) {
+                continue;
+            }
+            var count = input.count;
+            if (aggregate.filter == None) {
+                this.executor.setChunk(input);
+            } else {
+                let filter = this.filters.filterOf(i);
+                count = filter.applyFilter(input);
+                this.executor.setChunk(filter.filteredPayload);
+            }
+            payload.setCardinality(count);
+            for (column in first..next) {
+                this.executor.executeExpression(column, count, payload.data[column]);
+            }
+            states.update(i, payload, first);
+        }
+    }
+}

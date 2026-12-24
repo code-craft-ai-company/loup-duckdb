@@ -1,0 +1,600 @@
+@mode(host.dual)
+
+# Runs a physical plan: cuts it into pipelines, orders their events and works on the tasks until all are done.
+# Upstream: src/parallel/executor.cpp, src/include/duckdb/execution/executor.hpp.
+# `release` ends a query in any state: it cuts what points in circles (docs/design/execution.md).
+# Not ported here: VerifyPipelines and VerifyScheduledEvents, which only a debug build of upstream runs; the pipeline
+# executor of the root pipeline, which upstream makes and never uses.
+# Not ported here yet: Flush of the profilers (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (META_PIPELINE_TYPE_JOIN_BUILD, PENDING_EXECUTION_RESULT_BLOCKED,
+    PENDING_EXECUTION_RESULT_EXECUTION_ERROR, PENDING_EXECUTION_RESULT_EXECUTION_FINISHED,
+    PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE, PENDING_EXECUTION_RESULT_RESULT_NOT_READY,
+    PENDING_EXECUTION_RESULT_RESULT_READY, PHYSICAL_OPERATOR_TYPE_RESULT_COLLECTOR, TASK_EXECUTION_MODE_PROCESS_ALL,
+    TASK_EXECUTION_MODE_PROCESS_PARTIAL, TASK_EXECUTION_RESULT_TASK_BLOCKED, TASK_EXECUTION_RESULT_TASK_ERROR,
+    TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.error_data import (ErrorData);
+from common.exception import (InternalException);
+from execution.physical_operator import (MetaPipeline, MetaPipelineList, PhysicalOperator, Pipeline, PipelineBuildState,
+    PipelineList);
+from execution.progress_data import (ProgressData);
+from execution.task_error_manager import (TaskErrorManager);
+from parallel.event import (Event, ExecutorBase);
+from parallel.executor_task import (ExecutorTask);
+from parallel.pipeline_event import (PipelineCompleteEvent, PipelineEvent, PipelineFinishEvent, PipelineInitializeEvent,
+    PipelinePrepareFinishEvent);
+from parallel.task import (ProducerToken, EngineTask);
+from parallel.task_scheduler import (TaskScheduler, yieldThread);
+from platform.thread import (AtomicWord, Lock, Signal);
+from platform.time import (monotonicNanos);
+
+## WAIT_TIME, in microseconds
+const WAIT_MICROS: int = 20000;
+
+## PipelineEventStack
+class EventStack {
+    pub let pipeline: Pipeline;
+    pub let initialize: Event;
+    pub let run: Event;
+    pub let prepareFinish: Event;
+    pub let finish: Event;
+    pub let complete: Event;
+
+    pub func constructor(pipeline: Pipeline, initialize: Event, run: Event, prepareFinish: Event, finish: Event,
+        complete: Event) {
+        this.pipeline = pipeline;
+        this.initialize = initialize;
+        this.run = run;
+        this.prepareFinish = prepareFinish;
+        this.finish = finish;
+        this.complete = complete;
+    }
+}
+
+## ScheduleEventData
+class EventSchedule {
+    pub var events: list[Event] = [];
+    ## event_map, with the place of each pipeline by its id.
+    pub var stacks: list[EventStack] = [];
+    var places: dict[int, int] = {};
+
+    pub func constructor() {}
+
+    pub safe func addEvent(event: Event) {
+        let me = this;
+        me.events.push(event);
+    }
+
+    pub safe func addStack(stack: EventStack) {
+        let me = this;
+        me.places[stack.pipeline.id] = me.stacks.length();
+        me.stacks.push(stack);
+    }
+
+    pub func hasStack(pipeline: Pipeline): bool { return this.places.containsKey(pipeline.id); }
+
+    pub func stackOf(pipeline: Pipeline): EventStack {
+        if (not this.hasStack(pipeline)) {
+            throw InternalException("A pipeline without events");
+        }
+        return this.stacks[this.places[pipeline.id]];
+    }
+}
+
+## SchedulePipeline: the events of all pipelines of a meta-pipeline and what they depend on.
+func addMetaPipeline(schedule: EventSchedule, metaPipeline: MetaPipeline, isInitial: bool) {
+    let base = metaPipeline.basePipeline();
+    let initialize = PipelineInitializeEvent(base);
+    let run = PipelineEvent(base);
+    let prepareFinish = PipelinePrepareFinishEvent(base);
+    let finish = PipelineFinishEvent(base);
+    let complete = PipelineCompleteEvent(base.executor, isInitial);
+    schedule.addEvent(initialize);
+    schedule.addEvent(run);
+    schedule.addEvent(prepareFinish);
+    schedule.addEvent(finish);
+    schedule.addEvent(complete);
+    run.addDependency(initialize);
+    prepareFinish.addDependency(run);
+    finish.addDependency(prepareFinish);
+    complete.addDependency(finish);
+    for (i in 1..metaPipeline.pipelines.length()) {
+        let pipeline = metaPipeline.pipelines[i];
+        let own = PipelineEvent(pipeline);
+        match (metaPipeline.finishGroupOf(pipeline)) {
+            Some(group) => {
+                # finished together with another one, after the first
+                let other = schedule.stackOf(group);
+                own.addDependency(finish);
+                other.prepareFinish.addDependency(own);
+                let stack = EventStack(pipeline, initialize, own, other.prepareFinish, other.finish, complete);
+                schedule.addStack(stack);
+            }
+            None => {
+                if (metaPipeline.hasFinishEvent(pipeline)) {
+                    # finished on its own, though into the same sink
+                    let ownPrepare = PipelinePrepareFinishEvent(pipeline);
+                    let ownFinish = PipelineFinishEvent(pipeline);
+                    schedule.addEvent(ownPrepare);
+                    schedule.addEvent(ownFinish);
+                    own.addDependency(finish);
+                    ownPrepare.addDependency(own);
+                    ownFinish.addDependency(ownPrepare);
+                    complete.addDependency(ownFinish);
+                    let stack = EventStack(pipeline, initialize, own, ownPrepare, ownFinish, complete);
+                    schedule.addStack(stack);
+                } else {
+                    own.addDependency(initialize);
+                    prepareFinish.addDependency(own);
+                    let stack = EventStack(pipeline, initialize, own, prepareFinish, finish, complete);
+                    schedule.addStack(stack);
+                }
+            }
+        }
+        schedule.addEvent(own);
+    }
+    let baseStack = EventStack(base, initialize, run, prepareFinish, finish, complete);
+    schedule.addStack(baseStack);
+    for (i in 0..metaPipeline.pipelines.length()) {
+        let pipeline = metaPipeline.pipelines[i];
+        if (pipeline.sourceOperator().initializesOnSchedule()) {
+            pipeline.resetSource(true);
+        }
+    }
+}
+
+## The builds of joins into the same pipeline go together: all combine before one prepares to finalize, and all prepare,
+## which says how much memory each needs, before one finalizes.
+func alignJoinBuilds(schedule: EventSchedule, metaPipeline: MetaPipeline) {
+    let children = metaPipeline.children;
+    for (i in 0..children.length()) {
+        let first = children[i];
+        if (first.kind != META_PIPELINE_TYPE_JOIN_BUILD) {
+            continue;
+        }
+        let firstStack = schedule.stackOf(first.basePipeline());
+        for (k in 0..children.length()) {
+            let second = children[k];
+            if (k == i or second.kind != META_PIPELINE_TYPE_JOIN_BUILD
+                or first.parentPipeline() != second.parentPipeline()) {
+                continue;
+            }
+            let secondStack = schedule.stackOf(second.basePipeline());
+            firstStack.prepareFinish.addDependency(secondStack.run);
+            firstStack.finish.addDependency(secondStack.prepareFinish);
+        }
+    }
+}
+
+## ScheduleEventsInternal, but for starting them.
+func orderEvents(metaPipelines: list[MetaPipeline], isInitial: bool): list[Event] {
+    let schedule = EventSchedule();
+    for (i in 0..metaPipelines.length()) {
+        let metaPipeline = metaPipelines[i];
+        addMetaPipeline(schedule, metaPipeline, isInitial);
+    }
+    # Upstream walks a hash table of addresses here, which is mostly the last one first. It says which of the pipelines
+    # that wait for the same one starts first.
+    let last = schedule.stacks.length() - 1;
+    for (i in 0..schedule.stacks.length()) {
+        let stack = schedule.stacks[last - i];
+        for (k in 0..stack.pipeline.dependencies.length()) {
+            let dependency = stack.pipeline.dependencies[k];
+            if (schedule.hasStack(dependency)) {
+                stack.run.addDependency(schedule.stackOf(dependency).complete);
+            }
+        }
+        for (k in 0..stack.pipeline.intraDependencies.length()) {
+            let dependency = stack.pipeline.intraDependencies[k];
+            stack.run.addDependency(schedule.stackOf(dependency).run);
+        }
+    }
+    for (i in 0..metaPipelines.length()) {
+        let metaPipeline = metaPipelines[i];
+        alignJoinBuilds(schedule, metaPipeline);
+    }
+    return schedule.events;
+}
+
+pub class Executor : ExecutorBase {
+    var plan: PhysicalOperator? = None;
+    let lock: Lock;
+    ## The meta-pipelines without a parent, whose sink is no operator of the plan.
+    var root: MetaPipeline? = None;
+    let buildState: PipelineBuildState;
+    ## All pipelines, for the progress.
+    var pipelines: list[Pipeline] = [];
+    var events: list[Event] = [];
+    let producer: ProducerToken;
+    let errors: TaskErrorManager;
+    let completedPipelines: AtomicWord;
+    var totalPipelines: int = 0;
+    var cancelled: bool = false;
+    ## PendingExecutionResult
+    var result: int = PENDING_EXECUTION_RESULT_RESULT_NOT_READY;
+    ## What the thread that runs the query works on.
+    var current: EngineTask? = None;
+    ## The tasks that wait for a call to their InterruptState.
+    var descheduled: list[EngineTask] = [];
+    let rescheduled: Signal;
+    ## Tasks that are not destroyed yet.
+    let taskCount: AtomicWord;
+    ## In microseconds.
+    let blockedTime: AtomicWord;
+    var released: bool = false;
+
+    pub func constructor(context: ClientContextBase) {
+        super(context);
+        this.lock = Lock();
+        this.buildState = PipelineBuildState();
+        this.producer = context.taskScheduler().createProducer();
+        this.errors = TaskErrorManager();
+        this.completedPipelines = AtomicWord();
+        this.rescheduled = Signal();
+        this.taskCount = AtomicWord();
+        this.blockedTime = AtomicWord();
+    }
+
+    ## Initialize: cuts the plan up and starts what can start. An executor runs one plan.
+    pub safe func initialize(plan: PhysicalOperator) {
+        let me = this;
+        me.plan = Some(plan);
+        let root = MetaPipeline(this, me.buildState, None);
+        me.root = Some(root);
+        root.build(plan);
+        root.makeReady();
+        for (i in 0..me.buildState.recursiveCtes.length()) {
+            let inner = me.buildState.recursiveCtes[i];
+            inner.makeReady();
+        }
+        let all = MetaPipelineList();
+        root.collectMetaPipelines(all, true, true);
+        me.totalPipelines = all.items.length();
+        let pipelines = PipelineList();
+        root.collectPipelines(pipelines, true);
+        me.pipelines = pipelines.items;
+        let events = orderEvents(all.items, true);
+        me.events = events;
+        startEvents(events);
+    }
+
+    ## ReschedulePipelines: runs pipelines again, for a recursive CTE; gives their events.
+    pub func reschedulePipelines(metaPipelines: list[MetaPipeline]): list[Event] {
+        let events = orderEvents(metaPipelines, false);
+        startEvents(events);
+        return events;
+    }
+
+    pub override func producerToken(): ProducerToken { return this.producer; }
+
+    pub override safe func addEvent(event: Event): void {
+        let me = this;
+        me.lock.acquire();
+        if (not me.cancelled) {
+            me.events.push(event);
+        }
+        me.lock.release();
+    }
+
+    pub override func completePipeline(): void { this.completedPipelines.add(1); }
+
+    pub override func registerTask(): void { this.taskCount.add(1); }
+
+    pub override func unregisterTask(): void { this.taskCount.add(-1); }
+
+    # ---- errors
+
+    ## PushError: also stops the other pipelines of the query.
+    pub override func pushError(error: ErrorData): void {
+        this.errors.pushError(error);
+        this.context.setInterrupted(true);
+    }
+
+    pub override func hasError(): bool { return this.errors.hasError(); }
+
+    pub func firstError(): ErrorData { return this.errors.firstError(); }
+
+    ## The first error of any pipeline, if there is one.
+    pub func throwIfFailed() {
+        if (this.hasError()) {
+            this.throwError();
+        }
+    }
+
+    func throwError() { this.errors.throwError(); }
+
+    # ---- tasks that block
+
+    pub override safe func addToBeRescheduled(task: EngineTask): void {
+        let me = this;
+        me.lock.acquire();
+        let cancelled = me.cancelled;
+        if (not cancelled and me.descheduledPlace(task) < 0) {
+            me.descheduled.push(task);
+        }
+        me.lock.release();
+        if (cancelled) {
+            task.destroy();
+        }
+    }
+
+    func descheduledPlace(task: EngineTask): int {
+        for (i in 0..this.descheduled.length()) {
+            if (this.descheduled[i] == task) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    modifier func dropDescheduled(place: int) {
+        var kept: list[EngineTask] = [];
+        for (i in 0..this.descheduled.length()) {
+            if (i != place) {
+                let task = this.descheduled[i];
+                kept.push(task);
+            }
+        }
+        this.descheduled = kept;
+    }
+
+    ## RescheduleTask. The call may come before the thread of the task has put it aside: this waits for that.
+    pub override safe func rescheduleTask(task: EngineTask): void {
+        let me = this;
+        let own: ExecutorTask = task as ExecutorTask;
+        while (true) {
+            me.lock.acquire();
+            if (me.cancelled or own.isDestroyed()) {
+                me.lock.release();
+                return;
+            }
+            let place = me.descheduledPlace(task);
+            if (place >= 0) {
+                me.dropDescheduled(place);
+                me.scheduler.scheduleTask(me.producer, task);
+                me.rescheduled.notifyOne();
+                me.lock.release();
+                return;
+            }
+            me.lock.release();
+            yieldThread();
+        }
+    }
+
+    pub func hasStreamingResultCollector(): bool {
+        match (this.plan) {
+            Some(plan) => {
+                return plan.operatorType == PHYSICAL_OPERATOR_TYPE_RESULT_COLLECTOR and plan.isStreamingCollector();
+            }
+            None => { return false; }
+        }
+    }
+
+    ## ResultCollectorIsBlocked, with the lock held: nothing goes on until the client fetches rows.
+    func resultCollectorIsBlocked(): bool {
+        if (not this.hasStreamingResultCollector() or this.completedPipelines.load() + 1 != this.totalPipelines) {
+            return false;
+        }
+        for (i in 0..this.descheduled.length()) {
+            if (this.descheduled[i].taskBlockedOnResult()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## WaitForTask: until a task that blocked can go on, but not for long.
+    pub func waitForTask() {
+        let begin = monotonicNanos();
+        this.lock.acquire();
+        let waited = (monotonicNanos() - begin) / 1000;
+        if (this.descheduled.length() == 0 or this.resultCollectorIsBlocked()) {
+            this.blockedTime.add(waited);
+        } else {
+            this.blockedTime.add(waited + WAIT_MICROS);
+            this.rescheduled.waitFor(this.lock, WAIT_MICROS);
+        }
+        this.lock.release();
+    }
+
+    # ---- running
+
+    ## ExecutionIsFinished
+    pub func isFinished(): bool {
+        return this.completedPipelines.load() >= this.totalPipelines or this.hasError();
+    }
+
+    ## ExecuteTask: a step of the query, in this thread; PendingExecutionResult. With `dryRun` it only looks.
+    pub safe func executeTask(dryRun: bool = false): int {
+        let me = this;
+        if (me.result != PENDING_EXECUTION_RESULT_RESULT_NOT_READY and this.isFinished()) {
+            return me.result;
+        }
+        if (me.completedPipelines.load() < me.totalPipelines) {
+            var hasTask = false;
+            if (not dryRun) {
+                hasTask = this.takeTask();
+            }
+            if (not hasTask and not this.hasError()) {
+                return this.whyNoTask();
+            }
+            if (hasTask) {
+                this.stepTask();
+            }
+            if (not this.hasError()) {
+                this.shareTask();
+                return PENDING_EXECUTION_RESULT_RESULT_NOT_READY;
+            }
+            me.result = PENDING_EXECUTION_RESULT_EXECUTION_ERROR;
+            this.cancelTasks();
+            this.throwError();
+        }
+        if (this.hasError()) {
+            me.result = PENDING_EXECUTION_RESULT_EXECUTION_ERROR;
+            this.throwError();
+        }
+        me.result = PENDING_EXECUTION_RESULT_EXECUTION_FINISHED;
+        return me.result;
+    }
+
+    ## Whether there is a task to work on, the one it has or the next.
+    safe func takeTask(): bool {
+        let me = this;
+        match (me.current) {
+            Some(task) => { return true; }
+            None => {}
+        }
+        let scheduler: TaskScheduler = me.scheduler;
+        me.current = scheduler.taskFromProducer(me.producer);
+        match (me.current) {
+            Some(task) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    func whyNoTask(): int {
+        this.lock.acquire();
+        let isBlocked = this.descheduled.length() > 0;
+        let isReady = isBlocked and this.resultCollectorIsBlocked();
+        this.lock.release();
+        if (not isBlocked) {
+            return PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE;
+        }
+        return if (isReady) { PENDING_EXECUTION_RESULT_RESULT_READY } else { PENDING_EXECUTION_RESULT_BLOCKED };
+    }
+
+    safe func stepTask() {
+        let me = this;
+        match (me.current) {
+            Some(task) => {
+                let result = task.execute(TASK_EXECUTION_MODE_PROCESS_PARTIAL);
+                if (result == TASK_EXECUTION_RESULT_TASK_BLOCKED) {
+                    me.current = None;
+                    task.deschedule();
+                } else if (result == TASK_EXECUTION_RESULT_TASK_FINISHED) {
+                    me.current = None;
+                    task.destroy();
+                } else if (result == TASK_EXECUTION_RESULT_TASK_ERROR and not this.hasError()) {
+                    throw InternalException("A task executed within Executor::ExecuteTask, from own producer, returned "
+                        + "TASK_ERROR without setting error on the Executor");
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## With scheduler_process_partial the task goes back to the queue after each step.
+    safe func shareTask() {
+        let me = this;
+        if (not me.scheduler.processesPartially()) {
+            return;
+        }
+        match (me.current) {
+            Some(task) => {
+                me.current = None;
+                me.scheduler.scheduleTask(me.producer, task);
+            }
+            None => {}
+        }
+    }
+
+    ## WorkOnTasks: until the queue of the query is empty.
+    pub func workOnTasks() {
+        while (true) {
+            let scheduler: TaskScheduler = this.scheduler;
+            match (scheduler.taskFromProducer(this.producer)) {
+                Some(task) => {
+                    let result = task.execute(TASK_EXECUTION_MODE_PROCESS_ALL);
+                    if (result == TASK_EXECUTION_RESULT_TASK_BLOCKED) {
+                        task.deschedule();
+                    } else {
+                        task.destroy();
+                    }
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    ## CancelTasks: nothing new starts, and it returns when nothing runs any more.
+    pub safe func cancelTasks() {
+        let me = this;
+        match (me.current) {
+            Some(task) => {
+                me.current = None;
+                task.destroy();
+            }
+            None => {}
+        }
+        me.lock.acquire();
+        me.cancelled = true;
+        let waiting = me.descheduled;
+        me.descheduled = [];
+        me.lock.release();
+        for (i in 0..waiting.length()) {
+            let task = waiting[i];
+            task.destroy();
+        }
+        while (me.taskCount.load() > 0) {
+            this.workOnTasks();
+            yieldThread();
+        }
+    }
+
+    ## ~Executor. A query that is not at its end is cancelled.
+    pub safe func release() {
+        let me = this;
+        if (me.released) {
+            return;
+        }
+        me.released = true;
+        if (not this.isFinished()) {
+            me.context.setInterrupted(true);
+        }
+        this.cancelTasks();
+        for (i in 0..me.events.length()) {
+            let event = me.events[i];
+            event.release();
+        }
+        me.events = [];
+        me.pipelines = [];
+        match (me.root) {
+            Some(root) => { root.release(); }
+            None => {}
+        }
+        me.root = None;
+        me.buildState.release();
+        me.scheduler.removeProducer(me.producer);
+    }
+
+    # ---- progress
+
+    ## GetPipelinesProgress: adds to `progress`; how many pipelines cannot say.
+    pub func addProgress(progress: ProgressData): int {
+        var invalid = 0;
+        for (i in 0..this.pipelines.length()) {
+            let pipeline = this.pipelines[i];
+            if (not pipeline.hasSink()) {
+                continue;
+            }
+            let part = pipeline.progress();
+            if (part.isValid()) {
+                progress.add(part);
+            } else {
+                invalid = invalid + 1;
+            }
+        }
+        return invalid;
+    }
+}
+
+## Those that wait for none start.
+func startEvents(events: list[Event]) {
+    for (i in 0..events.length()) {
+        let event = events[i];
+        if (not event.hasDependencies()) {
+            event.schedule();
+        }
+    }
+}

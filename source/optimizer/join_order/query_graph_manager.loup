@@ -1,0 +1,355 @@
+@mode(host.dual)
+
+# Makes the hypergraph of a join order, and the plan of the order that the plan enumerator finds in it.
+# Upstream: src/optimizer/join_order/query_graph_manager.cpp,
+# src/include/duckdb/optimizer/join_order/query_graph_manager.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_CLASS_BOUND_COMPARISON,
+    EXPRESSION_CLASS_BOUND_CONJUNCTION, EXPRESSION_TYPE_CONJUNCTION_OR, JOIN_TYPE_ANTI, JOIN_TYPE_INNER,
+    JOIN_TYPE_SEMI);
+from common.enums.expression_type import (flipComparison);
+from common.exception import (InternalException);
+from optimizer.join_order.filter_info import (FilterInfo);
+from optimizer.join_order.join_node import (DPJoinNode);
+from optimizer.join_order.join_relation import (JoinRelationSet, JoinRelationSetManager, RelationNumbers);
+from optimizer.join_order.plan_enumerator import (PlanEnumerator);
+from optimizer.join_order.query_graph import (QueryGraphEdges);
+from optimizer.join_order.relation_manager import (RelationManager);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_conjunction_expression import (BoundConjunctionExpression);
+from planner.expression_iterator import (ExpressionAction, visitExpressionClass);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cross_product import (createCrossProduct);
+from planner.operator.logical_filter import (LogicalFilter);
+
+## GetColumnBinding: the last column of an expression.
+class LastColumn : ExpressionAction {
+    let relations: RelationManager;
+    pub var binding: ColumnBinding;
+
+    pub func constructor(relations: RelationManager, binding: ColumnBinding) {
+        super();
+        this.relations = relations;
+        this.binding = binding;
+    }
+
+    pub override modifier func apply(expression: Expression) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        let relations = this.relations;
+        safe {
+            let relation = relations.relationOf(column.binding.tableIndex);
+            this.binding = ColumnBinding(relation, column.binding.columnIndex);
+        }
+    }
+}
+
+## PushFilter
+func withFilter(op: LogicalOperator, expression: Expression): LogicalOperator {
+    let known = op;
+    safe {
+        if (known.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            known.addExpression(expression);
+            return known;
+        }
+        let out = LogicalFilter();
+        out.addChild(known);
+        out.addExpression(expression);
+        return out;
+    }
+}
+
+## MaybeInvertConditions: a condition for a join, whose sides may have changed places.
+func conditionOf(expression: Expression, isInverted: bool): JoinCondition {
+    let comparison: BoundComparisonExpression = expression as BoundComparisonExpression;
+    if (isInverted) {
+        return JoinCondition(comparison.right, comparison.left, flipComparison(comparison.exprType));
+    }
+    return JoinCondition(comparison.left, comparison.right, comparison.exprType);
+}
+
+func isUnset(binding: ColumnBinding): bool { return binding.tableIndex == -1 and binding.columnIndex == -1; }
+
+## GenerateJoinRelation
+class GeneratedPlan {
+    pub let relations: JoinRelationSet;
+    pub let op: LogicalOperator;
+
+    pub func constructor(relations: JoinRelationSet, op: LogicalOperator) {
+        this.relations = relations;
+        this.op = op;
+    }
+}
+
+pub class QueryGraphManager {
+    pub let relations: RelationManager;
+    let sets: JoinRelationSetManager;
+    let graph: QueryGraphEdges;
+    ## The conditions of the joins and filters, which become the edges of the graph.
+    var filters: list[FilterInfo] = [];
+    var plans: dict[int, DPJoinNode] = {};
+
+    pub func constructor(relations: RelationManager) {
+        this.relations = relations;
+        this.sets = JoinRelationSetManager();
+        this.graph = QueryGraphEdges();
+    }
+
+    ## Build: false when there is nothing to reorder.
+    pub modifier func build(op: LogicalOperator): bool {
+        let relations = this.relations;
+        safe {
+            if (not relations.extract(op) or relations.count() <= 1) {
+                return false;
+            }
+        }
+        this.filters = relations.takeFilters(this.sets);
+        for (filter in this.filters) {
+            this.createEdges(filter);
+        }
+        return true;
+    }
+
+    ## Looks for the best order.
+    pub modifier func solve(isCrossProductForbidden: bool) {
+        let enumerator = PlanEnumerator(this.sets, this.graph, this.relations.allowed, isCrossProductForbidden);
+        safe {
+            enumerator.initLeafPlans(this.relations.stats, this.filters);
+            enumerator.solve();
+        }
+        this.plans = enumerator.plans;
+    }
+
+    func lastColumn(expression: Expression, binding: ColumnBinding): ColumnBinding {
+        let last = LastColumn(this.relations, binding);
+        visitExpressionClass(expression, EXPRESSION_CLASS_BOUND_COLUMN_REF, last);
+        return last.binding;
+    }
+
+    ## CreateHyperGraphEdges
+    func createEdges(filter: FilterInfo) {
+        let expression = filter.filter!;
+        let left = RelationNumbers();
+        let right = RelationNumbers();
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COMPARISON) {
+            let comparison: BoundComparisonExpression = expression as BoundComparisonExpression;
+            let leftSide = comparison.left;
+            let rightSide = comparison.right;
+            this.relations.findRelations(leftSide, left);
+            this.relations.findRelations(rightSide, right);
+            filter.setLeftBinding(this.lastColumn(leftSide, filter.leftBinding));
+            filter.setRightBinding(this.lastColumn(rightSide, filter.rightBinding));
+            if (left.isEmpty() or right.isEmpty()) {
+                return;
+            }
+            filter.setLeft(this.sets.setOf(left.relations));
+            filter.setRight(this.sets.setOf(right.relations));
+            this.connect(filter, left, right);
+            return;
+        }
+        # the conditions of a SEMI or ANTI join; any other conjunction is a filter for later
+        if (expression.exprClass != EXPRESSION_CLASS_BOUND_CONJUNCTION
+            or expression.exprType == EXPRESSION_TYPE_CONJUNCTION_OR or filter.joinType == JOIN_TYPE_INNER) {
+            return;
+        }
+        for (i in 0..expression.childCount()) {
+            let child = expression.childAt(i);
+            let comparison: BoundComparisonExpression = child as BoundComparisonExpression;
+            let leftSide = comparison.left;
+            let rightSide = comparison.right;
+            this.relations.findRelations(leftSide, left);
+            this.relations.findRelations(rightSide, right);
+            if (isUnset(filter.leftBinding)) {
+                filter.setLeftBinding(this.lastColumn(leftSide, filter.leftBinding));
+            }
+            if (isUnset(filter.rightBinding)) {
+                filter.setRightBinding(this.lastColumn(rightSide, filter.rightBinding));
+            }
+        }
+        if (not left.isEmpty() and not right.isEmpty()) {
+            this.connect(filter, left, right);
+        }
+    }
+
+    func connect(filter: FilterInfo, leftRelations: RelationNumbers, rightRelations: RelationNumbers) {
+        let left = filter.left!;
+        let right = filter.right!;
+        if (left.number != right.number and leftRelations.hasNoneOf(rightRelations)) {
+            this.graph.createEdge(left, right, Some(filter));
+            this.graph.createEdge(right, left, Some(filter));
+        }
+    }
+
+    ## A join of two parts on the conditions of the edge between them.
+    func joined(left: GeneratedPlan, right: GeneratedPlan, filters: list[FilterInfo]): LogicalOperator {
+        var chosen = filters[0];
+        for (filter in filters) {
+            if (filter.joinType == JOIN_TYPE_INNER) {
+                chosen = filter;
+                break;
+            }
+        }
+        let join = LogicalComparisonJoin(chosen.joinType);
+        var isSwapped = false;
+        for (filter in filters) {
+            let ownLeft = filter.left!;
+            var isInverted = not left.relations.includes(ownLeft);
+            if (isInverted and (filter.joinType == JOIN_TYPE_SEMI or filter.joinType == JOIN_TYPE_ANTI)) {
+                # the sides of these joins are not alike
+                isSwapped = not isSwapped;
+                isInverted = false;
+            }
+            let expression = filter.taken();
+            safe {
+                if (expression.exprClass == EXPRESSION_CLASS_BOUND_COMPARISON) {
+                    join.addCondition(conditionOf(expression, isInverted));
+                } else if (expression.exprClass == EXPRESSION_CLASS_BOUND_CONJUNCTION) {
+                    let all: BoundConjunctionExpression = expression as BoundConjunctionExpression;
+                    for (child in all.children) {
+                        join.addCondition(conditionOf(child, isInverted));
+                    }
+                }
+            }
+        }
+        safe {
+            let first: LogicalOperator = if (isSwapped) { right.op } else { left.op };
+            let second: LogicalOperator = if (isSwapped) { left.op } else { right.op };
+            join.addChild(first);
+            join.addChild(second);
+        }
+        return join;
+    }
+
+    ## Adds a condition between the two sides of the node: to the join, which is there or made of the cross product.
+    func withCondition(op: LogicalOperator, condition: JoinCondition): LogicalOperator {
+        let isBelowFilter = op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER;
+        let node = if (isBelowFilter) { op.children[0] } else { op };
+        if (node.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            let known: LogicalComparisonJoin = node as LogicalComparisonJoin;
+            safe {
+                known.addCondition(condition);
+            }
+            return op;
+        }
+        let join = LogicalComparisonJoin(JOIN_TYPE_INNER);
+        let filter = op;
+        safe {
+            let first = node.children[0];
+            let second = node.children[1];
+            join.addChild(first);
+            join.addChild(second);
+            join.addCondition(condition);
+            if (isBelowFilter) {
+                filter.setChildAt(0, join);
+                return filter;
+            }
+        }
+        return join;
+    }
+
+    ## The filters whose relations are all in this node, and which no join above can use.
+    func withFilters(op: LogicalOperator, relations: JoinRelationSet, left: JoinRelationSet?,
+        right: JoinRelationSet?): LogicalOperator {
+        var out = op;
+        for (filter in this.filters) {
+            if (filter.isTaken() or filter.relations.count() == 0 or not relations.includes(filter.relations)) {
+                continue;
+            }
+            let expression = filter.taken();
+            var isPlaced = false;
+            if (left != None and filter.left != None) {
+                let first = left!;
+                let second = right!;
+                let fits = filter.fits(first, second);
+                if (fits or filter.fits(second, first)) {
+                    let condition = conditionOf(expression, not fits);
+                    let changed = this.withCondition(out, condition);
+                    out = changed;
+                    isPlaced = true;
+                }
+            }
+            if (not isPlaced) {
+                let changed = withFilter(out, expression);
+                out = changed;
+            }
+        }
+        return out;
+    }
+
+    ## GenerateJoins
+    func generated(relations: JoinRelationSet): GeneratedPlan {
+        if (not this.plans.containsKey(relations.number)) {
+            throw InternalException("Join Order Optimizer Error: No full plan was created");
+        }
+        let node = this.plans[relations.number];
+        match (node.info) {
+            Some(info) => {
+                let left = this.generated(node.left);
+                let right = this.generated(node.right);
+                var op = left.op;
+                if (info.filters.length() == 0) {
+                    let first = left.op;
+                    let second = right.op;
+                    let product = createCrossProduct(first, second);
+                    op = product;
+                } else {
+                    let join = this.joined(left, right, info.filters);
+                    op = join;
+                }
+                return this.finished(node, op, Some(left.relations), Some(right.relations));
+            }
+            None => {
+                let relation = node.relations.relations[0];
+                let op = this.relations.relations[relation];
+                return this.finished(node, op, None, None);
+            }
+        }
+    }
+
+    func finished(node: DPJoinNode, op: LogicalOperator, left: JoinRelationSet?,
+        right: JoinRelationSet?): GeneratedPlan {
+        let estimated = op;
+        safe {
+            estimated.setEstimatedCardinality(node.cardinality);
+        }
+        let out = this.withFilters(op, node.relations, left, right);
+        return GeneratedPlan(node.relations, out);
+    }
+
+    ## Reconstruct: puts the joins in their new order below what was above them.
+    pub func reconstructed(plan: LogicalOperator): LogicalOperator {
+        let tree = this.generated(this.sets.all(this.relations.count()));
+        var joins = tree.op;
+        for (filter in this.filters) {
+            if (not filter.isTaken()) {
+                let changed = withFilter(joins, filter.taken());
+                joins = changed;
+            }
+        }
+        if (plan.children.length() > 1) {
+            return joins;
+        }
+        var parent = plan;
+        while (true) {
+            let below = parent.children[0];
+            let kind = below.operatorType;
+            if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT
+                or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN
+                or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN) {
+                break;
+            }
+            parent = below;
+        }
+        let holder = parent;
+        safe {
+            holder.setChildAt(0, joins);
+        }
+        return plan;
+    }
+}

@@ -1,0 +1,1291 @@
+@mode(host.dual)
+
+# The operators of a physical plan, and the pipelines they are cut into. An operator builds pipelines and a pipeline
+# is made of operators, so the classes stand together here; docs/design/execution.md has the whole picture.
+# Upstream: src/execution/physical_operator.cpp, src/include/duckdb/execution/physical_operator.hpp,
+# src/include/duckdb/execution/execution_context.hpp, src/parallel/pipeline.cpp but for scheduling (parallel/pipeline),
+# src/include/duckdb/parallel/pipeline.hpp, src/parallel/meta_pipeline.cpp,
+# src/include/duckdb/parallel/meta_pipeline.hpp.
+# An operator owns its children, as any object does here; upstream's PhysicalPlan, an arena that owns all of them, is
+# not needed for that. PipelineBuildState keeps only its two maps: what it does for the private fields of a pipeline
+# are methods of Pipeline.
+# Not ported here yet: GetMaxThreadMemory (with the operators that need it, E10), ExtraSourceParams (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (META_PIPELINE_TYPE_REGULAR, OPERATOR_CACHING_MODE_NONE, OPERATOR_CACHING_MODE_ORDERED,
+    OPERATOR_CACHING_MODE_PARTITIONED, OPERATOR_CACHING_MODE_UNORDERED, OPERATOR_FINALIZE_RESULT_TYPE_FINISHED,
+    OPERATOR_RESULT_TYPE_BLOCKED, OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    ORDER_PRESERVATION_TYPE_FIXED_ORDER, ORDER_PRESERVATION_TYPE_INSERTION_ORDER, ORDER_PRESERVATION_TYPE_NO_ORDER,
+    PHYSICAL_OPERATOR_TYPE_UNION, SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY,
+    SINK_NEXT_BATCH_TYPE_READY);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT);
+from common.enums.physical_operator_type import (physicalOperatorToString);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.numeric import (uint64ToString);
+from common.render_tree import (RENDER_ESTIMATED_CARDINALITY);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (structInfo, LogicalType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState, LocalSinkState,
+    LocalSourceState, OperatorPartitionData, OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput,
+    OperatorState);
+from execution.progress_data import (ProgressData);
+from parallel.event import (Event, ExecutorBase);
+from parallel.interrupt import (InterruptState);
+from parallel.thread_context import (ThreadContext);
+from platform.thread import (Lock);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+
+## PipelineBuildState::BATCH_INCREMENT: how far apart the batch indexes of two pipelines are that share a sink.
+pub const BATCH_INCREMENT: int = 10000000000000;
+## CachingPhysicalOperator::CACHE_THRESHOLD
+const CACHE_THRESHOLD: int = 64;
+const MAX_CARDINALITY: int = 281474976710656;
+
+pub class ExecutionContext {
+    pub let client: ClientContextBase;
+    pub let thread: ThreadContext;
+    pub let pipeline: Pipeline?;
+
+    pub func constructor(client: ClientContextBase, thread: ThreadContext, pipeline: Pipeline?) {
+        this.client = client;
+        this.thread = thread;
+        this.pipeline = pipeline;
+    }
+}
+
+# ---- operators
+
+pub abstract class PhysicalOperator {
+    ## PhysicalOperatorType
+    pub let operatorType: int;
+    pub var children: list[PhysicalOperator] = [];
+    ## The types of what it returns.
+    pub var types: list[LogicalType];
+    pub var estimatedCardinality: int;
+    var globalSink: GlobalSinkState? = None;
+    var globalOperator: GlobalOperatorState? = None;
+    ## For setting the two states.
+    pub let lock: Lock;
+
+    pub func constructor(operatorType: int, types: list[LogicalType], estimatedCardinality: int) {
+        this.operatorType = operatorType;
+        this.types = types;
+        this.estimatedCardinality = estimatedCardinality;
+        this.lock = Lock();
+    }
+
+    pub safe func addChild(child: PhysicalOperator) {
+        let me = this;
+        me.children.push(child);
+    }
+
+    pub safe func setEstimatedRows(count: int) {
+        let me = this;
+        me.estimatedCardinality = count;
+    }
+
+    ## GetName
+    pub func name(): string { return physicalOperatorToString(this.operatorType); }
+
+    pub func paramsToString(): TextMap { return TextMap(); }
+
+    ## GetChildren: what EXPLAIN shows below it.
+    pub func shownChildren(): list[PhysicalOperator] { return this.children; }
+
+    pub func equals(other: PhysicalOperator): bool { return false; }
+
+    ## EstimatedThreadCount: how many threads its sources are likely to keep busy.
+    pub func estimatedThreadCount(): int {
+        if (this.children.length() == 0) {
+            let threads = this.estimatedCardinality / (DEFAULT_ROW_GROUP_SIZE * 2);
+            return if (threads < 1) { 1 } else { threads };
+        }
+        var result = 0;
+        for (i in 0..this.children.length()) {
+            let threads = this.children[i].estimatedThreadCount();
+            if (this.operatorType == PHYSICAL_OPERATOR_TYPE_UNION) {
+                # the pipelines of a union run at the same time
+                result = result + threads;
+            } else if (threads > result) {
+                result = threads;
+            }
+        }
+        return result;
+    }
+
+    pub func canSaturateThreads(context: ClientContextBase): bool {
+        return this.estimatedThreadCount() >= context.taskScheduler().numberOfThreads();
+    }
+
+    # ---- the states of the query
+
+    ## sink_state
+    pub func sinkState(): GlobalSinkState {
+        match (this.globalSink) {
+            Some(state) => { return state; }
+            None => { throw InternalException("Sink of pipeline does not have sink state"); }
+        }
+    }
+
+    pub func hasSinkState(): bool {
+        match (this.globalSink) {
+            Some(state) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    pub safe func setSinkState(state: GlobalSinkState?) {
+        let me = this;
+        me.globalSink = state;
+    }
+
+    ## op_state
+    pub func operatorState(): GlobalOperatorState {
+        match (this.globalOperator) {
+            Some(state) => { return state; }
+            None => { throw InternalException("An operator without its global state"); }
+        }
+    }
+
+    pub func hasOperatorState(): bool {
+        match (this.globalOperator) {
+            Some(state) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    pub safe func setOperatorState(state: GlobalOperatorState?) {
+        let me = this;
+        me.globalOperator = state;
+    }
+
+    # ---- as an operator between source and sink
+
+    ## GetOperatorState
+    pub func makeOperatorState(context: ExecutionContext): OperatorState { return OperatorState(); }
+
+    ## GetGlobalOperatorState
+    pub func makeGlobalOperatorState(context: ClientContextBase): GlobalOperatorState { return GlobalOperatorState(); }
+
+    ## Execute: OperatorResultType
+    pub func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk, globalState: GlobalOperatorState,
+        state: OperatorState): int {
+        throw InternalException("Calling Execute on a node that is not an operator!");
+    }
+
+    ## FinalExecute: OperatorFinalizeResultType
+    pub func finalExecute(context: ExecutionContext, chunk: DataChunk, globalState: GlobalOperatorState,
+        state: OperatorState): int {
+        throw InternalException("Calling FinalExecute on a node that is not an operator!");
+    }
+
+    ## OperatorFinalize: OperatorFinalResultType
+    pub func operatorFinalize(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        globalState: GlobalOperatorState, interrupt: InterruptState): int {
+        throw InternalException("Calling FinalExecute on a node that is not an operator!");
+    }
+
+    pub func parallelOperator(): bool { return false; }
+
+    pub func requiresFinalExecute(): bool { return false; }
+
+    pub func requiresOperatorFinalize(): bool { return false; }
+
+    ## OperatorOrder: OrderPreservationType
+    pub func operatorOrder(): int { return ORDER_PRESERVATION_TYPE_INSERTION_ORDER; }
+
+    # ---- as a source
+
+    ## GetLocalSourceState
+    pub func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState): LocalSourceState {
+        return LocalSourceState();
+    }
+
+    ## GetGlobalSourceState
+    pub func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState { return GlobalSourceState(); }
+
+    ## GetData: SourceResultType
+    pub func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        throw InternalException("Calling GetDataInternal on a node that is not a source!");
+    }
+
+    ## GetPartitionData
+    pub func partitionData(context: ExecutionContext, chunk: DataChunk, globalState: GlobalSourceState,
+        localState: LocalSourceState, info: OperatorPartitionInfo): OperatorPartitionData {
+        throw InternalException("Calling GetPartitionData on a node that does not support it");
+    }
+
+    pub func isSource(): bool { return false; }
+
+    pub func parallelSource(): bool { return false; }
+
+    pub func supportsPartitioning(info: OperatorPartitionInfo): bool { return not info.anyRequired(); }
+
+    ## SourceOrder: OrderPreservationType
+    pub func sourceOrder(): int { return ORDER_PRESERVATION_TYPE_INSERTION_ORDER; }
+
+    ## GetProgress
+    pub func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let out = ProgressData();
+        out.setInvalid();
+        return out;
+    }
+
+    # ---- as a sink
+
+    ## GetSinkProgress
+    pub func sinkProgress(context: ClientContextBase, globalState: GlobalSinkState, source: ProgressData):
+        ProgressData {
+        return source;
+    }
+
+    ## Sink: SinkResultType. Threads call it at the same time.
+    pub func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        throw InternalException("Calling Sink on a node that is not a sink!");
+    }
+
+    ## Combine: SinkCombineResultType. A thread has done its part of the pipeline.
+    pub func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub func prepareFinalize(context: ClientContextBase, state: GlobalSinkState) {}
+
+    ## Finalize: SinkFinalizeType. Called once, when all threads are done.
+    pub func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    ## NextBatch: SinkNextBatchType
+    pub func nextBatch(context: ExecutionContext, input: OperatorSinkInput): int { return SINK_NEXT_BATCH_TYPE_READY; }
+
+    ## GetLocalSinkState
+    pub func makeLocalSinkState(context: ExecutionContext): LocalSinkState { return LocalSinkState(); }
+
+    ## GetGlobalSinkState
+    pub func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState { return GlobalSinkState(); }
+
+    pub func isSink(): bool { return false; }
+
+    pub func parallelSink(): bool { return false; }
+
+    pub func requiredPartitionInfo(): OperatorPartitionInfo { return OperatorPartitionInfo(); }
+
+    ## Of a table scan: TableFunctionInitialization::INITIALIZE_ON_SCHEDULE.
+    pub func initializesOnSchedule(): bool { return false; }
+
+    ## Of a result collector: PhysicalResultCollector::IsStreaming.
+    pub func isStreamingCollector(): bool { return false; }
+
+    ## Of a table scan: whether it has filters of its own.
+    pub func hasTableFilters(): bool { return false; }
+
+    ## Of a delim join: `distinct`, the operator that has its duplicate-eliminated rows.
+    pub func delimSource(): PhysicalOperator { throw InternalException("This operator is not a delim join"); }
+
+    ## SinkOrderDependent: whether the order in which chunks come matters to it.
+    pub func sinkOrderDependent(): bool { return false; }
+
+    # ---- pipelines
+
+    ## Lets go of the pipelines that it runs itself, once the query has ended.
+    pub func forgetPipelines(): void {}
+
+    ## GetSources
+    pub func sources(): list[PhysicalOperator] {
+        if (this.isSink() or this.children.length() == 0) {
+            let me = this;
+            return [me];
+        }
+        if (this.children.length() != 1) {
+            throw InternalException("Operator not supported in GetSource");
+        }
+        return this.children[0].sources();
+    }
+
+    pub func allSourcesSupportBatchIndex(): bool {
+        let wanted = OperatorPartitionInfo(true);
+        let found = this.sources();
+        for (i in 0..found.length()) {
+            if (not found[i].supportsPartitioning(wanted)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## BuildPipelines
+    pub func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        this.setOperatorState(None);
+        if (not this.isSink() and this.children.length() == 0) {
+            current.setSource(this);
+            return;
+        }
+        if (this.children.length() != 1) {
+            throw InternalException("Operator not supported in BuildPipelines");
+        }
+        let child = this.children[0];
+        if (this.isSink()) {
+            # the source of this pipeline, and the sink of a new one that starts at the child
+            this.setSinkState(None);
+            current.setSource(this);
+            let below = metaPipeline.createChildMetaPipeline(current, this);
+            below.build(child);
+            return;
+        }
+        current.addOperator(this);
+        child.buildPipelines(current, metaPipeline);
+    }
+}
+
+## PhysicalOperator::SetEstimatedCardinality
+pub func putEstimatedCardinality(params: TextMap, estimatedCardinality: int) {
+    params.put(RENDER_ESTIMATED_CARDINALITY, uint64ToString(estimatedCardinality));
+}
+
+## SelectOperatorCachingMode
+pub func operatorCachingMode(context: ExecutionContext): int {
+    if (not context.client.enableCachingOperators()) {
+        return OPERATOR_CACHING_MODE_NONE;
+    }
+    match (context.pipeline) {
+        Some(pipeline) => {
+            if (not pipeline.hasSink()) {
+                return OPERATOR_CACHING_MODE_NONE;
+            }
+            let info = pipeline.sinkOperator().requiredPartitionInfo();
+            if (info.anyRequired()) {
+                return OPERATOR_CACHING_MODE_PARTITIONED;
+            }
+            return if (pipeline.isOrderDependent()) {
+                OPERATOR_CACHING_MODE_ORDERED
+            } else {
+                OPERATOR_CACHING_MODE_UNORDERED
+            };
+        }
+        None => { return OPERATOR_CACHING_MODE_NONE; }
+    }
+}
+
+# ---- operators that gather small chunks
+
+## CachingPhysicalOperator::CanCacheType
+func canCacheType(t: LogicalType): bool {
+    if (t.id == LOGICAL_TYPE_ID_LIST or t.id == LOGICAL_TYPE_ID_MAP or t.id == LOGICAL_TYPE_ID_ARRAY) {
+        return false;
+    }
+    if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+        for (child in structInfo(t).childTypes) {
+            if (not canCacheType(child)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+func canCacheTypes(types: list[LogicalType]): bool {
+    for (t in types) {
+        if (not canCacheType(t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub class CachingOperatorState : OperatorState {
+    ## The rows held back; without columns when there is nothing yet.
+    pub let cached: DataChunk;
+    pub var initialized: bool = false;
+    ## OperatorCachingMode
+    pub var mode: int = OPERATOR_CACHING_MODE_NONE;
+    var mustReturnCached: bool = false;
+    pub var cachedResult: int = 0;
+
+    pub func constructor() {
+        super();
+        this.cached = DataChunk();
+    }
+
+    pub func isContinuing(): bool { return this.initialized and this.mustReturnCached; }
+
+    pub modifier func initialize(mode: int) {
+        this.initialized = true;
+        this.mustReturnCached = false;
+        this.mode = mode;
+    }
+
+    pub modifier func continueWith(result: int) {
+        this.mustReturnCached = true;
+        this.cachedResult = result;
+    }
+
+    pub modifier func finishContinuing() { this.mustReturnCached = false; }
+
+    pub func hasCache(): bool { return this.cached.columnCount() > 0; }
+
+    ## Moves what is held back to `chunk` and starts anew.
+    pub func giveCached(chunk: DataChunk, types: list[LogicalType]) {
+        chunk.takeFrom(this.cached);
+        this.cached.initialize(types);
+    }
+}
+
+# CachingPhysicalOperatorExecuteMode
+const RETURN_CACHED_APPEND_CHUNK: int = 0;
+const RETURN_CACHED_PLUS_CHUNK: int = 1;
+const RETURN_CACHED_THEN_CHUNK: int = 2;
+const RETURN_CHUNK: int = 3;
+const APPEND_CHUNK: int = 4;
+const RETURN_CACHED: int = 5;
+
+## SelectExecutionMode
+func executionMode(chunk: DataChunk, childResult: int, state: CachingOperatorState): int {
+    if (state.mode == OPERATOR_CACHING_MODE_NONE) {
+        return RETURN_CHUNK;
+    }
+    let needsContinuation = (state.mode == OPERATOR_CACHING_MODE_PARTITIONED
+        and childResult != OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT) or childResult == OPERATOR_RESULT_TYPE_FINISHED;
+    let holdsRows = state.cached.count > 0;
+    let hasSpace = state.cached.count + chunk.count <= STANDARD_VECTOR_SIZE;
+    let isSmall = chunk.count <= CACHE_THRESHOLD;
+    if (holdsRows and needsContinuation) {
+        if (chunk.count == 0) {
+            # an operator that blocks does so in the next call, with an empty chunk
+            return if (childResult == OPERATOR_RESULT_TYPE_BLOCKED) { RETURN_CACHED_THEN_CHUNK } else { RETURN_CACHED };
+        }
+        return if (isSmall and hasSpace) { RETURN_CACHED_PLUS_CHUNK } else { RETURN_CACHED_THEN_CHUNK };
+    }
+    if (chunk.count == 0) {
+        return RETURN_CHUNK;
+    }
+    if (isSmall and not needsContinuation) {
+        return if (hasSpace) { APPEND_CHUNK } else { RETURN_CACHED_APPEND_CHUNK };
+    }
+    if (state.mode == OPERATOR_CACHING_MODE_UNORDERED or not holdsRows) {
+        return RETURN_CHUNK;
+    }
+    if (isSmall) {
+        return if (hasSpace) { RETURN_CACHED_PLUS_CHUNK } else { RETURN_CACHED_THEN_CHUNK };
+    }
+    return RETURN_CACHED_THEN_CHUNK;
+}
+
+## CachingPhysicalOperator: gathers small chunks until there are enough rows. Its state is a CachingOperatorState.
+pub abstract class CachingPhysicalOperator : PhysicalOperator {
+    pub let cachingSupported: bool;
+
+    pub func constructor(operatorType: int, types: list[LogicalType], estimatedCardinality: int) {
+        super(operatorType, types, estimatedCardinality);
+        this.cachingSupported = canCacheTypes(types);
+    }
+
+    ## ExecuteInternal
+    pub abstract func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int;
+
+    pub override func requiresFinalExecute(): bool { return this.cachingSupported; }
+
+    pub override safe func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let caching: CachingOperatorState = state as CachingOperatorState;
+        if (caching.isContinuing()) {
+            caching.giveCached(chunk, this.types);
+            caching.finishContinuing();
+            return caching.cachedResult;
+        }
+        let childResult = this.executeInternal(context, input, chunk, globalState, state);
+        if (not caching.initialized) {
+            let mode: int = if (this.cachingSupported) {
+                operatorCachingMode(context)
+            } else {
+                OPERATOR_CACHING_MODE_NONE
+            };
+            caching.initialize(mode);
+        }
+        let mode = executionMode(chunk, childResult, caching);
+        if (mode == RETURN_CHUNK) {
+            return childResult;
+        }
+        if (not caching.hasCache()) {
+            caching.cached.initialize(this.types);
+        }
+        if (mode == APPEND_CHUNK) {
+            caching.cached.append(chunk);
+            chunk.reset();
+        } else if (mode == RETURN_CACHED_PLUS_CHUNK) {
+            caching.cached.append(chunk);
+            caching.giveCached(chunk, this.types);
+        } else if (mode == RETURN_CACHED) {
+            caching.giveCached(chunk, this.types);
+        } else {
+            let current = DataChunk();
+            current.takeFrom(chunk);
+            caching.giveCached(chunk, this.types);
+            if (mode == RETURN_CACHED_APPEND_CHUNK) {
+                caching.cached.append(current);
+            } else {
+                caching.cached.takeFrom(current);
+                caching.continueWith(childResult);
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+        }
+        return childResult;
+    }
+
+    pub override func finalExecute(context: ExecutionContext, chunk: DataChunk, globalState: GlobalOperatorState,
+        state: OperatorState): int {
+        let caching: CachingOperatorState = state as CachingOperatorState;
+        if (caching.hasCache()) {
+            chunk.takeFrom(caching.cached);
+        } else {
+            chunk.setCardinality(0);
+        }
+        return OPERATOR_FINALIZE_RESULT_TYPE_FINISHED;
+    }
+}
+
+# ---- pipelines
+
+## Pipeline: a source, the operators that its chunks pass, and the sink they end in. The executor owns the pipelines
+## and calls `release` when the query ends.
+pub class Pipeline {
+    pub let executor: ExecutorBase;
+    ## Tells pipelines apart in the maps of the executor.
+    pub let id: int;
+    var ready: bool = false;
+    ## Whether the global states are there.
+    pub var initialized: bool = false;
+    var source: PhysicalOperator? = None;
+    ## GetIntermediateOperators: from the source on, once the pipeline is ready.
+    pub var operators: list[PhysicalOperator] = [];
+    var sink: PhysicalOperator? = None;
+    var globalSource: GlobalSourceState? = None;
+    ## The pipelines of other meta-pipelines that have to finish first.
+    pub var dependencies: list[Pipeline] = [];
+    ## Those of the same one.
+    pub var intraDependencies: list[Pipeline] = [];
+    pub var baseBatchIndex: int = 0;
+    let batchLock: Lock;
+    ## The batch indexes that are being worked on; an index can be there more than once, since a new thread starts with
+    ## the lowest.
+    var batchIndexes: list[int] = [];
+
+    pub func constructor(executor: ExecutorBase, id: int) {
+        this.executor = executor;
+        this.id = id;
+        this.batchLock = Lock();
+    }
+
+    pub func context(): ClientContextBase { return this.executor.context; }
+
+    # ---- building
+
+    pub func hasSource(): bool {
+        match (this.source) {
+            Some(op) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    ## GetSource
+    pub func sourceOperator(): PhysicalOperator {
+        match (this.source) {
+            Some(op) => { return op; }
+            None => { throw InternalException("A pipeline without a source"); }
+        }
+    }
+
+    pub safe func setSource(op: PhysicalOperator) {
+        let me = this;
+        me.source = Some(op);
+    }
+
+    pub func hasSink(): bool {
+        match (this.sink) {
+            Some(op) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    ## GetSink
+    pub func sinkOperator(): PhysicalOperator {
+        match (this.sink) {
+            Some(op) => { return op; }
+            None => { throw InternalException("A pipeline without a sink"); }
+        }
+    }
+
+    ## SetPipelineSink: with how many pipelines have it as their sink already.
+    pub safe func setSink(op: PhysicalOperator?, sinkPipelineCount: int) {
+        let me = this;
+        me.sink = op;
+        me.baseBatchIndex = BATCH_INCREMENT * sinkPipelineCount;
+    }
+
+    pub safe func setBaseBatchIndex(index: int) {
+        let me = this;
+        me.baseBatchIndex = index;
+    }
+
+    pub safe func addOperator(op: PhysicalOperator) {
+        let me = this;
+        me.operators.push(op);
+    }
+
+    pub safe func setOperators(operators: list[PhysicalOperator]) {
+        let me = this;
+        me.operators = operators;
+    }
+
+    pub safe func addDependency(other: Pipeline) {
+        let me = this;
+        me.dependencies.push(other);
+    }
+
+    pub safe func addIntraDependency(other: Pipeline) {
+        let me = this;
+        me.intraDependencies.push(other);
+    }
+
+    pub safe func inheritDependencies(other: Pipeline) {
+        let me = this;
+        me.dependencies = other.dependencies;
+        me.intraDependencies = other.intraDependencies;
+    }
+
+    ## Ready: the operators were added from the sink down.
+    pub safe func makeReady() {
+        let me = this;
+        if (me.ready) {
+            return;
+        }
+        me.ready = true;
+        var turned: list[PhysicalOperator] = [];
+        let count = me.operators.length();
+        for (i in 0..count) {
+            let op = me.operators[count - 1 - i];
+            turned.push(op);
+        }
+        me.operators = turned;
+    }
+
+    ## GetOperators: with source and sink.
+    pub func allOperators(): list[PhysicalOperator] {
+        let source = this.sourceOperator();
+        var out: list[PhysicalOperator] = [source];
+        for (i in 0..this.operators.length()) {
+            let op = this.operators[i];
+            out.push(op);
+        }
+        if (this.hasSink()) {
+            let sink = this.sinkOperator();
+            out.push(sink);
+        }
+        return out;
+    }
+
+    ## IsOrderDependent: whether anything in it cares about the order of the rows.
+    pub func isOrderDependent(): bool {
+        if (this.hasSource()) {
+            let order = this.sourceOperator().sourceOrder();
+            if (order == ORDER_PRESERVATION_TYPE_FIXED_ORDER) {
+                return true;
+            }
+            if (order == ORDER_PRESERVATION_TYPE_NO_ORDER) {
+                return false;
+            }
+        }
+        for (i in 0..this.operators.length()) {
+            let order = this.operators[i].operatorOrder();
+            if (order == ORDER_PRESERVATION_TYPE_NO_ORDER) {
+                return false;
+            }
+            if (order == ORDER_PRESERVATION_TYPE_FIXED_ORDER) {
+                return true;
+            }
+        }
+        if (not this.executor.context.preserveInsertionOrder()) {
+            return false;
+        }
+        return this.hasSink() and this.sinkOperator().sinkOrderDependent();
+    }
+
+    # ---- the states of the query
+
+    pub func sourceState(): GlobalSourceState {
+        match (this.globalSource) {
+            Some(state) => { return state; }
+            None => { throw InternalException("A pipeline without the state of its source"); }
+        }
+    }
+
+    pub func hasSourceState(): bool {
+        match (this.globalSource) {
+            Some(state) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    ## Reset: makes the global states that are missing.
+    pub safe func reset() {
+        let me = this;
+        this.resetSink();
+        let context = this.executor.context;
+        for (i in 0..me.operators.length()) {
+            let op = me.operators[i];
+            op.lock.acquire();
+            try {
+                if (not op.hasOperatorState()) {
+                    let state = op.makeGlobalOperatorState(context);
+                    op.setOperatorState(Some(state));
+                }
+            } finally {
+                op.lock.release();
+            }
+        }
+        this.resetSource(false);
+        me.initialized = true;
+    }
+
+    pub func resetSink() {
+        if (not this.hasSink()) {
+            return;
+        }
+        let sink = this.sinkOperator();
+        if (not sink.isSink()) {
+            throw InternalException("Sink of pipeline does not have IsSink set");
+        }
+        sink.lock.acquire();
+        try {
+            if (not sink.hasSinkState()) {
+                let state = sink.makeGlobalSinkState(this.executor.context);
+                sink.setSinkState(Some(state));
+            }
+        } finally {
+            sink.lock.release();
+        }
+    }
+
+    pub safe func resetSource(force: bool) {
+        let me = this;
+        let source = this.sourceOperator();
+        if (not source.isSource()) {
+            throw InternalException("Source of pipeline does not have IsSource set");
+        }
+        if (force or not this.hasSourceState()) {
+            let state = source.makeGlobalSourceState(this.executor.context);
+            me.globalSource = Some(state);
+        }
+    }
+
+    pub safe func clearSource() {
+        let me = this;
+        me.globalSource = None;
+        me.batchIndexes = [];
+    }
+
+    pub func prepareFinalize() {
+        if (not this.hasSink()) {
+            return;
+        }
+        let sink = this.sinkOperator();
+        if (not sink.isSink()) {
+            throw InternalException("Sink of pipeline does not have IsSink set");
+        }
+        sink.lock.acquire();
+        try {
+            sink.prepareFinalize(this.executor.context, sink.sinkState());
+        } finally {
+            sink.lock.release();
+        }
+    }
+
+    ## GetProgress
+    pub func progress(): ProgressData {
+        let source = this.sourceOperator();
+        var cardinality = source.estimatedCardinality;
+        if (cardinality > MAX_CARDINALITY) {
+            cardinality = MAX_CARDINALITY;
+        }
+        if (cardinality < 1) {
+            cardinality = 1;
+        }
+        if (not this.initialized) {
+            return ProgressData(0.0, cardinality as float);
+        }
+        let context = this.executor.context;
+        let read = source.progress(context, this.sourceState());
+        read.normalize(cardinality as float);
+        let sink = this.sinkOperator();
+        return sink.sinkProgress(context, sink.sinkState(), read);
+    }
+
+    # ---- batches
+
+    func lowestBatchIndex(): int {
+        var lowest = this.batchIndexes[0];
+        for (index in this.batchIndexes) {
+            if (index < lowest) {
+                lowest = index;
+            }
+        }
+        return lowest;
+    }
+
+    ## RegisterNewBatchIndex: for a new thread; the lowest index of all.
+    pub safe func registerNewBatchIndex(): int {
+        let me = this;
+        me.batchLock.acquire();
+        let lowest = if (me.batchIndexes.length() == 0) { me.baseBatchIndex } else { me.lowestBatchIndex() };
+        me.batchIndexes.push(lowest);
+        me.batchLock.release();
+        return lowest;
+    }
+
+    ## UpdateBatchIndex: gives the new lowest one.
+    pub safe func updateBatchIndex(oldIndex: int, newIndex: int): int {
+        let me = this;
+        me.batchLock.acquire();
+        try {
+            let lowest = me.lowestBatchIndex();
+            if (newIndex < lowest) {
+                throw InternalException("Processing batch index " + newIndex.to_string()
+                    + ", but previous min batch index was " + lowest.to_string());
+            }
+            let place = me.batchIndexes.index_of(oldIndex);
+            if (place < 0) {
+                throw InternalException("Batch index " + oldIndex.to_string()
+                    + " was not found in set of active batch indexes");
+            }
+            me.batchIndexes[place] = newIndex;
+            return me.lowestBatchIndex();
+        } finally {
+            me.batchLock.release();
+        }
+    }
+
+    ## ~Pipeline: cuts what points back to it.
+    pub safe func release() {
+        let me = this;
+        me.dependencies = [];
+        me.intraDependencies = [];
+        match (me.globalSource) {
+            Some(state) => { state.forgetTasks(); }
+            None => {}
+        }
+        match (me.sink) {
+            Some(sink) => {
+                if (sink.hasSinkState()) {
+                    sink.sinkState().forgetTasks();
+                }
+            }
+            None => {}
+        }
+        me.globalSource = None;
+    }
+}
+
+## A scan that has to wait for the pipeline which makes its rows.
+pub class ScanDependency {
+    pub let op: PhysicalOperator;
+    pub let pipeline: Pipeline;
+
+    pub func constructor(op: PhysicalOperator, pipeline: Pipeline) {
+        this.op = op;
+        this.pipeline = pipeline;
+    }
+}
+
+## PipelineBuildState, for all meta-pipelines of a plan.
+pub class PipelineBuildState {
+    var delimJoins: list[ScanDependency] = [];
+    var ctes: list[ScanDependency] = [];
+    ## Executor::recursive_ctes: the meta-pipelines that those operators run again and again.
+    pub var recursiveCtes: list[MetaPipeline] = [];
+    var pipelineCount: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func nextPipelineId(): int {
+        let me = this;
+        me.pipelineCount = me.pipelineCount + 1;
+        return me.pipelineCount - 1;
+    }
+
+    ## delim_join_dependencies: the pipeline with the duplicate-eliminated rows that `scan` reads.
+    pub safe func putDelimJoin(scan: PhysicalOperator, pipeline: Pipeline) {
+        let me = this;
+        let entry = ScanDependency(scan, pipeline);
+        me.delimJoins.push(entry);
+    }
+
+    ## cte_dependencies
+    pub safe func putCte(scan: PhysicalOperator, pipeline: Pipeline) {
+        let me = this;
+        let entry = ScanDependency(scan, pipeline);
+        me.ctes.push(entry);
+    }
+
+    ## Executor::AddRecursiveCTE
+    pub safe func addRecursiveCte(metaPipeline: MetaPipeline) {
+        let me = this;
+        me.recursiveCtes.push(metaPipeline);
+    }
+
+    ## ~PipelineBuildState
+    pub safe func release() {
+        let me = this;
+        for (i in 0..me.recursiveCtes.length()) {
+            let metaPipeline = me.recursiveCtes[i];
+            match (metaPipeline.sinkOperator()) {
+                Some(op) => { op.forgetPipelines(); }
+                None => {}
+            }
+            metaPipeline.release();
+        }
+        me.recursiveCtes = [];
+        me.delimJoins = [];
+        me.ctes = [];
+    }
+
+    pub func delimJoinOf(scan: PhysicalOperator): Pipeline { return pipelineScanned(this.delimJoins, scan); }
+
+    ## None for a scan of rows that are not from a CTE of this plan.
+    pub func findCte(scan: PhysicalOperator): Pipeline? { return findPipelineScanned(this.ctes, scan); }
+
+    pub func cteOf(scan: PhysicalOperator): Pipeline { return pipelineScanned(this.ctes, scan); }
+}
+
+func findPipelineScanned(entries: list[ScanDependency], scan: PhysicalOperator): Pipeline? {
+    for (i in 0..entries.length()) {
+        if (entries[i].op == scan) {
+            return Some(entries[i].pipeline);
+        }
+    }
+    return None;
+}
+
+func pipelineScanned(entries: list[ScanDependency], scan: PhysicalOperator): Pipeline {
+    match (findPipelineScanned(entries, scan)) {
+        Some(pipeline) => { return pipeline; }
+        None => { throw InternalException("A scan without the pipeline that it depends on"); }
+    }
+}
+
+## MetaPipeline: the pipelines with the same sink.
+## 1. A join builds its blocking side before it goes down the probe side: the pipeline of the probe side depends on the
+##    meta-pipeline of the other, and unions of it inherit that.
+## 2. Child pipelines, such as the scan of a hash table after the probe, are built last. They depend on the current
+##    pipeline and on all that were added after it.
+pub class MetaPipeline {
+    pub let executor: ExecutorBase;
+    ## GetState
+    pub let state: PipelineBuildState;
+    var parent: Pipeline? = None;
+    let sink: PhysicalOperator?;
+    ## MetaPipelineType
+    pub let kind: int;
+    pub var isRecursiveCte: bool = false;
+    pub var pipelines: list[Pipeline] = [];
+    pub var children: list[MetaPipeline] = [];
+    var nextBatchIndex: int = 0;
+    ## The pipelines besides the first that have a finish event of their own.
+    var finishPipelines: list[Pipeline] = [];
+    ## finish_map: the pipelines that are finished with another, and at the same place which one that is.
+    var finishedWith: list[Pipeline] = [];
+    var finishGroups: list[Pipeline] = [];
+
+    pub func constructor(executor: ExecutorBase, state: PipelineBuildState, sink: PhysicalOperator?,
+        kind: int = META_PIPELINE_TYPE_REGULAR) {
+        this.executor = executor;
+        this.state = state;
+        this.sink = sink;
+        this.kind = kind;
+        this.createPipeline();
+    }
+
+    ## GetParent
+    pub func parentPipeline(): Pipeline {
+        match (this.parent) {
+            Some(pipeline) => { return pipeline; }
+            None => { throw InternalException("A meta-pipeline without a parent"); }
+        }
+    }
+
+    pub safe func setParent(parent: Pipeline, isRecursiveCte: bool) {
+        let me = this;
+        me.parent = Some(parent);
+        me.isRecursiveCte = isRecursiveCte;
+    }
+
+    ## GetSink
+    pub func sinkOperator(): PhysicalOperator? { return this.sink; }
+
+    ## GetBasePipeline
+    pub func basePipeline(): Pipeline { return this.pipelines[0]; }
+
+    ## GetPipelines: `out` with its pipelines, and those of all below it with `recursive`.
+    pub func collectPipelines(out: PipelineList, recursive: bool) {
+        for (i in 0..this.pipelines.length()) {
+            let pipeline = this.pipelines[i];
+            out.add(pipeline);
+        }
+        if (recursive) {
+            for (i in 0..this.children.length()) {
+                let child = this.children[i];
+                child.collectPipelines(out, true);
+            }
+        }
+    }
+
+    ## GetMetaPipelines
+    pub func collectMetaPipelines(out: MetaPipelineList, recursive: bool, skip: bool) {
+        if (not skip) {
+            out.add(this);
+        }
+        for (i in 0..this.children.length()) {
+            let child = this.children[i];
+            out.add(child);
+            if (recursive) {
+                child.collectMetaPipelines(out, true, true);
+            }
+        }
+    }
+
+    ## GetLastChild
+    pub func lastChild(): MetaPipeline {
+        let count = this.children.length();
+        if (count == 0) {
+            return this;
+        }
+        let last = this.children[count - 1];
+        return last.lastChild();
+    }
+
+    pub safe func setRecursiveCte() {
+        let me = this;
+        me.isRecursiveCte = true;
+    }
+
+    pub safe func assignNextBatchIndex(pipeline: Pipeline) {
+        let me = this;
+        pipeline.setBaseBatchIndex(me.nextBatchIndex * BATCH_INCREMENT);
+        me.nextBatchIndex = me.nextBatchIndex + 1;
+    }
+
+    ## Build, with `op` as the first operator after the sink.
+    pub func build(op: PhysicalOperator) {
+        let last = this.pipelines[this.pipelines.length() - 1];
+        op.buildPipelines(last, this);
+    }
+
+    ## Ready
+    pub func makeReady() {
+        for (i in 0..this.pipelines.length()) {
+            let pipeline = this.pipelines[i];
+            pipeline.makeReady();
+        }
+        for (i in 0..this.children.length()) {
+            let child = this.children[i];
+            child.makeReady();
+        }
+    }
+
+    ## CreateChildMetaPipeline: one with `op` as its sink, that has to finish before `current` starts.
+    pub safe func createChildMetaPipeline(current: Pipeline, op: PhysicalOperator,
+        kind: int = META_PIPELINE_TYPE_REGULAR): MetaPipeline {
+        let me = this;
+        let child = MetaPipeline(me.executor, me.state, Some(op), kind);
+        me.children.push(child);
+        child.setParent(current, me.isRecursiveCte);
+        let base = child.basePipeline();
+        current.addDependency(base);
+        return child;
+    }
+
+    ## CreatePipeline
+    pub safe func createPipeline(): Pipeline {
+        let me = this;
+        let pipeline = Pipeline(me.executor, me.state.nextPipelineId());
+        me.pipelines.push(pipeline);
+        pipeline.setSink(me.sink, me.nextBatchIndex);
+        me.nextBatchIndex = me.nextBatchIndex + 1;
+        return pipeline;
+    }
+
+    ## Where a pipeline stands in it.
+    func placeOf(pipeline: Pipeline): int {
+        for (i in 0..this.pipelines.length()) {
+            if (this.pipelines[i] == pipeline) {
+                return i;
+            }
+        }
+        throw InternalException("A pipeline of another meta-pipeline");
+    }
+
+    ## AddDependenciesFrom: `dependant` waits for all that were made after `start`, or from it on; gives those.
+    pub func addDependenciesFrom(dependant: Pipeline, start: Pipeline, including: bool): list[Pipeline] {
+        var first = this.placeOf(start);
+        if (not including) {
+            first = first + 1;
+        }
+        var created: list[Pipeline] = [];
+        for (i in first..this.pipelines.length()) {
+            let pipeline = this.pipelines[i];
+            if (pipeline != dependant) {
+                dependant.addIntraDependency(pipeline);
+                created.push(pipeline);
+            }
+        }
+        return created;
+    }
+
+    ## AddRecursiveDependencies: all meta-pipelines that came after `lastChild` wait for these pipelines too, where both
+    ## have enough work for all threads: small queries would only get slower.
+    pub func addRecursiveDependencies(wanted: list[Pipeline], lastChild: MetaPipeline) {
+        if (this.isRecursiveCte) {
+            return;
+        }
+        let all = MetaPipelineList();
+        this.collectMetaPipelines(all, true, false);
+        let threads = this.executor.scheduler.numberOfThreads();
+        for (i in all.placeOf(lastChild) + 1..all.items.length()) {
+            let metaPipeline = all.items[i];
+            for (k in 0..metaPipeline.pipelines.length()) {
+                let pipeline = metaPipeline.pipelines[k];
+                if (not exceedsThreadCount(pipeline, threads)) {
+                    continue;
+                }
+                for (n in 0..wanted.length()) {
+                    let dependency = wanted[n];
+                    if (exceedsThreadCount(dependency, threads)) {
+                        pipeline.addIntraDependency(dependency);
+                    }
+                }
+            }
+        }
+    }
+
+    ## AddFinishEvent: the pipeline is finalized on its own, with all that were added since.
+    pub safe func addFinishEvent(pipeline: Pipeline) {
+        let me = this;
+        me.finishPipelines.push(pipeline);
+        for (i in me.placeOf(pipeline) + 1..me.pipelines.length()) {
+            let later = me.pipelines[i];
+            if (not hasPipeline(me.finishedWith, later)) {
+                me.finishedWith.push(later);
+                me.finishGroups.push(pipeline);
+            }
+        }
+    }
+
+    pub func hasFinishEvent(pipeline: Pipeline): bool { return hasPipeline(this.finishPipelines, pipeline); }
+
+    ## GetFinishGroup
+    pub func finishGroupOf(pipeline: Pipeline): Pipeline? {
+        for (i in 0..this.finishedWith.length()) {
+            if (this.finishedWith[i] == pipeline) {
+                let group = this.finishGroups[i];
+                return Some(group);
+            }
+        }
+        return None;
+    }
+
+    ## CreateUnionPipeline: another one with the operators and the dependencies of `current`.
+    pub func createUnionPipeline(current: Pipeline, orderMatters: bool): Pipeline {
+        let made = this.createPipeline();
+        made.setOperators(current.operators);
+        made.setSink(this.sink, 0);
+        made.inheritDependencies(current);
+        if (orderMatters) {
+            made.addIntraDependency(current);
+        }
+        return made;
+    }
+
+    ## CreateChildPipeline: from `op`, which is an operator of `current`, on. `last` was the last pipeline before
+    ## `current` was built out.
+    pub safe func createChildPipeline(current: Pipeline, op: PhysicalOperator, last: Pipeline) {
+        let me = this;
+        let child = Pipeline(me.executor, me.state.nextPipelineId());
+        me.pipelines.push(child);
+        # Executor::CreateChildPipeline: the operators above `op`, and the same sink
+        child.setSink(me.sink, 0);
+        child.setSource(op);
+        for (i in 0..current.operators.length()) {
+            let above = current.operators[i];
+            if (above == op) {
+                break;
+            }
+            child.addOperator(above);
+        }
+        child.setBaseBatchIndex(current.baseBatchIndex);
+        child.addIntraDependency(current);
+        this.addDependenciesFrom(child, last, false);
+    }
+
+    ## ~MetaPipeline
+    pub safe func release() {
+        let me = this;
+        for (i in 0..me.children.length()) {
+            let child = me.children[i];
+            child.release();
+        }
+        for (i in 0..me.pipelines.length()) {
+            let pipeline = me.pipelines[i];
+            pipeline.release();
+        }
+        me.children = [];
+        me.parent = None;
+    }
+}
+
+func hasPipeline(pipelines: list[Pipeline], pipeline: Pipeline): bool {
+    for (i in 0..pipelines.length()) {
+        if (pipelines[i] == pipeline) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## PipelineExceedsThreadCount
+func exceedsThreadCount(pipeline: Pipeline, threads: int): bool {
+    return pipeline.sourceOperator().estimatedThreadCount() > threads;
+}
+
+pub class PipelineList {
+    pub var items: list[Pipeline] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(pipeline: Pipeline) {
+        let me = this;
+        me.items.push(pipeline);
+    }
+}
+
+pub class MetaPipelineList {
+    pub var items: list[MetaPipeline] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(metaPipeline: MetaPipeline) {
+        let me = this;
+        me.items.push(metaPipeline);
+    }
+
+    pub func placeOf(metaPipeline: MetaPipeline): int {
+        for (i in 0..this.items.length()) {
+            if (this.items[i] == metaPipeline) {
+                return i;
+            }
+        }
+        throw InternalException("A meta-pipeline of another plan");
+    }
+}

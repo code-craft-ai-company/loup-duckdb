@@ -1,0 +1,196 @@
+@mode(host.dual)
+
+# E09: a session that runs queries, from their text to their rows.
+
+from catalog.catalog_entry import (ClientContextBase, systemCatalogTransaction);
+from common.engine_enums import (PENDING_EXECUTION_RESULT_BLOCKED, PENDING_EXECUTION_RESULT_EXECUTION_ERROR,
+    PENDING_EXECUTION_RESULT_EXECUTION_FINISHED, PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE,
+    PENDING_EXECUTION_RESULT_RESULT_READY, QUERY_RESULT_MEMORY_TYPE_IN_MEMORY,
+    QUERY_RESULT_OUTPUT_TYPE_ALLOW_STREAMING);
+from common.error_data import (ErrorData, errorOf);
+from common.exception import (DuckDBException);
+from execution.operator.helper.physical_result_collector import (PhysicalResultCollector, resultCollectorOf);
+from execution.physical_operator import (PhysicalOperator);
+from execution.physical_plan_generator import (PhysicalPlanGenerator);
+from function.built_in_functions import (registerBuiltInFunctions);
+from main.buffered_data.buffered_data import (RunningQuery);
+from main.materialized_query_result import (failedResult);
+from main.query_result import (QueryResult);
+from main.stream_query_result import (StreamQueryResult);
+from optimizer.optimizer import (Optimizer);
+from parallel.executor import (Executor);
+from parallel.task_scheduler import (TaskScheduler);
+from parser.sql_statement import (SQLStatement);
+from plan_session import (runPhysicalPlan);
+from planner.binder import (Binder);
+from planner.planner import (Planner);
+from preparing_session import (PreparingSession);
+from row_samples import (makeManager);
+from storage.buffer.block_handle import (BufferManager);
+from storage.standard_buffer_manager import (StandardBufferManager);
+
+## A query whose result the test reads while it runs.
+class SessionQuery : RunningQuery {
+    let executor: Executor;
+    var isOver: bool = false;
+
+    pub func constructor(context: ClientContextBase, executor: Executor) {
+        super(context);
+        this.executor = executor;
+    }
+
+    pub override func acquire(): void {}
+
+    pub override func release(): void {}
+
+    pub override func executeTask(result: QueryResult): int {
+        try {
+            return this.executor.executeTask();
+        } catch (DuckDBException as thrown) {
+            let error = errorOf(thrown);
+            result.setError(error);
+            this.cleanup(error);
+            return PENDING_EXECUTION_RESULT_EXECUTION_ERROR;
+        }
+    }
+
+    pub override func waitForTask(): void { this.executor.waitForTask(); }
+
+    pub override func isActive(): bool { return not this.isOver; }
+
+    pub override safe func cleanup(error: ErrorData): void {
+        let me = this;
+        me.isOver = true;
+        me.executor.release();
+    }
+}
+
+pub class RunningSession : PreparingSession {
+    let scheduler: TaskScheduler;
+    let manager: StandardBufferManager;
+    ## enable_caching_operators
+    var caches: bool = true;
+    var keepsOrder: bool = true;
+    ## Without it a plan is as the planner makes it.
+    var optimizes: bool = false;
+    var bufferSize: int = 1000000;
+
+    ## With `threads` threads besides the one that asks for the result.
+    pub func constructor(threads: int) {
+        super();
+        this.scheduler = TaskScheduler();
+        this.manager = makeManager(1 << 30, "");
+        this.scheduler.setThreads(threads + 1, 1);
+        this.scheduler.relaunchThreads();
+    }
+
+    ## The functions, which most queries need.
+    pub func addFunctions() { registerBuiltInFunctions(this.systemSchema(), systemCatalogTransaction()); }
+
+    pub override func bufferManager(): BufferManager? {
+        let manager: BufferManager = this.manager;
+        return Some(manager);
+    }
+
+    pub override func taskScheduler(): TaskScheduler { return this.scheduler; }
+
+    pub override func enableCachingOperators(): bool { return this.caches; }
+
+    pub override func preserveInsertionOrder(): bool { return this.keepsOrder; }
+
+    pub safe func setCaches(value: bool) {
+        let me = this;
+        me.caches = value;
+    }
+
+    pub safe func setKeepsOrder(value: bool) {
+        let me = this;
+        me.keepsOrder = value;
+    }
+
+    pub safe func setOptimizes(value: bool) {
+        let me = this;
+        me.optimizes = value;
+    }
+
+    pub safe func setBufferSize(value: int) {
+        let me = this;
+        me.bufferSize = value;
+    }
+
+    pub override func streamingBufferSize(): int { return this.bufferSize; }
+
+    pub override func enableOptimizer(): bool { return this.optimizes; }
+
+    pub override func optimizerDisabled(kind: int): bool { return not this.optimizes; }
+
+    ## The sink of the statement's plan.
+    pub func collectorOf(statement: SQLStatement, isStream: bool = false): PhysicalResultCollector {
+        let binder = Binder(this);
+        try {
+            let planner = Planner(binder);
+            let data = planner.prepareStatement(statement);
+            var plan = planner.root();
+            if (this.optimizes) {
+                let optimizer = Optimizer(binder);
+                let better = optimizer.optimize(plan);
+                plan = better;
+            }
+            let generator = PhysicalPlanGenerator(this);
+            let root = generator.plan(plan);
+            data.setPhysicalPlan(Some(root));
+            if (isStream) {
+                data.setResultKind(QUERY_RESULT_OUTPUT_TYPE_ALLOW_STREAMING, QUERY_RESULT_MEMORY_TYPE_IN_MEMORY);
+            }
+            return resultCollectorOf(this, data);
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    pub func runPlan(plan: PhysicalOperator) { runPhysicalPlan(this, plan); }
+
+    pub func run(statement: SQLStatement): QueryResult {
+        try {
+            let collector = this.collectorOf(statement);
+            this.runPlan(collector);
+            return collector.result(this);
+        } catch (DuckDBException as error) {
+            let data = errorOf(error);
+            return failedResult(data);
+        }
+    }
+
+    ## A result that makes its rows while they are read. It has to be read to its end.
+    pub func stream(statement: SQLStatement): QueryResult {
+        let executor = Executor(this);
+        this.setInterrupted(false);
+        try {
+            let collector = this.collectorOf(statement, true);
+            executor.initialize(collector);
+            var state = executor.executeTask();
+            while (state != PENDING_EXECUTION_RESULT_RESULT_READY
+                and state != PENDING_EXECUTION_RESULT_EXECUTION_FINISHED) {
+                if (state == PENDING_EXECUTION_RESULT_BLOCKED
+                    or state == PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE) {
+                    executor.waitForTask();
+                }
+                state = executor.executeTask();
+            }
+            let result = collector.result(this) as StreamQueryResult;
+            let query = SessionQuery(this, executor);
+            result.setQuery(query);
+            return result;
+        } catch (DuckDBException as error) {
+            executor.release();
+            let data = errorOf(error);
+            return failedResult(data);
+        }
+    }
+
+    ## Has to be called last.
+    pub func stop() {
+        this.scheduler.close();
+        this.close();
+    }
+}

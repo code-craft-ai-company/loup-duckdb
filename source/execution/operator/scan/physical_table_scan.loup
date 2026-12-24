@@ -1,0 +1,416 @@
+@mode(host.dual)
+
+# The source of the rows of a table function, which is also how tables are read.
+# Upstream: src/execution/operator/scan/physical_table_scan.cpp,
+# src/include/duckdb/execution/operator/scan/physical_table_scan.hpp.
+# Not ported here yet: data about partitions (get_partition_data: E13), metrics and what a function tells after it ran
+# (get_metrics, dynamic_to_string: E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex, isVirtualColumn);
+from common.engine_enums import (ASYNC_RESULT_TYPE_BLOCKED, ASYNC_RESULT_TYPE_FINISHED,
+    ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT, ASYNC_RESULT_TYPE_IMPLICIT, ASYNC_RESULT_TYPE_INVALID,
+    OPERATOR_RESULT_TYPE_BLOCKED, PHYSICAL_OPERATOR_TYPE_TABLE_SCAN, PHYSICAL_TABLE_SCAN_EXECUTION_STRATEGY_SYNCHRONOUS,
+    PHYSICAL_TABLE_SCAN_EXECUTION_STRATEGY_TASK_EXECUTOR_BUT_FORCE_SYNC_CHECKS, SOURCE_RESULT_TYPE_BLOCKED,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (InternalException);
+from common.extra_operator_info import (ExtraOperatorInfo);
+from common.insertion_order_preserving_map import (TextMap);
+from common.string_util import (upper);
+from common.table_column import (VirtualColumns);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (structInfo, LogicalType);
+from common.types.value import (Value);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, putEstimatedCardinality);
+from execution.physical_operator_states import (GlobalSourceState, LocalSourceState, OperatorPartitionInfo,
+    OperatorSourceInput);
+from execution.progress_data import (ProgressData);
+from function.function import (FunctionData);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionInitInput, TableFunctionInput);
+from parallel.async_result import (asyncExecutionMode);
+from planner.table_filter import (FilterText);
+from planner.table_filter_set import (DynamicTableFilterSet, TableFilterSet);
+
+class TableScanState : GlobalSourceState {
+    pub let functionState: GlobalTableFunctionState;
+    ## PHYSICAL_TABLE_SCAN_EXECUTION_STRATEGY_...
+    pub let strategy: int;
+    ## With those that joins above have found out.
+    pub let filters: TableFilterSet?;
+    let threads: int;
+    ## For a function that takes a table: its arguments.
+    pub let arguments: DataChunk;
+    pub var isFinal: bool = false;
+
+    pub func constructor(functionState: GlobalTableFunctionState, strategy: int, filters: TableFilterSet?,
+        threads: int) {
+        super();
+        this.functionState = functionState;
+        this.strategy = strategy;
+        this.filters = filters;
+        this.threads = threads;
+        this.arguments = DataChunk();
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub safe func setFinal() {
+        let me = this;
+        me.isFinal = true;
+    }
+}
+
+class TableScanLocalState : LocalSourceState {
+    pub let functionState: LocalTableFunctionState;
+
+    pub func constructor(functionState: LocalTableFunctionState) {
+        super();
+        this.functionState = functionState;
+    }
+}
+
+## ValidateAsyncStrategyResult: a function that has to work alone may not ask for other threads.
+func checkResult(strategy: int, result: int, rows: int) {
+    let prefix = "ValidateAsyncStrategyResult: found ";
+    if (strategy != PHYSICAL_TABLE_SCAN_EXECUTION_STRATEGY_TASK_EXECUTOR_BUT_FORCE_SYNC_CHECKS
+        and strategy != PHYSICAL_TABLE_SCAN_EXECUTION_STRATEGY_SYNCHRONOUS) {
+        if (result == ASYNC_RESULT_TYPE_BLOCKED and rows > 0) {
+            throw InternalException(prefix + "BLOCKED with non-empty chunk");
+        }
+        return;
+    }
+    if (result == ASYNC_RESULT_TYPE_INVALID) {
+        throw InternalException(prefix + "INVALID");
+    }
+    if (result == ASYNC_RESULT_TYPE_BLOCKED) {
+        throw InternalException(prefix + "BLOCKED");
+    }
+    if (result == ASYNC_RESULT_TYPE_FINISHED and rows > 0) {
+        throw InternalException(prefix + "FINISHED with non-empty chunk");
+    }
+    if (result == ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT and rows == 0) {
+        throw InternalException(prefix + "HAVE_MORE_OUTPUT with empty chunk");
+    }
+}
+
+## AddProjectionNames: a column, or the fields of it that are read.
+func addProjectionNames(index: ColumnIndex, name: string, columnType: LogicalType, out: FilterText) {
+    if (not index.hasChildren()) {
+        if (out.text() != "") {
+            out.add("\n");
+        }
+        out.add(name);
+        return;
+    }
+    let kind = columnType.id;
+    if (kind != LOGICAL_TYPE_ID_STRUCT and kind != LOGICAL_TYPE_ID_VARIANT) {
+        throw InternalException("Unexpected type (" + columnType.toString() + ") in AddProjectionNames");
+    }
+    for (i in 0..index.children.length()) {
+        let child = index.children[i];
+        if (kind == LOGICAL_TYPE_ID_STRUCT and child.hasIndex) {
+            let fields = structInfo(columnType);
+            let place = child.primaryIndex();
+            addProjectionNames(child, name + "." + fields.childNames[place], fields.childTypes[place], out);
+        } else {
+            let variant = LogicalType(LOGICAL_TYPE_ID_VARIANT);
+            let fieldType: LogicalType = if (child.hasType()) { child.columnType } else { variant };
+            addProjectionNames(child, name + "." + child.fieldName(), fieldType, out);
+        }
+    }
+}
+
+pub class PhysicalTableScan : PhysicalOperator {
+    pub let function: TableFunction;
+    pub let bindData: FunctionData;
+    ## All columns that the function can return.
+    pub let returnedTypes: list[LogicalType];
+    pub let columnIds: list[ColumnIndex];
+    ## The places in `columnIds` of the columns that leave the scan; empty for all.
+    pub let projectionIds: list[int];
+    pub let names: list[string];
+    ## By the place in `columnIds`.
+    pub let tableFilters: TableFilterSet?;
+    pub let extraInfo: ExtraOperatorInfo;
+    pub let parameters: list[Value];
+    pub let virtualColumns: VirtualColumns;
+    pub let dynamicFilters: DynamicTableFilterSet?;
+
+    pub func constructor(types: list[LogicalType], function: TableFunction, bindData: FunctionData,
+        returnedTypes: list[LogicalType], columnIds: list[ColumnIndex], projectionIds: list[int], names: list[string],
+        tableFilters: TableFilterSet?, estimatedCardinality: int, extraInfo: ExtraOperatorInfo,
+        parameters: list[Value], virtualColumns: VirtualColumns, dynamicFilters: DynamicTableFilterSet? = None) {
+        super(PHYSICAL_OPERATOR_TYPE_TABLE_SCAN, types, estimatedCardinality);
+        this.function = function;
+        this.bindData = bindData;
+        this.returnedTypes = returnedTypes;
+        this.columnIds = columnIds;
+        this.projectionIds = projectionIds;
+        this.names = names;
+        this.tableFilters = tableFilters;
+        this.extraInfo = extraInfo;
+        this.parameters = parameters;
+        this.virtualColumns = virtualColumns;
+        this.dynamicFilters = dynamicFilters;
+    }
+
+    ## Those of the plan, and those of joins that have run.
+    func currentFilters(): TableFilterSet? {
+        match (this.dynamicFilters) {
+            Some(dynamicFilters) => {
+                if (dynamicFilters.hasFilters()) {
+                    match (this.tableFilters) {
+                        Some(own) => { return dynamicFilters.finalTableFilters(own); }
+                        None => {
+                            let none = TableFilterSet();
+                            return dynamicFilters.finalTableFilters(none);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        return this.tableFilters;
+    }
+
+    func initInput(filters: TableFilterSet?): TableFunctionInitInput {
+        return TableFunctionInitInput(this.bindData, this.columnIds, this.projectionIds, filters,
+            this.extraInfo.sampleOptions);
+    }
+
+    pub override func isSource(): bool { return true; }
+
+    ## A function that takes a table has only the one row of its arguments here.
+    pub override func parallelSource(): bool { return this.function.body.hasFunction(); }
+
+    pub override func sourceOrder(): int { return this.function.orderPreservation; }
+
+    pub override func supportsPartitioning(info: OperatorPartitionInfo): bool { return false; }
+
+    pub override func hasTableFilters(): bool {
+        return match (this.tableFilters) {
+            Some(filters) => { true }
+            None => { false }
+        };
+    }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let filters = this.currentFilters();
+        let input = this.initInput(filters);
+        let state = this.function.body.initGlobal(context, input);
+        let out = TableScanState(state, context.tableScanStrategy(), filters, state.maxThreads());
+        if (this.function.body.hasInOut()) {
+            var types: list[LogicalType] = [];
+            for (value in this.parameters) {
+                types.push(value.valueType);
+            }
+            out.arguments.initialize(types);
+            for (i in 0..this.parameters.length()) {
+                out.arguments.data[i].referenceValue(this.parameters[i]);
+            }
+            out.arguments.setCardinality(1);
+        }
+        return out;
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let all: TableScanState = globalState as TableScanState;
+        let input = this.initInput(all.filters);
+        let state = this.function.body.initLocal(context.client, input, all.functionState);
+        return TableScanLocalState(state);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let all: TableScanState = input.globalState as TableScanState;
+        let local: TableScanLocalState = input.localState as TableScanLocalState;
+        let mode = asyncExecutionMode(all.strategy);
+        let data = TableFunctionInput(this.bindData, local.functionState, all.functionState, mode);
+        if (this.function.body.hasFunction()) {
+            return this.callFunction(context, chunk, input, data);
+        }
+        return this.callInOut(context, chunk, input, data);
+    }
+
+    func callFunction(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput,
+        data: TableFunctionInput): int {
+        let all: TableScanState = input.globalState as TableScanState;
+        this.function.body.execute(context.client, data, chunk);
+        let result = data.asyncResult.resultType();
+        checkResult(all.strategy, result, chunk.count);
+        if (result == ASYNC_RESULT_TYPE_IMPLICIT) {
+            return if (chunk.count > 0) { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT } else { SOURCE_RESULT_TYPE_FINISHED };
+        }
+        if (result == ASYNC_RESULT_TYPE_FINISHED) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        if (result == ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT) {
+            return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        if (result != ASYNC_RESULT_TYPE_BLOCKED) {
+            throw InternalException("PhysicalTableScan::GetData call of function.function returned unexpected return");
+        }
+        all.acquire();
+        let mayBlock = all.canBlock();
+        if (mayBlock) {
+            match (context.pipeline) {
+                Some(pipeline) => { data.asyncResult.scheduleTasks(input.interrupt, pipeline.executor); }
+                None => {}
+            }
+        }
+        all.release();
+        return if (mayBlock) { SOURCE_RESULT_TYPE_BLOCKED } else { SOURCE_RESULT_TYPE_FINISHED };
+    }
+
+    func callInOut(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput,
+        data: TableFunctionInput): int {
+        let all: TableScanState = input.globalState as TableScanState;
+        let body = this.function.body;
+        if (all.isFinal) {
+            let ignored = body.inOutFinal(context.client, data, chunk);
+        }
+        let result = body.inOut(context.client, data, all.arguments, chunk);
+        if (result == OPERATOR_RESULT_TYPE_BLOCKED) {
+            all.acquire();
+            let blocked = all.blockSource(input.interrupt);
+            all.release();
+            return blocked;
+        }
+        if (chunk.count == 0 and body.hasInOutFinal()) {
+            let ignored = body.inOutFinal(context.client, data, chunk);
+            all.setFinal();
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let all: TableScanState = globalState as TableScanState;
+        let done = this.function.body.progress(context, this.bindData, all.functionState);
+        if (done < 0.0) {
+            let unknown = ProgressData();
+            safe {
+                unknown.setInvalid();
+            }
+            return unknown;
+        }
+        let out = ProgressData(done, 100.0);
+        # as if every scan had 1000 rows
+        out.normalize(1000.0);
+        return out;
+    }
+
+    pub override func name(): string {
+        let extra = this.function.extraInfo;
+        return upper(if (extra == "") { this.function.name } else { this.function.name + " " + extra });
+    }
+
+    ## GetFilterInfo
+    func filterText(filters: TableFilterSet): string {
+        let out = FilterText();
+        var count = 0;
+        for (i in 0..filters.filters.length()) {
+            let item = filters.filters[i];
+            if (item.column >= this.names.length()) {
+                continue;
+            }
+            if (count > 0) {
+                out.add("\n");
+            }
+            count = count + 1;
+            let column = this.columnIds[item.column].primaryIndex();
+            if (isVirtualColumn(column)) {
+                let entry = this.virtualColumns.at(column);
+                item.filter.appendTo(entry.name, out);
+            } else {
+                item.filter.appendTo(this.names[column], out);
+            }
+        }
+        return out.text();
+    }
+
+    func projectionText(): string {
+        let isPruned = this.function.filterPrune;
+        let count = if (isPruned) { this.projectionIds.length() } else { this.columnIds.length() };
+        let out = FilterText();
+        for (i in 0..count) {
+            let place = if (isPruned) { this.projectionIds[i] } else { i };
+            let index = this.columnIds[place];
+            let column = index.primaryIndex();
+            if (isVirtualColumn(column) or column >= this.names.length()) {
+                continue;
+            }
+            addProjectionNames(index, this.names[column], this.returnedTypes[column], out);
+        }
+        return out.text();
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        this.function.binding.describe(this.bindData, out);
+        if (out.isEmpty()) {
+            out.put("Function", upper(this.function.name));
+        }
+        if (this.function.projectionPushdown) {
+            out.put("Projections", this.projectionText());
+        }
+        if (this.function.filterPushdown) {
+            match (this.tableFilters) {
+                Some(filters) => { out.put("Filters", this.filterText(filters)); }
+                None => {}
+            }
+            this.putDynamicFilters(out);
+        }
+        this.putExtraInfo(out);
+        putEstimatedCardinality(out, this.estimatedCardinality);
+        return out;
+    }
+
+    func putDynamicFilters(out: TextMap) {
+        match (this.dynamicFilters) {
+            Some(dynamicFilters) => {
+                let none = TableFilterSet();
+                match (dynamicFilters.finalTableFilters(none)) {
+                    Some(filters) => { out.put("Dynamic Filters", this.filterText(filters)); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    func putExtraInfo(out: TextMap) {
+        let info = this.extraInfo;
+        match (info.sampleOptions) {
+            Some(options) => {
+                let size = options.sampleSize.toString();
+                out.put("Sample Method", "System: " + size + "%");
+            }
+            None => {}
+        }
+        if (info.fileFilters != "") {
+            out.put("File Filters", info.fileFilters);
+            if (info.filteredFiles >= 0 and info.totalFiles >= 0) {
+                out.put("Scanning Files", info.filteredFiles.to_string() + "/" + info.totalFiles.to_string());
+            }
+        }
+    }
+
+    pub override func equals(other: PhysicalOperator): bool {
+        if (this.operatorType != other.operatorType) {
+            return false;
+        }
+        let o: PhysicalTableScan = other as PhysicalTableScan;
+        if (not this.function.equals(o.function) or this.columnIds.length() != o.columnIds.length()) {
+            return false;
+        }
+        for (i in 0..this.columnIds.length()) {
+            let its = o.columnIds[i];
+            if (not this.columnIds[i].equals(its)) {
+                return false;
+            }
+        }
+        return this.bindData.equals(o.bindData);
+    }
+}

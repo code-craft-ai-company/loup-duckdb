@@ -1,0 +1,185 @@
+@mode(host.dual)
+
+# The operator that calls a table function with the rows below it.
+# Upstream: src/execution/operator/projection/physical_tableinout_function.cpp,
+# src/include/duckdb/execution/operator/projection/physical_tableinout_function.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_INOUT_FUNCTION);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (constantReference);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, putEstimatedCardinality);
+from execution.physical_operator_states import (GlobalOperatorState, OperatorState);
+from function.function import (FunctionData);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionInitInput, TableFunctionInput);
+
+class InOutState : OperatorState {
+    pub let functionState: LocalTableFunctionState;
+    ## The row that is being worked on, for a function that passes columns of its input on.
+    pub let oneRow: DataChunk;
+    pub var row: int = 0;
+    pub var isNewRow: bool = true;
+    pub var ordinality: int = 1;
+
+    pub func constructor(functionState: LocalTableFunctionState) {
+        super();
+        this.functionState = functionState;
+        this.oneRow = DataChunk();
+    }
+
+    ## False when all rows of the input are done.
+    pub safe func takeRow(input: DataChunk): bool {
+        let me = this;
+        if (me.row >= input.count) {
+            me.isNewRow = true;
+            me.row = 0;
+            return false;
+        }
+        me.oneRow.reset();
+        for (i in 0..me.oneRow.columnCount()) {
+            constantReference(me.oneRow.data[i], input.data[i], me.row, input.count);
+        }
+        me.oneRow.setCardinality(1);
+        me.row = me.row + 1;
+        me.isNewRow = false;
+        me.ordinality = 1;
+        return true;
+    }
+
+    pub safe func finishRow() {
+        let me = this;
+        me.isNewRow = true;
+    }
+
+    ## SetOrdinality: numbers the rows that the function made.
+    pub safe func addOrdinality(chunk: DataChunk, column: int) {
+        let me = this;
+        if (column < 0) {
+            return;
+        }
+        if (chunk.count > 0) {
+            chunk.data[column].sequence(me.ordinality, 1, chunk.count);
+        }
+        me.ordinality = me.ordinality + chunk.count;
+    }
+}
+
+class InOutGlobalState : GlobalOperatorState {
+    pub let functionState: GlobalTableFunctionState;
+    ## Whether the function has one of its own.
+    let isOwn: bool;
+
+    pub func constructor(functionState: GlobalTableFunctionState, isOwn: bool) {
+        super();
+        this.functionState = functionState;
+        this.isOwn = isOwn;
+    }
+
+    pub override func maxThreads(sourceMaxThreads: int): int {
+        return if (this.isOwn) { this.functionState.maxThreads() } else { sourceMaxThreads };
+    }
+}
+
+pub class PhysicalTableInOutFunction : PhysicalOperator {
+    pub let function: TableFunction;
+    pub let bindData: FunctionData;
+    pub let columnIds: list[ColumnIndex];
+    ## The columns of the child that go behind those of the function; they are the last ones of the child.
+    pub let projectedInput: list[int];
+    ## The column of WITH ORDINALITY, -1 for none.
+    pub let ordinalityIndex: int;
+
+    pub func constructor(types: list[LogicalType], function: TableFunction, bindData: FunctionData,
+        columnIds: list[ColumnIndex], estimatedCardinality: int, projectedInput: list[int], ordinalityIndex: int) {
+        super(PHYSICAL_OPERATOR_TYPE_INOUT_FUNCTION, types, estimatedCardinality);
+        this.function = function;
+        this.bindData = bindData;
+        this.columnIds = columnIds;
+        this.projectedInput = projectedInput;
+        this.ordinalityIndex = ordinalityIndex;
+    }
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        let all: InOutGlobalState = this.operatorState() as InOutGlobalState;
+        let input = TableFunctionInitInput(this.bindData, this.columnIds);
+        let local = this.function.body.initLocal(context.client, input, all.functionState);
+        let out = InOutState(local);
+        let passed = this.projectedInput.length();
+        if (passed > 0) {
+            let child = this.children[0];
+            let own = child.types.slice(0, child.types.length() - passed);
+            out.oneRow.initialize(own);
+        }
+        return out;
+    }
+
+    pub override func makeGlobalOperatorState(context: ClientContextBase): GlobalOperatorState {
+        let input = TableFunctionInitInput(this.bindData, this.columnIds);
+        let state = this.function.body.initGlobal(context, input);
+        return InOutGlobalState(state, this.function.body.hasInitGlobal());
+    }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func requiresFinalExecute(): bool { return this.function.body.hasInOutFinal(); }
+
+    pub override func operatorOrder(): int { return this.function.orderPreservation; }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let all: InOutGlobalState = globalState as InOutGlobalState;
+        let own: InOutState = state as InOutState;
+        let data = TableFunctionInput(this.bindData, own.functionState, all.functionState);
+        let body = this.function.body;
+        let passed = this.projectedInput.length();
+        if (passed == 0) {
+            let result = body.inOut(context.client, data, input, chunk);
+            own.addOrdinality(chunk, this.ordinalityIndex);
+            return result;
+        }
+        # the function gets one row after the other
+        if (own.isNewRow and not own.takeRow(input)) {
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let first = chunk.columnCount() - passed;
+        for (i in 0..passed) {
+            constantReference(chunk.data[first + i], input.data[this.projectedInput[i]], own.row - 1, input.count);
+        }
+        let result = body.inOut(context.client, data, own.oneRow, chunk);
+        own.addOrdinality(chunk, this.ordinalityIndex);
+        if (result == OPERATOR_RESULT_TYPE_FINISHED) {
+            return result;
+        }
+        if (result == OPERATOR_RESULT_TYPE_NEED_MORE_INPUT) {
+            own.finishRow();
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    pub override func finalExecute(context: ExecutionContext, chunk: DataChunk, globalState: GlobalOperatorState,
+        state: OperatorState): int {
+        if (this.projectedInput.length() > 0) {
+            throw InternalException("FinalExecute not supported for project_input");
+        }
+        let all: InOutGlobalState = globalState as InOutGlobalState;
+        let own: InOutState = state as InOutState;
+        let data = TableFunctionInput(this.bindData, own.functionState, all.functionState);
+        return this.function.body.inOutFinal(context.client, data, chunk);
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        this.function.binding.describe(this.bindData, out);
+        if (out.isEmpty()) {
+            out.put("Name", this.function.name);
+        }
+        putEstimatedCardinality(out, this.estimatedCardinality);
+        return out;
+    }
+}

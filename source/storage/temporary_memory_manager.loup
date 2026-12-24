@@ -1,0 +1,361 @@
+@mode(host.dual)
+
+# Shares memory among the operators that can work with less than they would like (hash tables, sorts, windows): each
+# says how much it still needs, and may use its reservation.
+# Upstream: src/storage/temporary_memory_manager.cpp, src/include/duckdb/storage/temporary_memory_manager.hpp.
+#
+# The BufferPool has one. A state is active until its last reference goes. What upstream looks up in the ClientContext
+# is a MemoryConfiguration here (source/execution/memory_configuration.loup makes it).
+
+from common.exception import (InternalException);
+from core.math import (ceil, exp, log);
+from platform.thread import (Lock);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE);
+
+## MINIMUM_RESERVATION_PER_STATE_PER_THREAD: 512 blocks.
+const MINIMUM_PER_THREAD: int = 512 * DEFAULT_BLOCK_ALLOC_SIZE;
+## MINIMUM_RESERVATION_MEMORY_LIMIT_DIVISOR
+const MINIMUM_LIMIT_DIVISOR: int = 16;
+## MAXIMUM_MEMORY_LIMIT_RATIO and MAXIMUM_FREE_MEMORY_RATIO
+const MAXIMUM_RATIO: float = 0.9;
+## MINIMUM_REMAINING_STATE_RESERVATIONS and MAXIMUM_REMAINING_STATE_RESERVATIONS
+const FEWEST_OTHER_STATES: int = 8;
+const MOST_OTHER_STATES: int = 32;
+const ITERATIONS_PER_STATE: int = 5;
+
+## What UpdateConfiguration reads.
+pub class MemoryConfiguration {
+    pub let maxMemory: int;
+    pub let hasTemporaryDirectory: bool;
+    pub let threadCount: int;
+    pub let connectionCount: int;
+    pub let forceExternal: bool;
+
+    pub func constructor(maxMemory: int, hasTemporaryDirectory: bool, threadCount: int, connectionCount: int = 1,
+        forceExternal: bool = false) {
+        this.maxMemory = maxMemory;
+        this.hasTemporaryDirectory = hasTemporaryDirectory;
+        this.threadCount = threadCount;
+        this.connectionCount = connectionCount;
+        this.forceExternal = forceExternal;
+    }
+}
+
+## The numbers of a TemporaryMemoryState. The manager has these, and not the state, which goes when its operator does.
+class StateNumbers {
+    pub var remainingSize: int = 0;
+    pub var minimumReservation: int;
+    pub var reservation: int = 0;
+    pub var materializationPenalty: int = 1;
+
+    pub func constructor(minimumReservation: int) { this.minimumReservation = minimumReservation; }
+
+    pub modifier func setRemainingSize(size: int) { this.remainingSize = size; }
+    pub modifier func setMinimumReservation(size: int) { this.minimumReservation = size; }
+    pub modifier func setReservation(size: int) { this.reservation = size; }
+    pub modifier func setPenalty(penalty: int) { this.materializationPenalty = penalty; }
+
+    ## ComputeInitialReservation
+    pub func initialReservation(): int {
+        let most = larger(this.minimumReservation, this.reservation);
+        return larger(smaller(most, this.remainingSize), 1);
+    }
+
+    pub func sizeOrOne(): float { return larger(this.remainingSize, 1) as float; }
+}
+
+func smaller(a: int, b: int): int { return if (b < a) { b } else { a }; }
+
+func larger(a: int, b: int): int { return if (b > a) { b } else { a }; }
+
+pub class TemporaryMemoryState implements Finalizable {
+    let manager: TemporaryMemoryManager;
+    let numbers: StateNumbers;
+
+    pub func constructor(manager: TemporaryMemoryManager, numbers: StateNumbers) {
+        this.manager = manager;
+        this.numbers = numbers;
+    }
+
+    pub func remainingSize(): int { return this.numbers.remainingSize; }
+
+    pub func minimumReservation(): int { return this.numbers.minimumReservation; }
+
+    ## GetReservation: the bytes it may use.
+    pub func reservation(): int { return this.numbers.reservation; }
+
+    pub func materializationPenalty(): int { return this.numbers.materializationPenalty; }
+
+    pub safe func setMinimumReservation(size: int) {
+        let numbers = this.numbers;
+        numbers.setMinimumReservation(size);
+    }
+
+    ## SetRemainingSize: what it would still need to have everything in memory. The reservation stays.
+    pub func setRemainingSize(size: int) { this.manager.changeSize(this.numbers, size, None); }
+
+    ## SetRemainingSizeAndUpdateReservation
+    pub func setSizeAndReserve(configuration: MemoryConfiguration, size: int) {
+        this.manager.changeSize(this.numbers, size, Some(configuration));
+    }
+
+    ## SetZero: it needs nothing any more.
+    pub func setZero() { this.manager.clear(this.numbers); }
+
+    ## UpdateReservation
+    pub func updateReservation(configuration: MemoryConfiguration) {
+        this.manager.changeSize(this.numbers, this.numbers.remainingSize, Some(configuration));
+    }
+
+    pub func setMaterializationPenalty(penalty: int) { this.manager.changePenalty(this.numbers, penalty); }
+
+    pub func finalize() { this.manager.unregister(this.numbers); }
+}
+
+pub class TemporaryMemoryManager {
+    let guard: Lock;
+    var configuration: MemoryConfiguration;
+    ## 90% of the memory there is.
+    var memoryLimit: int = 0;
+    var activeStates: list[StateNumbers] = [];
+    ## The sums over all active states.
+    pub var reservation: int = 0;
+    pub var remainingSize: int = 0;
+
+    pub func constructor() {
+        this.guard = Lock();
+        this.configuration = MemoryConfiguration(0, false, 1);
+    }
+
+    ## Register
+    pub safe func register(configuration: MemoryConfiguration): TemporaryMemoryState {
+        let me = this;
+        me.guard.acquire();
+        me.configure(configuration);
+        let least = me.defaultMinimum();
+        let numbers = StateNumbers(least);
+        me.assignSize(numbers, least);
+        me.assignReservation(numbers, least);
+        me.activeStates.push(numbers);
+        me.guard.release();
+        return TemporaryMemoryState(me, numbers);
+    }
+
+    ## Unregister
+    pub safe func unregister(numbers: StateNumbers) {
+        let me = this;
+        me.guard.acquire();
+        me.assignReservation(numbers, 0);
+        me.assignSize(numbers, 0);
+        var left: list[StateNumbers] = [];
+        for (i in 0..me.activeStates.length()) {
+            let known = me.activeStates[i];
+            if (known != numbers) {
+                left.push(known);
+            }
+        }
+        me.activeStates = left;
+        me.guard.release();
+    }
+
+    pub func changeSize(numbers: StateNumbers, size: int, configuration: MemoryConfiguration?) {
+        this.guard.acquire();
+        try {
+            this.assignSize(numbers, size);
+            match (configuration) {
+                Some(known) => { this.updateState(known, numbers); }
+                None => {}
+            }
+        } finally {
+            this.guard.release();
+        }
+    }
+
+    pub func clear(numbers: StateNumbers) {
+        this.guard.acquire();
+        this.assignSize(numbers, 0);
+        this.assignReservation(numbers, 0);
+        this.guard.release();
+    }
+
+    pub safe func changePenalty(numbers: StateNumbers, penalty: int) {
+        let target = numbers;
+        this.guard.acquire();
+        target.setPenalty(penalty);
+        this.guard.release();
+    }
+
+    # ---- with the lock
+
+    ## DefaultMinimumReservation
+    func defaultMinimum(): int {
+        return smaller(this.configuration.threadCount * MINIMUM_PER_THREAD, this.memoryLimit / MINIMUM_LIMIT_DIVISOR);
+    }
+
+    ## UpdateConfiguration
+    safe func configure(configuration: MemoryConfiguration) {
+        let me = this;
+        me.configuration = configuration;
+        me.memoryLimit = (MAXIMUM_RATIO * (configuration.maxMemory as float)) as int;
+    }
+
+    ## SetRemainingSize
+    safe func assignSize(numbers: StateNumbers, size: int) {
+        let me = this;
+        let target = numbers;
+        me.remainingSize = me.remainingSize - numbers.remainingSize + size;
+        target.setRemainingSize(size);
+    }
+
+    ## SetReservation
+    safe func assignReservation(numbers: StateNumbers, size: int) {
+        let me = this;
+        let target = numbers;
+        me.reservation = me.reservation - numbers.reservation + size;
+        target.setReservation(size);
+    }
+
+    ## UpdateState
+    func updateState(configuration: MemoryConfiguration, numbers: StateNumbers) {
+        this.configure(configuration);
+        let fresh = this.reservationFor(numbers);
+        this.assignReservation(numbers, fresh);
+    }
+
+    func reservationFor(numbers: StateNumbers): int {
+        let size = numbers.remainingSize;
+        let lowest = smaller(numbers.minimumReservation, size);
+        let others = this.reservation - numbers.reservation;
+        if (size == 0) {
+            return 0;
+        }
+        if (this.configuration.forceExternal) {
+            return lowest;
+        }
+        if (not this.configuration.hasTemporaryDirectory) {
+            # nothing can go to disk, so a limit would not help
+            return size;
+        }
+        if (others + lowest >= this.memoryLimit) {
+            return lowest;
+        }
+        let free = this.memoryLimit - others;
+        let share = (MAXIMUM_RATIO * (free as float)) as int;
+        let highest = smaller(smaller(smaller(size, this.configuration.maxMemory), share), free);
+        if (lowest >= highest) {
+            return lowest;
+        }
+        return if (this.remainingSize > this.memoryLimit) { this.computeReservation(numbers) } else { highest };
+    }
+
+    ## ComputeReservation: distributes the free memory step by step to the state whose costs shrink the most by it.
+    func computeReservation(numbers: StateNumbers): int {
+        var states: list[StateNumbers] = [];
+        var reserved: list[int] = [];
+        var place = -1;
+        var initial = 0;
+        for (i in 0..this.activeStates.length()) {
+            let state = this.activeStates[i];
+            let first = state.initialReservation();
+            initial = initial + first;
+            if (state == numbers) {
+                place = states.length();
+            } else if (first >= state.remainingSize) {
+                continue;
+            }
+            states.push(state);
+            reserved.push(first);
+        }
+        if (place < 0) {
+            throw InternalException("Did not find state_index in ComputeOptimalReservation");
+        }
+        if (initial >= this.memoryLimit) {
+            return reserved[place];
+        }
+        let free = this.memoryLimit - initial;
+        let distributed = distribute(states, reserved, free);
+
+        # the reservations are bounded too, those with the lowest derivative first
+        var most: list[int] = [];
+        for (i in 0..states.length()) {
+            most.push(states[i].remainingSize - 1);
+        }
+        let derivatives = derivativesOf(states, most);
+        let connections = smaller(MOST_OTHER_STATES, this.configuration.connectionCount);
+        let least = larger(connections, FEWEST_OTHER_STATES) * this.defaultMinimum();
+        var left = free;
+        var isDone: list[bool] = [];
+        for (i in 0..states.length()) {
+            isDone.push(false);
+        }
+        for (step in 0..states.length()) {
+            var next = -1;
+            for (i in 0..states.length()) {
+                if (not isDone[i] and (next < 0 or derivatives[i] < derivatives[next])) {
+                    next = i;
+                }
+            }
+            isDone[next] = true;
+            let first = states[next].initialReservation();
+            let share = (MAXIMUM_RATIO * ((first + left) as float)) as int;
+            let bound = smaller(share, least);
+            let granted = larger(smaller(distributed[next], bound), first);
+            if (next == place) {
+                return granted;
+            }
+            left = left - (granted - first);
+        }
+        throw InternalException("Did not find state_index in ComputeOptimalReservation");
+    }
+}
+
+func distribute(states: list[StateNumbers], initial: list[int], free: int): list[int] {
+    var reserved: list[int] = initial;
+    let count = states.length();
+    let iterations = ITERATIONS_PER_STATE * count;
+    var left = free;
+    var iteration = 0;
+    while (iteration < iterations and left > 0) {
+        let derivatives = derivativesOf(states, reserved);
+        var best = -1;
+        for (i in 0..count) {
+            if (reserved[i] < states[i].remainingSize and (best < 0 or derivatives[i] < derivatives[best])) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        let wanted = ceil((left as float) / ((iterations - iteration) as float)) as int;
+        let room = states[best].remainingSize - reserved[best];
+        let delta = smaller(wanted, room);
+        reserved[best] = reserved[best] + delta;
+        left = left - delta;
+        # the last round goes on until all memory has gone to somebody
+        if (iteration != iterations - 1 or delta >= wanted) {
+            iteration = iteration + 1;
+        }
+    }
+    return reserved;
+}
+
+## ComputeDerivatives, of (sum of penalty * (1 - throughput)) * (geometric mean of the throughputs), where the
+## throughput of a state is its part of the memory it needs.
+func derivativesOf(states: list[StateNumbers], reserved: list[int]): list[float] {
+    var logarithms = 0.0;
+    var cost = 0.0;
+    for (i in 0..states.length()) {
+        let throughput = (reserved[i] as float) / states[i].sizeOrOne();
+        logarithms = logarithms + log(throughput);
+        cost = cost + (states[i].materializationPenalty as float) * (1.0 - throughput);
+    }
+    let count = states.length() as float;
+    let mean = exp(logarithms / count);
+    let intermediate = -(mean * cost) / count;
+    var out: list[float] = [];
+    for (i in 0..states.length()) {
+        let penalty = states[i].materializationPenalty as float;
+        out.push(intermediate / (reserved[i] as float) - penalty * (1.0 - mean) / states[i].sizeOrOne());
+    }
+    return out;
+}

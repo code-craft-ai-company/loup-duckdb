@@ -1,0 +1,522 @@
+@mode(host.dual)
+
+# LIKE, ILIKE and GLOB: ~~, !~~, ~~*, !~~*, ~~~ and the functions with an escape character.
+# Upstream: src/function/scalar/string/like.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (FUNCTION_COLLATION_HANDLING_PUSH_COMBINABLE_COLLATIONS);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (SyntaxException);
+from common.fast_mem import (sameBytes);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (collationOf, LogicalType);
+from common.types.string_type import (bytesOfText, stringData, stringSize);
+from common.types.vector import (Vector);
+from common.vector_operations.binary_executor import (BinaryKernel, executeBinary);
+from common.vector_operations.ternary_executor import (executeTernary, TernaryKernel);
+from common.vector_operations.unary_executor import (executeUnary, UnaryKernel);
+from execution.constant_evaluation import (evaluateConstant);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.scalar.string.caseconvert import (AsciiStatistics, asciiToLower, convertCase, convertedLength);
+from function.scalar.string.contains import (findBytesIn);
+from function.scalar_function import (BinaryBody, ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load8, store8);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from storage.arena_allocator import (ArenaAllocator);
+
+const PERCENT: int = 37;
+const UNDERSCORE: int = 95;
+const ASTERISK: int = 42;
+const QUESTION_MARK: int = 63;
+const BACKSLASH: int = 92;
+const EXCLAMATION_MARK: int = 33;
+const OPEN_BRACKET: int = 91;
+const CLOSE_BRACKET: int = 93;
+const DASH: int = 45;
+
+## The escape character of a pattern that has none.
+const NO_ESCAPE: int = -1;
+
+# ---- GLOB
+
+## What a bracket of a pattern says about a byte: where the pattern goes on, -1 when the byte does not match or the
+## bracket has no end. `start` is behind the opening bracket.
+func matchBracket(byte: int, pattern: int, size: int, start: int): int {
+    # upstream compares signed bytes
+    let s = if (byte > 127) { byte - 256 } else { byte };
+    var p = start;
+    if (p == size) {
+        return -1;
+    }
+    let invert = load8(pattern + p) == EXCLAMATION_MARK;
+    if (invert) {
+        p = p + 1;
+    }
+    var isFound = invert;
+    let first = p;
+    while (p < size) {
+        let raw = load8(pattern + p);
+        if (raw == CLOSE_BRACKET and p > first) {
+            return if (isFound) { p + 1 } else { -1 };
+        }
+        let c = if (raw > 127) { raw - 256 } else { raw };
+        if (p + 1 == size) {
+            return -1;
+        }
+        var matches = false;
+        if (load8(pattern + p + 1) == DASH) {
+            if (p + 2 == size) {
+                return -1;
+            }
+            let next = load8(pattern + p + 2);
+            matches = s >= c and s <= (if (next > 127) { next - 256 } else { next });
+            p = p + 3;
+        } else {
+            matches = c == s;
+            p = p + 1;
+        }
+        if (matches) {
+            isFound = not invert;
+        }
+    }
+    return -1;
+}
+
+## Glob: * is any text, ? any byte and [...] one of some bytes.
+pub func globBytes(text: int, textSize: int, pattern: int, size: int): bool {
+    var s = 0;
+    var p = 0;
+    while (s < textSize and p < size) {
+        let c = load8(pattern + p);
+        if (c == ASTERISK) {
+            while (p < size and load8(pattern + p) == ASTERISK) {
+                p = p + 1;
+            }
+            if (p == size) {
+                return true;
+            }
+            while (s < textSize) {
+                if (globBytes(text + s, textSize - s, pattern + p, size - p)) {
+                    return true;
+                }
+                s = s + 1;
+            }
+            return false;
+        }
+        let byte = load8(text + s);
+        if (c == OPEN_BRACKET) {
+            p = matchBracket(byte, pattern, size, p + 1);
+            if (p < 0) {
+                return false;
+            }
+        } else {
+            if (c == BACKSLASH) {
+                p = p + 1;
+                if (p == size or load8(pattern + p) != byte) {
+                    return false;
+                }
+            } else if (c != QUESTION_MARK and c != byte) {
+                return false;
+            }
+            p = p + 1;
+        }
+        s = s + 1;
+    }
+    while (p < size and load8(pattern + p) == ASTERISK) {
+        p = p + 1;
+    }
+    return p == size and s == textSize;
+}
+
+# ---- LIKE
+
+## NextCharacter: behind the character at `at`.
+func nextCharacter(text: int, size: int, at: int, isAscii: bool): int {
+    var i = at + 1;
+    while (not isAscii and i < size and (load8(text + i) & 192) == 128) {
+        i = i + 1;
+    }
+    return i;
+}
+
+## TemplatedLikeOperator; `isAscii` is for texts without other characters, whose case does not count.
+pub func likeMatches(text: int, textSize: int, pattern: int, size: int, escape: int = -1,
+    isAscii: bool = false): bool {
+    var p = 0;
+    var s = 0;
+    while (p < size and s < textSize) {
+        let c = if (isAscii) { asciiToLower(load8(pattern + p)) } else { load8(pattern + p) };
+        let byte = if (isAscii) { asciiToLower(load8(text + s)) } else { load8(text + s) };
+        if (c == escape) {
+            p = p + 1;
+            if (p == size) {
+                throw SyntaxException("Like pattern must not end with escape character!");
+            }
+            if (load8(pattern + p) != byte) {
+                return false;
+            }
+            s = s + 1;
+        } else if (c == UNDERSCORE) {
+            s = nextCharacter(text, textSize, s, isAscii);
+        } else if (c == PERCENT) {
+            while (p < size and load8(pattern + p) == PERCENT) {
+                p = p + 1;
+            }
+            if (p == size) {
+                return true;
+            }
+            while (s < textSize) {
+                if (likeMatches(text + s, textSize - s, pattern + p, size - p, escape, isAscii)) {
+                    return true;
+                }
+                s = s + 1;
+            }
+            return false;
+        } else if (c == byte) {
+            s = s + 1;
+        } else {
+            return false;
+        }
+        p = p + 1;
+    }
+    while (p < size and load8(pattern + p) == PERCENT) {
+        p = p + 1;
+    }
+    return p == size and s == textSize;
+}
+
+## LikeMatcher: a constant pattern without _, as the texts between its percent signs.
+class LikeMatcher : FunctionData {
+    pub let pattern: string;
+    pub let segments: list[AllocatedData];
+    pub let startsOpen: bool;
+    pub let endsOpen: bool;
+
+    pub func constructor(pattern: string, segments: list[AllocatedData], startsOpen: bool, endsOpen: bool) {
+        super();
+        this.pattern = pattern;
+        this.segments = segments;
+        this.startsOpen = startsOpen;
+        this.endsOpen = endsOpen;
+    }
+
+    pub func matches(text: int, textSize: int): bool {
+        var data = text;
+        var size = textSize;
+        var i = 0;
+        let last = this.segments.length() - 1;
+        if (not this.startsOpen) {
+            let segment = this.segments[0];
+            if (size < segment.size or not sameBytes(data, segment.address, segment.size)) {
+                return false;
+            }
+            data = data + segment.size;
+            size = size - segment.size;
+            if (last == 0) {
+                return this.endsOpen or size == 0;
+            }
+            i = 1;
+        }
+        while (i < last) {
+            let segment = this.segments[i];
+            let place = findBytesIn(data, size, segment.address, segment.size);
+            if (place < 0) {
+                return false;
+            }
+            data = data + place + segment.size;
+            size = size - place - segment.size;
+            i = i + 1;
+        }
+        let end = this.segments[last];
+        if (this.endsOpen) {
+            return findBytesIn(data, size, end.address, end.size) >= 0;
+        }
+        return size >= end.size and sameBytes(data + size - end.size, end.address, end.size);
+    }
+
+    pub override func copy(): FunctionData {
+        return LikeMatcher(this.pattern, this.segments, this.startsOpen, this.endsOpen);
+    }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: LikeMatcher = other as LikeMatcher;
+        return this.pattern == o.pattern;
+    }
+}
+
+## CreateLikeMatcher: no function data when the pattern needs the general way.
+func createLikeMatcher(pattern: string): FunctionData {
+    var segments: list[AllocatedData] = [];
+    let size = pattern.byteLength();
+    var start = 0;
+    for (i in 0..(size + 1)) {
+        let c = if (i < size) { pattern.byteAt(i) } else { PERCENT };
+        if (c == 0 or c == UNDERSCORE) {
+            return NoFunctionData();
+        }
+        if (c == PERCENT) {
+            if (i > start) {
+                let segment = bytesOfText(pattern.substring(start, i));
+                segments.push(segment);
+            }
+            start = i + 1;
+        }
+    }
+    if (segments.length() == 0) {
+        return NoFunctionData();
+    }
+    return LikeMatcher(pattern, segments, pattern.byteAt(0) == PERCENT, pattern.byteAt(size - 1) == PERCENT);
+}
+
+class LikeKernel : BinaryKernel {
+    let inverted: int;
+    let isAscii: bool;
+
+    pub func constructor(isInverted: bool, isAscii: bool) {
+        super(16, 16, 1);
+        this.inverted = if (isInverted) { 1 } else { 0 };
+        this.isAscii = isAscii;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let isLike = likeMatches(stringData(left), stringSize(left), stringData(right), stringSize(right), NO_ESCAPE,
+            this.isAscii);
+        store8(result, (if (isLike) { 1 } else { 0 }) ^ this.inverted);
+        return true;
+    }
+}
+
+class MatcherKernel : UnaryKernel {
+    let matcher: LikeMatcher;
+    let inverted: int;
+
+    pub func constructor(matcher: LikeMatcher, isInverted: bool) {
+        super(16, 1);
+        this.matcher = matcher;
+        this.inverted = if (isInverted) { 1 } else { 0 };
+    }
+
+    pub override func row(input: int, result: int): bool {
+        let isLike = this.matcher.matches(stringData(input), stringSize(input));
+        store8(result, (if (isLike) { 1 } else { 0 }) ^ this.inverted);
+        return true;
+    }
+}
+
+## RegularLikeFunction
+class LikeBody : ScalarBody {
+    let isInverted: bool;
+
+    pub func constructor(isInverted: bool) {
+        super();
+        this.isInverted = isInverted;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let info = call.bindInfo;
+        if (info.isNone()) {
+            let kernel = LikeKernel(this.isInverted, false);
+            executeBinary(kernel, arguments.data[0], arguments.data[1], result, arguments.count);
+        } else {
+            let kernel = MatcherKernel(info as LikeMatcher, this.isInverted);
+            executeUnary(kernel, arguments.data[0], result, arguments.count);
+        }
+    }
+}
+
+## LikeBindFunction
+class LikeBinding : ScalarBinding {
+    pub func constructor() { super("LikeBindFunction"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction, arguments: ArgumentList):
+        FunctionData {
+        for (i in 0..arguments.count()) {
+            let argument = arguments.at(i);
+            if (argument.returnType.id == LOGICAL_TYPE_ID_VARCHAR and collationOf(argument.returnType) != "") {
+                return NoFunctionData();
+            }
+        }
+        let pattern = arguments.at(1);
+        if (not pattern.isFoldable()) {
+            return NoFunctionData();
+        }
+        let value = evaluateConstant(pattern);
+        return createLikeMatcher(value.toString());
+    }
+}
+
+# ---- ILIKE
+
+## ILikeOperatorFunction: both texts in lower case, which `arena` has the room for.
+func foldedMatches(arena: ArenaAllocator, text: int, pattern: int, escape: int): bool {
+    let textSize = convertedLength(stringData(text), stringSize(text), false);
+    let size = convertedLength(stringData(pattern), stringSize(pattern), false);
+    let room = arena;
+    safe {
+        room.reset();
+        let left = room.allocate(textSize + size);
+        convertCase(stringData(text), stringSize(text), left, false);
+        convertCase(stringData(pattern), stringSize(pattern), left + textSize, false);
+        return likeMatches(left, textSize, left + textSize, size, escape);
+    }
+}
+
+class FoldedKernel : BinaryKernel {
+    let arena: ArenaAllocator;
+    let inverted: int;
+
+    pub func constructor(arena: ArenaAllocator, isInverted: bool) {
+        super(16, 16, 1);
+        this.arena = arena;
+        this.inverted = if (isInverted) { 1 } else { 0 };
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        # without an escape character upstream has the byte 0 for one
+        let isLike = foldedMatches(this.arena, left, right, 0);
+        store8(result, (if (isLike) { 1 } else { 0 }) ^ this.inverted);
+        return true;
+    }
+}
+
+class ILikeBody : ScalarBody {
+    let isInverted: bool;
+
+    pub func constructor(isInverted: bool) {
+        super();
+        this.isInverted = isInverted;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let arena = ArenaAllocator(defaultAllocator());
+        try {
+            let kernel = FoldedKernel(arena, this.isInverted);
+            executeBinary(kernel, arguments.data[0], arguments.data[1], result, arguments.count);
+        } finally {
+            safe {
+                arena.destroy();
+            }
+        }
+    }
+}
+
+# ---- with an escape character
+
+## GetEscapeChar
+func escapeCharacter(escape: int): int {
+    if (stringSize(escape) > 1) {
+        throw SyntaxException("Invalid escape string. Escape string must be empty or one character.");
+    }
+    return if (stringSize(escape) == 0) { 0 } else { load8(stringData(escape)) };
+}
+
+class EscapeKernel : TernaryKernel {
+    let arena: ArenaAllocator;
+    let isFolded: bool;
+    let inverted: int;
+
+    pub func constructor(arena: ArenaAllocator, isFolded: bool, isInverted: bool) {
+        super(16, 16, 16, 1);
+        this.arena = arena;
+        this.isFolded = isFolded;
+        this.inverted = if (isInverted) { 1 } else { 0 };
+    }
+
+    pub override func row(a: int, b: int, c: int, result: int): bool {
+        let escape = escapeCharacter(c);
+        let isLike = if (this.isFolded) { foldedMatches(this.arena, a, b, escape) } else {
+            likeMatches(stringData(a), stringSize(a), stringData(b), stringSize(b), escape)
+        };
+        store8(result, (if (isLike) { 1 } else { 0 }) ^ this.inverted);
+        return true;
+    }
+}
+
+## LikeEscapeFunction
+class LikeEscapeBody : ScalarBody {
+    let isFolded: bool;
+    let isInverted: bool;
+
+    pub func constructor(isFolded: bool, isInverted: bool) {
+        super();
+        this.isFolded = isFolded;
+        this.isInverted = isInverted;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let arena = ArenaAllocator(defaultAllocator());
+        try {
+            let kernel = EscapeKernel(arena, this.isFolded, this.isInverted);
+            executeTernary(kernel, arguments.data[0], arguments.data[1], arguments.data[2], result, arguments.count);
+        } finally {
+            safe {
+                arena.destroy();
+            }
+        }
+    }
+}
+
+class GlobKernel : BinaryKernel {
+    pub func constructor() { super(16, 16, 1); }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let matches = globBytes(stringData(left), stringSize(left), stringData(right), stringSize(right));
+        store8(result, if (matches) { 1 } else { 0 });
+        return true;
+    }
+}
+
+# ---- the functions
+
+func patternFunction(name: string, count: int, body: ScalarBody, binding: ScalarBinding? = None): ScalarFunction {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    var arguments: list[LogicalType] = [text, text];
+    if (count == 3) {
+        arguments.push(text);
+    }
+    let out = ScalarFunction(name, arguments, LogicalType(LOGICAL_TYPE_ID_BOOLEAN), body, binding);
+    safe {
+        out.setCollationHandling(FUNCTION_COLLATION_HANDLING_PUSH_COMBINABLE_COLLATIONS);
+    }
+    return out;
+}
+
+pub func likeFunction(): ScalarFunction {
+    return patternFunction("~~", 2, LikeBody(false), Some(LikeBinding()));
+}
+
+pub func notLikeFunction(): ScalarFunction {
+    return patternFunction("!~~", 2, LikeBody(true), Some(LikeBinding()));
+}
+
+pub func iLikeFunction(): ScalarFunction {
+    return patternFunction("~~*", 2, ILikeBody(false), Some(AsciiStatistics(BinaryBody(LikeKernel(false, true)))));
+}
+
+pub func notILikeFunction(): ScalarFunction {
+    return patternFunction("!~~*", 2, ILikeBody(true), Some(AsciiStatistics(BinaryBody(LikeKernel(true, true)))));
+}
+
+pub func globPatternFunction(): ScalarFunction { return patternFunction("~~~", 2, BinaryBody(GlobKernel())); }
+
+pub func likeEscapeFunction(): ScalarFunction {
+    return patternFunction("like_escape", 3, LikeEscapeBody(false, false));
+}
+
+pub func notLikeEscapeFunction(): ScalarFunction {
+    return patternFunction("not_like_escape", 3, LikeEscapeBody(false, true));
+}
+
+pub func iLikeEscapeFunction(): ScalarFunction {
+    return patternFunction("ilike_escape", 3, LikeEscapeBody(true, false));
+}
+
+pub func notILikeEscapeFunction(): ScalarFunction {
+    return patternFunction("not_ilike_escape", 3, LikeEscapeBody(true, true));
+}

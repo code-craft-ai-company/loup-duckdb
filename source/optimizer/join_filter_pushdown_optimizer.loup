@@ -1,0 +1,310 @@
+@mode(host.dual)
+
+# Finds the scans on the left side of a join that can use what the join learns about the keys of its right side.
+# Upstream: src/optimizer/join_filter_pushdown_optimizer.cpp,
+# src/include/duckdb/optimizer/join_filter_pushdown_optimizer.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N, LOGICAL_OPERATOR_TYPE_LOGICAL_UNION, LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_CAST, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, JOIN_TYPE_ANTI, JOIN_TYPE_INNER,
+    JOIN_TYPE_LEFT, JOIN_TYPE_MARK, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SINGLE,
+    LOGICAL_TYPE_ID_INTERVAL);
+from common.types.logical_type import (isIntegralPhysicalType, LogicalType, physicalTypeSize);
+from execution.operator.join.comparison_conditions import (reorderedConditions);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownColumn, JoinFilterPushdownFilter,
+    JoinFilterPushdownInfo);
+from function.aggregate.distributive.minmax import (maxFunctions, minFunctions);
+from function.function_binder import (FunctionBinder);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (BoundCastExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+from planner.operator.logical_unnest import (LogicalUnnest);
+
+pub class PushdownFilterTarget {
+    pub let get: LogicalGet;
+    pub let columns: list[JoinFilterPushdownColumn];
+
+    pub func constructor(get: LogicalGet, columns: list[JoinFilterPushdownColumn]) {
+        this.get = get;
+        this.columns = columns;
+    }
+}
+
+func isSmallIntegral(t: LogicalType): bool { return t.isIntegral() and physicalTypeSize(t.internalType()) <= 8; }
+
+## PushdownJoinFilterExpression: the column that the expression is, if need be behind a cast between integers.
+func filteredColumn(expression: Expression): BoundColumnRefExpression? {
+    let returnType = expression.returnType;
+    if (returnType.isNested() or returnType.id == LOGICAL_TYPE_ID_INTERVAL) {
+        return None;
+    }
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        return Some(column);
+    }
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_CAST) {
+        let cast: BoundCastExpression = expression as BoundCastExpression;
+        let child = cast.child;
+        if (isSmallIntegral(child.returnType) and isSmallIntegral(returnType)) {
+            return filteredColumn(child);
+        }
+    }
+    return None;
+}
+
+## GetPushdownFilterTargets
+pub class PushdownTargets {
+    pub var found: list[PushdownFilterTarget] = [];
+
+    pub func constructor() {}
+
+    pub safe func search(op: LogicalOperator, columns: list[JoinFilterPushdownColumn]) {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            this.addScan(op as LogicalGet, columns);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT
+            or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION) {
+            this.searchChildren(op as LogicalSetOperation, columns);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            let projection: LogicalProjection = op as LogicalProjection;
+            this.searchBelow(op, columns, projection.tableIndex, projection.expressions);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            let aggregate: LogicalAggregate = op as LogicalAggregate;
+            this.searchBelow(op, columns, aggregate.groupIndex, aggregate.groups);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST) {
+            let unnest: LogicalUnnest = op as LogicalUnnest;
+            for (column in columns) {
+                if (column.binding.tableIndex == unnest.unnestIndex) {
+                    return;
+                }
+            }
+        } else if (kind != LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            return;
+        }
+        let child = op.children[0];
+        this.search(child, columns);
+    }
+
+    ## Through what computes its columns: those that are asked for have to be columns from below.
+    safe func searchBelow(op: LogicalOperator, columns: list[JoinFilterPushdownColumn], tableIndex: int,
+        expressions: list[Expression]) {
+        var below: list[JoinFilterPushdownColumn] = [];
+        for (column in columns) {
+            if (column.binding.tableIndex != tableIndex) {
+                return;
+            }
+            let expression = expressions[column.binding.columnIndex];
+            match (filteredColumn(expression)) {
+                Some(source) => {
+                    let next = JoinFilterPushdownColumn(source.binding, column.storageType);
+                    below.push(next);
+                }
+                None => { return; }
+            }
+        }
+        let child = op.children[0];
+        this.search(child, below);
+    }
+
+    safe func searchChildren(op: LogicalSetOperation, columns: list[JoinFilterPushdownColumn]) {
+        for (column in columns) {
+            if (column.binding.tableIndex != op.tableIndex) {
+                return;
+            }
+        }
+        # of EXCEPT only the left side
+        let count = if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT) { 1 } else { op.children.length() };
+        for (i in 0..count) {
+            let child = op.children[i];
+            let bindings = child.columnBindings();
+            var below: list[JoinFilterPushdownColumn] = [];
+            for (column in columns) {
+                let binding = bindings[column.binding.columnIndex];
+                let next = JoinFilterPushdownColumn(binding);
+                below.push(next);
+            }
+            this.search(child, below);
+        }
+    }
+
+    safe func addScan(get: LogicalGet, columns: list[JoinFilterPushdownColumn]) {
+        if (not get.function.filterPushdown) {
+            return;
+        }
+        let me = this;
+        let scan = get;
+        scan.resolveOperatorTypes();
+        let bindings = scan.columnBindings();
+        var known: list[JoinFilterPushdownColumn] = [];
+        for (column in columns) {
+            if (column.binding.tableIndex != scan.tableIndex) {
+                return;
+            }
+            var storageType = column.storageType;
+            for (i in 0..bindings.length()) {
+                if (bindings[i].columnIndex == column.binding.columnIndex) {
+                    storageType = scan.types[i];
+                    break;
+                }
+            }
+            let next = JoinFilterPushdownColumn(column.binding, storageType);
+            known.push(next);
+        }
+        let target = PushdownFilterTarget(scan, known);
+        me.found.push(target);
+    }
+}
+
+## IsFiltering
+func isFiltering(op: LogicalOperator): bool {
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        let get: LogicalGet = op as LogicalGet;
+        return not get.tableFilters.isEmpty();
+    }
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER
+        or op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N) {
+        return true;
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        if (isFiltering(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## These joins need every row of the left side, or do not tell which ones they do not need.
+func needsLeftRows(joinType: int): bool {
+    return joinType == JOIN_TYPE_MARK or joinType == JOIN_TYPE_SINGLE or joinType == JOIN_TYPE_LEFT
+        or joinType == JOIN_TYPE_OUTER or joinType == JOIN_TYPE_ANTI or joinType == JOIN_TYPE_RIGHT_ANTI
+        or joinType == JOIN_TYPE_RIGHT_SEMI;
+}
+
+func givesFilter(comparison: int): bool {
+    return comparison == EXPRESSION_TYPE_COMPARE_EQUAL or comparison == EXPRESSION_TYPE_COMPARE_LESSTHAN
+        or comparison == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO
+        or comparison == EXPRESSION_TYPE_COMPARE_GREATERTHAN
+        or comparison == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO;
+}
+
+pub class JoinFilterPushdownOptimizer : LogicalOperatorVisitor {
+    let context: ClientContextBase;
+
+    pub func constructor(context: ClientContextBase) {
+        super();
+        this.context = context;
+    }
+
+    ## min and max of the right sides; false where a collation makes them something else.
+    func addAggregates(join: LogicalComparisonJoin, info: JoinFilterPushdownInfo): bool {
+        let binder = FunctionBinder(this.context);
+        let least = minFunctions();
+        let greatest = maxFunctions();
+        for (place in info.joinCondition) {
+            let condition = join.conditions[place];
+            for (isMax in [false, true]) {
+                let functions = if (isMax) { greatest } else { least };
+                let function = functions.functions[0];
+                let key = condition.right.copy();
+                let children: list[Expression] = [key];
+                let aggregate = binder.bindAggregateFunction(function, children);
+                if (aggregate.children.length() != 1) {
+                    return false;
+                }
+                info.addAggregate(aggregate);
+            }
+        }
+        return true;
+    }
+
+    ## GenerateJoinFilters
+    safe func addFilters(op: LogicalComparisonJoin) {
+        if (needsLeftRows(op.joinType)) {
+            return;
+        }
+        let join = op;
+        # the joins do this later on, which would change the places
+        join.setConditions(reorderedConditions(op.conditions));
+        let info = JoinFilterPushdownInfo();
+        var columns: list[JoinFilterPushdownColumn] = [];
+        for (i in 0..join.conditions.length()) {
+            let condition = join.conditions[i];
+            if (not givesFilter(condition.comparison)) {
+                continue;
+            }
+            let side = condition.left;
+            match (filteredColumn(side)) {
+                Some(column) => {
+                    let wanted = JoinFilterPushdownColumn(column.binding);
+                    columns.push(wanted);
+                    info.addCondition(i);
+                }
+                None => {}
+            }
+        }
+        if (columns.length() == 0) {
+            return;
+        }
+        let left = join.children[0];
+        let right = join.children[1];
+        let targets = PushdownTargets();
+        targets.search(left, columns);
+        for (target in targets.found) {
+            let filters = target.get.sharedDynamicFilters();
+            let probe = JoinFilterPushdownFilter(filters, target.columns);
+            info.addProbe(probe);
+        }
+        if (info.probeInfo.length() == 0) {
+            # a perfect hash join needs the smallest and the largest key too
+            let first = join.conditions[0];
+            if (join.joinType != JOIN_TYPE_INNER or join.conditions.length() != 1
+                or first.comparison != EXPRESSION_TYPE_COMPARE_EQUAL
+                or not isIntegralPhysicalType(first.right.returnType.internalType())) {
+                return;
+            }
+        }
+        if (not this.addAggregates(join, info)) {
+            return;
+        }
+        if (info.probeInfo.length() > 0) {
+            let isDelim = right.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET;
+            info.setBuildSideHasFilter(if (isDelim) { isFiltering(left) } else { isFiltering(right) });
+        }
+        join.setFilterPushdown(info);
+    }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            this.addFilters(op as LogicalComparisonJoin);
+        }
+        this.visitOperatorChildren(op);
+    }
+}

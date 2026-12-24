@@ -1,0 +1,336 @@
+@mode(host.dual)
+
+# Which rows a sample keeps: every row has a random weight, and those with the largest weights stay.
+# Upstream: src/execution/sample/base_reservoir_sample.cpp, BaseReservoirSampling and ReservoirRNG of
+# src/include/duckdb/execution/reservoir_sample.hpp, and BaseReservoirSampling of
+# src/storage/serialization/serialize_nodes.cpp. The shuffle is that of the C++ library that the reference is built
+# with (libstdc++), since the samples that tables keep depend on it.
+# `log` and `pow` of the runtime round correctly, where those of the C library may be off by one in the last bit (E18).
+
+from common.random_engine import (RandomEngine);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from core.math import (ceil, log, pow);
+
+## The smallest positive normal number.
+const SMALLEST_WEIGHT: float = 2.2250738585072014e-308;
+const LARGEST_FINITE: float = 1.7976931348623157e308;
+
+## A weight, negated, and the place in the selection of the sample that has it.
+pub class WeightedRow {
+    pub let weight: float;
+    pub let index: int;
+
+    pub func constructor(weight: float, index: int) {
+        this.weight = weight;
+        this.index = index;
+    }
+}
+
+## std::priority_queue<std::pair<double, idx_t>>: the largest pair comes first, which is the smallest weight.
+pub class WeightQueue {
+    var weights: list[float] = [];
+    var indexes: list[int] = [];
+
+    pub func constructor() {}
+
+    pub func size(): int { return this.weights.length(); }
+
+    pub func isEmpty(): bool { return this.weights.length() == 0; }
+
+    pub func top(): WeightedRow { return WeightedRow(this.weights[0], this.indexes[0]); }
+
+    func isLess(a: int, b: int): bool {
+        return this.weights[a] < this.weights[b]
+            or this.weights[a] == this.weights[b] and this.indexes[a] < this.indexes[b];
+    }
+
+    safe func exchange(a: int, b: int) {
+        let me = this;
+        let weight = me.weights[a];
+        let index = me.indexes[a];
+        me.weights[a] = me.weights[b];
+        me.indexes[a] = me.indexes[b];
+        me.weights[b] = weight;
+        me.indexes[b] = index;
+    }
+
+    pub safe func push(weight: float, index: int) {
+        let me = this;
+        me.weights.push(weight);
+        me.indexes.push(index);
+        var place = me.weights.length() - 1;
+        while (place > 0 and me.isLess((place - 1) / 2, place)) {
+            me.exchange(place, (place - 1) / 2);
+            place = (place - 1) / 2;
+        }
+    }
+
+    pub safe func pop() {
+        let me = this;
+        let last = me.weights.length() - 1;
+        me.exchange(0, last);
+        me.weights.pop();
+        me.indexes.pop();
+        var place = 0;
+        while (true) {
+            var largest = place;
+            for (child in (place * 2 + 1)..(place * 2 + 3)) {
+                if (child < last and me.isLess(largest, child)) {
+                    largest = child;
+                }
+            }
+            if (largest == place) {
+                return;
+            }
+            me.exchange(place, largest);
+            place = largest;
+        }
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.weights = [];
+        me.indexes = [];
+    }
+
+    pub func copy(): WeightQueue {
+        let out = WeightQueue();
+        safe {
+            out.take(this);
+        }
+        return out;
+    }
+
+    modifier func take(other: WeightQueue) {
+        this.weights = other.weights;
+        this.indexes = other.indexes;
+    }
+}
+
+## std::uniform_int_distribution from 0 to `count` - 1 for fewer than 2^32 numbers, with an engine that gives 32 bits.
+safe func uniformBelow(random: RandomEngine, count: int): int {
+    let engine = random;
+    var product = engine.nextRandomInteger() * count;
+    var low = product & 0xFFFFFFFF;
+    if (low < count) {
+        let threshold = (0x100000000 - count) % count;
+        while (low < threshold) {
+            product = engine.nextRandomInteger() * count;
+            low = product & 0xFFFFFFFF;
+        }
+    }
+    return product >> 32;
+}
+
+## std::shuffle, of libstdc++
+func shuffled(values: list[float], random: RandomEngine): list[float] {
+    var out = values;
+    let count = out.length();
+    if (count == 0) {
+        return out;
+    }
+    if (0xFFFFFFFF / count < count) {
+        for (i in 1..count) {
+            let other = uniformBelow(random, i + 1);
+            let kept = out[i];
+            out[i] = out[other];
+            out[other] = kept;
+        }
+        return out;
+    }
+    # one random number is enough for two places
+    var i = 1;
+    if (count % 2 == 0) {
+        let other = uniformBelow(random, 2);
+        let kept = out[i];
+        out[i] = out[other];
+        out[other] = kept;
+        i = i + 1;
+    }
+    while (i < count) {
+        let range = i + 1;
+        let both = uniformBelow(random, range * (range + 1));
+        for (other in [both / (range + 1), both % (range + 1)]) {
+            let kept = out[i];
+            out[i] = out[other];
+            out[other] = kept;
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+pub class BaseReservoirSampling {
+    pub let random: RandomEngine;
+    ## The next row to take.
+    pub var nextIndexToSample: int = 0;
+    ## The smallest weight of the sample, and which row has it.
+    pub var minWeightThreshold: float = 0.0;
+    pub var minWeightedEntryIndex: int = 0;
+    ## How many rows went by since the last one that was taken.
+    pub var entriesToSkip: int = 0;
+    ## Of all rows, taken or not.
+    pub var entriesSeen: int = 0;
+    pub var weights: WeightQueue;
+
+    pub func constructor(seed: int = 1) {
+        this.random = RandomEngine(seed);
+        this.weights = WeightQueue();
+    }
+
+    pub func copy(): BaseReservoirSampling {
+        let out = BaseReservoirSampling(1);
+        safe {
+            out.take(this);
+        }
+        return out;
+    }
+
+    modifier func take(other: BaseReservoirSampling) {
+        this.nextIndexToSample = other.nextIndexToSample;
+        this.minWeightThreshold = other.minWeightThreshold;
+        this.minWeightedEntryIndex = other.minWeightedEntryIndex;
+        this.entriesToSkip = other.entriesToSkip;
+        this.entriesSeen = other.entriesSeen;
+        let weights = other.weights.copy();
+        this.weights = weights;
+    }
+
+    pub safe func addSeen(count: int) {
+        let me = this;
+        me.entriesSeen = me.entriesSeen + count;
+    }
+
+    pub safe func setSeen(count: int) {
+        let me = this;
+        me.entriesSeen = count;
+    }
+
+    pub safe func skip(count: int) {
+        let me = this;
+        me.entriesToSkip = me.entriesToSkip + count;
+    }
+
+    ## Chooses how many rows go by until one is taken: the next one with a weight above the smallest.
+    pub safe func setNextEntry() {
+        let me = this;
+        let least = me.weights.top();
+        let threshold = -least.weight;
+        let r = me.random.nextRandom32();
+        let steps = log(r) / log(threshold);
+        me.minWeightThreshold = threshold;
+        me.minWeightedEntryIndex = least.index;
+        me.nextIndexToSample = if (steps >= 1.0 and steps <= LARGEST_FINITE) { ceil(steps) as int } else { 1 };
+        me.entriesToSkip = 0;
+    }
+
+    ## ReplaceElementWithIndex, after the smallest weight was taken away.
+    pub safe func replaceElement(index: int, weight: float) {
+        let me = this;
+        me.weights.push(-weight, index);
+        me.setNextEntry();
+    }
+
+    pub safe func updateMinWeightThreshold() {
+        let me = this;
+        if (me.weights.isEmpty()) {
+            me.minWeightThreshold = 1.0;
+            return;
+        }
+        let least = me.weights.top();
+        me.minWeightThreshold = -least.weight;
+        me.minWeightedEntryIndex = least.index;
+    }
+
+    ## A weight of 0 to 1 below `limit`: NextRandom32(min_weight_threshold, 1)
+    pub safe func weightAboveLeast(): float {
+        let me = this;
+        return me.random.nextRandom32Between(me.minWeightThreshold, 1.0);
+    }
+
+    ## The weights that `count` rows of all those seen would have now.
+    ## GenerateTopKFromUniform: the largest of n random numbers has the distribution Beta(n, 1), and the others follow
+    ## one after the other.
+    pub safe func fillWeights(count: int) {
+        let me = this;
+        if (not me.weights.isEmpty()) {
+            return;
+        }
+        var largest: list[float] = [];
+        var bound = 1.0;
+        for (i in 0..count) {
+            let beta = pow(me.random.nextRandom(), 1.0 / ((me.entriesSeen - i) as float));
+            bound = bound * beta;
+            largest.push(bound);
+        }
+        let mixed = shuffled(largest, me.random);
+        for (i in 0..count) {
+            let weight = if (mixed[i] < SMALLEST_WEIGHT) { SMALLEST_WEIGHT } else { mixed[i] };
+            me.weights.push(-weight, i);
+        }
+        me.setNextEntry();
+    }
+
+    pub safe func serialize(serializer: Serializer) {
+        let out = serializer;
+        out.unsignedWithDefault(100, "next_index_to_sample", this.nextIndexToSample);
+        out.onPropertyBegin(101, "min_weight_threshold");
+        out.writeDouble(this.minWeightThreshold);
+        out.onPropertyEnd();
+        out.unsignedWithDefault(102, "min_weighted_entry_index", this.minWeightedEntryIndex);
+        out.unsignedWithDefault(103, "num_entries_to_skip_b4_next_sample", this.entriesToSkip);
+        out.unsignedWithDefault(104, "num_entries_seen_total", this.entriesSeen);
+        if (out.optionalProperty(105, "reservoir_weights", this.weights.isEmpty())) {
+            let rest = this.weights.copy();
+            out.onListBegin(rest.size());
+            while (not rest.isEmpty()) {
+                let row = rest.top();
+                rest.pop();
+                out.onObjectBegin();
+                out.onPropertyBegin(0, "first");
+                out.writeDouble(row.weight);
+                out.onPropertyEnd();
+                out.unsignedProperty(1, "second", row.index);
+                out.onObjectEnd();
+            }
+            out.onListEnd();
+            out.onOptionalPropertyEnd(true);
+        }
+    }
+
+    modifier func read(input: Deserializer) {
+        safe {
+            let deserializer = input;
+            this.nextIndexToSample = deserializer.unsignedWithDefault(100, "next_index_to_sample");
+            deserializer.onPropertyBegin(101, "min_weight_threshold");
+            this.minWeightThreshold = deserializer.readDouble();
+            deserializer.onPropertyEnd();
+            this.minWeightedEntryIndex = deserializer.unsignedWithDefault(102, "min_weighted_entry_index");
+            this.entriesToSkip = deserializer.unsignedWithDefault(103, "num_entries_to_skip_b4_next_sample");
+            this.entriesSeen = deserializer.unsignedWithDefault(104, "num_entries_seen_total");
+            if (deserializer.optionalProperty(105, "reservoir_weights")) {
+                let count = deserializer.onListBegin();
+                for (i in 0..count) {
+                    deserializer.onObjectBegin();
+                    deserializer.onPropertyBegin(0, "first");
+                    let weight = deserializer.readDouble();
+                    deserializer.onPropertyEnd();
+                    let index = deserializer.unsignedProperty(1, "second");
+                    deserializer.onObjectEnd();
+                    this.weights.push(weight, index);
+                }
+                deserializer.onListEnd();
+                deserializer.onOptionalPropertyEnd(true);
+            }
+        }
+    }
+}
+
+pub func readReservoirSampling(deserializer: Deserializer): BaseReservoirSampling {
+    let out = BaseReservoirSampling(1);
+    safe {
+        out.read(deserializer);
+    }
+    return out;
+}

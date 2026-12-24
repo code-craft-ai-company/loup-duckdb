@@ -781,3 +781,22 @@
 - Open: CREATE SECRET and formats that plan themselves (E24), checks against the storage of other tables (E13), the
   statements of extensions and relations (rest of E07.41 and E07.11).
 - Next: E07.10 (verification of plans), table filters (E07.42, E07.43), then E08.
+
+## 2026-12-24: The optimizer, execution and aggregates (E07.10, E07.42, E07.43, E08, E09, E10) (cloud session)
+
+- `source/optimizer/`: all passes of upstream but TOP_N_WINDOW_ELIMINATION (E08.38: needs `arg_min`/`arg_max`,
+  `array_length`, `expression_nullability.cpp`), REGEX_RANGE and the rule for regular expressions (E28). The tests in
+  `tests/unit/optimizer/` compare each pass, alone and together, with the plans of the reference.
+- Statistics (`source/storage/statistics/`), table filters (`source/planner/filter/`), arithmetic and string functions.
+- `source/execution/` and `source/parallel/`: the expression executor, pipelines, events, tasks, the scheduler, and the
+  operators for scans of made-up rows, filters, projections, LIMIT, samples, UNNEST, PIVOT, CTEs (recursive ones with
+  UNION and USING KEY too), results kept and streamed. `docs/design/execution.md`.
+- E10: hash tables of groups, radix partitions, hash, perfect hash and ungrouped aggregates, grouping sets, DISTINCT,
+  `TemporaryMemoryManager` (E13.11). `docs/design/aggregates.md`. Open: aggregates with ORDER BY (E10.9: needs E12)
+  and partitioned aggregates (E10.11).
+- `queries.tsv` and `aggregate_queries.tsv`: whole queries, with the rows of the reference in its order, run with and
+  without the optimizer.
+- Several worker threads need a runtime that counts references atomically (ask A14, drafted):
+  `pipelines_test` and `queries_threads_test` are not in the native suite until then.
+- Open: leaks of the statistics propagator in joins; sessions with settings (E09.29, waits for E24); physical EXPLAIN.
+- Next: E11, joins.

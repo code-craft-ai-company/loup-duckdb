@@ -1,0 +1,297 @@
+@mode(host.dual)
+
+# Aggregates of all rows, without GROUP BY. DISTINCT aggregates have a hash table each, which is read at the end.
+# Upstream: src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp,
+# src/include/duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp.
+# Not ported here yet: Flush of what the profiler measured (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT, PHYSICAL_OPERATOR_TYPE_UNGROUPED_AGGREGATE,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_BLOCKED, SOURCE_RESULT_TYPE_FINISHED, TASK_EXECUTION_RESULT_TASK_BLOCKED,
+    TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.memory_configuration import (managerOf, threadsOf);
+from execution.operator.aggregate.distinct_aggregate_data import (DistinctAggregateData, DistinctAggregates,
+    distinctAggregatesOf);
+from execution.operator.aggregate.grouped_aggregate_data import (aggregateAt);
+from execution.operator.aggregate.physical_hash_aggregate import (aggregateNames);
+from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedExecution,
+    UngroupedStates);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorSinkInput, OperatorSourceInput);
+from execution.radix_partitioned_hashtable import (RadixPartitionedHashTable);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.interrupt import (InterruptState);
+from parallel.pipeline_event import (BasePipelineEvent);
+from parallel.task import (EngineTask);
+from parallel.thread_context import (ThreadContext);
+from planner.expression import (Expression);
+
+## UngroupedAggregateGlobalSinkState
+class UngroupedGlobalSink : GlobalSinkState {
+    pub let states: GlobalUngroupedStates;
+    pub let distinct: list[GlobalSinkState];
+
+    pub func constructor(op: PhysicalUngroupedAggregate, context: ClientContextBase) {
+        super();
+        let manager = managerOf(context);
+        this.states = GlobalUngroupedStates(op.aggregates, manager.bufferAllocator());
+        this.distinct = op.tables.makeGlobalStates(context);
+    }
+}
+
+## UngroupedAggregateLocalSinkState
+class UngroupedLocalSink : LocalSinkState {
+    pub let states: UngroupedStates;
+    pub let execution: UngroupedExecution;
+    pub let distinct: list[LocalSinkState];
+
+    pub func constructor(op: PhysicalUngroupedAggregate, whole: UngroupedGlobalSink, context: ExecutionContext) {
+        super();
+        this.states = whole.states.makeLocal();
+        this.execution = UngroupedExecution(context.client, op.aggregates, op.children[0].types);
+        this.distinct = op.tables.makeLocalStates(context);
+    }
+}
+
+pub class PhysicalUngroupedAggregate : PhysicalOperator {
+    pub let aggregates: list[Expression];
+    pub let distinct: DistinctAggregates;
+    ## The hash tables of the DISTINCT aggregates, which have no groups but the arguments.
+    pub let tables: DistinctAggregateData;
+
+    ## `distinctValid`: whether no argument of a DISTINCT aggregate is NULL.
+    pub func constructor(types: list[LogicalType], aggregates: list[Expression], estimatedCardinality: int,
+        distinctValid: bool) {
+        super(PHYSICAL_OPERATOR_TYPE_UNGROUPED_AGGREGATE, types, estimatedCardinality);
+        let distinct = distinctAggregatesOf(aggregates);
+        this.aggregates = aggregates;
+        this.distinct = distinct;
+        this.tables = DistinctAggregateData(distinct, aggregates, [], [], distinctValid);
+    }
+
+    # ---- sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func sinkOrderDependent(): bool {
+        for (i in 0..this.aggregates.length()) {
+            let aggregate = aggregateAt(this.aggregates, i);
+            if (aggregate.function.orderDependent == AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return UngroupedGlobalSink(this, context);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let state = this.sinkState();
+        let whole: UngroupedGlobalSink = state as UngroupedGlobalSink;
+        return UngroupedLocalSink(this, whole, context);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: UngroupedLocalSink = input.localState as UngroupedLocalSink;
+        if (this.distinct.any()) {
+            let whole: UngroupedGlobalSink = input.globalState as UngroupedGlobalSink;
+            this.sinkDistinct(chunk, whole, local, input.interrupt);
+        }
+        local.execution.sink(local.states, chunk);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## SinkDistinct
+    func sinkDistinct(chunk: DataChunk, whole: UngroupedGlobalSink, local: UngroupedLocalSink,
+        interrupt: InterruptState) {
+        let nothing = DataChunk();
+        for (i in 0..this.tables.tables.length()) {
+            let table = this.tables.tables[i];
+            let state = OperatorSinkInput(whole.distinct[i], local.distinct[i], interrupt);
+            let owner = this.distinct.owners[i];
+            if (aggregateAt(this.aggregates, owner).filter == None) {
+                table.sink(chunk, state, nothing, []);
+                continue;
+            }
+            # the arguments are the groups here, which the hash table does not filter
+            let filter = local.execution.filters.filterOf(owner);
+            filter.applyFilter(chunk);
+            table.sink(filter.filteredPayload, state, nothing, []);
+        }
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let whole: UngroupedGlobalSink = input.globalState as UngroupedGlobalSink;
+        let local: UngroupedLocalSink = input.localState as UngroupedLocalSink;
+        this.tables.combine(whole.distinct, local.distinct);
+        whole.states.combine(local.states, false);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        if (this.distinct.any()) {
+            let whole: UngroupedGlobalSink = state as UngroupedGlobalSink;
+            this.tables.finalizeSinks(whole.distinct);
+            let next = UngroupedDistinctEvent(pipeline, this, whole);
+            event.insertEvent(next);
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let state = this.sinkState();
+        let whole: UngroupedGlobalSink = state as UngroupedGlobalSink;
+        whole.states.states.finish(chunk);
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Aggregates", aggregateNames(this.aggregates));
+        return out;
+    }
+}
+
+# ---- DISTINCT aggregates at the end
+
+## UngroupedDistinctAggregateFinalizeEvent
+class UngroupedDistinctEvent : BasePipelineEvent {
+    let op: PhysicalUngroupedAggregate;
+    let state: UngroupedGlobalSink;
+    ## For each aggregate; None for those that are not DISTINCT.
+    var sources: list[GlobalSourceState?] = [];
+
+    pub func constructor(pipeline: Pipeline, op: PhysicalUngroupedAggregate, state: UngroupedGlobalSink) {
+        super(pipeline);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override safe func schedule(): void {
+        let me = this;
+        let context = me.executor.context;
+        var count = 0;
+        for (i in 0..me.op.aggregates.length()) {
+            let index = me.op.distinct.tableOf[i];
+            if (index < 0) {
+                me.sources.push(None);
+                continue;
+            }
+            let table = me.op.tables.tables[index];
+            count = count + table.maxThreads(me.state.distinct[index]);
+            let source = table.makeGlobalSourceState(context);
+            me.sources.push(Some(source));
+        }
+        if (count < 1) {
+            count = 1;
+        }
+        let threads = threadsOf(context);
+        if (count > threads) {
+            count = threads;
+        }
+        var tasks: list[EngineTask] = [];
+        for (i in 0..count) {
+            let task = UngroupedDistinctTask(me, me.op, me.state);
+            tasks.push(task);
+        }
+        me.setTasks(tasks);
+    }
+
+    pub func sourceOf(aggregate: int): GlobalSourceState {
+        match (this.sources[aggregate]) {
+            Some(source) => { return source; }
+            None => { throw InternalException("This aggregate is not DISTINCT"); }
+        }
+    }
+}
+
+## UngroupedDistinctAggregateFinalizeTask: reads the tables, together with the other tasks, into states of its own.
+class UngroupedDistinctTask : EventTask {
+    let op: PhysicalUngroupedAggregate;
+    let state: UngroupedGlobalSink;
+    let states: UngroupedStates;
+    ## Where it was when it had to wait.
+    var aggregate: int = 0;
+    var source: LocalSourceState? = None;
+
+    pub func constructor(event: Event, op: PhysicalUngroupedAggregate, state: UngroupedGlobalSink) {
+        super(event);
+        this.op = op;
+        this.state = state;
+        this.states = state.states.makeLocal();
+    }
+
+    pub override func taskType(): string { return "UngroupedDistinctAggregateFinalizeTask"; }
+
+    pub override safe func releaseStates() {
+        let me = this;
+        me.source = None;
+    }
+
+    safe func localSource(table: RadixPartitionedHashTable, context: ExecutionContext): LocalSourceState {
+        let me = this;
+        match (me.source) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = table.makeLocalSourceState(context);
+        me.source = Some(made);
+        return made;
+    }
+
+    ## ExecuteTask and AggregateDistinct
+    pub override safe func executeTask(mode: int): int {
+        let me = this;
+        let op = me.op;
+        let thread = ThreadContext();
+        let context = ExecutionContext(me.executor.context, thread, None);
+        let interrupt = InterruptState(Some(me));
+        let event: UngroupedDistinctEvent = me.event as UngroupedDistinctEvent;
+        while (me.aggregate < op.aggregates.length()) {
+            let index = op.distinct.tableOf[me.aggregate];
+            if (index < 0) {
+                me.aggregate = me.aggregate + 1;
+                continue;
+            }
+            let table = op.tables.tables[index];
+            let source = me.localSource(table, context);
+            let input = OperatorSourceInput(event.sourceOf(me.aggregate), source, interrupt);
+            let output = DataChunk();
+            let types = op.tables.outputTypes(index);
+            output.initialize(types);
+            while (true) {
+                output.reset();
+                let result = table.getData(output, me.state.distinct[index], input);
+                if (result == SOURCE_RESULT_TYPE_BLOCKED) {
+                    return TASK_EXECUTION_RESULT_TASK_BLOCKED;
+                }
+                if (result == SOURCE_RESULT_TYPE_FINISHED) {
+                    break;
+                }
+                # the filter did its work before the rows went into the table
+                me.states.update(me.aggregate, output, 0);
+            }
+            me.source = None;
+            me.aggregate = me.aggregate + 1;
+        }
+        me.state.states.combine(me.states, true);
+        me.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}

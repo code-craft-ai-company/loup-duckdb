@@ -1,0 +1,750 @@
+@mode(host.dual)
+
+# Samples of rows: of a query with USING SAMPLE, and of the rows of a table for its statistics.
+# Upstream: src/execution/sample/reservoir_sample.cpp, src/include/duckdb/execution/reservoir_sample.hpp, and
+# BlockingSample, ReservoirSample and ReservoirSamplePercentage of src/storage/serialization/serialize_nodes.cpp.
+# A ReservoirChunk is only its DataChunk here. ShuffleSel, which nothing calls, is not ported.
+
+from common.engine_enums import (sampleTypeFromString, sampleTypeToChars, SAMPLE_TYPE_RESERVOIR_PERCENTAGE_SAMPLE,
+    SAMPLE_TYPE_RESERVOIR_SAMPLE);
+from common.exception import (InternalException, SerializationException);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (constantSetNull, copyVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.sample.base_reservoir_sample import (BaseReservoirSampling, readReservoirSampling);
+from storage.serialization.serialize_vector import (deserializeChunk, serializeChunk);
+
+## The rows that the sample of a table has at most.
+pub const FIXED_SAMPLE_SIZE: int = 2048;
+## The rows of the chunk of a sample, in samples: rows that were replaced stay in it until it is full.
+const FIXED_SAMPLE_SIZE_MULTIPLIER: int = 10;
+## After so many times FIXED_SAMPLE_SIZE rows the rows get weights.
+const FAST_TO_SLOW_THRESHOLD: int = 60;
+## What part of the rows of a table its sample keeps on disk.
+const SAVE_PERCENTAGE: float = 0.01;
+## ReservoirSamplePercentage makes a sample of each group of so many rows.
+const RESERVOIR_THRESHOLD: int = 100000;
+
+pub abstract class BlockingSample {
+    pub var base: BaseReservoirSampling;
+    ## SAMPLE_TYPE_...
+    pub let sampleType: int;
+    ## Whether changes to the table made the sample useless.
+    pub var destroyed: bool = false;
+
+    pub func constructor(sampleType: int, seed: int) {
+        this.sampleType = sampleType;
+        this.base = BaseReservoirSampling(seed);
+    }
+
+    pub abstract func addToReservoir(input: DataChunk): void;
+
+    ## GetChunk: takes up to a vector of rows out of the sample into `out`, which is empty; false when there are none.
+    pub abstract func takeChunk(out: DataChunk): bool;
+
+    pub safe func destroy() {
+        let me = this;
+        me.destroyed = true;
+    }
+
+    pub safe func setBase(base: BaseReservoirSampling) {
+        let me = this;
+        me.base = base;
+    }
+
+    pub safe func serialize(serializer: Serializer) {
+        let out = serializer;
+        if (out.optionalProperty(100, "base_reservoir_sample", false)) {
+            out.onNullableBegin(true);
+            out.onObjectBegin();
+            let base: BaseReservoirSampling = this.base;
+            base.serialize(out);
+            out.onObjectEnd();
+            out.onNullableEnd();
+            out.onOptionalPropertyEnd(true);
+        }
+        out.enumProperty(101, "type", this.sampleType, sampleTypeToChars(this.sampleType));
+        out.boolWithDefault(102, "destroyed", this.destroyed);
+        this.serializeOwn(out);
+    }
+
+    abstract func serializeOwn(serializer: Serializer): void;
+}
+
+## Which rows of a chunk go into the sample.
+class ChosenRows {
+    pub let rows: SelectionVector;
+    pub let count: int;
+
+    pub func constructor(rows: SelectionVector, count: int) {
+        this.rows = rows;
+        this.count = count;
+    }
+}
+
+func roundedAway(value: float): int { return (value + 0.5) as int; }
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+## The first `count` numbers.
+func countingRows(count: int): SelectionVector {
+    let out = selectionWithRoom(count);
+    for (i in 0..count) {
+        out.set(i, i);
+    }
+    return out;
+}
+
+## A sample with a fixed number of rows. While there are few rows (SamplingState::RANDOM) a chunk replaces as many rows as
+## it is entitled to; later (RESERVOIR) every row of the sample has a weight, and few rows of a chunk are looked at.
+pub class ReservoirSample : BlockingSample {
+    pub let sampleCount: int;
+    ## reservoir_chunk: more rows than the sample has.
+    var chunk: DataChunk? = None;
+    ## Whether it is of a table: then only its numbers are kept.
+    pub var isOfTable: bool = false;
+    ## The rows of the chunk that are the sample.
+    var rows: SelectionVector;
+    var rowCount: int = 0;
+
+    pub func constructor(sampleCount: int, seed: int = 1) {
+        super(SAMPLE_TYPE_RESERVOIR_SAMPLE, seed);
+        this.sampleCount = sampleCount;
+        this.rows = selectionWithRoom(sampleCount);
+    }
+
+    ## The sample of a table, with the rows that were read from disk.
+    pub safe func startForTable(chunk: DataChunk?) {
+        let me = this;
+        me.isOfTable = false;
+        match (chunk) {
+            Some(stored) => {
+                me.rows = countingRows(FIXED_SAMPLE_SIZE);
+                me.rowCount = stored.count;
+                # ExpandSerializedSample
+                let types = stored.getTypes();
+                let own = me.newChunk(types, me.chunkCapacity());
+                me.appendRows(own, stored, countingRows(stored.count), stored.count);
+                own.setCardinality(stored.count);
+                me.chunk = Some(own);
+            }
+            None => {}
+        }
+        me.isOfTable = true;
+    }
+
+    ## Chunk
+    pub func rowsOfChunk(): DataChunk {
+        match (this.chunk) {
+            Some(chunk) => { return chunk; }
+            None => { throw InternalException("A sample without rows"); }
+        }
+    }
+
+    ## NumSamplesCollected
+    pub func collectedCount(): int {
+        return match (this.chunk) {
+            Some(chunk) => { chunk.count }
+            None => { 0 }
+        };
+    }
+
+    ## Whether the rows have weights: SamplingState::RESERVOIR.
+    pub func hasWeights(): bool {
+        let base: BaseReservoirSampling = this.base;
+        return not base.weights.isEmpty();
+    }
+
+    pub func activeCount(): int {
+        let base: BaseReservoirSampling = this.base;
+        let weights = base.weights.size();
+        return if (weights > 0) { weights } else { this.rowCount };
+    }
+
+    pub func tuplesSeen(): int { return this.base.entriesSeen; }
+
+    ## PopFromWeightQueue: the place in `rows` with the smallest weight.
+    safe func popRow(): int {
+        let base: BaseReservoirSampling = this.base;
+        let least = base.weights.top();
+        base.weights.pop();
+        base.updateMinWeightThreshold();
+        return least.index;
+    }
+
+    pub override safe func takeChunk(out: DataChunk): bool {
+        let me = this;
+        let count = me.activeCount();
+        if (me.destroyed or me.collectedCount() == 0 or count == 0) {
+            return false;
+        }
+        let first = if (count > STANDARD_VECTOR_SIZE) { count - STANDARD_VECTOR_SIZE } else { 0 };
+        let taken = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        for (i in first..count) {
+            let place = if (me.hasWeights()) { me.popRow() } else { i };
+            taken.set(i - first, me.rows.get(place));
+            me.rowCount = me.rowCount - 1;
+        }
+        let source = me.rowsOfChunk();
+        let types = source.getTypes();
+        out.initializeEmpty(types);
+        out.sliceOf(source, taken, count - first);
+        return true;
+    }
+
+    ## GetReservoirChunkCapacity
+    pub func chunkCapacity(): int {
+        return this.sampleCount + FIXED_SAMPLE_SIZE_MULTIPLIER * smaller(this.sampleCount, FIXED_SAMPLE_SIZE);
+    }
+
+    ## Whether the sample has the values of the column.
+    func keeps(columnType: LogicalType): bool { return not this.isOfTable or columnType.isNumeric(); }
+
+    ## CreateNewSampleChunk
+    func newChunk(types: list[LogicalType], capacity: int): DataChunk {
+        let out = DataChunk();
+        out.initialize(types, capacity);
+        for (i in 0..types.length()) {
+            let column = out.data[i];
+            if (not this.keeps(column.valueType)) {
+                column.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+                constantSetNull(column);
+            }
+        }
+        return out;
+    }
+
+    ## UpdateSampleAppend: these rows of the other chunk go behind those of `target`.
+    func appendRows(target: DataChunk, source: DataChunk, rows: SelectionVector, count: int) {
+        if (source.count == 0) {
+            return;
+        }
+        for (i in 0..target.columnCount()) {
+            let column = target.data[i];
+            if (this.keeps(column.valueType)) {
+                copyVector(source.data[i], column, rows, count, 0, target.count, count);
+            }
+        }
+        target.setCardinality(target.count + count);
+    }
+
+    ## Throws the rows away that are not in the sample any more.
+    pub safe func vacuum() {
+        let me = this;
+        let isSmall = not me.isOfTable and me.activeCount() <= ((me.chunkCapacity() as float) * 0.8) as int;
+        if (not isSmall and (me.collectedCount() <= FIXED_SAMPLE_SIZE or me.destroyed)) {
+            return;
+        }
+        me.compact(me, me.rows, me.rowCount);
+    }
+
+    ## Takes the rows of a sample, and nothing else of it.
+    modifier func compact(other: ReservoirSample, rows: SelectionVector, rowCount: int) {
+        let count = smaller(other.activeCount(), this.sampleCount);
+        let source = other.rowsOfChunk();
+        let types = source.getTypes();
+        let own = this.newChunk(types, this.chunkCapacity());
+        this.appendRows(own, source, rows, count);
+        this.chunk = Some(own);
+        this.rows = countingRows(count);
+        this.rowCount = rowCount;
+    }
+
+    pub func copy(): ReservoirSample {
+        let out = ReservoirSample(this.sampleCount);
+        safe {
+            out.take(this);
+        }
+        return out;
+    }
+
+    modifier func take(other: ReservoirSample) {
+        this.isOfTable = other.isOfTable;
+        this.destroyed = other.destroyed;
+        let base: BaseReservoirSampling = other.base;
+        let own = base.copy();
+        this.base = own;
+        if (other.collectedCount() > 0 and not other.destroyed) {
+            this.compact(other, other.rows, other.rowCount);
+        }
+    }
+
+    pub safe func giveWeights() {
+        let base: BaseReservoirSampling = this.base;
+        base.fillWeights(this.rowCount);
+    }
+
+    ## GetRandomizedVector: the numbers below `range`, of which the first `size` ones are chosen at random.
+    safe func randomized(range: int, size: int): list[int] {
+        let base: BaseReservoirSampling = this.base;
+        var out: list[int] = [];
+        for (i in 0..range) {
+            out.push(i);
+        }
+        for (i in 0..size) {
+            let other = base.random.nextRandomInteger32Between(i, range);
+            if (other != i) {
+                let kept = out[other];
+                out[other] = out[i];
+                out[i] = kept;
+            }
+        }
+        return out;
+    }
+
+    ## Merge: the rows of the other sample, which is not used any more, take their part of this one.
+    pub safe func merge(other: ReservoirSample) {
+        let me = this;
+        let its = other;
+        if (me.destroyed or its.destroyed) {
+            me.destroy();
+            return;
+        }
+        if (its.collectedCount() == 0) {
+            return;
+        }
+        if (me.collectedCount() == 0) {
+            let base: BaseReservoirSampling = its.base;
+            me.base = base;
+            let chunk = its.rowsOfChunk();
+            me.chunk = Some(chunk);
+            me.rows = its.rows;
+            me.rowCount = its.rowCount;
+            return;
+        }
+        if (not me.hasWeights() and not its.hasWeights()) {
+            me.simpleMerge(its);
+            return;
+        }
+        me.giveWeights();
+        its.giveWeights();
+        me.weightedMerge(its);
+    }
+
+    modifier func simpleMerge(other: ReservoirSample) {
+        let all = (this.tuplesSeen() + other.tuplesSeen()) as float;
+        let own = (this.tuplesSeen() as float) / all;
+        var its = (other.tuplesSeen() as float) / all;
+        if (own + its < 1.0) {
+            its = its + (1.0 - (its + own));
+        }
+        let wanted = this.sampleCount as float;
+        var keptOwn = 0;
+        var keptOther = 0;
+        if (own > its) {
+            keptOwn = smaller(roundedAway(wanted * own), this.activeCount());
+            keptOther = smaller(this.sampleCount - keptOwn, other.activeCount());
+        } else {
+            keptOther = smaller(roundedAway(wanted * its), other.activeCount());
+            keptOwn = smaller(this.sampleCount - keptOther, this.activeCount());
+        }
+        let count = smaller(keptOther + keptOwn, FIXED_SAMPLE_SIZE);
+        if (this.collectedCount() + keptOther > this.chunkCapacity()) {
+            this.vacuum();
+        }
+        let chosen = selectionWithRoom(keptOther);
+        let target = this.rowsOfChunk();
+        for (i in keptOwn..count) {
+            let place = target.count + i - keptOwn;
+            if (i >= this.rowCount) {
+                this.rows.set(this.rowCount, place);
+                this.rowCount = this.rowCount + 1;
+            } else {
+                this.rows.set(i, place);
+            }
+            chosen.set(i - keptOwn, other.rows.get(i - keptOwn));
+        }
+        let source = other.rowsOfChunk();
+        this.appendRows(target, source, chosen, keptOther);
+        this.base.addSeen(other.tuplesSeen());
+        if (this.tuplesSeen() >= FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) {
+            this.giveWeights();
+        }
+    }
+
+    modifier func weightedMerge(other: ReservoirSample) {
+        let own: BaseReservoirSampling = this.base;
+        let its: BaseReservoirSampling = other.base;
+        let all = this.activeCount() + other.activeCount();
+        let seen = this.tuplesSeen() + other.tuplesSeen();
+        let kept = smaller(all, smaller(this.sampleCount, seen));
+        var replaced: list[int] = [];
+        for (i in kept..all) {
+            if (own.minWeightThreshold > its.minWeightThreshold) {
+                let ignored = other.popRow();
+            } else {
+                replaced.push(this.popRow());
+            }
+        }
+        let count = its.weights.size();
+        let chosen = selectionWithRoom(count);
+        let target = this.rowsOfChunk();
+        for (i in 0..count) {
+            let least = its.weights.top();
+            let row = other.popRow();
+            chosen.set(i, row);
+            var place = 0;
+            if (i < replaced.length()) {
+                place = replaced[i];
+            } else {
+                place = this.rowCount;
+                this.rowCount = this.rowCount + 1;
+            }
+            this.rows.set(place, i + target.count);
+            own.weights.push(least.weight, place);
+        }
+        own.updateMinWeightThreshold();
+        own.setSeen(seen);
+        let source = other.rowsOfChunk();
+        this.appendRows(target, source, chosen, count);
+        if (target.count > FIXED_SAMPLE_SIZE * (FIXED_SAMPLE_SIZE_MULTIPLIER - 3)) {
+            this.vacuum();
+        }
+    }
+
+    ## NormalizeWeights: counts the places again after some went away.
+    safe func normalizeWeights() {
+        let base: BaseReservoirSampling = this.base;
+        var weights: dict[int, float] = {};
+        var places: list[int] = [];
+        while (not base.weights.isEmpty()) {
+            let row = base.weights.top();
+            base.weights.pop();
+            weights[row.index] = row.weight;
+            places.push(row.index);
+        }
+        places.sort(func(a: int, b: int): int { return a - b; });
+        for (i in 0..places.length()) {
+            base.weights.push(weights[places[i]], i);
+        }
+        base.setNextEntry();
+    }
+
+    ## EvictOverBudgetSamples: what goes to disk has at most one percent of the rows of the table.
+    pub safe func evictOverBudget() {
+        let me = this;
+        if (me.destroyed or me.chunk == None) {
+            return;
+        }
+        let source = me.rowsOfChunk();
+        let kept = smaller(FIXED_SAMPLE_SIZE, (SAVE_PERCENTAGE * (me.tuplesSeen() as float)) as int);
+        if (kept <= 0) {
+            source.setCardinality(0);
+            return;
+        }
+        if (kept == me.sampleCount) {
+            return;
+        }
+        var evicted: dict[int, bool] = {};
+        let base: BaseReservoirSampling = me.base;
+        while (kept < base.weights.size()) {
+            evicted[me.popRow()] = true;
+        }
+        let rows = selectionWithRoom(kept);
+        var offset = 0;
+        for (i in 0..(kept + evicted.length())) {
+            if (evicted.containsKey(i)) {
+                offset = offset + 1;
+            } else {
+                rows.set(i - offset, me.rows.get(i));
+            }
+        }
+        if (evicted.length() > 0) {
+            me.normalizeWeights();
+        }
+        let types = source.getTypes();
+        let own = me.newChunk(types, me.sampleCount);
+        me.appendRows(own, source, rows, kept);
+        own.setCardinality(kept);
+        me.chunk = Some(own);
+        me.rowCount = kept;
+        base.updateMinWeightThreshold();
+    }
+
+    ## FillReservoir: the first rows all go into the sample; gives how many of the chunk.
+    modifier func fill(input: DataChunk): int {
+        if (this.chunk == None) {
+            if (input.count > FIXED_SAMPLE_SIZE) {
+                throw InternalException(
+                    "Creating sample with DataChunk that is larger than the fixed sample size");
+            }
+            let types = input.getTypes();
+            let made = this.newChunk(types, this.chunkCapacity());
+            this.chunk = Some(made);
+        }
+        let target = this.rowsOfChunk();
+        if (target.count >= this.sampleCount) {
+            return 0;
+        }
+        let first = this.activeCount();
+        let count = smaller(this.sampleCount - target.count, input.count);
+        let mixed = this.randomized(count, count);
+        let rows = selectionWithRoom(count);
+        for (i in 0..count) {
+            this.rows.set(first + i, first + i);
+            rows.set(i, mixed[i]);
+        }
+        this.appendRows(target, input, rows, count);
+        this.rowCount = this.rowCount + count;
+        return count;
+    }
+
+    ## GetReplacementIndexesFast: as many rows as the part of the chunk of all rows.
+    modifier func chooseFast(first: int, count: int): ChosenRows {
+        let part = (count as float) / ((this.tuplesSeen() + count) as float);
+        let taken = roundedAway(part * (this.sampleCount as float));
+        let rows = selectionWithRoom(taken);
+        if (taken > 0) {
+            let ofInput = this.randomized(count, taken);
+            let ofSample = this.randomized(this.rowCount, taken);
+            for (i in 0..taken) {
+                rows.set(i, ofInput[i]);
+                this.rows.set(ofSample[i], first + i);
+            }
+        }
+        return ChosenRows(rows, taken);
+    }
+
+    ## GetReplacementIndexesSlow: jumps from one row with a large weight to the next.
+    modifier func chooseSlow(first: int, count: int): ChosenRows {
+        let base: BaseReservoirSampling = this.base;
+        var chosen: list[int] = [];
+        var position = 0;
+        while (true) {
+            let step = base.nextIndexToSample - base.entriesToSkip;
+            if (step >= count - position) {
+                base.skip(count - position);
+                break;
+            }
+            position = position + step;
+            let weight = base.weightAboveLeast();
+            let place = this.popRow();
+            this.rows.set(place, first + chosen.length());
+            chosen.push(position);
+            base.replaceElement(place, weight);
+        }
+        let rows = selectionWithRoom(chosen.length());
+        for (i in 0..chosen.length()) {
+            rows.set(i, chosen[i]);
+        }
+        return ChosenRows(rows, chosen.length());
+    }
+
+    pub override safe func addToReservoir(input: DataChunk): void {
+        let me = this;
+        if (me.destroyed or input.count == 0 or me.chunkCapacity() == 0) {
+            return;
+        }
+        let taken = me.fill(input);
+        me.base.addSeen(taken);
+        if (taken == input.count) {
+            return;
+        }
+        if (taken > 0) {
+            # the rest of the chunk comes when the sample is full
+            let rest = input.count - taken;
+            let rows = selectionWithRoom(rest);
+            for (i in 0..rest) {
+                rows.set(i, taken + i);
+            }
+            let part = DataChunk();
+            let types = input.getTypes();
+            part.initializeEmpty(types);
+            part.sliceOf(input, rows, rest);
+            me.addToReservoir(part);
+            return;
+        }
+        let target = me.rowsOfChunk();
+        let chosen: ChosenRows = if (me.hasWeights()) { me.chooseSlow(target.count, input.count) }
+            else { me.chooseFast(target.count, input.count) };
+        me.base.addSeen(input.count);
+        if (chosen.count == 0) {
+            return;
+        }
+        me.appendRows(target, input, chosen.rows, chosen.count);
+        if (not me.hasWeights() and me.tuplesSeen() >= FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) {
+            me.giveWeights();
+        }
+        if (target.count >= me.chunkCapacity() - FIXED_SAMPLE_SIZE * 3) {
+            me.vacuum();
+        }
+    }
+
+    override safe func serializeOwn(serializer: Serializer): void {
+        let out = serializer;
+        out.unsignedWithDefault(200, "sample_count", this.sampleCount);
+        if (out.optionalProperty(201, "reservoir_chunk", this.chunk == None)) {
+            out.onNullableBegin(true);
+            out.onObjectBegin();
+            serializeChunk(out, this.rowsOfChunk());
+            out.onObjectEnd();
+            out.onNullableEnd();
+            out.onOptionalPropertyEnd(true);
+        }
+    }
+}
+
+## A sample of a part of the rows: one of each RESERVOIR_THRESHOLD rows.
+pub class ReservoirSamplePercentage : BlockingSample {
+    let part: float;
+    let sampleSize: int;
+    var current: ReservoirSample;
+    var currentCount: int = 0;
+    var finished: list[ReservoirSample] = [];
+    var given: int = 0;
+    var isFinalized: bool = false;
+
+    pub func constructor(percentage: float, seed: int, sampleSize: int = -1) {
+        super(SAMPLE_TYPE_RESERVOIR_PERCENTAGE_SAMPLE, seed);
+        this.part = percentage / 100.0;
+        this.sampleSize = if (sampleSize < 0) { (this.part * (RESERVOIR_THRESHOLD as float)) as int } else { sampleSize };
+        let first = this.newSample(this.sampleSize);
+        this.current = first;
+    }
+
+    safe func newSample(size: int): ReservoirSample {
+        let base: BaseReservoirSampling = this.base;
+        return ReservoirSample(size, base.random.nextRandomInteger());
+    }
+
+    pub override safe func addToReservoir(input: DataChunk): void {
+        let me = this;
+        me.base.addSeen(input.count);
+        if (me.currentCount + input.count <= RESERVOIR_THRESHOLD) {
+            me.currentCount = me.currentCount + input.count;
+            me.current.addToReservoir(input);
+            return;
+        }
+        let here = RESERVOIR_THRESHOLD - me.currentCount;
+        let next = input.count - here;
+        if (here > 0) {
+            let part = DataChunk();
+            let types = input.getTypes();
+            part.initializeEmpty(types);
+            part.sliceOf(input, countingRows(here), here);
+            part.flatten();
+            me.current.addToReservoir(part);
+        }
+        let done = me.current;
+        me.finished.push(done);
+        let made = me.newSample(me.sampleSize);
+        me.current = made;
+        let rows = selectionWithRoom(next);
+        for (i in 0..next) {
+            rows.set(i, here + i);
+        }
+        input.slice(rows, next);
+        made.addToReservoir(input);
+        me.currentCount = next;
+    }
+
+    ## Finalize: the last sample was made for RESERVOIR_THRESHOLD rows, and there were fewer.
+    modifier func finalizeSample() {
+        this.isFinalized = true;
+        let count = this.currentCount as float;
+        let isTooLarge = count > this.part * (RESERVOIR_THRESHOLD as float) or this.finished.length() == 0;
+        let last = this.current;
+        if (this.currentCount == 0 or not isTooLarge) {
+            this.finished.push(last);
+            return;
+        }
+        let made = this.newSample(roundedAway(this.part * count));
+        while (true) {
+            let chunk = DataChunk();
+            if (not last.takeChunk(chunk)) {
+                break;
+            }
+            made.addToReservoir(chunk);
+        }
+        this.finished.push(made);
+    }
+
+    pub override safe func takeChunk(out: DataChunk): bool {
+        let me = this;
+        if (not me.isFinalized) {
+            me.finalizeSample();
+        }
+        while (me.given < me.finished.length()) {
+            let sample = me.finished[me.given];
+            if (sample.takeChunk(out)) {
+                return true;
+            }
+            me.given = me.given + 1;
+        }
+        return false;
+    }
+
+    override safe func serializeOwn(serializer: Serializer): void {
+        let out = serializer;
+        out.onPropertyBegin(200, "sample_percentage");
+        out.writeDouble(this.part);
+        out.onPropertyEnd();
+        out.unsignedWithDefault(201, "reservoir_sample_size", this.sampleSize);
+    }
+}
+
+safe func readReservoirSample(deserializer: Deserializer): ReservoirSample {
+    let input = deserializer;
+    let count = input.unsignedWithDefault(200, "sample_count");
+    let out = ReservoirSample(count);
+    if (not input.optionalProperty(201, "reservoir_chunk")) {
+        out.startForTable(None);
+        return out;
+    }
+    input.onNullableBegin();
+    input.onObjectBegin();
+    let chunk = deserializeChunk(input);
+    input.onObjectEnd();
+    input.onNullableEnd();
+    input.onOptionalPropertyEnd(true);
+    out.startForTable(Some(chunk));
+    return out;
+}
+
+safe func readPercentageSample(deserializer: Deserializer): ReservoirSamplePercentage {
+    let input = deserializer;
+    input.onPropertyBegin(200, "sample_percentage");
+    let percentage = input.readDouble();
+    input.onPropertyEnd();
+    let size = input.unsignedWithDefault(201, "reservoir_sample_size");
+    # as upstream, which takes the part for a percentage
+    return ReservoirSamplePercentage(percentage, -1, size);
+}
+
+safe func readOwnPart(input: Deserializer, kind: int): BlockingSample {
+    if (kind == SAMPLE_TYPE_RESERVOIR_SAMPLE) {
+        return readReservoirSample(input);
+    }
+    return readPercentageSample(input);
+}
+
+## BlockingSample::Deserialize
+pub safe func readSample(deserializer: Deserializer): BlockingSample {
+    let input = deserializer;
+    var base = BaseReservoirSampling(1);
+    if (input.optionalProperty(100, "base_reservoir_sample")) {
+        input.onNullableBegin();
+        input.onObjectBegin();
+        let read = readReservoirSampling(input);
+        base = read;
+        input.onObjectEnd();
+        input.onNullableEnd();
+        input.onOptionalPropertyEnd(true);
+    }
+    let kind = input.enumProperty(101, "type", sampleTypeFromString);
+    let destroyed = input.boolWithDefault(102, "destroyed");
+    if (kind != SAMPLE_TYPE_RESERVOIR_SAMPLE and kind != SAMPLE_TYPE_RESERVOIR_PERCENTAGE_SAMPLE) {
+        throw SerializationException("Unsupported type for deserialization of BlockingSample!");
+    }
+    let out = readOwnPart(input, kind);
+    out.setBase(base);
+    if (destroyed) {
+        out.destroy();
+    }
+    return out;
+}

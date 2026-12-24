@@ -1,0 +1,892 @@
+@mode(host.dual)
+
+# Columns that go into a sort, a DISTINCT, the groups of an aggregate or a large join get a smaller type if their
+# statistics say that all values fit: a projection below the operator compresses them, another one above it restores
+# them.
+# Upstream: src/optimizer/compressed_materialization.cpp, src/include/duckdb/optimizer/compressed_materialization.hpp
+# and the files of src/optimizer/compressed_materialization.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_BOUND_COLUMN_REF, JOIN_TYPE_MARK,
+    LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UTINYINT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InternalException);
+from common.numeric import (unsignedLess, unsignedToDouble);
+from common.types.logical_type import (LogicalType, isIntegralPhysicalType, physicalTypeSize);
+from common.types.value import (Value, integerValue, nullValue);
+from execution.constant_evaluation import (tryEvaluateConstant);
+from function.cast.value_cast import (tryCastValue);
+from function.function import (NoFunctionData);
+from function.scalar.compressed_materialization.compress_integral import (integralCompressFunction,
+    integralDecompressFunction);
+from function.scalar.compressed_materialization.compress_string import (stringCompressFunction,
+    stringDecompressFunction);
+from function.scalar.compressed_materialization_utils import (compressedStringTypes);
+from function.scalar_function import (ScalarFunction);
+from optimizer.bind_scalar_function import (bindOptimizerFunction);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from optimizer.statistics.statistics_map import (StatisticsMap);
+from optimizer.topn_optimizer import (canBeTopN);
+from planner.binder_base import (BinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression_iterator import (ExpressionAction, visitExpressionClass);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (bindingsBelow, LogicalOperator, estimateBelow);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_distinct import (LogicalDistinct);
+from planner.operator.logical_order import (LogicalOrder);
+from planner.operator.logical_projection import (LogicalProjection);
+from storage.statistics.base_statistics import (BaseStatistics, copyOfStatistics, emptyStatistics);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf, numberLess, setMax, setMin);
+from storage.statistics.statistics_operations import (mergeStatistics);
+from storage.statistics.string_stats import (maxText, minText);
+
+## We only consider joins whose build side has more rows than this.
+const JOIN_BUILD_CARDINALITY_THRESHOLD: int = 1048576;
+## With so many columns it is always done,
+const JOIN_BUILD_COLUMN_COUNT_THRESHOLD: int = 20;
+## with fewer ones when the join does not return more than so many times the rows of the build side.
+const JOIN_CARDINALITY_RATIO_THRESHOLD: float = 8.0;
+
+class ColumnsRead : ExpressionAction {
+    let columns: ColumnNumbers;
+
+    pub func constructor(columns: ColumnNumbers) {
+        super();
+        this.columns = columns;
+    }
+
+    pub override modifier func apply(expression: Expression) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        this.columns.add(column.binding);
+    }
+}
+
+## A set of columns.
+class ColumnNumbers {
+    var numbers: dict[int, bool] = {};
+
+    pub func constructor() {}
+
+    pub safe func add(binding: ColumnBinding) {
+        let me = this;
+        let key = binding.number();
+        me.numbers[key] = true;
+    }
+
+    pub func has(binding: ColumnBinding): bool { return this.numbers.containsKey(binding.number()); }
+
+    ## GetReferencedBindings
+    pub func addColumnsOf(expression: Expression) {
+        let read = ColumnsRead(this);
+        visitExpressionClass(expression, EXPRESSION_CLASS_BOUND_COLUMN_REF, read);
+    }
+}
+
+## CMChildInfo: a child of the operator, whose columns go into it.
+class CompressedChild {
+    pub let index: int;
+    pub let bindings: list[ColumnBinding];
+    pub let types: list[LogicalType];
+    ## Columns that expressions read have to stay as they are.
+    pub let kept: ColumnNumbers;
+
+    pub func constructor(op: LogicalOperator, index: int, kept: ColumnNumbers) {
+        let child = op.children[index];
+        this.index = index;
+        this.bindings = child.columnBindings();
+        this.types = child.types;
+        this.kept = kept;
+    }
+}
+
+## CMBindingInfo: a column that goes in and comes out of the operator.
+class PassedBinding {
+    ## Where it comes in.
+    pub var incoming: ColumnBinding;
+    ## Where it comes out.
+    pub var outgoing: ColumnBinding;
+    ## Its type before.
+    pub let columnType: LogicalType;
+    pub var needsDecompression: bool = false;
+    pub var stats: BaseStatistics? = None;
+
+    pub func constructor(incoming: ColumnBinding, outgoing: ColumnBinding, columnType: LogicalType) {
+        this.incoming = incoming;
+        this.outgoing = outgoing;
+        this.columnType = columnType;
+    }
+
+    pub safe func setCompressed(needsDecompression: bool) {
+        let me = this;
+        me.needsDecompression = needsDecompression;
+    }
+
+    pub safe func setStatistics(stats: BaseStatistics?) {
+        let me = this;
+        me.stats = stats;
+    }
+
+    pub safe func move(old: ColumnBinding, replacement: ColumnBinding) {
+        let me = this;
+        if (me.outgoing.equals(old)) {
+            me.outgoing = replacement;
+        }
+        me.incoming = replacement;
+    }
+}
+
+## The binding_map of CompressedMaterializationInfo
+class PassedBindings {
+    pub var items: list[PassedBinding] = [];
+
+    pub func constructor() {}
+
+    pub func at(incoming: ColumnBinding): PassedBinding? {
+        for (item in this.items) {
+            if (item.incoming.equals(incoming)) {
+                return Some(item);
+            }
+        }
+        return None;
+    }
+
+    ## emplace: the first one stays.
+    pub safe func add(item: PassedBinding) {
+        let me = this;
+        if (this.at(item.incoming) == None) {
+            me.items.push(item);
+        }
+    }
+
+    pub func needsDecompression(): bool {
+        for (item in this.items) {
+            if (item.needsDecompression) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## Those of an operator that leaves its columns as they are.
+    pub func addUnchanged(op: LogicalOperator) {
+        let bindings = op.columnBindings();
+        for (i in 0..bindings.length()) {
+            let binding = bindings[i];
+            let columnType = op.types[i];
+            let made = PassedBinding(binding, binding, columnType);
+            this.add(made);
+        }
+    }
+}
+
+## CompressExpression: what the projection computes, and what is known of it.
+class CompressedColumn {
+    pub let expression: Expression;
+    pub let stats: BaseStatistics?;
+
+    pub func constructor(expression: Expression, stats: BaseStatistics?) {
+        this.expression = expression;
+        this.stats = stats;
+    }
+}
+
+func sizeOfType(t: LogicalType): int { return physicalTypeSize(t.internalType()); }
+
+func callOf(function: ScalarFunction, arguments: list[Expression]): Expression {
+    return BoundFunctionExpression(function.returnType, function, arguments, NoFunctionData());
+}
+
+## The smallest type for a number up to this one, unsigned.
+func typeForRange(range: int): LogicalType {
+    if (not unsignedLess(255, range)) {
+        return LogicalType(LOGICAL_TYPE_ID_UTINYINT);
+    }
+    if (not unsignedLess(65535, range)) {
+        return LogicalType(LOGICAL_TYPE_ID_USMALLINT);
+    }
+    return LogicalType(if (unsignedLess(4294967295, range)) { LOGICAL_TYPE_ID_UBIGINT } else {
+        LOGICAL_TYPE_ID_UINTEGER
+    });
+}
+
+## GetIntegralRangeValue as a UBIGINT: None when it does not fit.
+func rangeAsUbigint(context: ClientContextBase, stats: BaseStatistics): Value? {
+    if (numberLess(stats.valueType.internalType(), stats.largest, stats.least)) {
+        return None;
+    }
+    let largest = BoundConstantExpression(maxOf(stats));
+    let least = BoundConstantExpression(minOf(stats));
+    let difference = bindOptimizerFunction(context, "-", largest, least);
+    match (tryEvaluateConstant(difference)) {
+        Some(value) => { return tryCastValue(value, LogicalType(LOGICAL_TYPE_ID_UBIGINT)); }
+        None => { return None; }
+    }
+}
+
+func compressedNumber(input: Expression, stats: BaseStatistics, compressed: LogicalType, least: Value,
+    range: int): CompressedColumn? {
+    if (sizeOfType(compressed) == sizeOfType(input.returnType)) {
+        return None;
+    }
+    let out = emptyStatistics(compressed);
+    safe {
+        out.copyBase(stats);
+    }
+    setMin(out, integerValue(compressed, 0));
+    setMax(out, integerValue(compressed, range));
+    let arguments: list[Expression] = [input, BoundConstantExpression(least)];
+    let call = callOf(integralCompressFunction(input.returnType, compressed), arguments);
+    return Some(CompressedColumn(call, Some(out)));
+}
+
+## GetIntegralCompress
+func integralCompressed(context: ClientContextBase, input: Expression, stats: BaseStatistics): CompressedColumn? {
+    let t = input.returnType;
+    if (sizeOfType(t) == 1) {
+        return None;
+    }
+    if (not stats.hasNoNull) {
+        # all values are NULL
+        return compressedNumber(input, stats, LogicalType(LOGICAL_TYPE_ID_UTINYINT), nullValue(t), 0);
+    }
+    if (not hasMinMax(stats)) {
+        return None;
+    }
+    match (rangeAsUbigint(context, stats)) {
+        Some(range) => {
+            let compressed = typeForRange(range.number);
+            return compressedNumber(input, stats, compressed, minOf(stats), range.number);
+        }
+        None => { return None; }
+    }
+}
+
+## The smallest type for texts up to this length, one byte of which says the length.
+func typeForLength(length: int): LogicalType? {
+    let types = compressedStringTypes();
+    for (t in types) {
+        if (length < sizeOfType(t)) {
+            return Some(t);
+        }
+    }
+    return None;
+}
+
+func firstByteOf(text: string, longest: int): int {
+    return if (longest != 0 and text.byteLength() > 0) { text.byteAt(0) } else { 0 };
+}
+
+func compressedText(input: Expression, stats: BaseStatistics, asked: LogicalType, longest: int): CompressedColumn {
+    let least = firstByteOf(minText(stats), longest);
+    let largest = firstByteOf(maxText(stats), longest);
+    let isPair = asked.id == LOGICAL_TYPE_ID_USMALLINT;
+    let isByte = isPair and largest < 255;
+    let compressed = if (isByte) { LogicalType(LOGICAL_TYPE_ID_UTINYINT) } else { asked };
+    let out = emptyStatistics(compressed);
+    safe {
+        out.copyBase(stats);
+    }
+    if (isPair) {
+        setMin(out, integerValue(compressed, least));
+        setMax(out, integerValue(compressed, largest + 1));
+    }
+    let arguments: list[Expression] = [input];
+    let call = callOf(stringCompressFunction(compressed), arguments);
+    return CompressedColumn(call, Some(out));
+}
+
+## GetStringCompress
+func stringCompressed(input: Expression, stats: BaseStatistics): CompressedColumn? {
+    if (not stats.hasNoNull) {
+        return Some(compressedText(input, stats, LogicalType(LOGICAL_TYPE_ID_UTINYINT), 0));
+    }
+    if (not stats.hasMaxStringLength) {
+        return None;
+    }
+    let longest = stats.maxStringLength;
+    match (typeForLength(longest)) {
+        Some(asked) => { return Some(compressedText(input, stats, asked, longest)); }
+        None => { return None; }
+    }
+}
+
+## GetCompressExpression: None when it does not get smaller.
+func compressedOf(context: ClientContextBase, input: Expression, stats: BaseStatistics): CompressedColumn? {
+    let t = input.returnType;
+    if (not t.equals(stats.valueType)) {
+        return None;
+    }
+    if (t.isIntegral()) {
+        return integralCompressed(context, input, stats);
+    }
+    return if (t.id == LOGICAL_TYPE_ID_VARCHAR) { stringCompressed(input, stats) } else { None };
+}
+
+## GetDecompressExpression
+func decompressed(input: Expression, columnType: LogicalType, stats: BaseStatistics): Expression {
+    if (isIntegralPhysicalType(columnType.internalType())) {
+        let least = if (stats.hasNoNull) { minOf(stats) } else { nullValue(columnType) };
+        let arguments: list[Expression] = [input, BoundConstantExpression(least)];
+        return callOf(integralDecompressFunction(input.returnType, columnType), arguments);
+    }
+    if (columnType.id == LOGICAL_TYPE_ID_VARCHAR) {
+        let arguments: list[Expression] = [input];
+        # with the collation of the column
+        let function = stringDecompressFunction(input.returnType);
+        return BoundFunctionExpression(columnType, function, arguments, NoFunctionData());
+    }
+    throw InternalException("Type other than integral/string marked for decompression!");
+}
+
+func passedColumn(expression: Expression): ColumnBinding? {
+    if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        return None;
+    }
+    let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+    return Some(column.binding);
+}
+
+func addUnlessColumn(expression: Expression, kept: ColumnNumbers) {
+    if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        kept.addColumnsOf(expression);
+    }
+}
+
+## Whether two groups are the same column.
+func hasDuplicateGroup(aggregate: LogicalAggregate): bool {
+    let seen = ColumnNumbers();
+    for (group in aggregate.groups) {
+        match (passedColumn(group)) {
+            Some(binding) => {
+                if (seen.has(binding)) {
+                    return true;
+                }
+                seen.add(binding);
+            }
+            None => {}
+        }
+    }
+    return false;
+}
+
+## What the aggregate functions read.
+func addArguments(aggregate: LogicalAggregate, kept: ColumnNumbers) {
+    for (expression in aggregate.expressions) {
+        let call: BoundAggregateExpression = expression as BoundAggregateExpression;
+        for (argument in call.children) {
+            kept.addColumnsOf(argument);
+        }
+        match (call.filter) {
+            Some(filter) => { kept.addColumnsOf(filter); }
+            None => {}
+        }
+        for (order in call.orders) {
+            addUnlessColumn(order.expression, kept);
+        }
+    }
+}
+
+pub class CompressedMaterialization {
+    let binder: BinderBase;
+    let root: LogicalOperator;
+    let map: StatisticsMap;
+
+    pub func constructor(binder: BinderBase, root: LogicalOperator, map: StatisticsMap) {
+        this.binder = binder;
+        this.root = root;
+        this.map = map;
+    }
+
+    ## Compress: the operator, or the projection above it that belongs in its place. `parent` is the operator whose
+    ## child it is, None for the root.
+    pub func compressed(op: LogicalOperator, parent: LogicalOperator?, index: int): LogicalOperator {
+        let kind = op.operatorType;
+        if (canBeTopN(op) or (kind != LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT
+            and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY)) {
+            return op;
+        }
+        let root = this.root;
+        safe {
+            root.resolveOperatorTypes();
+        }
+        let place = CompressedPlace(op, parent, index);
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            return this.withSmallGroups(op as LogicalAggregate, place);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            return this.withSmallJoin(op as LogicalComparisonJoin, place);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT) {
+            return this.withSmallDistinct(op as LogicalDistinct, place);
+        }
+        return this.withSmallOrder(op as LogicalOrder, place);
+    }
+
+    # ---- the projections
+
+    ## CreateProjections
+    func between(place: CompressedPlace, children: list[CompressedChild], passed: PassedBindings): LogicalOperator {
+        var isCompressed = false;
+        for (child in children) {
+            if (this.compressChild(place.op, child, passed)) {
+                isCompressed = true;
+            }
+        }
+        return if (isCompressed) { this.restored(place, passed) } else { place.op };
+    }
+
+    ## TryCompressChild and CreateCompressProjection
+    func compressChild(op: LogicalOperator, child: CompressedChild, passed: PassedBindings): bool {
+        var columns: list[CompressedColumn] = [];
+        var isCompressed = false;
+        for (i in 0..child.bindings.length()) {
+            let binding = child.bindings[i];
+            match (this.smallColumn(child, i)) {
+                Some(column) => {
+                    columns.push(column);
+                    isCompressed = true;
+                    this.update(passed, binding, true);
+                }
+                None => {
+                    let same = BoundColumnRefExpression("", child.types[i], binding);
+                    let known = copyOfStatistics(this.map.of(binding));
+                    columns.push(CompressedColumn(same, known));
+                    this.update(passed, binding, false);
+                }
+            }
+        }
+        if (not isCompressed and not passed.needsDecompression()) {
+            return false;
+        }
+        this.placeBelow(op, child, columns, passed);
+        return true;
+    }
+
+    func smallColumn(child: CompressedChild, index: int): CompressedColumn? {
+        let binding = child.bindings[index];
+        if (child.kept.has(binding)) {
+            return None;
+        }
+        match (this.map.of(binding)) {
+            Some(stats) => {
+                let column = BoundColumnRefExpression("", child.types[index], binding);
+                return compressedOf(this.binder.context, column, stats);
+            }
+            None => { return None; }
+        }
+    }
+
+    ## UpdateBindingInfo
+    func update(passed: PassedBindings, binding: ColumnBinding, isCompressed: bool) {
+        match (passed.at(binding)) {
+            Some(item) => {
+                item.setCompressed(isCompressed);
+                match (this.map.of(binding)) {
+                    Some(stats) => { item.setStatistics(Some(stats.copy())); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    func placeBelow(op: LogicalOperator, child: CompressedChild, columns: list[CompressedColumn],
+        passed: PassedBindings) {
+        let changed = op;
+        let old = op.children[child.index];
+        var expressions: list[Expression] = [];
+        for (column in columns) {
+            expressions.push(column.expression);
+        }
+        let projection = LogicalProjection(this.binder.generateTableIndex(), expressions);
+        let replacer = ColumnBindingReplacer();
+        safe {
+            if (old.hasEstimatedCardinality) {
+                projection.setEstimatedCardinality(old.estimatedCardinality);
+            }
+            projection.addChild(old);
+            changed.setChildAt(child.index, projection);
+            replacer.stopAt(projection);
+        }
+        for (i in 0..columns.length()) {
+            let before = child.bindings[i];
+            let after = ColumnBinding(projection.tableIndex, i);
+            safe {
+                replacer.add(before, after, Some(expressions[i].returnType));
+            }
+            this.map.forget(before);
+            match (passed.at(before)) {
+                Some(item) => { item.move(before, after); }
+                None => {}
+            }
+            match (columns[i].stats) {
+                Some(stats) => { this.map.insert(after, stats); }
+                None => {}
+            }
+        }
+        safe {
+            replacer.visitOperator(this.root);
+        }
+    }
+
+    ## CreateDecompressProjection
+    func restored(place: CompressedPlace, passed: PassedBindings): LogicalOperator {
+        let op = place.op;
+        let resolved = op;
+        safe {
+            resolved.resolveOperatorTypes();
+        }
+        let bindings = op.columnBindings();
+        var expressions: list[Expression] = [];
+        for (i in 0..bindings.length()) {
+            let columnType = op.types[i];
+            let binding = bindings[i];
+            let column = BoundColumnRefExpression("", columnType, binding);
+            expressions.push(restoredColumn(column, passed));
+        }
+        let projection = LogicalProjection(this.binder.generateTableIndex(), expressions);
+        safe {
+            if (op.hasEstimatedCardinality) {
+                projection.setEstimatedCardinality(op.estimatedCardinality);
+            }
+            projection.addChild(op);
+        }
+        if (not place.replaceBy(projection)) {
+            # nothing is above it
+            return projection;
+        }
+        let replacer = ColumnBindingReplacer();
+        for (i in 0..bindings.length()) {
+            let after = ColumnBinding(projection.tableIndex, i);
+            safe {
+                replacer.add(bindings[i], after, Some(expressions[i].returnType));
+            }
+            match (statisticsAfter(passed, bindings[i])) {
+                Some(stats) => { this.map.put(after, stats); }
+                None => {}
+            }
+        }
+        safe {
+            replacer.stopAt(projection);
+            replacer.visitOperator(this.root);
+        }
+        return projection;
+    }
+
+    # ---- the operators
+
+    ## CompressAggregate
+    func withSmallGroups(aggregate: LogicalAggregate, place: CompressedPlace): LogicalOperator {
+        let count = aggregate.groups.length();
+        if (aggregate.groupingSets.length() > 1 or count == 0 or aggregate.groupStats.length() == 0
+            or hasDuplicateGroup(aggregate)) {
+            return aggregate;
+        }
+        let kept = ColumnNumbers();
+        let passed = PassedBindings();
+        let bindings = aggregate.columnBindings();
+        for (i in 0..count) {
+            let group = aggregate.groups[i];
+            match (passedColumn(group)) {
+                Some(before) => {
+                    let binding = bindings[i];
+                    let columnType = aggregate.types[i];
+                    let made = PassedBinding(before, binding, columnType);
+                    passed.add(made);
+                }
+                None => {
+                    kept.addColumnsOf(group);
+                    match (this.compressGroup(aggregate, i)) {
+                        Some(stats) => {
+                            let binding = bindings[i];
+                            let columnType = aggregate.types[i];
+                            let item = PassedBinding(binding, binding, columnType);
+                            item.setCompressed(true);
+                            item.setStatistics(Some(stats));
+                            passed.add(item);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        addArguments(aggregate, kept);
+        let children: list[CompressedChild] = [CompressedChild(aggregate, 0, kept)];
+        let out = this.between(place, children, passed);
+        if (out.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            this.updateGroups(aggregate);
+        }
+        return out;
+    }
+
+    ## A group that is no column is compressed where it is computed. The statistics that it had, None when it stays.
+    func compressGroup(aggregate: LogicalAggregate, index: int): BaseStatistics? {
+        match (aggregate.groupStats[index]) {
+            Some(stats) => {
+                let group = aggregate.groups[index];
+                match (compressedOf(this.binder.context, group.copy(), stats)) {
+                    Some(column) => {
+                        let changed = aggregate;
+                        var all = aggregate.groupStats;
+                        all[index] = column.stats;
+                        safe {
+                            changed.setOwn(index, column.expression);
+                            changed.setGroupStatistics(all);
+                        }
+                        return Some(stats);
+                    }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    ## UpdateAggregateStats
+    func updateGroups(aggregate: LogicalAggregate) {
+        var all = aggregate.groupStats;
+        for (i in 0..aggregate.groups.length()) {
+            let group = aggregate.groups[i];
+            match (passedColumn(group)) {
+                Some(binding) => {
+                    match (all[i]) {
+                        Some(old) => {
+                            if (not group.returnType.equals(old.valueType) and this.map.has(binding)) {
+                                let known = copyOfStatistics(this.map.of(binding));
+                                all[i] = known;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        let changed = aggregate;
+        safe {
+            changed.setGroupStatistics(all);
+        }
+    }
+
+    ## CompressDistinct
+    func withSmallDistinct(distinct: LogicalDistinct, place: CompressedPlace): LogicalOperator {
+        let kept = ColumnNumbers();
+        for (target in distinct.distinctTargets) {
+            addUnlessColumn(target, kept);
+        }
+        match (distinct.orderBy) {
+            Some(orderBy) => {
+                for (order in orderBy.orders) {
+                    addUnlessColumn(order.expression, kept);
+                }
+            }
+            None => {}
+        }
+        let children: list[CompressedChild] = [CompressedChild(distinct, 0, kept)];
+        let passed = PassedBindings();
+        passed.addUnchanged(distinct);
+        return this.between(place, children, passed);
+    }
+
+    ## CompressOrder
+    func withSmallOrder(op: LogicalOrder, place: CompressedPlace): LogicalOperator {
+        let kept = ColumnNumbers();
+        for (order in op.orders) {
+            addUnlessColumn(order.expression, kept);
+        }
+        let children: list[CompressedChild] = [CompressedChild(op, 0, kept)];
+        let passed = PassedBindings();
+        passed.addUnchanged(op);
+        let out = this.between(place, children, passed);
+        if (out.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            # UpdateOrderStats
+            for (order in op.orders) {
+                match (passedColumn(order.expression)) {
+                    Some(binding) => {
+                        if (this.map.has(binding)) {
+                            let known = copyOfStatistics(this.map.of(binding));
+                            safe {
+                                order.setStatistics(known);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        return out;
+    }
+
+    ## Whether the build side is large, and the join does not return many more rows.
+    func isLargeJoin(join: LogicalComparisonJoin): bool {
+        let build = join.children[1];
+        let buildCount = estimateBelow(build);
+        if (unsignedLess(buildCount, JOIN_BUILD_CARDINALITY_THRESHOLD)) {
+            return false;
+        }
+        if (build.types.length() >= JOIN_BUILD_COLUMN_COUNT_THRESHOLD) {
+            return true;
+        }
+        let ratio = unsignedToDouble(estimateBelow(join)) / unsignedToDouble(buildCount);
+        return ratio <= JOIN_CARDINALITY_RATIO_THRESHOLD;
+    }
+
+    ## Two columns that are compared have to be compressed in the same way: whether they can. Gives both the statistics
+    ## of all values then.
+    func areCompressedAlike(condition: JoinCondition): bool {
+        match (passedColumn(condition.left)) {
+            Some(leftColumn) => {
+                match (passedColumn(condition.right)) {
+                    Some(rightColumn) => { return this.shareStatistics(condition.left, leftColumn, rightColumn); }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+
+    func shareStatistics(left: Expression, leftColumn: ColumnBinding, rightColumn: ColumnBinding): bool {
+        match (this.map.of(leftColumn)) {
+            Some(ofLeft) => {
+                match (this.map.of(rightColumn)) {
+                    Some(ofRight) => {
+                        let merged = ofLeft.copy();
+                        mergeStatistics(merged, ofRight);
+                        if (compressedOf(this.binder.context, left.copy(), merged) == None) {
+                            return false;
+                        }
+                        mergeStatistics(ofLeft, merged);
+                        mergeStatistics(ofRight, merged);
+                        return true;
+                    }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+
+    ## CompressComparisonJoin
+    func withSmallJoin(join: LogicalComparisonJoin, place: CompressedPlace): LogicalOperator {
+        # the right side of a MARK join has the same column after it, with another type
+        if (join.joinType == JOIN_TYPE_MARK or not this.isLargeJoin(join)) {
+            return join;
+        }
+        let kept = ColumnNumbers();
+        let common = ColumnNumbers();
+        # with more conditions a column could need several statistics
+        let isSingle = join.conditions.length() == 1;
+        for (condition in join.conditions) {
+            if (isSingle and this.areCompressedAlike(condition)) {
+                match (passedColumn(condition.left)) {
+                    Some(binding) => { common.add(binding); }
+                    None => {}
+                }
+                continue;
+            }
+            kept.addColumnsOf(condition.left);
+            kept.addColumnsOf(condition.right);
+        }
+        # the other columns of the probe side are only passed on
+        let probe = bindingsBelow(join, 0);
+        for (binding in probe) {
+            if (not common.has(binding)) {
+                kept.add(binding);
+            }
+        }
+        let children: list[CompressedChild] = [CompressedChild(join, 0, kept), CompressedChild(join, 1, kept)];
+        let passed = PassedBindings();
+        passed.addUnchanged(join);
+        let out = this.between(place, children, passed);
+        if (out.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            this.updateConditions(join);
+        }
+        return out;
+    }
+
+    ## UpdateComparisonJoinStats
+    func updateConditions(join: LogicalComparisonJoin) {
+        var all = join.joinStats;
+        for (i in 0..join.conditions.length()) {
+            let condition = join.conditions[i];
+            if (i * 2 >= all.length() or passedColumn(condition.left) == None
+                or passedColumn(condition.right) == None) {
+                continue;
+            }
+            all[i * 2] = this.statisticsOr(condition.left, all[i * 2]);
+            all[i * 2 + 1] = this.statisticsOr(condition.right, all[i * 2 + 1]);
+        }
+        let changed = join;
+        safe {
+            changed.setJoinStatistics(all);
+        }
+    }
+
+    func statisticsOr(column: Expression, other: BaseStatistics): BaseStatistics {
+        match (passedColumn(column)) {
+            Some(binding) => {
+                match (this.map.of(binding)) {
+                    Some(stats) => { return stats.copy(); }
+                    None => { return other; }
+                }
+            }
+            None => { return other; }
+        }
+    }
+}
+
+func restoredColumn(column: BoundColumnRefExpression, passed: PassedBindings): Expression {
+    for (item in passed.items) {
+        if (item.needsDecompression and item.outgoing.equals(column.binding)) {
+            match (item.stats) {
+                Some(stats) => { return decompressed(column, item.columnType, stats); }
+                None => { throw InternalException("A compressed column has no statistics"); }
+            }
+        }
+    }
+    return column;
+}
+
+func statisticsAfter(passed: PassedBindings, outgoing: ColumnBinding): BaseStatistics? {
+    for (item in passed.items) {
+        if (item.outgoing.equals(outgoing)) {
+            return copyOfStatistics(item.stats);
+        }
+    }
+    return None;
+}
+
+## The operator and where it is.
+class CompressedPlace {
+    pub let op: LogicalOperator;
+    let parent: LogicalOperator?;
+    let index: int;
+
+    pub func constructor(op: LogicalOperator, parent: LogicalOperator?, index: int) {
+        this.op = op;
+        this.parent = parent;
+        this.index = index;
+    }
+
+    ## False for the root of the plan.
+    pub safe func replaceBy(other: LogicalOperator): bool {
+        match (this.parent) {
+            Some(above) => {
+                above.setChildAt(this.index, other);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+}

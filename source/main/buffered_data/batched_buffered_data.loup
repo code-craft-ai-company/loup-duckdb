@@ -1,0 +1,220 @@
+@mode(host.dual)
+
+# Chunks of batches that several threads work on at once, read in the order of the batches: those of the first batch
+# under way can be read right away, those of later ones once all before them are complete.
+# Upstream: src/main/buffered_data/batched_buffered_data.cpp,
+# src/include/duckdb/main/buffered_data/batched_buffered_data.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (STREAM_EXECUTION_RESULT_CHUNK_READY, STREAM_EXECUTION_RESULT_EXECUTION_CANCELLED);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from main.buffered_data.buffered_data import (bufferedCopy, BufferedData, ChunkQueue, RunningQuery);
+from main.query_result import (QueryResult);
+from parallel.interrupt import (InterruptState);
+
+class InProgressBatch {
+    pub let batch: int;
+    pub let chunks: ChunkQueue;
+    pub var bytes: int = 0;
+
+    pub func constructor(batch: int) {
+        this.batch = batch;
+        this.chunks = ChunkQueue();
+    }
+
+    pub modifier func add(chunk: DataChunk, bytes: int) {
+        this.chunks.push(chunk);
+        this.bytes = this.bytes + bytes;
+    }
+}
+
+class BlockedSink {
+    pub let batch: int;
+    pub let sink: InterruptState;
+
+    pub func constructor(batch: int, sink: InterruptState) {
+        this.batch = batch;
+        this.sink = sink;
+    }
+}
+
+pub class BatchedBufferedData : BufferedData {
+    ## What cannot be read yet, by batch.
+    var buffer: list[InProgressBatch] = [];
+    let bufferCapacity: int;
+    var bufferBytes: int = 0;
+    let readQueue: ChunkQueue;
+    let readQueueCapacity: int;
+    var readQueueBytes: int = 0;
+    var blockedSinks: list[BlockedSink] = [];
+    var minBatch: int = 0;
+    var lowestMovedBatch: int = 0;
+
+    pub func constructor(context: ClientContextBase) {
+        super(context);
+        this.readQueue = ChunkQueue();
+        this.readQueueCapacity = this.totalBufferSize * 6 / 10;
+        this.bufferCapacity = this.totalBufferSize * 4 / 10;
+    }
+
+    pub safe func blockSink(sink: InterruptState, batch: int) {
+        let me = this;
+        let blocked = BlockedSink(batch, sink);
+        me.guard.acquire();
+        me.blockedSinks.push(blocked);
+        me.guard.release();
+    }
+
+    ## With the lock held.
+    func isFullFor(batch: int): bool {
+        if (batch == this.minBatch) {
+            # with room in the queue the first batch goes on
+            return this.readQueueBytes >= this.readQueueCapacity;
+        }
+        return this.bufferBytes >= this.bufferCapacity;
+    }
+
+    pub func shouldBlockBatch(batch: int): bool {
+        this.guard.acquire();
+        let out = this.isFullFor(batch);
+        this.guard.release();
+        return out;
+    }
+
+    pub func isEmpty(): bool {
+        this.guard.acquire();
+        let out = this.readQueue.isEmpty();
+        this.guard.release();
+        return out;
+    }
+
+    pub override safe func unblockSinks(): void {
+        let me = this;
+        me.guard.acquire();
+        var ready: list[BlockedSink] = [];
+        var waiting: list[BlockedSink] = [];
+        for (i in 0..me.blockedSinks.length()) {
+            let blocked = me.blockedSinks[i];
+            if (this.isFullFor(blocked.batch)) {
+                waiting.push(blocked);
+            } else {
+                ready.push(blocked);
+            }
+        }
+        me.blockedSinks = waiting;
+        me.guard.release();
+        for (i in 0..ready.length()) {
+            let sink = ready[i].sink;
+            sink.callback();
+        }
+    }
+
+    pub override safe func forgetSinks(): void {
+        let me = this;
+        me.guard.acquire();
+        me.blockedSinks = [];
+        me.guard.release();
+    }
+
+    ## MoveCompletedBatches, with the lock held: all up to the first batch under way can be read now.
+    safe func moveCompletedBatches() {
+        let me = this;
+        while (true) {
+            var place = -1;
+            for (i in 0..me.buffer.length()) {
+                if (me.buffer[i].batch <= me.minBatch
+                    and (place < 0 or me.buffer[i].batch < me.buffer[place].batch)) {
+                    place = i;
+                }
+            }
+            if (place < 0) {
+                return;
+            }
+            let moved = me.buffer[place];
+            if (me.lowestMovedBatch > moved.batch) {
+                me.guard.release();
+                throw InternalException("Lowest moved batch is " + me.lowestMovedBatch.to_string()
+                    + ", attempted to move " + moved.batch.to_string() + " afterwards");
+            }
+            me.lowestMovedBatch = moved.batch;
+            me.readQueue.takeAll(moved.chunks);
+            me.bufferBytes = me.bufferBytes - moved.bytes;
+            me.readQueueBytes = me.readQueueBytes + moved.bytes;
+            var kept: list[InProgressBatch] = [];
+            for (i in 0..me.buffer.length()) {
+                if (i != place) {
+                    let one = me.buffer[i];
+                    kept.push(one);
+                }
+            }
+            me.buffer = kept;
+        }
+    }
+
+    pub safe func updateMinBatchIndex(index: int) {
+        let me = this;
+        me.guard.acquire();
+        if (index > me.minBatch) {
+            me.minBatch = index;
+            this.moveCompletedBatches();
+        }
+        me.guard.release();
+    }
+
+    pub override func executeTask(query: RunningQuery, result: QueryResult): int {
+        if (this.isClosed()) {
+            return STREAM_EXECUTION_RESULT_EXECUTION_CANCELLED;
+        }
+        if (not this.isEmpty()) {
+            return STREAM_EXECUTION_RESULT_CHUNK_READY;
+        }
+        this.unblockSinks();
+        let state = query.executeTask(result);
+        if (not this.isEmpty()) {
+            return STREAM_EXECUTION_RESULT_CHUNK_READY;
+        }
+        return this.stateAfter(result, state);
+    }
+
+    pub override safe func scan(): DataChunk? {
+        let me = this;
+        me.guard.acquire();
+        if (me.readQueue.isEmpty()) {
+            me.guard.release();
+            this.close();
+            return None;
+        }
+        let chunk = me.readQueue.pop();
+        me.readQueueBytes = me.readQueueBytes - chunk.getAllocationSize();
+        me.guard.release();
+        return Some(chunk);
+    }
+
+    pub safe func append(chunk: DataChunk, batch: int) {
+        let me = this;
+        let own = bufferedCopy(chunk);
+        let bytes = own.getAllocationSize();
+        me.guard.acquire();
+        if (batch == me.minBatch) {
+            me.readQueue.push(own);
+            me.readQueueBytes = me.readQueueBytes + bytes;
+        } else {
+            me.bufferBytes = me.bufferBytes + bytes;
+            var place = -1;
+            for (i in 0..me.buffer.length()) {
+                if (me.buffer[i].batch == batch) {
+                    place = i;
+                }
+            }
+            if (place < 0) {
+                place = me.buffer.length();
+                let made = InProgressBatch(batch);
+                me.buffer.push(made);
+            }
+            let batchOfRows = me.buffer[place];
+            batchOfRows.add(own, bytes);
+        }
+        me.guard.release();
+    }
+}

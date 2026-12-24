@@ -1,0 +1,853 @@
+@mode(host.dual)
+
+# The hash table of groups and the states of their aggregates, with linear probing.
+# Upstream: src/execution/aggregate_hashtable.cpp, src/execution/base_aggregate_hashtable.cpp,
+# src/include/duckdb/execution/aggregate_hashtable.hpp (docs/design/aggregates.md).
+#
+# A group is a row of a TupleDataCollection: its values, its hash, and the states of the aggregates. The table itself
+# has only entries with the address of a row and some bits of its hash (ht_entry.loup).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, emptyData);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM,
+    LOGICAL_TYPE_ID_POINTER, LOGICAL_TYPE_ID_UBIGINT);
+from common.enums.memory_tag import (MEMORY_TAG_HASH_TABLE);
+from common.exception import (InternalException, InterruptException);
+from common.numeric import (doubleBits, doubleOfBits, nextPowerOfTwo);
+from common.radix_partitioning import (partitionCountOf, RadixPartitionedTupleData);
+from common.row_operations.row_aggregate import (combineRowStates, destroyRowStates, finalizeRowStates,
+    initializeRowStates, updateRowStates);
+from common.row_operations.row_matcher import (RowMatcher);
+from common.types.data_chunk import (DataChunk);
+from common.types.hyperloglog import (HyperLogLog);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_STRUCT);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleData, PartitionedTupleDataAppendState);
+from common.types.row.tuple_data_collection import (rowFormatsOf, TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_layout import (TupleDataLayout, tupleDataLayout);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_ALREADY_PINNED, PIN_PROPERTIES_DESTROY_AFTER_DONE,
+    PIN_PROPERTIES_KEEP_EVERYTHING_PINNED, TupleDataScanState);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.vector import (dictionaryBuffer, dictionaryChild, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_operations.null_operations import (addInPlace);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.memory_configuration import (managerOf);
+from execution.ht_entry import (tableEntryOf, rowOfEntry, saltOf);
+from execution.operator.aggregate.aggregate_filter import (AggregateFilterDataSet, updateFilteredRowStates);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from os.memory import (fillMemory, load32, load64, load8, store32, store64, store8);
+from platform.thread import (AtomicWord);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.buffer.block_handle import (BufferManager);
+
+## With this many or more radix bits, few new groups at a time go into a collection without partitions first
+## (UNPARTITIONED_RADIX_BITS_THRESHOLD).
+const UNPARTITIONED_RADIX_BITS: int = 3;
+
+## A dictionary without a name has to have this many times fewer values than there are rows; one with a name at most so
+## many.
+const DICTIONARY_THRESHOLD: int = 2;
+const LARGEST_DICTIONARY: int = 20000;
+
+## LogicalType::HASH
+func hashType(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_UBIGINT); }
+
+## (1 + HyperLogLog::GetErrorRate()): the square root of half of pi, over that of the 64 registers.
+const HLL_UPPER_BOUND: float = 1.1566642671644376;
+
+## InitialCapacity
+pub const HT_INITIAL_CAPACITY: int = STANDARD_VECTOR_SIZE * 2;
+
+## GetCapacityForCount: enough for so many groups without a resize.
+pub func capacityForCount(count: int): int {
+    let least = if (count < HT_INITIAL_CAPACITY) { HT_INITIAL_CAPACITY } else { count };
+    return nextPowerOfTwo(((least as float) * 1.5) as int);
+}
+
+## ResizeThreshold: with a load factor of 1.5.
+pub func resizeThresholdOf(capacity: int): int { return ((capacity as float) / 1.5) as int; }
+
+## SaltIncrementAndWrap: an odd step, so that it gets to every entry.
+func nextOffset(offset: int, salt: int, mask: int): int { return (offset + (((salt >> 59) & 31) | 1)) & mask; }
+
+## std::atomic<double>: how much of a table is done.
+pub class ProgressCell {
+    let bits: AtomicWord;
+
+    pub func constructor() { this.bits = AtomicWord(); }
+
+    pub func set(value: float) { this.bits.store(doubleBits(value)); }
+
+    pub func get(): float { return doubleOfBits(this.bits.load()); }
+}
+
+## AggregateHTScanState
+pub class AggregateScanState {
+    pub var partition: int = 0;
+    pub let scan: TupleDataScanState;
+
+    pub func constructor() { this.scan = TupleDataScanState(); }
+
+    pub safe func setPartition(partition: int) {
+        let me = this;
+        me.partition = partition;
+    }
+}
+
+## AggregateDictionaryState: where the groups of the values of a dictionary are, for all vectors that have it.
+class DictionaryState {
+    pub var id: string = "";
+    pub let uniqueValues: DataChunk;
+    pub let hashes: Vector;
+    pub let newPointers: Vector;
+    pub let uniqueEntries: SelectionVector;
+    pub var addresses: Vector? = None;
+    ## A byte for each value that was looked up already.
+    pub var found: AllocatedData;
+    pub var capacity: int = 0;
+
+    pub func constructor() {
+        this.uniqueValues = DataChunk();
+        this.hashes = Vector(hashType());
+        this.newPointers = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.uniqueEntries = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.found = emptyData();
+    }
+
+    pub safe func forget() {
+        let me = this;
+        me.id = "";
+    }
+
+    ## Gets ready for a dictionary of this size, which is a new one if it has no name or another one.
+    pub safe func use(id: string, size: int, manager: BufferManager) {
+        let me = this;
+        if (me.id == "" or me.id != id) {
+            if (size > me.capacity) {
+                let addresses = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER), true, false, size);
+                me.addresses = Some(addresses);
+                me.found = manager.bufferAllocator().newData(size);
+                me.capacity = size;
+            }
+            fillMemory(me.found.address, 0, size);
+            me.id = id;
+            return;
+        }
+        if (size > me.capacity) {
+            throw InternalException(
+                "AggregateHT - using cached dictionary data but dictionary has changed (dictionary id " + me.id +
+                " - dict size " + size.to_string() + ", current capacity " + me.capacity.to_string() + ")");
+        }
+    }
+
+    pub func addressData(): int {
+        match (this.addresses) {
+            Some(addresses) => { return addresses.data; }
+            None => { throw InternalException("AggregateHT - no dictionary"); }
+        }
+    }
+
+    ## The chunk with the values that are looked up, which refers to others.
+    pub func valuesFor(groups: DataChunk): DataChunk {
+        let values = this.uniqueValues;
+        if (values.columnCount() == 0) {
+            let types = groups.getTypes();
+            values.initializeEmpty(types);
+        }
+        return values;
+    }
+}
+
+## AggregateHTAppendState
+class HashTableState {
+    pub let partitioned: PartitionedTupleDataAppendState;
+    pub let unpartitioned: PartitionedTupleDataAppendState;
+    pub let hashes: Vector;
+    pub let offsets: Vector;
+    pub let salts: Vector;
+    pub let newGroups: SelectionVector;
+    pub let toCompare: SelectionVector;
+    pub let noMatch: SelectionVector;
+    pub let addresses: Vector;
+    ## The groups and their hashes.
+    pub let groupChunk: DataChunk;
+    pub let dictionary: DictionaryState;
+
+    pub func constructor() {
+        this.partitioned = PartitionedTupleDataAppendState();
+        this.unpartitioned = PartitionedTupleDataAppendState();
+        this.hashes = Vector(hashType());
+        this.offsets = Vector(hashType());
+        this.salts = Vector(hashType());
+        this.newGroups = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.toCompare = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.noMatch = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.addresses = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.groupChunk = DataChunk();
+        this.dictionary = DictionaryState();
+    }
+}
+
+func layoutWithHashes(groupTypes: list[LogicalType], aggregates: list[AggregateObject],
+    allValid: bool): TupleDataLayout {
+    var types: list[LogicalType] = groupTypes;
+    let hashes = hashType();
+    types.push(hashes);
+    return tupleDataLayout(types, aggregates, allValid);
+}
+
+pub class GroupedAggregateHashTable implements Finalizable {
+    let context: ClientContextBase;
+    let manager: BufferManager;
+    let filters: AggregateFilterDataSet;
+    pub let layout: TupleDataLayout;
+    ## Where the hash is in a row.
+    let hashOffset: int;
+    let matcher: RowMatcher;
+    pub var radixBits: int;
+    pub var partitioned: RadixPartitionedTupleData;
+    var unpartitioned: RadixPartitionedTupleData? = None;
+    ## How many groups there are.
+    pub var count: int = 0;
+    ## How many entries there are, a power of two.
+    pub var capacity: int = 0;
+    var entries: AllocatedData;
+    var mask: int = 0;
+    ## How many rows went in.
+    pub var sinkCount: int = 0;
+    var skipsLookups: bool = false;
+    pub var hllEnabled: bool = false;
+    let hll: HyperLogLog;
+    ## What the states of the groups have outside of the rows is in these.
+    pub let arena: ArenaAllocator;
+    pub var storedArenas: list[ArenaAllocator] = [];
+    let state: HashTableState;
+
+    pub func constructor(context: ClientContextBase, groupTypes: list[LogicalType], payloadTypes: list[LogicalType],
+        aggregates: list[AggregateObject], initialCapacity: int = HT_INITIAL_CAPACITY, radixBits: int = 0,
+        allValid: bool = false) {
+        let manager = managerOf(context);
+        let layout = layoutWithHashes(groupTypes, aggregates, allValid);
+        let columns = layout.columnCount();
+        this.context = context;
+        this.manager = manager;
+        this.filters = AggregateFilterDataSet(context, aggregates, payloadTypes);
+        this.layout = layout;
+        this.hashOffset = layout.offsets[columns - 1];
+        this.radixBits = radixBits;
+        this.hll = HyperLogLog();
+        this.arena = ArenaAllocator(manager.bufferAllocator());
+        this.state = HashTableState();
+        this.entries = emptyData();
+        this.partitioned = RadixPartitionedTupleData(manager, layout, MEMORY_TAG_HASH_TABLE, radixBits, columns - 1);
+        let comparison = if (allValid) {
+            EXPRESSION_TYPE_COMPARE_EQUAL
+        } else {
+            EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM
+        };
+        var predicates: list[int] = [];
+        for (i in 0..columns - 1) {
+            predicates.push(comparison);
+        }
+        this.matcher = RowMatcher(layout, predicates);
+        this.partitioned.initializeAppend(this.state.partitioned, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED);
+        if (radixBits >= UNPARTITIONED_RADIX_BITS) {
+            this.startUnpartitioned();
+        }
+        this.resize(initialCapacity);
+    }
+
+    # ---- the collections
+
+    func newPartitions(radixBits: int): RadixPartitionedTupleData {
+        return RadixPartitionedTupleData(this.manager, this.layout, MEMORY_TAG_HASH_TABLE, radixBits,
+            this.layout.columnCount() - 1);
+    }
+
+    ## InitializePartitionedData, after the rows of the one before were taken.
+    safe func startPartitioned() {
+        let me = this;
+        let fresh = me.newPartitions(me.radixBits);
+        me.partitioned = fresh;
+        fresh.initializeAppend(me.state.partitioned, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED);
+    }
+
+    ## InitializeUnpartitionedData
+    safe func startUnpartitioned() {
+        let me = this;
+        let fresh = me.newPartitions(0);
+        me.unpartitioned = Some(fresh);
+        fresh.initializeAppend(me.state.unpartitioned, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED);
+    }
+
+    ## Brings the rows that have no partitions into them.
+    func partitionRest() {
+        if (this.radixBits < UNPARTITIONED_RADIX_BITS) {
+            return;
+        }
+        match (this.unpartitioned) {
+            Some(rest) => {
+                rest.flushAppendState(this.state.unpartitioned);
+                rest.unpin();
+                rest.repartition(this.partitioned);
+            }
+            None => {}
+        }
+        this.startUnpartitioned();
+    }
+
+    ## AcquirePartitionedData: takes all rows out. The entries stay as they are.
+    pub func takePartitions(): PartitionedTupleData {
+        this.partitionRest();
+        let taken = this.partitioned;
+        taken.flushAppendState(this.state.partitioned);
+        taken.unpin();
+        this.startPartitioned();
+        return taken;
+    }
+
+    ## Abandon: goes on with an empty table. The rows stay in their partitions, where a group may be more than once.
+    pub safe func abandon() {
+        let me = this;
+        me.partitionRest();
+        me.clearEntries();
+        me.count = 0;
+        me.state.dictionary.forget();
+    }
+
+    ## Repartition, after `setRadixBits`.
+    pub func repartition() {
+        let old = this.takePartitions();
+        old.repartition(this.partitioned);
+    }
+
+    pub safe func setRadixBits(radixBits: int) {
+        let me = this;
+        me.radixBits = radixBits;
+    }
+
+    ## GetMaterializedCount: how many rows there are.
+    pub func rowCount(): int {
+        match (this.unpartitioned) {
+            Some(rest) => { return this.partitioned.count + rest.count; }
+            None => { return this.partitioned.count; }
+        }
+    }
+
+    pub func finalize() { this.destroyStates(); }
+
+    ## Destroy: for states with destructors that nobody has read.
+    pub func destroyStates() {
+        if (not this.layout.hasDestructor()) {
+            return;
+        }
+        let data = AggregateInput(this.arena);
+        for (i in 0..this.partitioned.partitionCount()) {
+            let rows = this.partitioned.partitions[i];
+            if (rows.count > 0) {
+                let iterator = TupleDataChunkIterator(rows, PIN_PROPERTIES_DESTROY_AFTER_DONE, false);
+                while (true) {
+                    destroyRowStates(this.layout, iterator.rowLocations(), iterator.count(), data);
+                    if (not iterator.next()) {
+                        break;
+                    }
+                }
+                rows.reset();
+            }
+        }
+    }
+
+    # ---- settings
+
+    ## SkipLookups: from now on every row is a group.
+    pub safe func skipLookups() {
+        let me = this;
+        me.skipsLookups = true;
+    }
+
+    ## EnableHLL: counts how many different hashes there are, about.
+    pub safe func enableHll(enable: bool) {
+        let me = this;
+        me.hllEnabled = enable;
+    }
+
+    ## GetHLLUpperBound
+    pub func hllUpperBound(): int {
+        let known = this.hll.count();
+        return (HLL_UPPER_BOUND * (known as float)) as int;
+    }
+
+    pub func resizeThreshold(): int { return resizeThresholdOf(this.capacity); }
+
+    # ---- the entries
+
+    ## ClearPointerTable
+    pub func clearEntries() { fillMemory(this.entries.address, 0, this.capacity * 8); }
+
+    pub safe func resize(size: int) {
+        let me = this;
+        if (me.count != 0 and size < me.capacity) {
+            throw InternalException("Cannot downsize a non-empty hash table!");
+        }
+        me.capacity = size;
+        me.mask = size - 1;
+        # the old table goes first
+        me.entries = emptyData();
+        me.entries = me.manager.bufferAllocator().newData(size * 8);
+        me.clearEntries();
+        if (me.count != 0) {
+            me.reinsert(me.partitioned);
+            match (me.unpartitioned) {
+                Some(rest) => { me.reinsert(rest); }
+                None => {}
+            }
+        }
+    }
+
+    ## ReinsertTuples
+    func reinsert(data: PartitionedTupleData) {
+        for (i in 0..data.partitionCount()) {
+            let rows = data.partitions[i];
+            if (rows.count > 0) {
+                let iterator = TupleDataChunkIterator(rows, PIN_PROPERTIES_ALREADY_PINNED, false);
+                while (true) {
+                    this.reinsertRows(iterator.rowLocations(), iterator.count());
+                    if (not iterator.next()) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    func reinsertRows(rows: int, count: int) {
+        let entries = this.entries.address;
+        let mask = this.mask;
+        for (i in 0..count) {
+            let row = load64(rows + i * 8);
+            let hash = load64(row + this.hashOffset);
+            let salt = saltOf(hash);
+            var offset = hash & mask;
+            while (load64(entries + offset * 8) != 0) {
+                offset = nextOffset(offset, salt, mask);
+            }
+            store64(entries + offset * 8, tableEntryOf(salt, row));
+        }
+    }
+
+    # ---- rows into groups
+
+    ## AddChunk: the aggregates `filter` get the rows of the payload, each in the state of its group. Returns how many
+    ## groups are new.
+    pub safe func addChunk(groups: DataChunk, payload: DataChunk, filter: list[int]): int {
+        let me = this;
+        me.sinkCount = me.sinkCount + groups.count;
+        let added = me.addCompressed(groups, payload, filter);
+        if (added >= 0) {
+            return added;
+        }
+        let hashes = me.state.hashes;
+        groups.hash(hashes);
+        return me.addHashed(groups, hashes, payload, filter);
+    }
+
+    ## AddChunk, for all aggregates that are DISTINCT or are not.
+    pub func addChunkOf(groups: DataChunk, payload: DataChunk, aggregateType: int): int {
+        var filter: list[int] = [];
+        for (i in 0..this.layout.aggregates.length()) {
+            if (this.layout.aggregates[i].aggregateType == aggregateType) {
+                filter.push(i);
+            }
+        }
+        return this.addChunk(groups, payload, filter);
+    }
+
+    ## AddChunk, with the hashes of the groups.
+    pub func addHashed(groups: DataChunk, hashes: Vector, payload: DataChunk, filter: list[int]): int {
+        if (groups.count == 0) {
+            return 0;
+        }
+        let addresses = this.state.addresses;
+        let added = this.findOrCreateHashed(groups, hashes, addresses, this.state.newGroups);
+        addInPlace(addresses, this.layout.aggregateOffset(), payload.count);
+        this.updateAggregates(payload, filter);
+        return added;
+    }
+
+    ## TryAddCompressedGroups: -1 when each row has to be looked up.
+    func addCompressed(groups: DataChunk, payload: DataChunk, filter: list[int]): int {
+        if (groups.allConstant()) {
+            return this.addConstant(groups, payload, filter);
+        }
+        if (groups.columnCount() == 1) {
+            let column = groups.data[0];
+            if (column.isDictionary() and column.valueType.internalType() != PHYSICAL_TYPE_STRUCT) {
+                return this.addDictionary(groups, payload, filter);
+            }
+        }
+        return -1;
+    }
+
+    ## TryAddConstantGroups
+    func addConstant(groups: DataChunk, payload: DataChunk, filter: list[int]): int {
+        if (groups.count <= 1) {
+            return -1;
+        }
+        let known = this.state.dictionary;
+        let values = known.valuesFor(groups);
+        values.reference(groups);
+        values.setCardinality(1);
+        values.flatten();
+        values.hash(known.hashes);
+        let added = this.findOrCreateHashed(values, known.hashes, known.newPointers, this.state.newGroups);
+        if (this.layout.aggregateCount() == 0) {
+            return added;
+        }
+        let state = load64(known.newPointers.data) + this.layout.aggregateOffset();
+        let addresses = this.state.addresses.data;
+        for (i in 0..payload.count) {
+            store64(addresses + i * 8, state);
+        }
+        this.updateAggregates(payload, filter);
+        return added;
+    }
+
+    ## TryAddDictionaryGroups: each value of the dictionary is looked up once.
+    func addDictionary(groups: DataChunk, payload: DataChunk, filter: list[int]): int {
+        let column = groups.data[0];
+        let dictionary = dictionaryBuffer(column);
+        let size = dictionary.dictionarySize;
+        if (size < 0) {
+            return -1;
+        }
+        let id = dictionary.dictionaryId;
+        if (if (id == "") { size * DICTIONARY_THRESHOLD >= groups.count } else { size >= LARGEST_DICTIONARY }) {
+            return -1;
+        }
+        let known = this.state.dictionary;
+        known.use(id, size, this.manager);
+        let found = known.found.address;
+        let entries = known.uniqueEntries;
+        let rows = dictionary.selection.rows;
+        var fresh = 0;
+        for (i in 0..groups.count) {
+            let entry = selectedRow(rows, i);
+            if (load8(found + entry) == 0) {
+                store32(entries.rows + fresh * 4, entry);
+                store8(found + entry, 1);
+                fresh = fresh + 1;
+            }
+        }
+        var added = 0;
+        if (fresh > 0) {
+            let values = known.valuesFor(groups);
+            let child = dictionaryChild(column);
+            let target = values.data[0];
+            target.reference(child);
+            target.slice(entries, fresh);
+            values.setCardinality(fresh);
+            values.hash(known.hashes);
+            added = this.findOrCreateHashed(values, known.hashes, known.newPointers, this.state.newGroups);
+        }
+        if (this.layout.aggregateCount() == 0) {
+            return added;
+        }
+        let offset = this.layout.aggregateOffset();
+        let made = known.newPointers.data;
+        let all = known.addressData();
+        for (i in 0..fresh) {
+            store64(all + load32(entries.rows + i * 4) * 8, load64(made + i * 8) + offset);
+        }
+        let addresses = this.state.addresses.data;
+        for (i in 0..groups.count) {
+            store64(addresses + i * 8, load64(all + selectedRow(rows, i) * 8));
+        }
+        this.updateAggregates(payload, filter);
+        return added;
+    }
+
+    ## UpdateAggregates: `state.addresses` has the first state of the group of each row.
+    func updateAggregates(payload: DataChunk, filter: list[int]) {
+        let data = AggregateInput(this.arena);
+        let addresses = this.state.addresses;
+        var next = 0;
+        var first = 0;
+        for (i in 0..this.layout.aggregates.length()) {
+            let aggregate = this.layout.aggregates[i];
+            if (next < filter.length() and filter[next] == i) {
+                if (aggregate.filter != None and not aggregate.isDistinct()) {
+                    let passed = this.filters.filterOf(i);
+                    updateFilteredRowStates(passed, aggregate, addresses, payload, first, data);
+                } else {
+                    updateRowStates(aggregate, addresses, payload, first, payload.count, data);
+                }
+                next = next + 1;
+            }
+            first = first + aggregate.inputCount;
+            addInPlace(addresses, aggregate.payloadSize, payload.count);
+        }
+    }
+
+    ## FindOrCreateGroups: `addresses` gets the row of the group of each row, `newGroups` the rows that are the first of
+    ## a new group. Returns how many these are.
+    pub func findOrCreateGroups(groups: DataChunk, addresses: Vector, newGroups: SelectionVector): int {
+        let hashes = this.state.hashes;
+        groups.hash(hashes);
+        return this.findOrCreateHashed(groups, hashes, addresses, newGroups);
+    }
+
+    ## FindOrCreateGroupsInternal
+    pub safe func findOrCreateHashed(groups: DataChunk, hashes: Vector, addresses: Vector,
+        newGroups: SelectionVector): int {
+        let me = this;
+        let state = me.state;
+        let rows = groups.count;
+        if (me.count + rows > me.capacity or me.count + rows > me.resizeThreshold()) {
+            me.resize(me.capacity * 2);
+        }
+        let chunk = state.groupChunk;
+        if (chunk.columnCount() == 0) {
+            chunk.initializeEmpty(me.layout.types);
+        }
+        for (i in 0..groups.columnCount()) {
+            let target = chunk.data[i];
+            target.reference(groups.data[i]);
+        }
+        chunk.data[groups.columnCount()].reference(hashes);
+        chunk.setCardinality(rows);
+        rowFormatsOf(state.partitioned.chunkState, chunk);
+        if (me.hllEnabled) {
+            me.hll.update(hashes, hashes, rows);
+        }
+        hashes.flatten(rows);
+        addresses.flatten(rows);
+        if (me.skipsLookups) {
+            me.appendGroups(false, chunk, 0, rows, addresses.data, 0);
+            me.count = me.count + rows;
+            return rows;
+        }
+
+        let offsets = state.offsets.data;
+        let salts = state.salts.data;
+        for (i in 0..rows) {
+            let hash = load64(hashes.data + i * 8);
+            store64(offsets + i * 8, hash & me.mask);
+            store64(salts + i * 8, saltOf(hash));
+        }
+        var added = 0;
+        var remaining = rows;
+        # the rows that are left: all of them at first
+        var selected = 0;
+        var rounds = 0;
+        while (remaining > 0) {
+            if (rounds == me.capacity) {
+                throw InternalException("Maximum outer iteration count reached in GroupedAggregateHashTable");
+            }
+            rounds = rounds + 1;
+            let fresh = newGroups.rows + added * 4;
+            let found = me.probe(selected, remaining, fresh);
+            let toCompare = remaining - found;
+            added = added + found;
+            if (found > 0) {
+                let isFew = me.radixBits >= UNPARTITIONED_RADIX_BITS and found / partitionCountOf(me.radixBits) <= 4;
+                me.appendGroups(isFew, chunk, fresh, found, addresses.data, offsets);
+            }
+            var others = 0;
+            if (toCompare > 0) {
+                let candidates = state.toCompare.rows;
+                for (i in 0..toCompare) {
+                    let row = load32(candidates + i * 4);
+                    let entry = load64(me.entries.address + load64(offsets + row * 8) * 8);
+                    store64(addresses.data + row * 8, rowOfEntry(entry));
+                }
+                let same = me.matcher.matchRows(chunk, state.partitioned.chunkState, state.toCompare, toCompare,
+                    addresses.data, state.noMatch, 0);
+                others = toCompare - same;
+            }
+            selected = state.noMatch.rows;
+            for (i in 0..others) {
+                let row = load32(selected + i * 4);
+                let place = offsets + row * 8;
+                store64(place, nextOffset(load64(place), load64(salts + row * 8), me.mask));
+            }
+            remaining = others;
+        }
+        me.count = me.count + added;
+        return added;
+    }
+
+    ## GroupedAggregateHashTableInnerLoop: goes to a free entry for each row, which it takes, or to one with the same
+    ## salt. The rows of the first kind go to `fresh`, and their number is the result; the others go to
+    ## `state.toCompare`.
+    func probe(selected: int, count: int, fresh: int): int {
+        let entries = this.entries.address;
+        let offsets = this.state.offsets.data;
+        let salts = this.state.salts.data;
+        let candidates = this.state.toCompare.rows;
+        let mask = this.mask;
+        var added = 0;
+        var compared = 0;
+        for (i in 0..count) {
+            let row = selectedRow(selected, i);
+            let salt = load64(salts + row * 8);
+            var offset = load64(offsets + row * 8);
+            var steps = 0;
+            while (true) {
+                let entry = load64(entries + offset * 8);
+                if (entry == 0) {
+                    store64(entries + offset * 8, salt);
+                    store32(fresh + added * 4, row);
+                    added = added + 1;
+                    break;
+                }
+                if (saltOf(entry) == salt) {
+                    store32(candidates + compared * 4, row);
+                    compared = compared + 1;
+                    break;
+                }
+                offset = nextOffset(offset, salt, mask);
+                steps = steps + 1;
+                if (steps == this.capacity) {
+                    throw InternalException("Maximum inner iteration count reached in GroupedAggregateHashTable");
+                }
+            }
+            store64(offsets + row * 8, offset);
+        }
+        return added;
+    }
+
+    ## Appends the rows `selected` (0 for the first ones) as new groups. With `offsets` their entries get the addresses.
+    func appendGroups(isUnpartitioned: bool, chunk: DataChunk, selected: int, count: int, addresses: int,
+        offsets: int) {
+        let state = if (isUnpartitioned) { this.state.unpartitioned } else { this.state.partitioned };
+        if (isUnpartitioned) {
+            rowFormatsOf(state.chunkState, chunk);
+            match (this.unpartitioned) {
+                Some(rest) => { rest.appendUnified(state, chunk, selected, count); }
+                None => { throw InternalException("A hash table without its rest"); }
+            }
+        } else {
+            this.partitioned.appendUnified(state, chunk, selected, count);
+        }
+        let made = state.chunkState.rowLocations.data;
+        initializeRowStates(this.layout, made, 0, count);
+        let places = state.reversePartitionSel.rows;
+        let entries = this.entries.address;
+        for (i in 0..count) {
+            let row = selectedRow(selected, i);
+            let address = load64(made + load32(places + row * 4) * 8);
+            store64(addresses + row * 8, address);
+            if (offsets != 0) {
+                let entry = entries + load64(offsets + row * 8) * 8;
+                store64(entry, tableEntryOf(load64(entry), address));
+            }
+        }
+    }
+
+    # ---- other tables
+
+    ## Combine: the groups of the other table, which is empty after it.
+    pub safe func combine(other: GroupedAggregateHashTable) {
+        let me = this;
+        let taken = other.takePartitions();
+        let all = taken.takeUnpartitioned();
+        me.combineRows(all);
+        let arena = other.arena;
+        me.storedArenas.push(arena);
+        for (i in 0..other.storedArenas.length()) {
+            let stored = other.storedArenas[i];
+            me.storedArenas.push(stored);
+        }
+    }
+
+    ## Combine, with the rows of other tables, which are gone after it.
+    pub func combineRows(other: TupleDataCollection, progress: ProgressCell? = None) {
+        if (other.count == 0) {
+            return;
+        }
+        let hashColumn = this.layout.columnCount() - 1;
+        let columns = this.groupColumns();
+        let scan = TupleDataScanState();
+        other.initializeScan(scan, PIN_PROPERTIES_DESTROY_AFTER_DONE, columns);
+        let groups = DataChunk();
+        other.initializeScanChunk(scan, groups);
+        let hashes = Vector(hashType());
+        let addresses = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        let newGroups = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let everything = SelectionVector();
+        let data = AggregateInput(this.arena);
+        let chunks = other.chunkCount();
+        var done = 0;
+        while (other.scan(scan, groups)) {
+            if (this.context.isInterrupted()) {
+                throw InterruptException();
+            }
+            let rows = scan.chunkState.rowLocations;
+            let count = groups.count;
+            other.gather(rows, everything, count, hashColumn, hashes, everything);
+            this.findOrCreateHashed(groups, hashes, addresses, newGroups);
+            combineRowStates(this.layout, rows.data, addresses.data, count, data);
+            destroyRowStates(this.layout, rows.data, count, data);
+            done = done + 1;
+            match (progress) {
+                Some(cell) => { cell.set((done as float) / (chunks as float)); }
+                None => {}
+            }
+        }
+        other.finalizePinState(scan.pinState);
+    }
+
+    func groupColumns(): list[int] {
+        var columns: list[int] = [];
+        for (i in 0..this.layout.columnCount() - 1) {
+            columns.push(i);
+        }
+        return columns;
+    }
+
+    # ---- groups and results
+
+    ## FetchAggregates: the results for these groups.
+    pub func fetchAggregates(groups: DataChunk, result: DataChunk) {
+        result.setCardinality(groups.count);
+        if (groups.count == 0) {
+            return;
+        }
+        let addresses = this.state.addresses;
+        this.findOrCreateGroups(groups, addresses, this.state.newGroups);
+        let data = AggregateInput(this.arena);
+        finalizeRowStates(this.layout, addresses.data, result, 0, data);
+    }
+
+    pub func initializeScan(state: AggregateScanState) {
+        state.setPartition(0);
+        this.startScan(state);
+    }
+
+    func startScan(state: AggregateScanState) {
+        let columns = this.groupColumns();
+        let rows = this.partitioned.partitions[state.partition];
+        rows.initializeScan(state.scan, PIN_PROPERTIES_ALREADY_PINNED, columns);
+    }
+
+    ## Scan: a chunk of groups and their results; false at the end. A chunk may be empty.
+    pub func scan(state: AggregateScanState, groups: DataChunk, payload: DataChunk): bool {
+        if (state.partition >= this.partitioned.partitionCount()) {
+            return false;
+        }
+        payload.reset();
+        groups.reset();
+        let rows = this.partitioned.partitions[state.partition];
+        if (rows.scan(state.scan, groups)) {
+            this.fetchAggregates(groups, payload);
+            return true;
+        }
+        state.setPartition(state.partition + 1);
+        if (state.partition >= this.partitioned.partitionCount()) {
+            return false;
+        }
+        this.startScan(state);
+        return true;
+    }
+}

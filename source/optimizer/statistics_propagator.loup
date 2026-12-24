@@ -1,0 +1,951 @@
+@mode(host.dual)
+
+# Goes through a plan from the scans up with what is known of the columns: the smallest and the largest value, whether
+# there are NULLs, how many rows there are. Conditions that hold for all rows or for none go away, and joins and
+# aggregates that are known to be simple become what they are.
+# Upstream: src/optimizer/statistics_propagator.cpp, src/include/duckdb/optimizer/statistics_propagator.hpp and the
+# files of src/optimizer/statistics/operator. PropagateStatistics of a LogicalLimit is never called there.
+# Expressions are in optimizer/statistics/expression_propagator.loup, aggregates of whole tables in
+# optimizer/statistics/operator/execute_aggregates.loup.
+
+from common.engine_enums import (OPTIMIZER_TYPE_COMPRESSED_MATERIALIZATION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT, LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_POSITIONAL_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_UNION, LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW, TABLE_FILTER_TYPE_CONJUNCTION_AND,
+    TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_EXPRESSION_FILTER,
+    TUPLE_DATA_VALIDITY_TYPE_CANNOT_HAVE_NULL_VALUES, TUPLE_DATA_VALIDITY_TYPE_CAN_HAVE_NULL_VALUES,
+    FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE, FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE,
+    FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL, FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL,
+    FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_AGGREGATE, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_CLASS_BOUND_FUNCTION, EXPRESSION_CLASS_BOUND_REF, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_BOUND_REF, EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_VALUE_CONSTANT,
+    JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT, JOIN_TYPE_RIGHT_ANTI,
+    JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI, JOIN_TYPE_SINGLE);
+from common.exception import (InternalException);
+from common.numeric import (addWrap, unsignedLess);
+from common.types.value import (booleanValue);
+from function.scalar.generic.constant_or_null import (isConstantOrNull);
+from optimizer.compressed_materialization import (CompressedMaterialization);
+from optimizer.filter_pushdown import (FilterPushdown);
+from optimizer.optimizer_state import (OptimizerState);
+from optimizer.statistics.expression.propagate_comparison import (comparesNulls, propagateComparison,
+    updateForConstant);
+from optimizer.statistics.expression_propagator import (ExpressionPropagator);
+from optimizer.statistics.operator.execute_aggregates import (executedAggregates);
+from optimizer.statistics.statistics_map import (StatisticsMap);
+from planner.binder_base import (BinderBase);
+from planner.bound_result_modifier import (BoundLimitNode, BoundOrderByNode, limitOfValue);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from planner.expression_iterator import (ExpressionAction, visitExpressionClass);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.expression_filter import (ExpressionFilter);
+from planner.filter.null_filter import (isNotNullFilter);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (bindingsBelow, LogicalOperator);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cross_product import (createCrossProduct);
+from planner.operator.logical_empty_result import (emptyResultOf);
+from planner.operator.logical_filter import (LogicalFilter);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_join import (LogicalJoin);
+from planner.operator.logical_limit import (LogicalLimit);
+from planner.operator.logical_order import (LogicalOrder);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_set import (ColumnFilter, TableFilterSet);
+from storage.statistics.base_statistics import (BaseStatistics, copyOfStatistics);
+from storage.statistics.node_statistics import (NodeStatistics);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf, numberLess);
+from storage.statistics.statistics_operations import (mergeStatistics);
+
+const LARGEST_BIGINT: int = 9223372036854775807;
+
+func isJoin(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN;
+}
+
+func largerCount(a: int, b: int): int { return if (unsignedLess(a, b)) { b } else { a }; }
+
+func hasAllCounts(stats: NodeStatistics): bool { return stats.hasEstimatedCardinality and stats.hasMaxCardinality; }
+
+const ADD_ROWS: int = 0;
+const MULTIPLY_ROWS: int = 1;
+
+## AddCardinalities, MultiplyCardinalities or MaxCardinalities. None when a count is not known or does not fit.
+func combinedRows(left: NodeStatistics?, right: NodeStatistics?, how: int): NodeStatistics? {
+    match (left) {
+        Some(a) => {
+            match (right) {
+                Some(b) => {
+                    return if (hasAllCounts(a) and hasAllCounts(b)) { combinedCounts(a, b, how) } else { None };
+                }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+func combinedCounts(a: NodeStatistics, b: NodeStatistics, how: int): NodeStatistics? {
+    if (how == ADD_ROWS) {
+        if (a.maxCardinality >= LARGEST_BIGINT - b.maxCardinality) {
+            return None;
+        }
+        let estimate = addWrap(a.estimatedCardinality, b.estimatedCardinality);
+        return Some(NodeStatistics(true, estimate, true, a.maxCardinality + b.maxCardinality));
+    }
+    let estimate = largerCount(a.estimatedCardinality, b.estimatedCardinality);
+    if (a.maxCardinality != 0 and b.maxCardinality > LARGEST_BIGINT / a.maxCardinality) {
+        return None;
+    }
+    let product = a.maxCardinality * b.maxCardinality;
+    return if (product == LARGEST_BIGINT) { None } else { Some(NodeStatistics(true, estimate, true, product)) };
+}
+
+func hasStats(stats: BaseStatistics?): bool {
+    match (stats) {
+        Some(known) => { return true; }
+        None => { return false; }
+    }
+}
+
+## An expression of the filter on a column that says constant_or_null(true, ...).
+func isTrueOrNullFilter(filter: TableFilter): bool {
+    if (filter.filterType != TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        return false;
+    }
+    let own: ExpressionFilter = filter as ExpressionFilter;
+    return own.expression.exprClass == EXPRESSION_CLASS_BOUND_FUNCTION
+        and isConstantOrNull(own.expression, booleanValue(true));
+}
+
+## CanReplaceConstantOrNull: whether it says no more than that the column is not NULL.
+func asksOnlyForNull(filter: TableFilter): bool {
+    let own: ExpressionFilter = filter as ExpressionFilter;
+    let call = own.expression;
+    for (i in 1..call.childCount()) {
+        let kind = call.childAt(i).exprType;
+        if (kind != EXPRESSION_TYPE_BOUND_REF and kind != EXPRESSION_TYPE_VALUE_CONSTANT) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## GetColumnIndex: the first column of the filter, with its name.
+class FilteredColumn : ExpressionAction {
+    pub var column: BoundReferenceExpression? = None;
+
+    pub func constructor() { super(); }
+
+    pub override modifier func apply(expression: Expression) {
+        this.column = Some(expression as BoundReferenceExpression);
+    }
+}
+
+func columnOfFilter(filter: Expression): BoundReferenceExpression {
+    let seen = FilteredColumn();
+    visitExpressionClass(filter, EXPRESSION_CLASS_BOUND_REF, seen);
+    match (seen.column) {
+        Some(found) => { return found; }
+        None => { throw InternalException("A filter of a scan has no column"); }
+    }
+}
+
+## ReplaceExpressionRecursive
+func withReference(expression: Expression, reference: Expression): Expression {
+    if (expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        return reference.copy();
+    }
+    let changed = expression;
+    for (i in 0..expression.childCount()) {
+        let next = withReference(expression.childAt(i), reference);
+        safe {
+            changed.setChild(i, next);
+        }
+    }
+    return expression;
+}
+
+## UpdateFilterStatistics with a filter of a scan.
+func updateForTableFilter(stats: BaseStatistics, filter: TableFilter) {
+    if (filter.filterType == TABLE_FILTER_TYPE_CONJUNCTION_AND) {
+        let all: ConjunctionFilter = filter as ConjunctionFilter;
+        for (child in all.children) {
+            updateForTableFilter(stats, child);
+        }
+    } else if (filter.filterType == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+        let comparison: ConstantFilter = filter as ConstantFilter;
+        updateForConstant(stats, comparison.comparison, comparison.constant);
+    }
+}
+
+pub class StatisticsPropagator {
+    let binder: BinderBase;
+    let state: OptimizerState;
+    let root: LogicalOperator;
+    let map: StatisticsMap;
+    let expressions: ExpressionPropagator;
+    ## How many rows the operator returns that was the last one to be done.
+    var rows: NodeStatistics? = None;
+
+    pub func constructor(binder: BinderBase, state: OptimizerState, root: LogicalOperator) {
+        let map = StatisticsMap();
+        let plan = root;
+        this.binder = binder;
+        this.state = state;
+        this.root = root;
+        this.map = map;
+        this.expressions = ExpressionPropagator(state.context, map);
+        safe {
+            plan.resolveOperatorTypes();
+        }
+    }
+
+    ## PropagateStatistics of the whole plan.
+    pub func propagated(): LogicalOperator {
+        let next = this.through(this.root);
+        return this.compressed(next, None, 0);
+    }
+
+    ## Columns get smaller for operators that keep rows.
+    func compressed(op: LogicalOperator, parent: LogicalOperator?, index: int): LogicalOperator {
+        if (this.state.context.optimizerDisabled(OPTIMIZER_TYPE_COMPRESSED_MATERIALIZATION)) {
+            return op;
+        }
+        let compression = CompressedMaterialization(this.binder, this.root, this.map);
+        return compression.compressed(op, parent, index);
+    }
+
+    safe func setRows(rows: NodeStatistics?) {
+        let me = this;
+        me.rows = rows;
+    }
+
+    safe func child(parent: LogicalOperator, index: int) {
+        let below = parent;
+        let old = parent.children[index];
+        let next = this.through(old);
+        below.setChildAt(index, next);
+        let smaller = this.compressed(next, Some(parent), index);
+        below.setChildAt(index, smaller);
+    }
+
+    ## The operator, or what replaces it. What it returns is `rows` then.
+    func through(op: LogicalOperator): LogicalOperator {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            return this.throughAggregate(op as LogicalAggregate);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            this.childrenRows(op, MULTIPLY_ROWS);
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            return this.throughFilter(op as LogicalFilter);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            return this.throughGet(op as LogicalGet);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            return this.throughProjection(op as LogicalProjection);
+        }
+        if (isJoin(kind)) {
+            return this.throughJoin(op as LogicalJoin);
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_POSITIONAL_JOIN) {
+            this.throughSides(op);
+            let left = bindingsBelow(op, 0);
+            let right = bindingsBelow(op, 1);
+            this.addNulls(left);
+            this.addNulls(right);
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION) {
+            this.throughUnion(op as LogicalSetOperation);
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT) {
+            this.throughSetOperation(op as LogicalSetOperation);
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY) {
+            this.child(op, 0);
+            let order: LogicalOrder = op as LogicalOrder;
+            this.throughOrders(order.orders);
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW) {
+            this.child(op, 0);
+            for (expression in op.expressions) {
+                this.throughWindow(expression as BoundWindowExpression);
+            }
+            return op;
+        }
+        this.throughSides(op);
+        return op;
+    }
+
+    ## Goes through all children and combines their rows.
+    func childrenRows(op: LogicalOperator, how: int) {
+        this.child(op, 0);
+        for (i in 1..op.children.length()) {
+            let before = this.rows;
+            this.child(op, i);
+            this.setRows(combinedRows(before, this.rows, how));
+        }
+    }
+
+    ## ReplaceWithEmptyResult for what never has rows.
+    func nothing(op: LogicalOperator): LogicalOperator {
+        this.setRows(Some(NodeStatistics(true, 0, true, 0)));
+        return emptyResultOf(op);
+    }
+
+    safe func addNulls(bindings: list[ColumnBinding]) {
+        for (binding in bindings) {
+            match (this.map.of(binding)) {
+                Some(stats) => { stats.setHasNull(); }
+                None => {}
+            }
+        }
+    }
+
+    # ---- one child
+
+    func throughFilter(op: LogicalFilter): LogicalOperator {
+        this.child(op, 0);
+        let below = op.children[0];
+        if (below.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT) {
+            return this.nothing(op);
+        }
+        var kept: list[Expression] = [];
+        for (condition in op.expressions) {
+            let handled = this.expressions.handledFilter(condition);
+            if (handled.result == FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL) {
+                return this.nothing(op);
+            }
+            if (handled.result != FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+                kept.push(handled.expression);
+            }
+        }
+        if (kept.length() == 0 and op.expressions.length() > 0 and op.projectionMap.length() == 0) {
+            return below;
+        }
+        let changed = op;
+        safe {
+            changed.setExpressions(kept);
+        }
+        return op;
+    }
+
+    func throughProjection(op: LogicalProjection): LogicalOperator {
+        this.child(op, 0);
+        let below = op.children[0];
+        if (below.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT) {
+            return emptyResultOf(op);
+        }
+        let changed = op;
+        for (i in 0..op.expressions.length()) {
+            let next = this.expressions.propagated(op.expressions[i]);
+            safe {
+                changed.setExpression(i, next.expression);
+            }
+            match (next.stats) {
+                Some(stats) => {
+                    let binding = ColumnBinding(op.tableIndex, i);
+                    this.map.insert(binding, stats);
+                }
+                None => {}
+            }
+        }
+        return op;
+    }
+
+    func throughOrders(orders: list[BoundOrderByNode]) {
+        for (i in 0..orders.length()) {
+            let order = orders[i];
+            let next = this.expressions.propagated(order.expression);
+            safe {
+                order.setExpression(next.expression);
+                order.setStatistics(next.stats);
+            }
+        }
+    }
+
+    func throughWindow(window: BoundWindowExpression) {
+        var partitions: list[BaseStatistics?] = [];
+        for (i in 0..window.partitions.length()) {
+            partitions.push(this.expressions.child(window, i));
+        }
+        this.throughOrders(window.orders);
+        var others: list[BaseStatistics?] = [];
+        # the places of the optional expressions among the children
+        var place = window.partitions.length() + window.orders.length() + window.children.length()
+            + if (window.filterExpr == None) { 0 } else { 1 };
+        for (option in [window.startExpr, window.endExpr, window.offsetExpr, window.defaultExpr]) {
+            if (option == None) {
+                others.push(None);
+            } else {
+                others.push(this.expressions.child(window, place));
+                place = place + 1;
+            }
+        }
+        this.throughOrders(window.argOrders);
+        let changed = window;
+        safe {
+            changed.setStatistics(partitions, others);
+        }
+    }
+
+    func throughAggregate(op: LogicalAggregate): LogicalOperator {
+        this.child(op, 0);
+        let changed = op;
+        var groupStats: list[BaseStatistics?] = [];
+        for (i in 0..op.groups.length()) {
+            let next = this.expressions.propagated(op.groups[i]);
+            safe {
+                changed.setOwn(i, next.expression);
+            }
+            groupStats.push(copyOfStatistics(next.stats));
+            # with several grouping sets a group can also be NULL: nothing is known of it
+            match (next.stats) {
+                Some(stats) => {
+                    if (op.groupingSets.length() <= 1) {
+                        let made = ColumnBinding(op.groupIndex, i);
+                        this.map.put(made, stats);
+                    }
+                }
+                None => {}
+            }
+        }
+        safe {
+            changed.setGroupStatistics(groupStats);
+        }
+        this.expressions.setNodeStatistics(this.rows);
+        for (i in 0..op.expressions.length()) {
+            let next = this.expressions.propagated(op.expressions[i]);
+            safe {
+                changed.setExpression(op.groups.length() + i, next.expression);
+            }
+            match (next.stats) {
+                Some(stats) => {
+                    let binding = ColumnBinding(op.aggregateIndex, i);
+                    this.map.put(binding, stats);
+                }
+                None => {}
+            }
+        }
+        this.expressions.setNodeStatistics(None);
+        safe {
+            changed.setDistinctValidity(if (this.readsNoNulls(op)) {
+                TUPLE_DATA_VALIDITY_TYPE_CANNOT_HAVE_NULL_VALUES
+            } else {
+                TUPLE_DATA_VALIDITY_TYPE_CAN_HAVE_NULL_VALUES
+            });
+        }
+        match (executedAggregates(this.state.context, op)) {
+            Some(table) => { return table; }
+            None => { return op; }
+        }
+    }
+
+    ## Whether the arguments of all aggregates are columns that have no NULL.
+    func readsNoNulls(op: LogicalAggregate): bool {
+        for (expression in op.expressions) {
+            if (expression.exprClass != EXPRESSION_CLASS_BOUND_AGGREGATE) {
+                return false;
+            }
+            let aggregate: BoundAggregateExpression = expression as BoundAggregateExpression;
+            for (argument in aggregate.children) {
+                if (argument.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+                    return false;
+                }
+                let column: BoundColumnRefExpression = argument as BoundColumnRefExpression;
+                match (this.map.of(column.binding)) {
+                    Some(stats) => {
+                        if (stats.hasNull) {
+                            return false;
+                        }
+                    }
+                    None => { return false; }
+                }
+            }
+        }
+        return true;
+    }
+
+    # ---- scans
+
+    func throughGet(get: LogicalGet): LogicalOperator {
+        let binding = get.function.binding;
+        let context = this.state.context;
+        this.setRows(None);
+        if (binding.hasCardinality()) {
+            this.setRows(Some(binding.cardinality(context, get.bindData)));
+        }
+        if (not binding.hasStatistics()) {
+            return get;
+        }
+        for (i in 0..get.columnIds.ids.length()) {
+            match (binding.statistics(context, get.bindData, get.columnIds.ids[i])) {
+                Some(stats) => {
+                    let binding = ColumnBinding(get.tableIndex, i);
+                    this.map.insert(binding, stats);
+                }
+                None => {}
+            }
+        }
+        let kept = TableFilterSet();
+        for (item in get.tableFilters.filters) {
+            match (this.columnStatistics(get, item.column)) {
+                Some(stats) => {
+                    let handled = this.throughTableFilter(get, item, stats);
+                    if (handled.result == FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL
+                        or handled.result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE) {
+                        return this.nothing(get);
+                    }
+                    if (handled.result != FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+                        kept.pushFilter(item.column, handled.filter);
+                    }
+                }
+                None => { kept.pushFilter(item.column, item.filter); }
+            }
+        }
+        let changed = get;
+        safe {
+            changed.setTableFilters(kept);
+        }
+        return get;
+    }
+
+    func placeOf(get: LogicalGet, column: int): ColumnBinding {
+        for (i in 0..get.columnIds.ids.length()) {
+            if (get.columnIds.ids[i].primaryIndex() == column) {
+                return ColumnBinding(get.tableIndex, i);
+            }
+        }
+        throw InternalException("A scan does not read a column that it has a filter on");
+    }
+
+    func columnStatistics(get: LogicalGet, column: int): BaseStatistics? {
+        let binding = this.placeOf(get, column);
+        return this.map.of(binding);
+    }
+
+    ## PropagateTableFilter, and what the answer does to the filter.
+    func throughTableFilter(get: LogicalGet, item: ColumnFilter, stats: BaseStatistics): HandledTableFilter {
+        let started = this.throughExpressionFilter(get, item, stats);
+        let filter = started.filter;
+        var result = started.result;
+        if (result == FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE) {
+            result = filter.checkStatistics(stats);
+        }
+        if (result == FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE) {
+            updateForTableFilter(stats, filter);
+        }
+        if (result == FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL
+            and (not isTrueOrNullFilter(filter) or asksOnlyForNull(filter))) {
+            return HandledTableFilter(isNotNullFilter(), result);
+        }
+        return HandledTableFilter(filter, result);
+    }
+
+    ## What is known of a filter that is an expression, the others stay as they are.
+    func throughExpressionFilter(get: LogicalGet, item: ColumnFilter, stats: BaseStatistics): HandledTableFilter {
+        if (item.filter.filterType != TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+            return HandledTableFilter(item.filter, FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE);
+        }
+        let filter: ExpressionFilter = item.filter as ExpressionFilter;
+        let place = columnOfFilter(filter.expression);
+        let binding = this.placeOf(get, item.column);
+        let column = BoundColumnRefExpression(place.alias, stats.valueType, binding);
+        let handled = this.expressions.handledFilter(filter.toExpression(column));
+        this.expressions.updateForFilter(handled.expression);
+        let reference = BoundReferenceExpression(place.alias, stats.valueType, place.index);
+        let changed = withReference(handled.expression, reference);
+        return HandledTableFilter(ExpressionFilter(changed), handled.result);
+    }
+
+    # ---- set operations
+
+    func throughUnion(op: LogicalSetOperation) {
+        this.childrenRows(op, ADD_ROWS);
+        for (i in 0..op.columnCount) {
+            match (this.mergedColumn(op, i)) {
+                Some(stats) => {
+                    let binding = ColumnBinding(op.tableIndex, i);
+                    this.map.put(binding, stats);
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## A column of all children, None when nothing is known of it in one of them.
+    func mergedColumn(op: LogicalSetOperation, column: int): BaseStatistics? {
+        var known: list[BaseStatistics] = [];
+        for (child in op.children) {
+            let bindings = child.columnBindings();
+            let binding = bindings[column];
+            match (this.map.of(binding)) {
+                Some(stats) => { known.push(stats); }
+                None => { return None; }
+            }
+        }
+        let first = known[0];
+        let out = first.copy();
+        for (i in 1..known.length()) {
+            mergeStatistics(out, known[i]);
+        }
+        return Some(out);
+    }
+
+    ## EXCEPT and INTERSECT return rows of the left side.
+    func throughSetOperation(op: LogicalSetOperation) {
+        this.child(op, 0);
+        let left = this.rows;
+        this.child(op, 1);
+        if (this.rows != None) {
+            this.setRows(left);
+        }
+        let leftBindings = bindingsBelow(op, 0);
+        let rightBindings = bindingsBelow(op, 1);
+        for (i in 0..op.columnCount) {
+            let ofLeft = leftBindings[i];
+            let ofRight = rightBindings[i];
+            match (this.map.of(ofLeft)) {
+                Some(stats) => {
+                    if (this.map.has(ofRight)) {
+                        let own = stats.copy();
+                        let made = ColumnBinding(op.tableIndex, i);
+                        this.map.put(made, own);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # ---- joins
+
+    ## Nothing is known of the rows of a join: upstream keeps those of the left side in a field that the right side
+    ## uses.
+    func throughSides(op: LogicalOperator) {
+        for (i in 0..op.children.length()) {
+            this.child(op, i);
+        }
+        this.setRows(None);
+    }
+
+    func throughJoin(op: LogicalJoin): LogicalOperator {
+        this.throughSides(op);
+        let joinType = op.joinType;
+        let nullsLeft = joinType == JOIN_TYPE_OUTER or joinType == JOIN_TYPE_RIGHT;
+        let nullsRight = joinType == JOIN_TYPE_OUTER or joinType == JOIN_TYPE_LEFT or joinType == JOIN_TYPE_SINGLE;
+        let left = bindingsBelow(op, 0);
+        let right = bindingsBelow(op, 1);
+        let out = this.throughConditions(op);
+        if (nullsRight) {
+            this.addNulls(right);
+        }
+        if (nullsLeft) {
+            this.addNulls(left);
+        }
+        return out;
+    }
+
+    func throughConditions(op: LogicalJoin): LogicalOperator {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN) {
+            let changed = op;
+            let next = this.expressions.propagated(op.ownAt(0));
+            safe {
+                changed.setOwn(0, next.expression);
+            }
+            return op;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_JOIN) {
+            return op;
+        }
+        return this.throughComparisons(op as LogicalComparisonJoin);
+    }
+
+    func throughComparisons(join: LogicalComparisonJoin): LogicalOperator {
+        let changed = join;
+        var stats: list[BaseStatistics] = [];
+        let conditions = join.conditions;
+        var kept: list[JoinCondition] = [];
+        for (i in 0..conditions.length()) {
+            let condition = conditions[i];
+            let left = this.leftSide(condition);
+            let right = this.rightSide(condition);
+            let comparison = condition.comparison;
+            let result = comparedSides(left, right, comparison);
+            if (result == SIDES_WITH_NULLS) {
+                kept.push(condition);
+                continue;
+            }
+            match (left) {
+                Some(ofLeft) => {
+                    match (right) {
+                        Some(ofRight) => {
+                            let copiedLeft = ofLeft.copy();
+                            let copiedRight = ofRight.copy();
+                            stats.push(copiedLeft);
+                            stats.push(copiedRight);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            if (result == FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL
+                or result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE) {
+                match (withoutMatches(join)) {
+                    Some(replacement) => {
+                        this.keep(join, kept, conditions, i, stats);
+                        return replacement;
+                    }
+                    None => {}
+                }
+            }
+            if (result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+                if (join.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN and isInequality(comparison)) {
+                    # it also says that there is one match only
+                    kept.push(condition);
+                    continue;
+                }
+                if (kept.length() + conditions.length() - i > 1) {
+                    stats = [];
+                    continue;
+                }
+                match (withAllMatches(join)) {
+                    Some(replacement) => { return replacement; }
+                    None => {}
+                }
+            }
+            kept.push(condition);
+            if (comparesNulls(comparison) or (join.joinType != JOIN_TYPE_INNER and join.joinType != JOIN_TYPE_SEMI)) {
+                continue;
+            }
+            stats = this.narrowed(join, condition, left, right, stats);
+        }
+        safe {
+            changed.setConditions(kept);
+            changed.setJoinStatistics(stats);
+        }
+        return join;
+    }
+
+    func leftSide(condition: JoinCondition): BaseStatistics? {
+        let changed = condition;
+        let next = this.expressions.propagated(condition.left);
+        safe {
+            changed.setLeft(next.expression);
+        }
+        return next.stats;
+    }
+
+    func rightSide(condition: JoinCondition): BaseStatistics? {
+        let changed = condition;
+        let next = this.expressions.propagated(condition.right);
+        safe {
+            changed.setRight(next.expression);
+        }
+        return next.stats;
+    }
+
+    ## The condition at `at` ends the search: those that are left stay as they are.
+    func keep(join: LogicalComparisonJoin, before: list[JoinCondition], all: list[JoinCondition], at: int,
+        stats: list[BaseStatistics]) {
+        let changed = join;
+        var kept = before;
+        for (i in at..all.length()) {
+            kept.push(all[i]);
+        }
+        safe {
+            changed.setConditions(kept);
+            changed.setJoinStatistics(stats);
+        }
+    }
+
+    ## Rows that are left have keys that are in both columns, which the scans can use too.
+    func narrowed(join: LogicalComparisonJoin, condition: JoinCondition, left: BaseStatistics?, right: BaseStatistics?,
+        stats: list[BaseStatistics]): list[BaseStatistics] {
+        this.expressions.updateForComparison(condition.left, condition.right, condition.comparison);
+        let newLeft = this.leftSide(condition);
+        let newRight = this.rightSide(condition);
+        if (condition.left.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF
+            and condition.right.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF and hasStats(left) and hasStats(right)
+            and hasStats(newLeft) and hasStats(newRight)) {
+            this.filterChild(join, 0, condition.left, left, newLeft);
+            this.filterChild(join, 1, condition.right, right, newRight);
+        }
+        if (stats.length() != 2) {
+            return stats;
+        }
+        var out: list[BaseStatistics] = [];
+        match (newLeft) {
+            Some(known) => { out.push(known); }
+            None => {}
+        }
+        match (newRight) {
+            Some(known) => { out.push(known); }
+            None => {}
+        }
+        return out;
+    }
+
+    ## CreateFilterFromJoinStats: a filter for the values that the other side does not have.
+    func filterChild(join: LogicalComparisonJoin, index: int, column: Expression, before: BaseStatistics?,
+        after: BaseStatistics?) {
+        if (not column.returnType.isIntegral()) {
+            return;
+        }
+        let filters = boundFilters(column, before, after);
+        if (filters.length() == 0) {
+            return;
+        }
+        let changed = join;
+        let filter = LogicalFilter();
+        let child = join.children[index];
+        # a MARK join has to stay one: a SEMI join may be slower and has other columns
+        let pushdown = FilterPushdown(this.state, false);
+        safe {
+            filter.addChild(child);
+            filter.setExpressions(filters);
+            changed.setChildAt(index, pushdown.rewritten(filter));
+        }
+    }
+}
+
+class HandledTableFilter {
+    pub let filter: TableFilter;
+    pub let result: int;
+
+    pub func constructor(filter: TableFilter, result: int) {
+        this.filter = filter;
+        this.result = result;
+    }
+}
+
+## The answer of `comparedSides` when NULLs of both sides are equal.
+const SIDES_WITH_NULLS: int = -1;
+
+func comparedSides(left: BaseStatistics?, right: BaseStatistics?, comparison: int): int {
+    match (left) {
+        Some(ofLeft) => {
+            match (right) {
+                Some(ofRight) => {
+                    if (comparesNulls(comparison) and ofLeft.hasNull and ofRight.hasNull) {
+                        return SIDES_WITH_NULLS;
+                    }
+                    return propagateComparison(ofLeft, ofRight, comparison);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+}
+
+func isInequality(comparison: int): bool {
+    return comparison == EXPRESSION_TYPE_COMPARE_GREATERTHAN
+        or comparison == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO
+        or comparison == EXPRESSION_TYPE_COMPARE_LESSTHAN or comparison == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO;
+}
+
+## What a join is whose condition never holds. None when it stays as it is.
+safe func withoutMatches(join: LogicalComparisonJoin): LogicalOperator? {
+    let joinType = join.joinType;
+    if (joinType == JOIN_TYPE_INNER or joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_RIGHT_SEMI) {
+        return Some(emptyResultOf(join));
+    }
+    if (joinType == JOIN_TYPE_ANTI) {
+        return Some(join.children[0]);
+    }
+    if (joinType == JOIN_TYPE_RIGHT_ANTI) {
+        return Some(join.children[1]);
+    }
+    let changed = join;
+    if (joinType == JOIN_TYPE_LEFT) {
+        changed.setChildAt(1, emptyResultOf(join.children[1]));
+        return Some(join);
+    }
+    if (joinType == JOIN_TYPE_RIGHT) {
+        changed.setChildAt(0, emptyResultOf(join.children[0]));
+        return Some(join);
+    }
+    return None;
+}
+
+## What a join is whose condition always holds. None when it stays as it is.
+safe func withAllMatches(join: LogicalComparisonJoin): LogicalOperator? {
+    let joinType = join.joinType;
+    if (joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_RIGHT_SEMI) {
+        # no rows if the other side has none, so that its first row has to be read
+        let side = if (joinType == JOIN_TYPE_SEMI) { 0 } else { 1 };
+        let limit = LogicalLimit(limitOfValue(1), BoundLimitNode());
+        limit.setEstimatedCardinality(1);
+        limit.addChild(join.children[1 - side]);
+        return Some(createCrossProduct(join.children[side], limit));
+    }
+    if (joinType == JOIN_TYPE_INNER) {
+        return Some(createCrossProduct(join.children[0], join.children[1]));
+    }
+    if (joinType == JOIN_TYPE_ANTI or joinType == JOIN_TYPE_RIGHT_ANTI) {
+        return Some(emptyResultOf(join));
+    }
+    return None;
+}
+
+## The bounds that are tighter after than before, as filters.
+func boundFilters(column: Expression, before: BaseStatistics?, after: BaseStatistics?): list[Expression] {
+    var out: list[Expression] = [];
+    match (before) {
+        Some(old) => {
+            match (after) {
+                Some(narrow) => {
+                    if (not hasMinMax(old) or not hasMinMax(narrow)) {
+                        return out;
+                    }
+                    let t = old.valueType.internalType();
+                    if (numberLess(t, old.least, narrow.least)) {
+                        let bound = BoundConstantExpression(minOf(narrow));
+                        out.push(BoundComparisonExpression(EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO,
+                            column.copy(), bound));
+                    }
+                    if (numberLess(t, narrow.largest, old.largest)) {
+                        let bound = BoundConstantExpression(maxOf(narrow));
+                        out.push(BoundComparisonExpression(EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, column.copy(),
+                            bound));
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return out;
+}

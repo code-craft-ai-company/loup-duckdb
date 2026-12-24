@@ -1,0 +1,349 @@
+@mode(host.dual)
+
+# Statistics against the reference's. The lines of tests/unit/storage/statistics.tsv have, with tabs between:
+# v: values of a column (bytes of a Value, with commas between), the text of their statistics, of unknown and of empty
+#    ones, the bytes for the latest version and for v0.10.2, whether all values are the same, constants, what the
+#    zonemap check of each says for the eight comparisons, then for any of them, and types to cast to with the text of
+#    the statistics after it.
+# s: two shredded parts of a VARIANT, the texts of their statistics, the bytes and the type of the first, the text and
+#    the bytes of the two merged, the text after merging with a part that is not shredded, the text of the second
+#    merged into empty statistics, and fields to extract ("name:type=text/bytes").
+# h: how many numbers go into the sketch, what they are divided by, the estimate, and the bytes for both versions.
+# g: geometries, then other ones with what the check of && says for both orders, and of a function it does not know.
+
+from hex_stream import (hexOfStream, streamOfHex);
+from common.engine_enums import (STATISTICS_TYPE_NUMERIC_STATS);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_NOTEQUAL, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_UBIGINT);
+from common.exception import (DuckDBException, InternalException);
+from common.serializer.binary_deserializer import (BinaryDeserializer);
+from common.serializer.binary_serializer import (BinarySerializer);
+from common.serializer.memory_stream import (newMemoryStream);
+from common.types.logical_type import (LogicalType, variantType);
+from common.types.selection_vector import (consecutiveRows);
+from common.types.value import (Value);
+from common.types.vector import (flatSetNull, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.function import (NoFunctionData);
+from function.scalar_function import (ScalarFunction, UnboundBody);
+from optimizer.statistics.expression.propagate_cast import (tryPropagateCast);
+from os.memory import (store64);
+from planner.expression import (Expression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from storage.serialization.deserialize_parser import (ParserDeserializer);
+from storage.serialization.serialize_statistics import (readColumnStatistics, readStatistics, writeColumnStatistics,
+    writeStatistics);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics, unknownStatistics);
+from storage.statistics.column_statistics import (ColumnStatistics, emptyColumnStatistics);
+from storage.statistics.geometry_zonemap import (checkGeometryZonemap);
+from storage.statistics.numeric_stats import (checkNumericZonemap);
+from storage.statistics.pushdown_extract import (extractedStatistics);
+from storage.statistics.statistics_operations import (isConstant, mergeStatistics, statisticsOfConstant,
+    statisticsToString, verifyStatistics);
+from storage.statistics.string_stats import (checkStringZonemap);
+from storage.statistics.variant_stats import (emptyShreddedVariant, markAsNotShredded, setShreddedStats,
+    shreddedStats, structuredTypeOf);
+from storage.storage_index import (storageIndexOfField);
+
+let COMPARISONS: list[int] = [EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_DISTINCT_FROM,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM];
+
+pub func valuesOf(field: string): list[Value] {
+    var out: list[Value] = [];
+    if (field == "") {
+        return out;
+    }
+    for (hex in field.split(",")) {
+        let reader = ParserDeserializer(BinaryDeserializer(streamOfHex(hex)));
+        let value = reader.readValue();
+        out.push(value);
+    }
+    return out;
+}
+
+pub func valueOf(hex: string): Value {
+    let reader = ParserDeserializer(BinaryDeserializer(streamOfHex(hex)));
+    return reader.readValue();
+}
+
+pub func difference(what: string, got: string, want: string): string {
+    return if (got == want) { "" } else { what + ": " + got + " and not " + want };
+}
+
+func statisticsBytes(stats: BaseStatistics, version: int): string {
+    let stream = newMemoryStream();
+    let out = BinarySerializer(stream, version, if (version == 7) { "latest" } else { "v0.10.2" });
+    safe {
+        out.onObjectBegin();
+        writeStatistics(out, stats);
+        out.onObjectEnd();
+    }
+    return hexOfStream(stream);
+}
+
+func columnBytes(stats: ColumnStatistics, version: int): string {
+    let stream = newMemoryStream();
+    let out = BinarySerializer(stream, version, if (version == 7) { "latest" } else { "v0.10.2" });
+    safe {
+        out.onObjectBegin();
+        writeColumnStatistics(out, stats);
+        out.onObjectEnd();
+    }
+    return hexOfStream(stream);
+}
+
+## "" when the statistics have these bytes, and reading the bytes gives the same again.
+func bytesDifference(stats: BaseStatistics, version: int, want: string): string {
+    let got = statisticsBytes(stats, version);
+    if (got != want) {
+        return "bytes of version " + version.to_string() + ": " + got + " and not " + want;
+    }
+    let source = BinaryDeserializer(streamOfHex(want));
+    safe {
+        source.onObjectBegin();
+        let back = readStatistics(source, stats.valueType);
+        source.onObjectEnd();
+        return difference("bytes read and written", statisticsBytes(back, version), want);
+    }
+}
+
+pub func mergedConstants(t: LogicalType, values: list[Value]): BaseStatistics {
+    let out = emptyStatistics(t);
+    for (value in values) {
+        let one = statisticsOfConstant(value);
+        mergeStatistics(out, one);
+    }
+    return out;
+}
+
+func zonemap(stats: BaseStatistics, comparison: int, constants: list[Value]): string {
+    try {
+        let found = if (stats.kind == STATISTICS_TYPE_NUMERIC_STATS) {
+            checkNumericZonemap(stats, comparison, constants)
+        } else { checkStringZonemap(stats, comparison, constants) };
+        return found.to_string();
+    } catch (DuckDBException as e) {
+        return "e";
+    }
+}
+
+func zonemaps(stats: BaseStatistics, constants: list[Value]): string {
+    var out = "";
+    for (constant in constants) {
+        for (comparison in COMPARISONS) {
+            out = out + zonemap(stats, comparison, [constant]);
+        }
+    }
+    if (constants.length() > 0) {
+        for (comparison in COMPARISONS) {
+            out = out + zonemap(stats, comparison, constants);
+        }
+    }
+    return out;
+}
+
+func constancy(stats: BaseStatistics): string {
+    try {
+        return isConstant(stats).to_string();
+    } catch (DuckDBException as e) {
+        return "error";
+    }
+}
+
+func typeOfHex(hex: string): LogicalType {
+    let value = valueOf(hex);
+    return value.valueType;
+}
+
+func castDifference(stats: BaseStatistics, field: string): string {
+    let parts = field.split("=");
+    let target = typeOfHex(parts[0]);
+    match (tryPropagateCast(stats, stats.valueType, target)) {
+        Some(out) => { return difference("cast to " + target.toString(), statisticsToString(out), parts[1]); }
+        None => { return difference("cast to " + target.toString(), "none", parts[1]); }
+    }
+}
+
+func verifies(stats: BaseStatistics, values: list[Value]): bool {
+    let v = Vector(stats.valueType);
+    let count = values.length();
+    safe {
+        for (i in 0..count) {
+            v.setValue(i, values[i]);
+        }
+    }
+    let all = consecutiveRows(0, count);
+    try {
+        verifyStatistics(stats, v, all, count);
+        return true;
+    } catch (InternalException as e) {
+        return false;
+    }
+}
+
+func valuesDifference(fields: list[string]): string {
+    let values = valuesOf(fields[1]);
+    let t = values[0].valueType;
+    let stats = mergedConstants(t, values);
+    let constants = valuesOf(fields[8]);
+    var found = [difference("text", statisticsToString(stats), fields[2]),
+        difference("unknown", statisticsToString(unknownStatistics(t)), fields[3]),
+        difference("empty", statisticsToString(emptyStatistics(t)), fields[4]),
+        bytesDifference(stats, 7, fields[5]), bytesDifference(stats, 1, fields[6]),
+        difference("constant", constancy(stats), fields[7]),
+        difference("zonemaps", zonemaps(stats, constants), fields[9])];
+    for (i in 10..fields.length()) {
+        found.push(castDifference(stats, fields[i]));
+    }
+    if (not verifies(stats, values)) {
+        found.push("the values are not as their statistics say");
+    }
+    if (verifies(emptyStatistics(t), values)) {
+        found.push("the values are not those of no rows");
+    }
+    return found.join("");
+}
+
+func shreddedVariant(values: list[Value]): BaseStatistics {
+    let t = values[0].valueType;
+    let out = emptyShreddedVariant(t);
+    let parts = mergedConstants(t, values);
+    setShreddedStats(out, parts);
+    out.setHasNoNull();
+    return out;
+}
+
+func extractDifference(stats: BaseStatistics, field: string): string {
+    let split = field.index_of("=");
+    let path = field.substring(0, split).split(":");
+    let index = storageIndexOfField(path[0]);
+    if (path[1] != "") {
+        index.setType(typeOfHex(path[1]));
+    }
+    let want = field.substring(split + 1, field.byteLength());
+    match (extractedStatistics(stats, index)) {
+        Some(out) => {
+            return difference("field " + path[0], statisticsToString(out) + "/" + statisticsBytes(out, 7), want);
+        }
+        None => { return difference("field " + path[0], "none", want); }
+    }
+}
+
+func shreddingDifference(fields: list[string]): string {
+    let firstValues = valuesOf(fields[1]);
+    let first = shreddedVariant(firstValues);
+    let secondValues = valuesOf(fields[2]);
+    let second = shreddedVariant(secondValues);
+    let structured = structuredTypeOf(shreddedStats(first).valueType);
+    let merged = first.copy();
+    mergeStatistics(merged, second);
+    let plain = emptyStatistics(variantType());
+    markAsNotShredded(plain);
+    let mixed = first.copy();
+    mergeStatistics(mixed, plain);
+    let started = emptyStatistics(variantType());
+    mergeStatistics(started, second);
+    var found = [difference("first", statisticsToString(first), fields[3]),
+        difference("second", statisticsToString(second), fields[4]), bytesDifference(first, 7, fields[5]),
+        difference("type", structured.toString(), fields[6]),
+        difference("merged", statisticsToString(merged), fields[7]), bytesDifference(merged, 7, fields[8]),
+        difference("mixed", statisticsToString(mixed), fields[9]),
+        difference("started", statisticsToString(started), fields[10])];
+    for (i in 11..fields.length()) {
+        found.push(extractDifference(first, fields[i]));
+    }
+    return found.join("");
+}
+
+func sketchDifference(fields: list[string]): string {
+    let n = fields[1].to_int();
+    let step = fields[2].to_int();
+    let t = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let stats = emptyColumnStatistics(t);
+    let distinct = stats.distinctStatistics();
+    let hashes = Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+    var at = 0;
+    while (at < n) {
+        let count = if (n - at < STANDARD_VECTOR_SIZE) { n - at } else { STANDARD_VECTOR_SIZE };
+        let v = Vector(t);
+        for (i in 0..count) {
+            store64(v.data + i * 8, (at + i) / step);
+        }
+        if (at == 0 and count > 3) {
+            flatSetNull(v, 2);
+        }
+        if (at / STANDARD_VECTOR_SIZE % 2 == 1) {
+            distinct.update(v, count, hashes);
+        } else {
+            stats.updateDistinct(v, count, hashes);
+        }
+        at = at + count;
+    }
+    let source = BinaryDeserializer(streamOfHex(fields[5]));
+    var back = "";
+    safe {
+        source.onObjectBegin();
+        let read = readColumnStatistics(source, t);
+        source.onObjectEnd();
+        back = columnBytes(read, 7);
+    }
+    let copied = stats.copy();
+    # the hash of 0 is 0, which the old sketch has as 52 zeros and not 58
+    let kept = fields[4].replace("026500403b", "0265004034");
+    return [difference("count", distinct.count().to_string(), fields[3]),
+        difference("new sketch", columnBytes(copied, 7), fields[4]),
+        difference("old sketch", columnBytes(stats, 1), fields[5]),
+        difference("old sketch read", back, kept)].join("");
+}
+
+func geometryDifference(fields: list[string]): string {
+    let t = LogicalType(LOGICAL_TYPE_ID_GEOMETRY);
+    let boolean = LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+    let noTypes: list[LogicalType] = [];
+    let values = valuesOf(fields[1]);
+    let stats = mergedConstants(t, values);
+    var found = "";
+    for (i in 2..fields.length()) {
+        let parts = fields[i].split("=");
+        let constant = valueOf(parts[0]);
+        var got = "";
+        for (k in 0..4) {
+            let a: Expression = BoundConstantExpression(constant);
+            let b: Expression = BoundReferenceExpression("", t, 0);
+            var children: list[Expression] = [];
+            if (k % 2 == 0) {
+                children.push(a);
+                children.push(b);
+            } else {
+                children.push(b);
+                children.push(a);
+            }
+            let name = if (k < 2) { "&&" } else { "st_other" };
+            let function = ScalarFunction(name, noTypes, boolean, UnboundBody());
+            let e = BoundFunctionExpression(boolean, function, children, NoFunctionData());
+            got = got + checkGeometryZonemap(stats, e).to_string();
+        }
+        found = found + difference("predicate " + constant.toString(), got, parts[1]);
+    }
+    return found;
+}
+
+## What is not as in the reference: "" when nothing is.
+pub func statisticsDifference(line: string): string {
+    let fields = line.split("\t");
+    let kind = fields[0];
+    if (kind == "v") {
+        return valuesDifference(fields);
+    }
+    if (kind == "s") {
+        return shreddingDifference(fields);
+    }
+    return if (kind == "h") { sketchDifference(fields) } else { geometryDifference(fields) };
+}

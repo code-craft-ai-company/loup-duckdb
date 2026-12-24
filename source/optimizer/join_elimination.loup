@@ -1,0 +1,366 @@
+@mode(host.dual)
+
+# Takes outer joins out of which nothing but the columns of the outer side is used, where a row of the outer side finds
+# at most one of the inner side.
+# Upstream: src/optimizer/join_elimination.cpp, src/include/duckdb/optimizer/join_elimination.hpp.
+
+from common.engine_enums import (DISTINCT_TYPE_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_LEFT, JOIN_TYPE_RIGHT, JOIN_TYPE_SINGLE);
+from common.unordered_order import (unorderedOrder);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_distinct import (LogicalDistinct);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_projection import (LogicalProjection);
+
+## Columns of one table that no two rows have the same of.
+class DistinctGroup {
+    pub let tableIndex: int;
+    pub var columns: list[int] = [];
+
+    pub func constructor(tableIndex: int) { this.tableIndex = tableIndex; }
+
+    pub safe func add(column: int) {
+        let me = this;
+        if (not me.columns.contains(column)) {
+            me.columns.push(column);
+        }
+    }
+}
+
+## DistinctGroupRef: what a projection passes on of a group.
+class PassedGroup {
+    pub let source: DistinctGroup;
+    pub let passed: DistinctGroup;
+    var missing: list[int];
+
+    pub func constructor(source: DistinctGroup, projection: int) {
+        this.source = source;
+        this.passed = DistinctGroup(projection);
+        this.missing = source.columns;
+    }
+
+    pub safe func add(column: int, place: int) {
+        let me = this;
+        me.passed.add(place);
+        var rest: list[int] = [];
+        for (one in me.missing) {
+            if (one != column) {
+                rest.push(one);
+            }
+        }
+        me.missing = rest;
+    }
+
+    pub func isComplete(): bool { return this.missing.length() == 0; }
+}
+
+## The number of the column that an expression is, None for other expressions.
+func referencedColumn(expression: Expression): ColumnBinding? {
+    if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        return None;
+    }
+    let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+    return Some(column.binding);
+}
+
+class TableReferences : LogicalOperatorVisitor {
+    pub var tables: list[int] = [];
+
+    pub func constructor(tables: list[int]) {
+        super();
+        this.tables = tables;
+    }
+
+    pub override modifier func visitReplace(expression: Expression): Expression {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            if (not this.tables.contains(column.binding.tableIndex)) {
+                this.tables.push(column.binding.tableIndex);
+            }
+        }
+        return super.visitReplace(expression);
+    }
+}
+
+## JoinElimination with its PipelineInfo: a part of the plan down to the first join or operator with several children.
+class JoinPipeline {
+    let references: TableReferences;
+    pub var groups: list[DistinctGroup];
+    ## Whether a scan has filters of its own, which the inner side of a join must not have.
+    pub var hasFilter: bool = false;
+    ## The parent of the join at the end; None: the part does not end in a join.
+    var joinParent: LogicalOperator? = None;
+    ## Of the join: the left and the right side.
+    var sides: list[JoinPipeline] = [];
+    ## Of the operator with several children.
+    var children: list[JoinPipeline] = [];
+
+    pub func constructor(tables: list[int], groups: list[DistinctGroup]) {
+        this.references = TableReferences(tables);
+        this.groups = groups;
+    }
+
+    ## CreateChildren
+    func childPipeline(root: LogicalOperator): JoinPipeline {
+        let out = JoinPipeline(this.references.tables, this.groups);
+        out.collect(root, None);
+        return out;
+    }
+
+    safe func setGroup(group: DistinctGroup) {
+        let me = this;
+        var kept: list[DistinctGroup] = [];
+        for (one in me.groups) {
+            if (one.tableIndex != group.tableIndex) {
+                kept.push(one);
+            }
+        }
+        kept.push(group);
+        me.groups = kept;
+    }
+
+    func groupOfTable(tableIndex: int): DistinctGroup? {
+        for (one in this.groups) {
+            if (one.tableIndex == tableIndex) {
+                return Some(one);
+            }
+        }
+        return None;
+    }
+
+    ## The columns that these expressions are; nothing when one of them is none, or one of another table.
+    func addTargets(targets: list[Expression]) {
+        var columns: list[ColumnBinding] = [];
+        for (target in targets) {
+            match (referencedColumn(target)) {
+                Some(binding) => {
+                    if (columns.length() > 0 and binding.tableIndex != columns[0].tableIndex) {
+                        return;
+                    }
+                    columns.push(binding);
+                }
+                None => { return; }
+            }
+        }
+        if (columns.length() == 0) {
+            return;
+        }
+        let group = DistinctGroup(columns[0].tableIndex);
+        for (column in columns) {
+            group.add(column.columnIndex);
+        }
+        this.setGroup(group);
+    }
+
+    func addGroupBy(aggregate: LogicalAggregate) {
+        if (aggregate.groupingSets.length() > 1 or aggregate.groups.length() == 0) {
+            return;
+        }
+        let group = DistinctGroup(aggregate.groupIndex);
+        for (i in 0..aggregate.groups.length()) {
+            group.add(i);
+        }
+        this.setGroup(group);
+    }
+
+    ## What a DISTINCT above the projection says of the columns below it.
+    func addBelow(projection: LogicalProjection) {
+        match (this.groupOfTable(projection.tableIndex)) {
+            Some(group) => {
+                var targets: list[Expression] = [];
+                for (column in group.columns) {
+                    let target = projection.expressions[column];
+                    targets.push(target);
+                }
+                this.addTargets(targets);
+            }
+            None => {}
+        }
+    }
+
+    ## Of all groups that are below the projection, the ones that it passes on whole.
+    func addAbove(projection: LogicalProjection) {
+        var passed: list[PassedGroup] = [];
+        var tables: list[int] = [];
+        for (i in 0..projection.expressions.length()) {
+            let expression = projection.expressions[i];
+            match (referencedColumn(expression)) {
+                Some(binding) => {
+                    match (this.groupOfTable(binding.tableIndex)) {
+                        Some(group) => {
+                            var at = tables.index_of(binding.tableIndex);
+                            if (at < 0) {
+                                at = tables.length();
+                                tables.push(binding.tableIndex);
+                                passed.push(PassedGroup(group, projection.tableIndex));
+                            }
+                            passed[at].add(binding.columnIndex, i);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        for (at in unorderedOrder(tables)) {
+            let one = passed[at];
+            if (one.isComplete()) {
+                this.setGroup(one.passed);
+            }
+        }
+    }
+
+    ## OptimizeChildren
+    pub safe func collect(op: LogicalOperator, parent: LogicalOperator?) {
+        let me = this;
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+            if (parent == None) {
+                return;
+            }
+            me.joinParent = parent;
+            for (i in 0..2) {
+                let side = op.children[i];
+                me.sides.push(me.childPipeline(side));
+            }
+            return;
+        }
+        me.references.visitOperatorExpressions(op);
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT) {
+            let distinct: LogicalDistinct = op as LogicalDistinct;
+            if (distinct.distinctType == DISTINCT_TYPE_DISTINCT) {
+                me.addTargets(distinct.distinctTargets);
+            }
+        } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            me.addGroupBy(op as LogicalAggregate);
+        } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            me.addBelow(op as LogicalProjection);
+        } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            let get: LogicalGet = op as LogicalGet;
+            if (get.tableFilters.filters.length() > 0) {
+                me.hasFilter = true;
+            }
+        }
+        if (op.children.length() == 1) {
+            let child = op.children[0];
+            me.collect(child, Some(op));
+        } else {
+            for (i in 0..op.children.length()) {
+                let child = op.children[i];
+                me.children.push(me.childPipeline(child));
+            }
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            me.addAbove(op as LogicalProjection);
+        }
+    }
+
+    ## ContainDistinctGroup
+    func hasWholeGroup(columns: list[ColumnBinding]): bool {
+        match (this.groupOfTable(columns[0].tableIndex)) {
+            Some(group) => {
+                var used: list[int] = [];
+                for (column in columns) {
+                    if (column.tableIndex == group.tableIndex and group.columns.contains(column.columnIndex)
+                        and not used.contains(column.columnIndex)) {
+                        used.push(column.columnIndex);
+                    }
+                }
+                return used.length() == group.columns.length();
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Whether the conditions compare a whole group of the inner side for equality.
+    func joinsWholeGroup(join: LogicalComparisonJoin, inner: int): bool {
+        var columns: list[ColumnBinding] = [];
+        for (i in 0..join.conditions.length()) {
+            let condition = join.conditions[i];
+            let left = referencedColumn(condition.left);
+            let right = referencedColumn(condition.right);
+            if (condition.comparison != EXPRESSION_TYPE_COMPARE_EQUAL or left == None or right == None) {
+                return false;
+            }
+            let own = if (inner == 0) { left } else { right };
+            match (own) {
+                Some(binding) => { columns.push(binding); }
+                None => {}
+            }
+        }
+        return this.hasWholeGroup(columns);
+    }
+
+    ## The end of TryEliminateJoin: takes the join out from under its parent, if it can.
+    func eliminate(parent: LogicalOperator) {
+        let below = parent.children[0];
+        let join: LogicalComparisonJoin = below as LogicalComparisonJoin;
+        let kind = join.joinType;
+        if (kind != JOIN_TYPE_LEFT and kind != JOIN_TYPE_SINGLE and kind != JOIN_TYPE_RIGHT) {
+            return;
+        }
+        let inner = if (kind == JOIN_TYPE_RIGHT) { 0 } else { 1 };
+        let innerSide = this.sides[inner];
+        if (innerSide.hasFilter) {
+            return;
+        }
+        let innerChild = join.children[inner];
+        for (binding in innerChild.columnBindings()) {
+            if (this.references.tables.contains(binding.tableIndex)) {
+                return;
+            }
+        }
+        for (group in innerSide.groups) {
+            this.setGroup(group);
+        }
+        if (this.groups.length() == 0) {
+            return;
+        }
+        let outerChild = join.children[1 - inner];
+        if (kind != JOIN_TYPE_SINGLE and not this.joinsWholeGroup(join, inner)) {
+            let outerBindings = outerChild.columnBindings();
+            if (not this.hasWholeGroup(outerBindings)) {
+                return;
+            }
+        }
+        replaceFirstChild(parent, outerChild);
+    }
+
+    ## TryEliminateJoin: from the bottom up.
+    pub func eliminateAll() {
+        for (child in this.children) {
+            child.eliminateAll();
+        }
+        match (this.joinParent) {
+            Some(parent) => {
+                for (side in this.sides) {
+                    side.eliminateAll();
+                }
+                this.eliminate(parent);
+            }
+            None => {}
+        }
+    }
+}
+
+safe func replaceFirstChild(op: LogicalOperator, child: LogicalOperator) {
+    let changed = op;
+    changed.setChildAt(0, child);
+}
+
+## Optimize. The root of the plan stays: a join that has no parent is not looked at.
+pub func eliminateJoins(plan: LogicalOperator) {
+    let pipeline = JoinPipeline([], []);
+    pipeline.collect(plan, None);
+    pipeline.eliminateAll();
+}

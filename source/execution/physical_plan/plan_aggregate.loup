@@ -1,0 +1,353 @@
+@mode(host.dual)
+
+# Upstream: src/execution/physical_plan/plan_aggregate.cpp, src/execution/physical_plan/plan_distinct.cpp, and the end
+# of src/execution/physical_plan/plan_set_operation.cpp.
+# Not ported here yet: aggregates with an order (E10.9), PhysicalPartitionedAggregate (E10.11).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (DISTINCT_TYPE_DISTINCT, TUPLE_DATA_VALIDITY_TYPE_CANNOT_HAVE_NULL_VALUES);
+from common.enum_util import (EXPRESSION_TYPE_BOUND_REF);
+from common.exception import (InternalException, NotImplementedException);
+from common.numeric import (subWrap);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64,
+    PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_UINT16, PHYSICAL_TYPE_UINT32, PHYSICAL_TYPE_UINT64, PHYSICAL_TYPE_UINT8);
+from common.types.value import (maximumValue, minimumValue);
+from execution.operator.aggregate.grouped_aggregate_data import (aggregateAt);
+from execution.operator.aggregate.physical_hash_aggregate import (PhysicalHashAggregate);
+from execution.operator.aggregate.physical_perfecthash_aggregate import (PhysicalPerfectHashAggregate);
+from execution.operator.aggregate.physical_ungrouped_aggregate import (PhysicalUngroupedAggregate);
+from execution.operator.projection.physical_projection import (PhysicalProjection);
+from execution.physical_operator import (PhysicalOperator);
+from execution.physical_plan.plan_base import (planChild, PlanGeneratorBase);
+from function.aggregate.distributive.first_last_any import (firstFunctionOf);
+from function.function_binder import (FunctionBinder);
+from optimizer.rule import (RuleOutcome);
+from optimizer.rule.ordered_aggregate_optimizer import (optimizeOrderedAggregate);
+from planner.bound_result_modifier import (copyBoundOrders, simplifiedOrders);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_distinct import (LogicalDistinct);
+from storage.statistics.numeric_stats import (hasMinMax, statisticsNumber);
+
+## The aggregates and groups read columns only, and a projection below computes these.
+class ExtractedExpressions {
+    pub var groups: list[Expression] = [];
+    ## What the projection computes.
+    var columns: list[Expression] = [];
+    var types: list[LogicalType] = [];
+
+    pub func constructor() {}
+
+    pub safe func column(expression: Expression): Expression {
+        let me = this;
+        let reference = BoundReferenceExpression("", expression.returnType, me.columns.length());
+        me.types.push(expression.returnType);
+        me.columns.push(expression);
+        return reference;
+    }
+
+    pub safe func addGroup(group: Expression) {
+        let me = this;
+        let reference = me.column(group);
+        me.groups.push(reference);
+    }
+
+    pub func projection(child: PhysicalOperator): PhysicalOperator {
+        if (this.columns.length() == 0) {
+            return child;
+        }
+        let made = PhysicalProjection(this.types, this.columns, child.estimatedCardinality);
+        made.addChild(child);
+        return made;
+    }
+}
+
+## BindSortedAggregate, as far as it is only about dropping orders.
+func dropOrders(context: ClientContextBase, aggregate: BoundAggregateExpression, groups: list[Expression],
+    groupingSets: list[list[int]]) {
+    if (aggregate.orders.length() == 0 or aggregate.children.length() == 0) {
+        return;
+    }
+    if (context.enableOptimizer()) {
+        let changed = aggregate;
+        let left = simplifiedOrders(aggregate.orders, groups, groupingSets);
+        safe {
+            changed.setOrders(left);
+        }
+        if (left.length() == 0) {
+            return;
+        }
+    }
+    throw NotImplementedException("Aggregates with an order are not ported yet");
+}
+
+## ExtractAggregateExpressions; the aggregates change in place.
+func extractExpressions(context: ClientContextBase, aggregates: list[Expression], groups: list[Expression],
+    groupingSets: list[list[int]]): ExtractedExpressions {
+    let out = ExtractedExpressions();
+    for (i in 0..aggregates.length()) {
+        let aggregate = aggregateAt(aggregates, i);
+        dropOrders(context, aggregate, groups, groupingSets);
+    }
+    for (i in 0..groups.length()) {
+        out.addGroup(groups[i]);
+    }
+    for (i in 0..aggregates.length()) {
+        let aggregate = aggregateAt(aggregates, i);
+        var children: list[Expression] = [];
+        for (k in 0..aggregate.children.length()) {
+            let reference = out.column(aggregate.children[k]);
+            children.push(reference);
+        }
+        safe {
+            aggregate.setChildren(children);
+        }
+        match (aggregate.filter) {
+            Some(filter) => {
+                let reference = out.column(filter);
+                safe {
+                    aggregate.setFilter(Some(reference));
+                }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+
+func isPerfectType(physical: int): bool {
+    return isSmallType(physical) or physical == PHYSICAL_TYPE_INT32 or physical == PHYSICAL_TYPE_INT64
+        or physical == PHYSICAL_TYPE_UINT32 or physical == PHYSICAL_TYPE_UINT64;
+}
+
+## Those that need no statistics.
+func isSmallType(physical: int): bool {
+    return physical == PHYSICAL_TYPE_INT8 or physical == PHYSICAL_TYPE_INT16 or physical == PHYSICAL_TYPE_UINT8
+        or physical == PHYSICAL_TYPE_UINT16;
+}
+
+## What a perfect hash table needs to know of each group.
+class PerfectGroups {
+    pub var minima: list[int] = [];
+    pub var requiredBits: list[int] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(least: int, bits: int) {
+        let me = this;
+        me.minima.push(least);
+        me.requiredBits.push(bits);
+    }
+}
+
+## RequiredBitsForValue
+func requiredBitsFor(value: int): int {
+    var left = value;
+    var bits = 0;
+    while (left > 0) {
+        left = left >> 1;
+        bits = bits + 1;
+    }
+    return bits;
+}
+
+## CanUsePerfectHashAggregate; `out` gets what it needs.
+func canUsePerfectHash(context: ClientContextBase, op: LogicalAggregate, out: PerfectGroups): bool {
+    if (op.groupingSets.length() > 1 or op.groupingFunctions.length() > 0) {
+        return false;
+    }
+    var total = 0;
+    for (i in 0..op.groups.length()) {
+        let t = op.groups[i].returnType;
+        let physical = t.internalType();
+        if (not isPerfectType(physical)) {
+            return false;
+        }
+        var least = 0;
+        var largest = 0;
+        var isKnown = false;
+        if (i < op.groupStats.length()) {
+            match (op.groupStats[i]) {
+                Some(stats) => {
+                    if (not hasMinMax(stats)) {
+                        return false;
+                    }
+                    least = stats.least.lower;
+                    largest = stats.largest.lower;
+                    isKnown = true;
+                }
+                None => {}
+            }
+        }
+        if (not isKnown) {
+            if (not isSmallType(physical)) {
+                return false;
+            }
+            least = statisticsNumber(minimumValue(t)).lower;
+            largest = statisticsNumber(maximumValue(t)).lower;
+        }
+        # the bits of a UBIGINT, for which the difference is right as well
+        let range = subWrap(largest, least);
+        if (range < 0 or range >= 2147483647) {
+            return false;
+        }
+        # one for NULL, and one since the smallest value counts too
+        let bits = requiredBitsFor(range + 2);
+        out.add(least, bits);
+        total = total + bits;
+        if (total > context.perfectHashThreshold()) {
+            return false;
+        }
+    }
+    for (i in 0..op.expressions.length()) {
+        if (aggregateAt(op.expressions, i).isDistinct()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func haveSimpleUpdates(aggregates: list[Expression]): bool {
+    for (i in 0..aggregates.length()) {
+        if (not aggregateAt(aggregates, i).function.body.hasSimpleUpdate()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func areGroupsValid(op: LogicalAggregate): bool {
+    for (i in 0..op.groups.length()) {
+        if (i >= op.groupStats.length()) {
+            return false;
+        }
+        match (op.groupStats[i]) {
+            Some(stats) => {
+                if (stats.hasNull) {
+                    return false;
+                }
+            }
+            None => { return false; }
+        }
+    }
+    return true;
+}
+
+func aggregateAbove(op: LogicalAggregate, context: ClientContextBase, groups: list[Expression]): PhysicalOperator {
+    let distinctValid = op.distinctValidity == TUPLE_DATA_VALIDITY_TYPE_CANNOT_HAVE_NULL_VALUES;
+    if (groups.length() == 0 and op.groupingSets.length() <= 1) {
+        if (haveSimpleUpdates(op.expressions)) {
+            return PhysicalUngroupedAggregate(op.types, op.expressions, op.estimatedCardinality, distinctValid);
+        }
+        return PhysicalHashAggregate(op.types, op.expressions, [], op.estimatedCardinality);
+    }
+    let perfect = PerfectGroups();
+    if (canUsePerfectHash(context, op, perfect)) {
+        return PhysicalPerfectHashAggregate(op.types, op.expressions, groups, perfect.minima, perfect.requiredBits,
+            op.estimatedCardinality);
+    }
+    let allValid = areGroupsValid(op);
+    return PhysicalHashAggregate(op.types, op.expressions, groups, op.estimatedCardinality, op.groupingSets,
+        op.groupingFunctions, allValid, distinctValid);
+}
+
+pub func planAggregate(generator: PlanGeneratorBase, op: LogicalAggregate): PhysicalOperator {
+    let child = planChild(generator, op, 0);
+    let context = generator.context;
+    let extracted = extractExpressions(context, op.expressions, op.groups, op.groupingSets);
+    let below = extracted.projection(child);
+    let made = aggregateAbove(op, context, extracted.groups);
+    made.addChild(below);
+    return made;
+}
+
+# ---- DISTINCT
+
+## The first value of a column in each group.
+func firstOf(context: ClientContextBase, op: LogicalDistinct, t: LogicalType, column: int): Expression {
+    let value: Expression = BoundReferenceExpression("", t, column);
+    let children: list[Expression] = [value];
+    let binder = FunctionBinder(context);
+    let function = firstFunctionOf(t);
+    let call = binder.bindAggregateFunction(function, children);
+    match (op.orderBy) {
+        Some(order) => {
+            let orders = copyBoundOrders(order.orders);
+            safe {
+                call.setOrders(orders);
+            }
+        }
+        None => {}
+    }
+    if (context.enableOptimizer()) {
+        let outcome = RuleOutcome();
+        optimizeOrderedAggregate(context, call, op.distinctTargets, [], outcome);
+        match (outcome.replacement) {
+            Some(better) => { return better; }
+            None => {}
+        }
+    }
+    return call;
+}
+
+pub func planDistinct(generator: PlanGeneratorBase, op: LogicalDistinct): PhysicalOperator {
+    let child = planChild(generator, op, 0);
+    let types = child.types;
+    let groupCount = op.distinctTargets.length();
+    var groupOf: dict[int, int] = {};
+    var aggregateTypes: list[LogicalType] = [];
+    for (i in 0..groupCount) {
+        let target = op.distinctTargets[i];
+        if (target.exprType == EXPRESSION_TYPE_BOUND_REF) {
+            groupOf[(target as BoundReferenceExpression).index] = i;
+        }
+        aggregateTypes.push(target.returnType);
+    }
+    var needsProjection = types.length() != groupCount;
+    var aggregates: list[Expression] = [];
+    var projections: list[Expression] = [];
+    for (i in 0..types.length()) {
+        if (groupOf.containsKey(i)) {
+            let group = groupOf[i];
+            let reference = BoundReferenceExpression("", types[i], group);
+            projections.push(reference);
+            if (group != i) {
+                needsProjection = true;
+            }
+            continue;
+        }
+        if (op.distinctType == DISTINCT_TYPE_DISTINCT and op.orderBy != None) {
+            throw InternalException("Entry that is not a group, but not a DISTINCT ON aggregate");
+        }
+        let first = firstOf(generator.context, op, types[i], i);
+        let reference = BoundReferenceExpression("", types[i], groupCount + aggregates.length());
+        projections.push(reference);
+        aggregateTypes.push(types[i]);
+        aggregates.push(first);
+        needsProjection = true;
+    }
+    let extracted = extractExpressions(generator.context, aggregates, op.distinctTargets, []);
+    let below = extracted.projection(child);
+    let grouped = PhysicalHashAggregate(aggregateTypes, aggregates, extracted.groups, below.estimatedCardinality);
+    grouped.addChild(below);
+    if (not needsProjection) {
+        return grouped;
+    }
+    let made = PhysicalProjection(types, projections, grouped.estimatedCardinality);
+    made.addChild(grouped);
+    return made;
+}
+
+## Every row once, for the set operations without ALL.
+pub func distinctRows(child: PhysicalOperator, types: list[LogicalType]): PhysicalOperator {
+    var groups: list[Expression] = [];
+    for (i in 0..child.types.length()) {
+        let reference = BoundReferenceExpression("", child.types[i], i);
+        groups.push(reference);
+    }
+    let made = PhysicalHashAggregate(types, [], groups, child.estimatedCardinality);
+    made.addChild(child);
+    return made;
+}

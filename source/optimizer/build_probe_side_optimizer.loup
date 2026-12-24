@@ -1,0 +1,232 @@
+@mode(host.dual)
+
+# Chooses which side of each join goes into the hash table: the one that needs less room for it, on the right.
+# Upstream: src/optimizer/build_probe_side_optimizer.cpp, src/include/duckdb/optimizer/build_probe_side_optimizer.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_GET);
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_SEMI, LOGICAL_TYPE_ID_UBIGINT);
+from common.enums.expression_type import (flipComparison);
+from common.enums.join_type import (hasInverseJoinType, inverseJoinType);
+from common.numeric import (mulWrap, unsignedToDouble);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_VARCHAR,
+    replaceTypes, TypeReplacer);
+from common.types.row.tuple_data_layout import (tupleDataLayout);
+from planner.column_binding import (ColumnBinding);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (estimateBelow, LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_join import (LogicalJoin);
+
+## For each column, those inside of others too.
+const COLUMN_COUNT_PENALTY: int = 2;
+const PREFER_RIGHT_DEEP_PENALTY: float = 0.15;
+## sizeof(ht_entry_t)
+const ENTRY_SIZE: int = 8;
+
+class TypePenalty : TypeReplacer {
+    pub var width: int = 0;
+
+    pub func constructor() { super(); }
+
+    safe func add(width: int) {
+        let me = this;
+        me.width = me.width + width + COLUMN_COUNT_PENALTY;
+    }
+
+    pub override func replace(t: LogicalType): LogicalType {
+        let physical = t.internalType();
+        if (physical == PHYSICAL_TYPE_VARCHAR) {
+            this.add(8);
+        } else if (physical == PHYSICAL_TYPE_LIST or physical == PHYSICAL_TYPE_ARRAY) {
+            this.add(32);
+        } else {
+            this.add(0);
+        }
+        return t;
+    }
+}
+
+## GetBuildSize: about how many bytes a hash table of these rows has.
+func buildSize(types: list[LogicalType], rows: int): float {
+    var columns = types;
+    # the hash
+    columns.push(LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+    let layout = tupleDataLayout(columns);
+    let penalty = TypePenalty();
+    for (columnType in columns) {
+        replaceTypes(columnType, penalty);
+    }
+    return unsignedToDouble(mulWrap(layout.rowWidth + penalty.width + 3 * ENTRY_SIZE, rows));
+}
+
+## ChildHasJoins: how many joins there are, along the left sides.
+func joinsBelow(op: LogicalOperator): int {
+    if (op.children.length() == 0) {
+        return 0;
+    }
+    let first = op.children[0];
+    let count = joinsBelow(first);
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN
+        or op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN
+        or op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+        let second = op.children[1];
+        return 1 + count + joinsBelow(second);
+    }
+    return count;
+}
+
+## FlipChildren
+safe func flipChildren(op: LogicalOperator) {
+    let changed = op;
+    let left = op.children[0];
+    let right = op.children[1];
+    changed.setChildAt(0, right);
+    changed.setChildAt(1, left);
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+        return;
+    }
+    let join: LogicalJoin = op as LogicalJoin;
+    join.setJoinType(inverseJoinType(join.joinType));
+    let leftMap = join.leftProjectionMap;
+    let rightMap = join.rightProjectionMap;
+    join.setProjectionMap(0, rightMap);
+    join.setProjectionMap(1, leftMap);
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN) {
+        let comparison: LogicalComparisonJoin = op as LogicalComparisonJoin;
+        var conditions: list[JoinCondition] = [];
+        for (condition in comparison.conditions) {
+            conditions.push(JoinCondition(condition.right, condition.left, flipComparison(condition.comparison)));
+        }
+        comparison.setConditions(conditions);
+    }
+}
+
+safe func estimatedRows(op: LogicalOperator): int {
+    let source = op;
+    return if (source.hasEstimatedCardinality) { source.estimatedCardinality } else { estimateBelow(source) };
+}
+
+pub class BuildProbeSideOptimizer : LogicalOperatorVisitor {
+    let context: ClientContextBase;
+    ## The columns of the tables of which the rows are to be changed (preferred_on_probe_side), which had better stay on
+    ## the left.
+    var preferred: dict[int, int] = {};
+
+    pub func constructor(context: ClientContextBase) {
+        super();
+        this.context = context;
+    }
+
+    ## GetRowidBindings
+    modifier func findRowIds(op: LogicalOperator) {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            let get: LogicalGet = op as LogicalGet;
+            var hasRowId = false;
+            for (id in get.columnIds.ids) {
+                hasRowId = hasRowId or id.isRowIdColumn();
+            }
+            if (hasRowId) {
+                for (binding in get.columnBindings()) {
+                    let number = binding.number();
+                    let count = if (this.preferred.containsKey(number)) { this.preferred[number] } else { 0 };
+                    this.preferred[number] = count + 1;
+                }
+            }
+        }
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            this.findRowIds(child);
+        }
+    }
+
+    ## The constructor of upstream.
+    pub modifier func start(plan: LogicalOperator) {
+        this.findRowIds(plan);
+        safe {
+            let changed = plan;
+            changed.resolveOperatorTypes();
+        }
+    }
+
+    ## ComputeOverlappingBindings
+    func countPreferred(op: LogicalOperator): int {
+        var count = 0;
+        var seen: list[int] = [];
+        for (binding in op.columnBindings()) {
+            let number = binding.number();
+            if (this.preferred.containsKey(number) and not seen.contains(number)) {
+                seen.push(number);
+                count = count + this.preferred[number];
+            }
+        }
+        return count;
+    }
+
+    ## TryFlipJoinChildren
+    func flipIfBetter(op: LogicalOperator): bool {
+        let left = op.children[0];
+        let right = op.children[1];
+        let leftRows = estimatedRows(left);
+        let rightRows = estimatedRows(right);
+        let leftCost = buildSize(left.types, leftRows);
+        var rightCost = buildSize(right.types, rightRows);
+        if (joinsBelow(right) == 0 and joinsBelow(left) > 0) {
+            # the rows of the left side are in memory already
+            rightCost = rightCost * (1.0 + PREFER_RIGHT_DEEP_PENALTY);
+        }
+        var isBetter = rightCost > leftCost;
+        if (leftRows == rightRows and this.preferred.length() > 0) {
+            let onLeft = this.countPreferred(left);
+            let onRight = this.countPreferred(right);
+            if ((isBetter and onLeft > onRight) or (not isBetter and onRight > onLeft)) {
+                isBetter = not isBetter;
+            }
+        }
+        if (isBetter) {
+            flipChildren(op);
+        }
+        return isBetter;
+    }
+
+    safe func visitJoin(op: LogicalOperator) {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            this.flipIfBetter(op);
+            return;
+        }
+        let join: LogicalJoin = op as LogicalJoin;
+        let isSemi = join.joinType == JOIN_TYPE_SEMI or join.joinType == JOIN_TYPE_ANTI;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN) {
+            if (not isSemi) {
+                # the maps come back when the lifetimes of the columns are looked at again
+                join.setProjectionMap(0, []);
+                join.setProjectionMap(1, []);
+                this.flipIfBetter(op);
+            }
+            return;
+        }
+        if (not hasInverseJoinType(join.joinType)) {
+            return;
+        }
+        let comparison: LogicalComparisonJoin = op as LogicalComparisonJoin;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+            comparison.setDelimFlipped(this.flipIfBetter(op));
+        } else if (not isSemi or (comparison.hasEquality() and not this.context.preferRangeJoins())) {
+            this.flipIfBetter(op);
+        }
+    }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN
+            or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ANY_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CROSS_PRODUCT) {
+            this.visitJoin(op);
+        }
+        this.visitOperatorChildren(op);
+    }
+}

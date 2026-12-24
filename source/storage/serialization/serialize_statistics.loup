@@ -1,0 +1,448 @@
+@mode(host.dual)
+
+# Statistics in database files, the WAL and plans.
+# Upstream: Serialize and Deserialize of the classes in src/storage/statistics, and DistinctStatistics of
+# src/storage/serialization/serialize_storage.cpp. They are here because writing a type needs the parser's classes.
+
+from common.engine_enums import (STATISTICS_TYPE_ARRAY_STATS, STATISTICS_TYPE_GEOMETRY_STATS,
+    STATISTICS_TYPE_LIST_STATS, STATISTICS_TYPE_NUMERIC_STATS, STATISTICS_TYPE_STRING_STATS,
+    STATISTICS_TYPE_STRUCT_STATS, STATISTICS_TYPE_VARIANT_STATS, variantStatsShreddingStateFromString,
+    variantStatsShreddingStateToChars);
+from common.enum_util import (LOGICAL_TYPE_ID_VARCHAR);
+from common.numeric import (byteSwap64);
+from common.operator.integer_access import (isSignedInteger);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.hugeint import (Hugeint);
+from common.types.hyperloglog import (HyperLogLog, readHyperLogLog);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_UINT128, physicalTypeSize);
+from common.types.value import (ValueBytes);
+from os.memory import (load64, store64);
+from storage.serialization.deserialize_parser import (ParserDeserializer);
+from storage.serialization.serialize_parser import (ParserSerializer);
+from storage.statistics.base_statistics import (BaseStatistics, StatisticsNumber, unknownStatistics,
+    unshreddedVariantType);
+from storage.statistics.column_statistics import (ColumnStatistics);
+from storage.statistics.distinct_statistics import (DistinctStatistics);
+from storage.statistics.geometry_stats import (GeometryStatsData);
+from storage.statistics.string_stats import (MAX_STRING_MINMAX_SIZE, setMaxPrefix, setMinPrefix);
+from storage.statistics.variant_stats import (isShredded, shreddedStats);
+
+# ---- numbers
+
+safe func writeNumber(s: Serializer, fieldId: int, tag: string, physical: int, isPresent: bool,
+    number: StatisticsNumber) {
+    let out = s;
+    out.onPropertyBegin(fieldId, tag);
+    out.onObjectBegin();
+    out.boolProperty(100, "has_value", isPresent);
+    if (isPresent) {
+        out.onPropertyBegin(101, "value");
+        writePlainNumber(out, physical, number);
+        out.onPropertyEnd();
+    }
+    out.onObjectEnd();
+    out.onPropertyEnd();
+}
+
+safe func writePlainNumber(s: Serializer, physical: int, number: StatisticsNumber) {
+    let out = s;
+    if (physical == PHYSICAL_TYPE_BOOL) {
+        out.writeBool(number.lower != 0);
+    } else if (physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128) {
+        out.writeHugeint(number.upper, number.lower, physical == PHYSICAL_TYPE_INT128);
+    } else if (physical == PHYSICAL_TYPE_FLOAT) {
+        out.writeFloat(number.real);
+    } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+        out.writeDouble(number.real);
+    } else if (isSignedInteger(physical)) {
+        out.writeSigned(number.lower);
+    } else {
+        out.writeUnsigned(number.lower);
+    }
+}
+
+safe func readPlainNumber(d: Deserializer, physical: int): StatisticsNumber {
+    let source = d;
+    var lower = 0;
+    var upper = 0;
+    var real = 0.0;
+    if (physical == PHYSICAL_TYPE_BOOL) {
+        lower = if (source.readBool()) { 1 } else { 0 };
+    } else if (physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128) {
+        let number: Hugeint = source.readHugeint(physical == PHYSICAL_TYPE_INT128);
+        lower = number.lower;
+        upper = number.upper;
+    } else if (physical == PHYSICAL_TYPE_FLOAT) {
+        real = source.readFloat();
+    } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+        real = source.readDouble();
+    } else if (isSignedInteger(physical)) {
+        lower = source.readSigned(physicalTypeSize(physical) * 8);
+    } else {
+        lower = source.readUnsigned(physicalTypeSize(physical) * 8);
+    }
+    return StatisticsNumber(lower = lower, upper = upper, real = real);
+}
+
+safe func writeNumbers(s: Serializer, stats: BaseStatistics) {
+    let physical = stats.valueType.internalType();
+    # upstream has the two names the wrong way round
+    writeNumber(s, 200, "max", physical, stats.hasMin, stats.least);
+    writeNumber(s, 201, "min", physical, stats.hasMax, stats.largest);
+}
+
+safe func readNumbers(d: Deserializer, stats: BaseStatistics) {
+    let source = d;
+    let target = stats;
+    let physical = stats.valueType.internalType();
+    source.onPropertyBegin(200, "max");
+    source.onObjectBegin();
+    target.hasMin = source.boolProperty(100, "has_value");
+    if (target.hasMin) {
+        source.onPropertyBegin(101, "value");
+        target.least = readPlainNumber(source, physical);
+        source.onPropertyEnd();
+    }
+    source.onObjectEnd();
+    source.onPropertyEnd();
+    source.onPropertyBegin(201, "min");
+    source.onObjectBegin();
+    target.hasMax = source.boolProperty(100, "has_value");
+    if (target.hasMax) {
+        source.onPropertyBegin(101, "value");
+        target.largest = readPlainNumber(source, physical);
+        source.onPropertyEnd();
+    }
+    source.onObjectEnd();
+    source.onPropertyEnd();
+}
+
+# ---- strings
+
+safe func writeStrings(s: Serializer, stats: BaseStatistics) {
+    let out = s;
+    let bytes = ValueBytes(MAX_STRING_MINMAX_SIZE);
+    store64(bytes.address, byteSwap64(stats.least.lower));
+    out.dataProperty(200, "min", bytes.address, MAX_STRING_MINMAX_SIZE);
+    store64(bytes.address, byteSwap64(stats.largest.lower));
+    out.dataProperty(201, "max", bytes.address, MAX_STRING_MINMAX_SIZE);
+    out.boolProperty(202, "has_unicode", stats.hasUnicode);
+    out.boolProperty(203, "has_max_string_length", stats.hasMaxStringLength);
+    out.unsignedProperty(204, "max_string_length", stats.maxStringLength);
+}
+
+safe func readStrings(d: Deserializer, stats: BaseStatistics) {
+    let source = d;
+    let bytes = ValueBytes(MAX_STRING_MINMAX_SIZE);
+    source.dataProperty(200, "min", bytes.address, MAX_STRING_MINMAX_SIZE);
+    setMinPrefix(stats, byteSwap64(load64(bytes.address)));
+    readStringsAfterMin(d, stats);
+}
+
+safe func readStringsAfterMin(d: Deserializer, stats: BaseStatistics) {
+    let source = d;
+    let target = stats;
+    let bytes = ValueBytes(MAX_STRING_MINMAX_SIZE);
+    source.dataProperty(201, "max", bytes.address, MAX_STRING_MINMAX_SIZE);
+    setMaxPrefix(target, byteSwap64(load64(bytes.address)));
+    target.hasUnicode = source.boolProperty(202, "has_unicode");
+    target.hasMaxStringLength = source.boolProperty(203, "has_max_string_length");
+    target.maxStringLength = source.unsignedProperty(204, "max_string_length");
+}
+
+# ---- geometries
+
+safe func realProperty(s: Serializer, fieldId: int, tag: string, value: float) {
+    let out = s;
+    out.onPropertyBegin(fieldId, tag);
+    out.writeDouble(value);
+    out.onPropertyEnd();
+}
+
+safe func readRealProperty(d: Deserializer, fieldId: int, tag: string): float {
+    let source = d;
+    source.onPropertyBegin(fieldId, tag);
+    let value = source.readDouble();
+    source.onPropertyEnd();
+    return value;
+}
+
+safe func writeGeometry(s: Serializer, data: GeometryStatsData) {
+    let out = s;
+    if (not out.shouldSerialize(7)) {
+        # what the spatial extension had before: strings of which nothing is known
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        let strings = unknownStatistics(text);
+        writeStrings(out, strings);
+        return;
+    }
+    let e = data.extent;
+    out.onPropertyBegin(300, "extent");
+    out.onObjectBegin();
+    realProperty(out, 101, "x_min", e.xMin);
+    realProperty(out, 102, "x_max", e.xMax);
+    realProperty(out, 103, "y_min", e.yMin);
+    realProperty(out, 104, "y_max", e.yMax);
+    realProperty(out, 105, "z_min", e.zMin);
+    realProperty(out, 106, "z_max", e.zMax);
+    realProperty(out, 107, "m_min", e.mMin);
+    realProperty(out, 108, "m_max", e.mMax);
+    out.onObjectEnd();
+    out.onPropertyEnd();
+    out.onPropertyBegin(301, "types");
+    out.onObjectBegin();
+    out.unsignedProperty(101, "types_xy", data.types & 255);
+    out.unsignedProperty(102, "types_xyz", (data.types >> 8) & 255);
+    out.unsignedProperty(103, "types_xym", (data.types >> 16) & 255);
+    out.unsignedProperty(104, "types_xyzm", (data.types >> 24) & 255);
+    out.onObjectEnd();
+    out.onPropertyEnd();
+    out.unsignedWithDefault(302, "flags", data.flags);
+}
+
+safe func readGeometry(d: Deserializer, data: GeometryStatsData) {
+    let source = d;
+    let target = data;
+    if (source.optionalProperty(200, "min")) {
+        # strings of an older version, which tell nothing of the geometries
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        let strings = unknownStatistics(text);
+        let bytes = ValueBytes(MAX_STRING_MINMAX_SIZE);
+        source.readDataPtr(bytes.address, MAX_STRING_MINMAX_SIZE);
+        source.onOptionalPropertyEnd(true);
+        readStringsAfterMin(source, strings);
+        let nothing = GeometryStatsData(true);
+        target.copyFrom(nothing);
+        return;
+    }
+    let e = target.extent;
+    source.onPropertyBegin(300, "extent");
+    source.onObjectBegin();
+    e.xMin = readRealProperty(source, 101, "x_min");
+    e.xMax = readRealProperty(source, 102, "x_max");
+    e.yMin = readRealProperty(source, 103, "y_min");
+    e.yMax = readRealProperty(source, 104, "y_max");
+    e.zMin = readRealProperty(source, 105, "z_min");
+    e.zMax = readRealProperty(source, 106, "z_max");
+    e.mMin = readRealProperty(source, 107, "m_min");
+    e.mMax = readRealProperty(source, 108, "m_max");
+    source.onObjectEnd();
+    source.onPropertyEnd();
+    source.onPropertyBegin(301, "types");
+    source.onObjectBegin();
+    let xy = source.unsignedProperty(101, "types_xy");
+    let xyz = source.unsignedProperty(102, "types_xyz");
+    let xym = source.unsignedProperty(103, "types_xym");
+    let xyzm = source.unsignedProperty(104, "types_xyzm");
+    source.onObjectEnd();
+    source.onPropertyEnd();
+    target.types = xy | (xyz << 8) | (xym << 16) | (xyzm << 24);
+    target.flags = source.unsignedWithDefault(302, "flags");
+}
+
+# ---- all kinds
+
+## BaseStatistics::Serialize
+pub safe func writeStatistics(s: Serializer, stats: BaseStatistics) {
+    let out = s;
+    out.boolProperty(100, "has_null", stats.hasNull);
+    out.boolProperty(101, "has_no_null", stats.hasNoNull);
+    out.unsignedProperty(102, "distinct_count", stats.distinctCount);
+    out.onPropertyBegin(103, "type_stats");
+    out.onObjectBegin();
+    let kind = stats.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        writeNumbers(out, stats);
+    } else if (kind == STATISTICS_TYPE_STRING_STATS) {
+        writeStrings(out, stats);
+    } else if (kind == STATISTICS_TYPE_LIST_STATS or kind == STATISTICS_TYPE_ARRAY_STATS) {
+        statisticsProperty(out, 200, "child_stats", stats.children[0]);
+    } else if (kind == STATISTICS_TYPE_STRUCT_STATS) {
+        out.onPropertyBegin(200, "child_stats");
+        out.onListBegin(stats.children.length());
+        for (i in 0..stats.children.length()) {
+            writeStatisticsObject(out, stats.children[i]);
+        }
+        out.onListEnd();
+        out.onPropertyEnd();
+    } else if (kind == STATISTICS_TYPE_GEOMETRY_STATS) {
+        match (stats.geometry) {
+            Some(data) => { writeGeometry(out, data); }
+            None => {}
+        }
+    } else if (kind == STATISTICS_TYPE_VARIANT_STATS) {
+        writeVariant(out, stats);
+    }
+    out.onObjectEnd();
+    out.onPropertyEnd();
+}
+
+safe func writeVariant(s: Serializer, stats: BaseStatistics) {
+    let out = s;
+    let state = stats.shreddingState;
+    out.enumProperty(200, "shredding_state", state, variantStatsShreddingStateToChars(state));
+    statisticsProperty(out, 225, "unshredded_stats", stats.children[0]);
+    if (isShredded(stats)) {
+        let shredded = shreddedStats(stats);
+        let types = ParserSerializer(out);
+        types.typeProperty(230, "shredded_type", shredded.valueType);
+        statisticsProperty(out, 235, "shredded_stats", shredded);
+    }
+}
+
+safe func writeStatisticsObject(s: Serializer, stats: BaseStatistics) {
+    let out = s;
+    out.onObjectBegin();
+    writeStatistics(out, stats);
+    out.onObjectEnd();
+}
+
+pub safe func statisticsProperty(s: Serializer, fieldId: int, tag: string, stats: BaseStatistics) {
+    let out = s;
+    out.onPropertyBegin(fieldId, tag);
+    writeStatisticsObject(out, stats);
+    out.onPropertyEnd();
+}
+
+## BaseStatistics::Deserialize, for a column of this type.
+pub safe func readStatistics(d: Deserializer, t: LogicalType): BaseStatistics {
+    let source = d;
+    let out = unknownStatistics(t);
+    out.hasNull = source.boolProperty(100, "has_null");
+    out.hasNoNull = source.boolProperty(101, "has_no_null");
+    out.distinctCount = source.unsignedProperty(102, "distinct_count");
+    source.onPropertyBegin(103, "type_stats");
+    source.onObjectBegin();
+    let kind = out.kind;
+    if (kind == STATISTICS_TYPE_NUMERIC_STATS) {
+        readNumbers(source, out);
+    } else if (kind == STATISTICS_TYPE_STRING_STATS) {
+        readStrings(source, out);
+    } else if (kind == STATISTICS_TYPE_LIST_STATS or kind == STATISTICS_TYPE_ARRAY_STATS) {
+        let child = out.children[0];
+        let read = readStatisticsProperty(source, 200, "child_stats", child.valueType);
+        child.copyFrom(read);
+    } else if (kind == STATISTICS_TYPE_STRUCT_STATS) {
+        source.onPropertyBegin(200, "child_stats");
+        for (i in 0..source.onListBegin()) {
+            let child = out.children[i];
+            source.onObjectBegin();
+            let read = readStatistics(source, child.valueType);
+            source.onObjectEnd();
+            child.copyFrom(read);
+        }
+        source.onListEnd();
+        source.onPropertyEnd();
+    } else if (kind == STATISTICS_TYPE_GEOMETRY_STATS) {
+        match (out.geometry) {
+            Some(data) => { readGeometry(source, data); }
+            None => {}
+        }
+    } else if (kind == STATISTICS_TYPE_VARIANT_STATS) {
+        readVariant(source, out);
+    }
+    source.onObjectEnd();
+    source.onPropertyEnd();
+    return out;
+}
+
+safe func readVariant(d: Deserializer, stats: BaseStatistics) {
+    let source = d;
+    let target = stats;
+    target.shreddingState = source.enumProperty(200, "shredding_state", variantStatsShreddingStateFromString);
+    let parts = unshreddedVariantType();
+    let unshredded = readStatisticsProperty(source, 225, "unshredded_stats", parts);
+    target.children[0].copyFrom(unshredded);
+    if (isShredded(target)) {
+        let types = ParserDeserializer(source);
+        let shreddedType = types.typeProperty(230, "shredded_type");
+        let shredded = readStatisticsProperty(source, 235, "shredded_stats", shreddedType);
+        target.shredded = Some(shredded);
+    }
+}
+
+pub safe func readStatisticsProperty(d: Deserializer, fieldId: int, tag: string, t: LogicalType): BaseStatistics {
+    let source = d;
+    source.onPropertyBegin(fieldId, tag);
+    source.onObjectBegin();
+    let out = readStatistics(source, t);
+    source.onObjectEnd();
+    source.onPropertyEnd();
+    return out;
+}
+
+# ---- distinct counts
+
+safe func writeDistinct(s: Serializer, stats: DistinctStatistics) {
+    let out = s;
+    out.unsignedWithDefault(100, "sample_count", stats.sampleCount);
+    out.unsignedWithDefault(101, "total_count", stats.totalCount);
+    out.optionalProperty(102, "log", false);
+    out.onNullableBegin(true);
+    out.onObjectBegin();
+    stats.log.write(out);
+    out.onObjectEnd();
+    out.onNullableEnd();
+    out.onOptionalPropertyEnd(true);
+}
+
+safe func readDistinct(d: Deserializer): DistinctStatistics {
+    let source = d;
+    let sampleCount = source.unsignedWithDefault(100, "sample_count");
+    let totalCount = source.unsignedWithDefault(101, "total_count");
+    var log = HyperLogLog();
+    if (source.optionalProperty(102, "log")) {
+        if (source.onNullableBegin()) {
+            source.onObjectBegin();
+            log = readHyperLogLog(source);
+            source.onObjectEnd();
+        }
+        source.onNullableEnd();
+        source.onOptionalPropertyEnd(true);
+    }
+    return DistinctStatistics(log, sampleCount, totalCount);
+}
+
+## ColumnStatistics::Serialize
+pub safe func writeColumnStatistics(s: Serializer, stats: ColumnStatistics) {
+    let out = s;
+    statisticsProperty(out, 100, "statistics", stats.statistics);
+    match (stats.distinct) {
+        Some(distinct) => {
+            out.optionalProperty(101, "distinct", false);
+            out.onNullableBegin(true);
+            out.onObjectBegin();
+            writeDistinct(out, distinct);
+            out.onObjectEnd();
+            out.onNullableEnd();
+            out.onOptionalPropertyEnd(true);
+        }
+        None => {
+            if (out.optionalProperty(101, "distinct", true)) {
+                out.onNullableBegin(false);
+                out.onNullableEnd();
+                out.onOptionalPropertyEnd(true);
+            }
+        }
+    }
+}
+
+## ColumnStatistics::Deserialize, for a column of this type.
+pub safe func readColumnStatistics(d: Deserializer, t: LogicalType): ColumnStatistics {
+    let source = d;
+    let statistics = readStatisticsProperty(source, 100, "statistics", t);
+    var distinct: DistinctStatistics? = None;
+    if (source.optionalProperty(101, "distinct")) {
+        if (source.onNullableBegin()) {
+            source.onObjectBegin();
+            let read = readDistinct(source);
+            distinct = Some(read);
+            source.onObjectEnd();
+        }
+        source.onNullableEnd();
+        source.onOptionalPropertyEnd(true);
+    }
+    return ColumnStatistics(statistics, distinct);
+}

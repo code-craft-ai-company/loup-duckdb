@@ -1,0 +1,178 @@
+@mode(host.dual)
+
+# The rows of a query that the client reads while it runs: tasks put chunks in and wait when there are too many.
+# Upstream: src/main/buffered_data/buffered_data.cpp, src/include/duckdb/main/buffered_data/buffered_data.hpp.
+# Where upstream has a weak pointer to the ClientContext, whoever reads hands over the RunningQuery, what the context
+# does for a query that is under way (E24.2); the buffer only knows whether it is closed.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (PENDING_EXECUTION_RESULT_BLOCKED, PENDING_EXECUTION_RESULT_EXECUTION_ERROR,
+    PENDING_EXECUTION_RESULT_EXECUTION_FINISHED, PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE,
+    PENDING_EXECUTION_RESULT_RESULT_NOT_READY, PENDING_EXECUTION_RESULT_RESULT_READY, STREAM_EXECUTION_RESULT_BLOCKED,
+    STREAM_EXECUTION_RESULT_CHUNK_NOT_READY, STREAM_EXECUTION_RESULT_CHUNK_READY,
+    STREAM_EXECUTION_RESULT_EXECUTION_CANCELLED, STREAM_EXECUTION_RESULT_EXECUTION_ERROR,
+    STREAM_EXECUTION_RESULT_EXECUTION_FINISHED, pendingExecutionResultToChars);
+from common.error_data import (ErrorData);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from main.query_result import (QueryResult);
+from platform.thread import (AtomicWord, Lock);
+
+## What a result needs of the query that makes its rows.
+pub abstract class RunningQuery {
+    pub let context: ClientContextBase;
+
+    pub func constructor(context: ClientContextBase) { this.context = context; }
+
+    ## LockContext: one thread at a time works for the client.
+    pub abstract func acquire(): void;
+
+    pub abstract func release(): void;
+
+    ## ClientContext::ExecuteTaskInternal: a step of the query, PendingExecutionResult. An error ends the query and goes
+    ## into the result.
+    pub abstract func executeTask(result: QueryResult): int;
+
+    ## ClientContext::WaitForTask
+    pub abstract func waitForTask(): void;
+
+    ## ClientContext::IsActiveResult: whether the query is still the one that the connection runs.
+    pub abstract func isActive(): bool;
+
+    ## ClientContext::ProcessError, and what an error makes of transaction and database.
+    pub func processError(error: ErrorData): ErrorData { return error; }
+
+    ## ClientContext::CleanupInternal: ends the query.
+    pub abstract func cleanup(error: ErrorData): void;
+}
+
+## Chunks, taken out in the order in which they were put in.
+pub class ChunkQueue {
+    var items: list[DataChunk] = [];
+    var first: int = 0;
+
+    pub func constructor() {}
+
+    pub func isEmpty(): bool { return this.first >= this.items.length(); }
+
+    pub safe func push(chunk: DataChunk) {
+        let me = this;
+        me.items.push(chunk);
+    }
+
+    pub safe func pop(): DataChunk {
+        let me = this;
+        let out = me.items[me.first];
+        # its place must not keep the rows
+        me.items[me.first] = DataChunk();
+        me.first = me.first + 1;
+        if (me.first >= me.items.length()) {
+            me.items = [];
+            me.first = 0;
+        }
+        return out;
+    }
+
+    ## Puts all chunks of the other behind its own.
+    pub safe func takeAll(other: ChunkQueue) {
+        let me = this;
+        for (i in other.first..other.items.length()) {
+            let chunk = other.items[i];
+            me.items.push(chunk);
+        }
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.items = [];
+        me.first = 0;
+    }
+}
+
+pub abstract class BufferedData {
+    ## The bytes that should be in the buffer at most.
+    pub let totalBufferSize: int;
+    pub let guard: Lock;
+    let closed: AtomicWord;
+
+    pub func constructor(context: ClientContextBase) {
+        this.totalBufferSize = context.streamingBufferSize();
+        this.guard = Lock();
+        this.closed = AtomicWord();
+    }
+
+    ## ExecuteTaskInternal: brings the query a step on, StreamExecutionResult.
+    pub abstract func executeTask(query: RunningQuery, result: QueryResult): int;
+
+    ## The next rows, none if there are none.
+    pub abstract func scan(): DataChunk?;
+
+    ## Lets waiting tasks go on if there is room.
+    pub abstract func unblockSinks(): void;
+
+    ## Forgets the tasks that wait, once the query has ended.
+    pub abstract func forgetSinks(): void;
+
+    pub func isClosed(): bool { return this.closed.load() != 0; }
+
+    pub func close() {
+        this.closed.store(1);
+        this.forgetSinks();
+    }
+
+    ## ReplenishBuffer: until there are rows to read or none will come any more.
+    pub func replenish(query: RunningQuery, result: QueryResult): int {
+        if (this.isClosed()) {
+            return STREAM_EXECUTION_RESULT_EXECUTION_CANCELLED;
+        }
+        var state = this.executeTask(query, result);
+        while (not isChunkReady(state)) {
+            if (state == STREAM_EXECUTION_RESULT_BLOCKED) {
+                this.unblockSinks();
+                query.waitForTask();
+            }
+            state = this.executeTask(query, result);
+        }
+        if (result.hasError()) {
+            this.close();
+        }
+        return state;
+    }
+
+    ## What is common to both kinds of ExecuteTaskInternal after a step that has not filled the buffer.
+    pub func stateAfter(result: QueryResult, state: int): int {
+        if (state == PENDING_EXECUTION_RESULT_BLOCKED or state == PENDING_EXECUTION_RESULT_RESULT_READY) {
+            return STREAM_EXECUTION_RESULT_BLOCKED;
+        }
+        if (result.hasError()) {
+            this.close();
+        }
+        if (state == PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE
+            or state == PENDING_EXECUTION_RESULT_RESULT_NOT_READY) {
+            return STREAM_EXECUTION_RESULT_CHUNK_NOT_READY;
+        }
+        if (state == PENDING_EXECUTION_RESULT_EXECUTION_FINISHED) {
+            return STREAM_EXECUTION_RESULT_EXECUTION_FINISHED;
+        }
+        if (state == PENDING_EXECUTION_RESULT_EXECUTION_ERROR) {
+            return STREAM_EXECUTION_RESULT_EXECUTION_ERROR;
+        }
+        throw InternalException("No conversion from PendingExecutionResult (" + pendingExecutionResultToChars(state)
+            + ") -> StreamExecutionResult");
+    }
+}
+
+## StreamQueryResult::IsChunkReady: whether waiting brings nothing more.
+pub func isChunkReady(state: int): bool {
+    return state == STREAM_EXECUTION_RESULT_CHUNK_READY or state == STREAM_EXECUTION_RESULT_EXECUTION_CANCELLED
+        or state == STREAM_EXECUTION_RESULT_EXECUTION_ERROR or state == STREAM_EXECUTION_RESULT_EXECUTION_FINISHED;
+}
+
+## A copy that does not change when the task goes on.
+pub func bufferedCopy(chunk: DataChunk): DataChunk {
+    let types = chunk.getTypes();
+    let out = DataChunk();
+    out.initialize(types);
+    chunk.copyTo(out);
+    return out;
+}

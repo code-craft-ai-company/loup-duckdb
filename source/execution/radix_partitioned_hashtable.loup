@@ -1,0 +1,920 @@
+@mode(host.dual)
+
+# Groups by a set of columns with many threads: each has a hash table of its own for what it reads, whose groups are in
+# partitions by the bits of their hash; at the end the partitions are combined one by one.
+# Upstream: src/execution/radix_partitioned_hashtable.cpp,
+# src/include/duckdb/execution/radix_partitioned_hashtable.hpp (docs/design/aggregates.md).
+#
+# With one or two threads the tables grow. With more they have a fixed size, and are left (`abandon`) when they are
+# full. When memory gets short the rows go to more partitions, whose blocks can go to disk ("external").
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT);
+from common.enums.memory_tag import (MEMORY_TAG_HASH_TABLE);
+from common.numeric import (nextPowerOfTwo);
+from common.radix_partitioning import (partitionCountOf, radixBitsOf, radixBitsOfCount, RadixPartitionedTupleData);
+from common.row_operations.row_aggregate import (destroyRowStates, finalizeEmptyStates, finalizeRowStates);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleData);
+from common.types.row.tuple_data_collection import (TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_layout import (TupleDataLayout, tupleDataLayout);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_DESTROY_AFTER_DONE, PIN_PROPERTIES_UNPIN_AFTER_DONE,
+    TupleDataScanState);
+from common.types.value import (integerValue, nullValue, Value);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.aggregate_hashtable import (capacityForCount, GroupedAggregateHashTable, HT_INITIAL_CAPACITY,
+    ProgressCell, resizeThresholdOf);
+from execution.memory_configuration import (managerOf, memoryConfigurationOf, threadsOf);
+from execution.operator.aggregate.aggregate_filter import (aggregateObjectsOf);
+from execution.operator.aggregate.grouped_aggregate_data import (columnIndexOf, GroupedAggregateData);
+from execution.physical_operator import (ExecutionContext);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorSinkInput, OperatorSourceInput);
+from execution.progress_data import (ProgressData);
+from parallel.interrupt import (InterruptState, StateWithBlockableTasks);
+from platform.thread import (AtomicWord);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.temporary_memory_manager import (TemporaryMemoryState);
+
+## With this many or fewer threads the hash tables grow (GROW_STRATEGY_THREAD_THRESHOLD).
+const GROW_THREADS: int = 2;
+## MAXIMUM_INITIAL_SINK_RADIX_BITS and MAXIMUM_FINAL_SINK_RADIX_BITS
+const MOST_INITIAL_BITS: int = 4;
+const MOST_BITS: int = 8;
+## Wide rows have fewer partitions, for the cache's sake (ROW_WIDTH_THRESHOLD_ONE and _TWO).
+const WIDE_ROW: int = 32;
+const VERY_WIDE_ROW: int = 64;
+## A partition with more than this part of a block makes for more partitions, of so many more bits.
+const BLOCK_FILL_FACTOR: float = 0.5;
+const REPARTITION_BITS: int = 2;
+## After so many rows a thread looks at how well its table works.
+const ADAPTIVITY_THRESHOLD: int = 1048576;
+## SKIP_LOOKUP_UNIQUE_PERCENTAGE_THRESHOLD and CAPACITY_INCREASE_DEDUPLICATION_RATE_THRESHOLD
+const SKIP_LOOKUP_RATE: float = 0.95;
+const CAPACITY_INCREASE_RATE: float = 2.0;
+
+## AggregatePartitionState
+const PARTITION_READY_TO_FINALIZE: int = 0;
+const PARTITION_FINALIZE_IN_PROGRESS: int = 1;
+const PARTITION_READY_TO_SCAN: int = 2;
+
+func smaller(a: int, b: int): int { return if (b < a) { b } else { a }; }
+
+func larger(a: int, b: int): int { return if (b > a) { b } else { a }; }
+
+# ---- the sink
+
+class AggregatePartition : StateWithBlockableTasks {
+    pub var state: int;
+    pub var data: TupleDataCollection;
+    pub let progress: ProgressCell;
+
+    pub func constructor(data: TupleDataCollection, state: int) {
+        super();
+        this.data = data;
+        this.state = state;
+        let progress = ProgressCell();
+        progress.set(if (state == PARTITION_READY_TO_SCAN) { 1.0 } else { 0.0 });
+        this.progress = progress;
+    }
+
+    pub safe func setState(state: int) {
+        let me = this;
+        me.state = state;
+    }
+
+    pub safe func setData(data: TupleDataCollection) {
+        let me = this;
+        me.data = data;
+    }
+}
+
+## RadixHTGlobalSinkState and RadixHTConfig
+class RadixGlobalSinkState : GlobalSinkState {
+    pub let context: ClientContextBase;
+    pub let layout: TupleDataLayout;
+    pub let memory: TemporaryMemoryState;
+    pub let minimumReservation: AtomicWord;
+    pub let threadCount: int;
+    pub let memoryLimit: int;
+    pub let blockAllocSize: int;
+    ## Whether memory got short.
+    let external: AtomicWord;
+    ## Threads that have put something in, and whether one of them is done.
+    let activeThreads: AtomicWord;
+    let anyCombined: AtomicWord;
+    ## How many bits the partitions are made of now.
+    let bits: AtomicWord;
+    pub let maximumBits: int;
+    ## SinkCapacity: the size of the tables at first.
+    pub let sinkCapacity: int;
+
+    var uncombined: PartitionedTupleData? = None;
+    ## What the states have outside of the rows is in these.
+    pub var arenas: list[ArenaAllocator] = [];
+    pub var arenaSize: int = 0;
+    pub var partitions: list[AggregatePartition] = [];
+    pub let finalizeDone: AtomicWord;
+    pub var scanPins: int = PIN_PROPERTIES_DESTROY_AFTER_DONE;
+    pub var countBefore: int = 0;
+    ## If no row is a group that is there already.
+    pub var largestPartition: int = 0;
+
+    pub func constructor(context: ClientContextBase, layout: TupleDataLayout) {
+        super();
+        let manager = managerOf(context);
+        let configuration = memoryConfigurationOf(context);
+        let memory = manager.temporaryMemory().register(configuration);
+        let threads = threadsOf(context);
+        let blockAllocSize = manager.usualBlockAllocSize();
+        let memoryLimit = manager.queryMaxMemory();
+        this.context = context;
+        this.layout = layout;
+        this.memory = memory;
+        this.threadCount = threads;
+        this.memoryLimit = memoryLimit;
+        this.blockAllocSize = blockAllocSize;
+        this.external = AtomicWord();
+        this.activeThreads = AtomicWord();
+        this.anyCombined = AtomicWord();
+        this.finalizeDone = AtomicWord();
+        let first = initialRadixBits(threads);
+        this.bits = AtomicWord(first);
+        let capacity = if (threads <= GROW_THREADS) { 262144 } else { 32768 };
+        this.sinkCapacity = capacity;
+        # with few threads there are more partitions only when memory gets short
+        var most = first;
+        if (threads > GROW_THREADS) {
+            most = MOST_BITS;
+            if (layout.rowWidth >= VERY_WIDE_ROW) {
+                most = MOST_BITS - 2;
+            } else if (layout.rowWidth >= WIDE_ROW) {
+                most = MOST_BITS - 1;
+            }
+            most = smaller(most, externalRadixBits(memoryLimit / 2, threads, blockAllocSize));
+        }
+        this.maximumBits = most;
+
+        # the least that it can work with
+        let rowsOfBlock = blockAllocSize / layout.rowWidth;
+        let partitionCount = partitionCountOf(most);
+        let rows = resizeThresholdOf(capacity) / partitionCount;
+        var blocks = (rows + rowsOfBlock) / rowsOfBlock;
+        if (not layout.allConstant) {
+            blocks = blocks + 1;
+        }
+        let least = threads * (partitionCount * blocks * blockAllocSize + capacity * 8);
+        this.minimumReservation = AtomicWord(least);
+        memory.setMinimumReservation(least);
+        memory.setSizeAndReserve(configuration, least);
+    }
+
+    pub func isExternal(): bool { return this.external.load() != 0; }
+
+    pub func radixBits(): int { return this.bits.load(); }
+
+    pub func addThread() { this.activeThreads.add(1); }
+
+    pub func setCombined() { this.anyCombined.store(1); }
+
+    ## GetThreadLimit
+    pub func threadLimit(): int { return this.memory.reservation() / this.threadCount / 10 * 8; }
+
+    ## ExternalRadixBits(true)
+    func bitsForReservation(): int {
+        return externalRadixBits(this.memory.reservation(), this.threadCount, this.blockAllocSize);
+    }
+
+    pub func setRadixBits(wanted: int) {
+        let most = smaller(this.maximumBits, this.bitsForReservation());
+        this.changeBits(smaller(wanted, most), false);
+    }
+
+    ## SetRadixBitsToExternal
+    pub func goExternal(): bool {
+        this.changeBits(this.bitsForReservation(), true);
+        return this.isExternal();
+    }
+
+    ## SetRadixBitsInternal
+    func changeBits(wanted: int, toExternal: bool) {
+        if (this.bits.load() > wanted or this.anyCombined.load() != 0) {
+            return;
+        }
+        this.acquire();
+        let known = this.bits.load();
+        if (known <= wanted and this.anyCombined.load() == 0) {
+            if (toExternal) {
+                let factor = partitionCountOf(wanted) / partitionCountOf(known);
+                this.minimumReservation.store(this.minimumReservation.load() * factor);
+                this.external.store(1);
+            }
+            this.bits.store(wanted);
+        }
+        this.release();
+    }
+
+    ## The rows of a thread that is done.
+    pub safe func addRows(rows: PartitionedTupleData, arena: ArenaAllocator) {
+        let me = this;
+        me.acquire();
+        try {
+            match (me.uncombined) {
+                Some(all) => { all.combine(rows); }
+                None => { me.uncombined = Some(rows); }
+            }
+            me.arenas.push(arena);
+            me.arenaSize = me.arenaSize + arena.allocationSize();
+        } finally {
+            me.release();
+        }
+    }
+
+    pub safe func addArena(arena: ArenaAllocator) {
+        let me = this;
+        me.arenas.push(arena);
+    }
+
+    pub safe func setScanPins(properties: int) {
+        let me = this;
+        me.scanPins = properties;
+    }
+
+    ## Finalize: makes the partitions.
+    pub safe func makePartitions() {
+        let me = this;
+        me.acquire();
+        match (me.uncombined) {
+            Some(all) => {
+                me.countBefore = all.count;
+                # one thread did it all in one table, which has every group once
+                let isSingle = not me.isExternal() and me.activeThreads.load() == 1 and me.threadCount == 1;
+                let state = if (isSingle) { PARTITION_READY_TO_SCAN } else { PARTITION_READY_TO_FINALIZE };
+                for (i in 0..all.partitionCount()) {
+                    let rows = all.partitions[i];
+                    let size = rows.sizeInBytes() + capacityForCount(rows.count) * 8;
+                    me.largestPartition = larger(me.largestPartition, size);
+                    let made = AggregatePartition(rows, state);
+                    me.partitions.push(made);
+                }
+                if (isSingle) {
+                    me.finalizeDone.store(me.partitions.length());
+                }
+            }
+            None => {}
+        }
+        me.uncombined = None;
+        me.memory.setMinimumReservation(me.arenaSize + me.largestPartition);
+        me.memory.setZero();
+        me.release();
+    }
+
+    ## Destroy: the states of rows that may be read more than once.
+    pub func destroyStates() {
+        if (this.scanPins == PIN_PROPERTIES_DESTROY_AFTER_DONE or this.countBefore == 0
+            or not this.layout.hasDestructor() or this.partitions.length() == 0) {
+            return;
+        }
+        let arena = this.arenas[this.arenas.length() - 1];
+        let data = AggregateInput(arena);
+        for (i in 0..this.partitions.length()) {
+            let rows = this.partitions[i].data;
+            if (rows.count > 0) {
+                let iterator = TupleDataChunkIterator(rows, PIN_PROPERTIES_DESTROY_AFTER_DONE, false);
+                while (true) {
+                    destroyRowStates(this.layout, iterator.rowLocations(), iterator.count(), data);
+                    if (not iterator.next()) {
+                        break;
+                    }
+                }
+                rows.reset();
+            }
+        }
+    }
+}
+
+## InitialSinkRadixBits
+func initialRadixBits(threads: int): int {
+    return smaller(radixBitsOfCount(nextPowerOfTwo(threads)), MOST_INITIAL_BITS);
+}
+
+## ExternalRadixBits: as many partitions as leave room for four blocks of each for every thread.
+func externalRadixBits(memoryLimit: int, threads: int, blockAllocSize: int): int {
+    let most = memoryLimit / threads / blockAllocSize / 4;
+    let bits = larger(radixBitsOf(most) - 1, initialRadixBits(threads));
+    if (most == 0 or bits == 0) {
+        return 1;
+    }
+    return smaller(bits, MOST_BITS);
+}
+
+## RadixHTLocalSinkState
+class RadixLocalSinkState : LocalSinkState {
+    pub var table: GroupedAggregateHashTable? = None;
+    ## The columns that it groups by.
+    pub let groups: DataChunk;
+    ## Whether the thread has looked at how well its table works.
+    pub var adapted: bool = false;
+    pub var sinkCapacity: int = 0;
+    ## The rows of tables that it has left, once memory got short.
+    pub var abandoned: RadixPartitionedTupleData? = None;
+
+    pub func constructor(groupTypes: list[LogicalType], hasGroups: bool) {
+        super();
+        let groups = DataChunk();
+        groups.initializeEmpty(groupTypes);
+        if (not hasGroups) {
+            let tinyint = LogicalType(LOGICAL_TYPE_ID_TINYINT);
+            let value = integerValue(tinyint, 42);
+            groups.data[0].referenceValue(value);
+        }
+        this.groups = groups;
+    }
+
+    pub safe func start(table: GroupedAggregateHashTable, capacity: int, adapted: bool) {
+        let me = this;
+        me.table = Some(table);
+        me.sinkCapacity = capacity;
+        me.adapted = adapted;
+    }
+
+    pub safe func finish() {
+        let me = this;
+        me.table = None;
+        me.abandoned = None;
+    }
+
+    pub safe func setAdapted() {
+        let me = this;
+        me.adapted = true;
+    }
+
+    pub safe func setCapacity(capacity: int) {
+        let me = this;
+        me.sinkCapacity = capacity;
+    }
+
+    pub safe func setAbandoned(rows: RadixPartitionedTupleData) {
+        let me = this;
+        me.abandoned = Some(rows);
+    }
+}
+
+func newPartitions(state: RadixGlobalSinkState, bits: int): RadixPartitionedTupleData {
+    let manager = managerOf(state.context);
+    return RadixPartitionedTupleData(manager, state.layout, MEMORY_TAG_HASH_TABLE, bits,
+        state.layout.columnCount() - 1);
+}
+
+func decideAdaptation(state: RadixGlobalSinkState, local: RadixLocalSinkState, table: GroupedAggregateHashTable) {
+    if (state.isExternal()) {
+        return;
+    }
+    let sunk = table.sinkCount as float;
+    let rows = table.rowCount();
+    # how many groups there are, about; `rows` has many more than once if the table is too small
+    let known = smaller(table.hllUpperBound(), rows);
+    let rate = (rows as float) / sunk;
+    let knownRate = (known as float) / sunk;
+    if (knownRate > SKIP_LOOKUP_RATE) {
+        # nearly every row is a group: that is left to the end
+        table.skipLookups();
+        return;
+    }
+    if (rate / knownRate > CAPACITY_INCREASE_RATE) {
+        let capacity = larger(state.sinkCapacity, smaller(capacityForCount(known), ADAPTIVITY_THRESHOLD));
+        local.setCapacity(capacity);
+        table.abandon();
+        table.resize(capacity);
+    }
+}
+
+## GrowAbandonedDataToRadixBits: rows can only be moved to as many or more partitions.
+func growAbandoned(state: RadixGlobalSinkState, local: RadixLocalSinkState, bits: int) {
+    match (local.abandoned) {
+        Some(old) => {
+            if (old.partitionCount() < partitionCountOf(bits)) {
+                let grown = newPartitions(state, bits);
+                old.repartition(grown);
+                local.setAbandoned(grown);
+            }
+        }
+        None => {}
+    }
+}
+
+func maybeRepartition(state: RadixGlobalSinkState, local: RadixLocalSinkState, table: GroupedAggregateHashTable,
+    isLast: bool) {
+    let arenaSize = table.arena.allocationSize();
+    let total = arenaSize + table.partitioned.sizeInBytes() + table.capacity * 8;
+    if (total > state.threadLimit() and not state.isExternal()) {
+        # perhaps there is more memory
+        state.acquire();
+        if (total > state.threadLimit()) {
+            state.memory.setMinimumReservation(arenaSize * state.threadCount + state.minimumReservation.load());
+            let wanted = larger(state.threadCount * total, state.memory.remainingSize());
+            let configuration = memoryConfigurationOf(state.context);
+            state.memory.setSizeAndReserve(configuration, 2 * wanted);
+        }
+        state.release();
+    }
+    if (total > state.threadLimit() and state.goExternal()) {
+        let bits = state.radixBits();
+        if (local.abandoned == None) {
+            let fresh = newPartitions(state, bits);
+            local.setAbandoned(fresh);
+        } else {
+            growAbandoned(state, local, bits);
+        }
+        table.setRadixBits(bits);
+        let taken = table.takePartitions();
+        match (local.abandoned) {
+            Some(rows) => { taken.repartition(rows); }
+            None => {}
+        }
+    }
+
+    if (not isLast and state.threadCount <= GROW_THREADS) {
+        return;
+    }
+    let partitionCount = table.partitioned.partitionCount();
+    let current = radixBitsOfCount(partitionCount);
+    let bytesOfPartition = table.rowCount() * state.layout.rowWidth / partitionCount;
+    if (bytesOfPartition > ((BLOCK_FILL_FACTOR * (state.blockAllocSize as float)) as int)) {
+        state.setRadixBits(current + REPARTITION_BITS);
+    }
+    let bits = state.radixBits();
+    if (current != bits) {
+        table.setRadixBits(bits);
+        table.repartition();
+    }
+}
+
+# ---- the source
+
+## RadixHTGlobalSourceState
+class RadixGlobalSourceState : GlobalSourceState {
+    pub let context: ClientContextBase;
+    ## The columns to read: all but the hash.
+    pub let columnIds: list[int];
+    let finished: AtomicWord;
+    let nextTask: AtomicWord;
+    pub let tasksDone: AtomicWord;
+
+    pub func constructor(context: ClientContextBase, columnCount: int) {
+        super();
+        var ids: list[int] = [];
+        for (i in 0..columnCount) {
+            ids.push(i);
+        }
+        this.context = context;
+        this.columnIds = ids;
+        this.finished = AtomicWord();
+        this.nextTask = AtomicWord();
+        this.tasksDone = AtomicWord();
+    }
+
+    pub func isFinished(): bool { return this.finished.load() != 0; }
+
+    pub func setFinished() { this.finished.store(1); }
+
+    ## AssignTask
+    pub func assignTask(sink: RadixGlobalSinkState, local: RadixLocalSourceState, interrupt: InterruptState): int {
+        let index = this.nextTask.add(1);
+        if (this.isFinished() or index >= sink.partitions.length()) {
+            local.dropTable();
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        let partition = sink.partitions[index];
+        partition.acquire();
+        let state = partition.state;
+        var out = SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        if (state == PARTITION_READY_TO_FINALIZE) {
+            partition.setState(PARTITION_FINALIZE_IN_PROGRESS);
+        } else if (state == PARTITION_FINALIZE_IN_PROGRESS) {
+            out = partition.blockSource(interrupt);
+        }
+        partition.release();
+        local.takeTask(index, state == PARTITION_READY_TO_FINALIZE);
+        return out;
+    }
+}
+
+## RadixHTLocalSourceState
+class RadixLocalSourceState : LocalSourceState {
+    ## The partition that this thread works on, or -1.
+    var index: int = -1;
+    ## What is to do with it: first combining it, then reading it.
+    var isFinalize: bool = false;
+    var isScanDone: bool = true;
+    var isScanning: bool = false;
+    var table: GroupedAggregateHashTable? = None;
+    ## For the results of the aggregates.
+    let arena: ArenaAllocator;
+    let scan: TupleDataScanState;
+    let scanned: DataChunk;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType]) {
+        super();
+        let manager = managerOf(context);
+        this.arena = ArenaAllocator(manager.bufferAllocator());
+        this.scan = TupleDataScanState();
+        let scanned = DataChunk();
+        scanned.initialize(types);
+        this.scanned = scanned;
+    }
+
+    pub safe func dropTable() {
+        let me = this;
+        me.table = None;
+    }
+
+    pub safe func takeTask(index: int, isFinalize: bool) {
+        let me = this;
+        me.index = index;
+        me.isFinalize = isFinalize;
+        me.isScanning = false;
+        me.isScanDone = false;
+    }
+
+    ## TaskFinished
+    pub func isTaskFinished(): bool { return this.index < 0 or this.isFinalize or this.isScanDone; }
+
+    ## ExecuteTask
+    pub func executeTask(radix: RadixPartitionedHashTable, sink: RadixGlobalSinkState, source: RadixGlobalSourceState,
+        chunk: DataChunk) {
+        if (this.isFinalize) {
+            this.combinePartition(radix, sink);
+        } else {
+            this.scanPartition(radix, sink, source, chunk);
+        }
+    }
+
+    ## The table of this thread, empty.
+    safe func tableFor(radix: RadixPartitionedHashTable, sink: RadixGlobalSinkState,
+        rows: TupleDataCollection): GroupedAggregateHashTable {
+        let me = this;
+        match (me.table) {
+            Some(known) => {
+                known.abandon();
+                return known;
+            }
+            None => {}
+        }
+        let wanted = capacityForCount(rows.count);
+        let limit = (0.6 * (managerOf(sink.context).maxMemory() as float) / (sink.threadCount as float)) as int;
+        # the load factor of 1.5 times 8 bytes for an entry
+        let bytesOfRow = rows.sizeInBytes() / larger(rows.count, 1) + 12;
+        let most = larger(nextPowerOfTwo(limit / bytesOfRow), HT_INITIAL_CAPACITY);
+        let made = radix.createTable(sink.context, smaller(wanted, most), 0);
+        me.table = Some(made);
+        return made;
+    }
+
+    ## Finalize: makes each group of the partition one row.
+    safe func combinePartition(radix: RadixPartitionedHashTable, sink: RadixGlobalSinkState) {
+        let me = this;
+        let partition = sink.partitions[me.index];
+        let table = me.tableFor(radix, sink, partition.data);
+        table.combineRows(partition.data, Some(partition.progress));
+        partition.progress.set(1.0);
+        let manager = managerOf(sink.context);
+        let combined = TupleDataCollection(manager, radix.layout, MEMORY_TAG_HASH_TABLE);
+        let taken = table.takePartitions();
+        let rows = taken.partitions[0];
+        combined.combine(rows);
+        partition.setData(combined);
+
+        sink.acquire();
+        sink.addArena(table.arena);
+        let done = sink.finalizeDone.add(1) + 1;
+        if (done == sink.partitions.length()) {
+            sink.memory.setZero();
+        }
+        partition.acquire();
+        partition.setState(PARTITION_READY_TO_SCAN);
+        partition.unblockTasks();
+        partition.release();
+        sink.release();
+        # this thread reads it as well
+        me.takeTask(me.index, false);
+    }
+
+    ## Scan
+    safe func scanPartition(radix: RadixPartitionedHashTable, sink: RadixGlobalSinkState,
+        source: RadixGlobalSourceState, chunk: DataChunk) {
+        let me = this;
+        let rows = sink.partitions[me.index].data;
+        let destroys = sink.scanPins == PIN_PROPERTIES_DESTROY_AFTER_DONE;
+        if (not me.isScanning) {
+            rows.initializeScan(me.scan, sink.scanPins, source.columnIds);
+            me.isScanning = true;
+        }
+        let scanned = me.scanned;
+        scanned.reset();
+        if (not rows.scan(me.scan, scanned)) {
+            if (destroys) {
+                rows.reset();
+            }
+            me.isScanDone = true;
+            if (source.tasksDone.add(1) + 1 == sink.partitions.length()) {
+                source.setFinished();
+            }
+            return;
+        }
+        let layout = radix.layout;
+        let groupCount = layout.columnCount() - 1;
+        let locations = me.scan.chunkState.rowLocations.data;
+        let data = AggregateInput(me.arena);
+        finalizeRowStates(layout, locations, scanned, groupCount, data);
+        if (destroys) {
+            destroyRowStates(layout, locations, scanned.count, data);
+        }
+        radix.giveRows(scanned, chunk);
+    }
+}
+
+# ---- the table
+
+pub class RadixPartitionedHashTable {
+    ## Which of the groups of `data`, in their order.
+    pub let groupingSet: list[int];
+    ## The others, which are NULL.
+    let nullGroups: list[int];
+    pub let data: GroupedAggregateData;
+    pub let groupTypes: list[LogicalType];
+    ## The results of the GROUPING() calls.
+    let groupingValues: list[Value];
+    ## Whether no group is NULL.
+    let allValid: bool;
+    pub let layout: TupleDataLayout;
+
+    pub func constructor(groupingSet: list[int], data: GroupedAggregateData, allValid: bool) {
+        var nullGroups: list[int] = [];
+        for (i in 0..data.groupCount()) {
+            if (not groupingSet.contains(i)) {
+                nullGroups.push(i);
+            }
+        }
+        var groupTypes: list[LogicalType] = [];
+        if (groupingSet.length() == 0) {
+            # a group for all rows
+            let tinyint = LogicalType(LOGICAL_TYPE_ID_TINYINT);
+            groupTypes.push(tinyint);
+        }
+        for (i in 0..groupingSet.length()) {
+            groupTypes.push(data.groupTypes[groupingSet[i]]);
+        }
+        this.groupingSet = groupingSet;
+        this.nullGroups = nullGroups;
+        this.data = data;
+        this.groupTypes = groupTypes;
+        this.groupingValues = groupingValuesOf(groupingSet, data.groupingFunctions);
+        this.allValid = allValid;
+        var types: list[LogicalType] = groupTypes;
+        let hashType = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        types.push(hashType);
+        let objects = aggregateObjectsOf(data.aggregates);
+        this.layout = tupleDataLayout(types, objects, allValid);
+    }
+
+    ## CreateHT
+    pub func createTable(context: ClientContextBase, capacity: int, radixBits: int): GroupedAggregateHashTable {
+        let objects = aggregateObjectsOf(this.data.aggregates);
+        return GroupedAggregateHashTable(context, this.groupTypes, this.data.payloadTypes, objects, capacity, radixBits,
+            this.allValid);
+    }
+
+    # ---- sink
+
+    pub func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return RadixGlobalSinkState(context, this.layout);
+    }
+
+    pub func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return RadixLocalSinkState(this.groupTypes, this.groupingSet.length() > 0);
+    }
+
+    ## PopulateGroupChunk
+    func setGroups(groups: DataChunk, chunk: DataChunk) {
+        for (i in 0..this.groupingSet.length()) {
+            let group = this.groupingSet[i];
+            let column = columnIndexOf(this.data.groups[group]);
+            let target = groups.data[i];
+            target.reference(chunk.data[column]);
+        }
+        groups.setCardinality(chunk.count);
+    }
+
+    func tableOf(state: RadixGlobalSinkState, local: RadixLocalSinkState): GroupedAggregateHashTable {
+        match (local.table) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = this.createTable(state.context, state.sinkCapacity, state.radixBits());
+        # with few threads the table grows, and there is nothing to adapt
+        let grows = state.threadCount <= GROW_THREADS;
+        made.enableHll(not grows);
+        local.start(made, state.sinkCapacity, grows);
+        state.addThread();
+        return made;
+    }
+
+    ## Sink: the groups are in `chunk`, the arguments of the aggregates `filter` in `payload`.
+    pub func sink(chunk: DataChunk, input: OperatorSinkInput, payload: DataChunk, filter: list[int]) {
+        let state: RadixGlobalSinkState = input.globalState as RadixGlobalSinkState;
+        let local: RadixLocalSinkState = input.localState as RadixLocalSinkState;
+        let table = this.tableOf(state, local);
+        this.setGroups(local.groups, chunk);
+        table.addChunk(local.groups, payload, filter);
+        if (not local.adapted and table.sinkCount >= ADAPTIVITY_THRESHOLD) {
+            decideAdaptation(state, local, table);
+            table.enableHll(false);
+            local.setAdapted();
+        }
+        if (table.count + STANDARD_VECTOR_SIZE < resizeThresholdOf(local.sinkCapacity)) {
+            return;
+        }
+        if (state.threadCount > GROW_THREADS or state.isExternal()) {
+            table.abandon();
+        }
+        let before = table.radixBits;
+        maybeRepartition(state, local, table, false);
+        if (before != table.radixBits and table.count != 0) {
+            table.abandon();
+            if (state.isExternal()) {
+                table.resize(local.sinkCapacity);
+            }
+        }
+    }
+
+    ## Combine
+    pub func combine(globalState: GlobalSinkState, localState: LocalSinkState) {
+        let state: RadixGlobalSinkState = globalState as RadixGlobalSinkState;
+        let local: RadixLocalSinkState = localState as RadixLocalSinkState;
+        match (local.table) {
+            Some(table) => {
+                state.setCombined();
+                maybeRepartition(state, local, table, true);
+                let rows = table.takePartitions();
+                growAbandoned(state, local, state.radixBits());
+                match (local.abandoned) {
+                    Some(all) => {
+                        all.combine(rows);
+                        state.addRows(all, table.arena);
+                    }
+                    None => { state.addRows(rows, table.arena); }
+                }
+            }
+            None => { return; }
+        }
+        local.finish();
+    }
+
+    ## Finalize
+    pub func finalizeSink(globalState: GlobalSinkState) {
+        let state: RadixGlobalSinkState = globalState as RadixGlobalSinkState;
+        state.makePartitions();
+    }
+
+    # ---- source
+
+    pub func maxThreads(globalState: GlobalSinkState): int {
+        let state: RadixGlobalSinkState = globalState as RadixGlobalSinkState;
+        let partitions = state.partitions.length();
+        if (partitions == 0) {
+            return 0;
+        }
+        let most = smaller(threadsOf(state.context), partitions);
+        let configuration = memoryConfigurationOf(state.context);
+        state.memory.setSizeAndReserve(configuration, state.arenaSize + most * state.largestPartition);
+        # what the states have in arenas cannot go to disk
+        let usable = larger(state.memory.reservation() - state.arenaSize, 0);
+        return smaller(larger(usable / state.largestPartition, 1), most);
+    }
+
+    ## SetMultiScan: the rows are read more than once.
+    pub func setMultiScan(globalState: GlobalSinkState) {
+        let state: RadixGlobalSinkState = globalState as RadixGlobalSinkState;
+        state.setScanPins(PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    }
+
+    ## The destructor of the global state: only after `setMultiScan`.
+    pub func destroyStates(globalState: GlobalSinkState) {
+        let state: RadixGlobalSinkState = globalState as RadixGlobalSinkState;
+        state.destroyStates();
+    }
+
+    pub func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return RadixGlobalSourceState(context, this.groupTypes.length());
+    }
+
+    pub func makeLocalSourceState(context: ExecutionContext): LocalSourceState {
+        var types: list[LogicalType] = this.groupTypes;
+        for (i in 0..this.data.returnTypes.length()) {
+            types.push(this.data.returnTypes[i]);
+        }
+        return RadixLocalSourceState(context.client, types);
+    }
+
+    ## The columns of the operator: its groups, the results, and those of GROUPING().
+    func giveRows(scanned: DataChunk, chunk: DataChunk) {
+        for (i in 0..this.groupingSet.length()) {
+            let target = chunk.data[this.groupingSet[i]];
+            target.reference(scanned.data[i]);
+        }
+        this.giveNulls(chunk);
+        let first = this.data.groupCount();
+        let count = this.data.aggregates.length();
+        for (i in 0..count) {
+            let target = chunk.data[first + i];
+            target.reference(scanned.data[this.groupTypes.length() + i]);
+        }
+        this.giveGroupingValues(chunk);
+        chunk.setCardinality(scanned.count);
+    }
+
+    func giveNulls(chunk: DataChunk) {
+        for (i in 0..this.nullGroups.length()) {
+            let target = chunk.data[this.nullGroups[i]];
+            let nothing = nullValue(target.valueType);
+            target.referenceValue(nothing);
+        }
+    }
+
+    func giveGroupingValues(chunk: DataChunk) {
+        let first = this.data.groupCount() + this.data.aggregates.length();
+        for (i in 0..this.groupingValues.length()) {
+            let target = chunk.data[first + i];
+            target.referenceValue(this.groupingValues[i]);
+        }
+    }
+
+    ## Without rows there is still a row for the aggregates of all rows: those of a state that has seen nothing.
+    func giveEmptyRow(chunk: DataChunk) {
+        this.giveNulls(chunk);
+        let first = this.nullGroups.length();
+        finalizeEmptyStates(this.layout, chunk, first);
+        this.giveGroupingValues(chunk);
+        chunk.setCardinality(1);
+    }
+
+    ## GetData
+    pub func getData(chunk: DataChunk, globalSink: GlobalSinkState, input: OperatorSourceInput): int {
+        let sink: RadixGlobalSinkState = globalSink as RadixGlobalSinkState;
+        let source: RadixGlobalSourceState = input.globalState as RadixGlobalSourceState;
+        let local: RadixLocalSourceState = input.localState as RadixLocalSourceState;
+        if (source.isFinished()) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        if (sink.countBefore == 0) {
+            if (this.groupingSet.length() == 0) {
+                this.giveEmptyRow(chunk);
+            }
+            source.setFinished();
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        while (not source.isFinished() and chunk.count == 0) {
+            if (local.isTaskFinished()) {
+                let given = source.assignTask(sink, local, input.interrupt);
+                if (given != SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT) {
+                    return given;
+                }
+            }
+            local.executeTask(this, sink, source, chunk);
+        }
+        return if (chunk.count > 0) { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT } else { SOURCE_RESULT_TYPE_FINISHED };
+    }
+
+    ## GetProgress
+    pub func progress(globalSink: GlobalSinkState, globalSource: GlobalSourceState): ProgressData {
+        let sink: RadixGlobalSinkState = globalSink as RadixGlobalSinkState;
+        let source: RadixGlobalSourceState = globalSource as RadixGlobalSourceState;
+        var done = 0.0;
+        for (i in 0..sink.partitions.length()) {
+            done = done + 2.0 * sink.partitions[i].progress.get();
+        }
+        done = done + (source.tasksDone.load() as float);
+        return ProgressData(done, 3.0 * (sink.partitions.length() as float));
+    }
+}
+
+## SetGroupingValues: for each GROUPING() a bit for each of its arguments, which is 1 if this set does not have it.
+func groupingValuesOf(groupingSet: list[int], functions: list[list[int]]): list[Value] {
+    var out: list[Value] = [];
+    for (k in 0..functions.length()) {
+        let arguments: list[int] = functions[k];
+        var bits = 0;
+        for (i in 0..arguments.length()) {
+            bits = bits * 2 + (if (groupingSet.contains(arguments[i])) { 0 } else { 1 });
+        }
+        let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        let value = integerValue(bigint, bits);
+        out.push(value);
+    }
+    return out;
+}

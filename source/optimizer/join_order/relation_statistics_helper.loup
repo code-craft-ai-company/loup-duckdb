@@ -1,0 +1,369 @@
+@mode(host.dual)
+
+# How many rows the relations of a join order have, and how many distinct values their columns.
+# Upstream: src/optimizer/join_order/relation_statistics_helper.cpp,
+# src/include/duckdb/optimizer/join_order/relation_statistics_helper.hpp.
+# Left out: the names of tables and columns, which only a debug build prints; ExtractDelimGetStats, which nothing calls.
+# `pow` and `exp` of the runtime round correctly where those of the C library may be off by one in the last bit.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT, LOGICAL_OPERATOR_TYPE_LOGICAL_UNION, TABLE_FILTER_TYPE_CONJUNCTION_AND,
+    TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_OPTIONAL_FILTER);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_CLASS_BOUND_CONSTANT,
+    EXPRESSION_CLASS_BOUND_DEFAULT, EXPRESSION_CLASS_BOUND_FUNCTION, EXPRESSION_CLASS_BOUND_LAMBDA_REF,
+    EXPRESSION_CLASS_BOUND_PARAMETER, EXPRESSION_CLASS_BOUND_REF, EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_ANTI,
+    JOIN_TYPE_MARK, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI, JOIN_TYPE_SINGLE);
+from common.numeric import (addWrap, unsignedDivide, unsignedLess, unsignedToDouble);
+from common.types.hugeint import (doubleToUnsigned);
+from core.math import (exp, pow);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+from planner.table_filter import (TableFilter);
+from storage.statistics.base_statistics import (BaseStatistics);
+
+## RelationStatisticsHelper::DEFAULT_SELECTIVITY
+pub const DEFAULT_SELECTIVITY: float = 0.2;
+
+const TWO_TO_64: float = 18446744073709551616.0;
+
+pub class RelationStats {
+    ## For each column the number of its distinct values (unsigned), and whether a HyperLogLog counted them.
+    pub var distinctCounts: list[int] = [];
+    pub var areCounted: list[bool] = [];
+    ## Unsigned.
+    pub var cardinality: int = 1;
+    pub var isInitialized: bool = false;
+
+    pub func constructor() {}
+
+    pub safe func addColumn(distinctCount: int, isCounted: bool) {
+        let me = this;
+        me.distinctCounts.push(distinctCount);
+        me.areCounted.push(isCounted);
+    }
+
+    pub safe func addColumnsOf(other: RelationStats) {
+        for (i in 0..other.distinctCounts.length()) {
+            this.addColumn(other.distinctCounts[i], other.areCounted[i]);
+        }
+    }
+
+    pub safe func setCardinality(cardinality: int) {
+        let me = this;
+        me.cardinality = cardinality;
+    }
+
+    pub safe func setInitialized() {
+        let me = this;
+        me.isInitialized = true;
+    }
+
+    ## CopyRelationStats
+    pub safe func become(other: RelationStats) {
+        let me = this;
+        me.distinctCounts = other.distinctCounts;
+        me.areCounted = other.areCounted;
+        me.cardinality = other.cardinality;
+        me.isInitialized = other.isInitialized;
+    }
+
+    ## The columns of an operator all with the same number of distinct values, which nobody has counted.
+    pub safe func addUniformColumns(count: int, distinctCount: int) {
+        for (i in 0..count) {
+            this.addColumn(distinctCount, false);
+        }
+    }
+
+    ## Fewer rows, for a filter that says nothing about how many: `least` or more. LossyNumericCast.
+    pub safe func applyDefaultSelectivity(least: float) {
+        let rest = unsignedToDouble(this.cardinality) * DEFAULT_SELECTIVITY;
+        this.setCardinality(cardinalityOf(if (rest < least) { least } else { rest }));
+    }
+}
+
+pub func unsignedMin(a: int, b: int): int { return if (unsignedLess(b, a)) { b } else { a }; }
+
+pub func unsignedMax(a: int, b: int): int { return if (unsignedLess(a, b)) { b } else { a }; }
+
+## The cast of a double to idx_t, as x86-64 has it.
+func cardinalityOf(v: float): int { return if (v >= TWO_TO_64) { 0 } else { doubleToUnsigned(v) }; }
+
+## ExpressionBinding: the first column that an expression names.
+class ExpressionSource {
+    ## -1 when there is no column.
+    pub var column: int = -1;
+    pub var isConstant: bool = false;
+
+    pub func constructor() {}
+
+    pub func hasColumn(): bool { return this.column != -1; }
+
+    ## GetChildColumnBinding
+    pub modifier func find(expression: Expression) {
+        let kind = expression.exprClass;
+        if (kind == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            this.column = column.binding.columnIndex;
+            this.isConstant = false;
+            return;
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_LAMBDA_REF or kind == EXPRESSION_CLASS_BOUND_CONSTANT
+            or kind == EXPRESSION_CLASS_BOUND_DEFAULT or kind == EXPRESSION_CLASS_BOUND_PARAMETER
+            or kind == EXPRESSION_CLASS_BOUND_REF
+            or (kind == EXPRESSION_CLASS_BOUND_FUNCTION and expression.childCount() == 0)) {
+            this.isConstant = true;
+            return;
+        }
+        for (i in 0..expression.childCount()) {
+            if (this.hasColumn()) {
+                return;
+            }
+            let child = expression.childAt(i);
+            this.find(child);
+        }
+    }
+}
+
+## GetDistinctCount: 0 when nobody knows.
+func countedValues(get: LogicalGet, context: ClientContextBase, column: ColumnIndex): int {
+    let binding = get.function.binding;
+    if (not binding.hasStatistics()) {
+        return 0;
+    }
+    match (binding.statistics(context, get.bindData, column)) {
+        Some(statistics) => { return statistics.distinctCount; }
+        None => { return 0; }
+    }
+}
+
+## InspectTableFilter: the rows that pass a filter of a table.
+func rowsPassing(cardinality: int, filter: TableFilter, distinctCount: int): int {
+    if (filter.filterType == TABLE_FILTER_TYPE_CONJUNCTION_AND) {
+        let both: ConjunctionFilter = filter as ConjunctionFilter;
+        var out = cardinality;
+        for (child in both.children) {
+            out = unsignedMin(out, rowsPassing(cardinality, child, distinctCount));
+        }
+        return out;
+    }
+    if (filter.filterType == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+        let comparison: ConstantFilter = filter as ConstantFilter;
+        if (comparison.comparison == EXPRESSION_TYPE_COMPARE_EQUAL and distinctCount > 0) {
+            return unsignedDivide(addWrap(cardinality, distinctCount - 1), distinctCount);
+        }
+    }
+    return cardinality;
+}
+
+func rowsAfterFilters(get: LogicalGet, context: ClientContextBase, all: int): int {
+    let filters = get.tableFilters.filters;
+    if (filters.length() == 0) {
+        return all;
+    }
+    var out = all;
+    var hasRequiredFilter = false;
+    for (item in filters) {
+        let column = ColumnIndex(item.column);
+        out = unsignedMin(out, rowsPassing(all, item.filter, countedValues(get, context, column)));
+        if (item.filter.filterType != TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+            hasRequiredFilter = true;
+        }
+    }
+    if (out == all and hasRequiredFilter) {
+        out = unsignedMax(cardinalityOf(unsignedToDouble(all) * DEFAULT_SELECTIVITY), 1);
+    }
+    return if (all == 0) { 0 } else { out };
+}
+
+func initialStats(cardinality: int): RelationStats {
+    let out = RelationStats();
+    out.setCardinality(cardinality);
+    out.setInitialized();
+    return out;
+}
+
+## ExtractGetStats
+pub func statsOfGet(op: LogicalGet, context: ClientContextBase): RelationStats {
+    let get = op;
+    let out = RelationStats();
+    safe {
+        let all = get.estimateCardinality();
+        let ids = get.columnIds.ids;
+        for (id in ids) {
+            let counted = countedValues(get, context, id);
+            # without a count every value may be another one; the estimator takes the columns joined with into account
+            out.addColumn(if (counted != 0) { counted } else { all }, counted != 0);
+        }
+        let rest = rowsAfterFilters(get, context, all);
+        out.setCardinality(rest);
+        get.setEstimatedCardinality(rest);
+    }
+    out.setInitialized();
+    return out;
+}
+
+## ExtractProjectionStats
+pub func statsOfProjection(projection: LogicalOperator, child: RelationStats): RelationStats {
+    let out = initialStats(child.cardinality);
+    for (expression in projection.expressions) {
+        let source = ExpressionSource();
+        safe {
+            source.find(expression);
+        }
+        let column = source.column;
+        if (source.isConstant and not source.hasColumn()) {
+            out.addColumn(1, true);
+        } else if (column >= 0 and column < child.distinctCounts.length()) {
+            out.addColumn(child.distinctCounts[column], child.areCounted[column]);
+        } else if (expression.toString() == "count_star()") {
+            out.addColumn(1, true);
+        } else {
+            out.addColumn(child.cardinality, false);
+        }
+    }
+    return out;
+}
+
+## ExtractDummyScanStats and ExtractExpressionGetStats
+pub func statsOfRows(op: LogicalOperator, cardinality: int): RelationStats {
+    let out = initialStats(cardinality);
+    let bindings = op.columnBindings();
+    out.addUniformColumns(bindings.length(), cardinality);
+    return out;
+}
+
+## ExtractEmptyResultStats: one row, although there is none.
+pub func statsOfEmptyResult(op: LogicalOperator): RelationStats {
+    let out = initialStats(1);
+    let bindings = op.columnBindings();
+    out.addUniformColumns(bindings.length(), 0);
+    return out;
+}
+
+## CombineStatsOfReorderableOperator
+pub func combinedStats(relations: list[RelationStats]): RelationStats {
+    let out = initialStats(0);
+    for (relation in relations) {
+        out.addColumnsOf(relation);
+        out.setCardinality(unsignedMax(out.cardinality, relation.cardinality));
+    }
+    return out;
+}
+
+func knownRows(stats: RelationStats): int { return if (stats.isInitialized) { stats.cardinality } else { 0 }; }
+
+## CombineStatsOfNonReorderableOperator
+pub func statsOfFixedOperator(op: LogicalOperator, children: list[RelationStats]): RelationStats {
+    var rows = 0;
+    var sum = 0;
+    for (child in children) {
+        let own = knownRows(child);
+        rows = unsignedMax(rows, own);
+        sum = addWrap(sum, own);
+    }
+    let kind = op.operatorType;
+    if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+        let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+        let joinType = join.joinType;
+        if (joinType == JOIN_TYPE_RIGHT_ANTI or joinType == JOIN_TYPE_RIGHT_SEMI) {
+            rows = knownRows(children[1]);
+        }
+        if (joinType == JOIN_TYPE_ANTI or joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_SINGLE
+            or joinType == JOIN_TYPE_MARK) {
+            rows = knownRows(children[0]);
+        }
+    } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION) {
+        let union: LogicalSetOperation = op as LogicalSetOperation;
+        if (union.setopAll) {
+            rows = sum;
+        }
+    } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT) {
+        rows = unsignedMin(knownRows(children[0]), knownRows(children[1]));
+    } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT) {
+        rows = knownRows(children[0]);
+    }
+    let out = initialStats(rows);
+    for (child in children) {
+        if (child.isInitialized) {
+            out.addColumnsOf(child);
+        }
+    }
+    return out;
+}
+
+## ExtractWindowStats
+pub func statsOfWindow(window: LogicalOperator, child: RelationStats): RelationStats {
+    let out = initialStats(child.cardinality);
+    out.addColumnsOf(child);
+    let bindings = window.columnBindings();
+    out.addUniformColumns(bindings.length() - child.distinctCounts.length(), child.cardinality);
+    return out;
+}
+
+## The numbers of distinct values of the columns that the largest grouping set has.
+func groupCounts(op: LogicalAggregate, child: RelationStats): list[float] {
+    var out: list[float] = [];
+    for (groups in op.groupingSets) {
+        var own: list[float] = [];
+        for (group in groups) {
+            let expression = op.groups[group];
+            if (expression.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+                continue;
+            }
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            let index = column.binding.columnIndex;
+            if (index < 0 or index >= child.distinctCounts.length()) {
+                continue;
+            }
+            let count = child.distinctCounts[index];
+            own.push(if (count == 0) { 1.0 } else { unsignedToDouble(count) });
+        }
+        if (own.length() > out.length()) {
+            out = own;
+        }
+    }
+    return out;
+}
+
+## How many of `product` bins are not empty with `balls` in them ("Occupancy Problem").
+func expectedGroups(counts: list[float], balls: float): float {
+    if (counts.length() == 0) {
+        # no count: most likely a scan of files
+        return balls / 2.0;
+    }
+    var product = 1.0;
+    for (count in counts) {
+        product = product * count;
+    }
+    # slightly less, as the columns have something to do with each other
+    product = product * pow(0.95, (counts.length() - 1) as float);
+    let share = 1.0 - exp((0.0 - balls) / product);
+    let groups = if (share == 0.0) { balls } else { product * share };
+    return if (balls < groups) { balls } else { groups };
+}
+
+## ExtractAggregationStats
+pub func statsOfAggregate(op: LogicalAggregate, child: RelationStats): RelationStats {
+    let counts = groupCounts(op, child);
+    let rows = cardinalityOf(expectedGroups(counts, unsignedToDouble(child.cardinality)));
+    let out = initialStats(if (op.groups.length() == 0) { 1 } else { rows });
+    out.addColumnsOf(child);
+    let bindings = op.columnBindings();
+    for (i in 0..bindings.length()) {
+        if (bindings[i].tableIndex == op.groupIndex and i < counts.length()) {
+            out.addColumn(cardinalityOf(counts[i]), true);
+        } else {
+            out.addColumn(child.cardinality, false);
+        }
+    }
+    return out;
+}

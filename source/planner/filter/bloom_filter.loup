@@ -1,0 +1,234 @@
+@mode(host.dual)
+
+# Whether a value may be among those that went into a set of bits: yes may be wrong, no is right.
+# Upstream: src/planner/filter/bloom_filter.cpp, src/include/duckdb/planner/filter/bloom_filter.hpp, and
+# BFTableFilterState of src/include/duckdb/planner/table_filter_state.hpp.
+
+from common.allocator import (AllocatedData, Allocator);
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE,
+    FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE, FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE,
+    TABLE_FILTER_TYPE_BLOOM_FILTER);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT);
+from common.numeric import (addWrap, nextPowerOfTwo, subWrap, unsignedLess);
+from common.types.hash import (hash32, hash64, hashHugeint);
+from common.types.logical_type import (isIntegralPhysicalType, LogicalType, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT64,
+    PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_UINT128, PHYSICAL_TYPE_UINT64);
+from common.types.selection_vector import (SelectionVector);
+from common.types.value import (booleanValue, Value);
+from common.types.vector import (Vector, vectorReferring);
+from common.vector_operations.vector_hash import (hashVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (compareExchange, fillMemory, load64);
+from planner.expression import (Expression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.table_filter import (FilterText, TableFilter);
+from planner.table_filter_state import (TableFilterState);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.numeric_stats import (hasMinMax);
+
+const MOST_SECTORS: int = 67108864;
+const LEAST_BITS_PER_KEY: int = 12;
+const LEAST_BITS: int = 512;
+const LOG_SECTOR_BITS: int = 6;
+## Statistics with more numbers between the smallest and the largest are not looked into.
+const WIDEST_RANGE: int = 2048;
+
+## The four bits of a hash in its sector: by the four higher bytes, of each the lower six bits.
+func maskOf(hash: int): int {
+    let high = hash >> 32;
+    return (1 << (high & 63)) | (1 << ((high >> 8) & 63)) | (1 << ((high >> 16) & 63)) | (1 << ((high >> 24) & 63));
+}
+
+## Threads may insert at the same time.
+pub class BloomFilter {
+    var buffer: AllocatedData? = None;
+    ## The first sector, on a cache line of its own; 0 before `initialize`.
+    var sectors: int = 0;
+    var sectorCount: int = 0;
+
+    pub func constructor() {}
+
+    pub func isInitialized(): bool { return this.sectors != 0; }
+
+    pub safe func initialize(allocator: Allocator, rows: int) {
+        let me = this;
+        let wanted = rows * LEAST_BITS_PER_KEY;
+        let count = nextPowerOfTwo(if (wanted < LEAST_BITS) { LEAST_BITS } else { wanted }) >> LOG_SECTOR_BITS;
+        me.sectorCount = if (count < MOST_SECTORS) { count } else { MOST_SECTORS };
+        let data = allocator.newData(64 + me.sectorCount * 8);
+        me.sectors = (data.address + 64) & (0 - 64);
+        fillMemory(me.sectors, 0, me.sectorCount * 8);
+        me.buffer = Some(data);
+    }
+
+    pub func insertHash(hash: int) {
+        let at = this.sectors + (hash & (this.sectorCount - 1)) * 8;
+        let mask = maskOf(hash);
+        var before = load64(at);
+        while (before & mask != mask) {
+            let found = compareExchange(at, before, before | mask);
+            if (found == before) {
+                return;
+            }
+            before = found;
+        }
+    }
+
+    pub func hasHash(hash: int): bool {
+        let mask = maskOf(hash);
+        return load64(this.sectors + (hash & (this.sectorCount - 1)) * 8) & mask == mask;
+    }
+
+    pub func insertHashes(hashes: Vector, count: int) {
+        for (i in 0..count) {
+            this.insertHash(load64(hashes.data + i * 8));
+        }
+    }
+
+    ## The rows that may be in it go into `sel`; how many there are.
+    pub func lookupHashes(hashes: Vector, sel: SelectionVector, count: int): int {
+        var found = 0;
+        for (i in 0..count) {
+            if (this.hasHash(load64(hashes.data + i * 8))) {
+                sel.set(found, i);
+                found = found + 1;
+            }
+        }
+        return found;
+    }
+}
+
+pub class BloomFilterState : TableFilterState {
+    pub var capacity: int = STANDARD_VECTOR_SIZE;
+    pub var hashes: Vector;
+    pub var found: SelectionVector;
+
+    pub func constructor() {
+        super();
+        this.hashes = Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        let found = SelectionVector();
+        safe {
+            found.initialize();
+        }
+        this.found = found;
+    }
+
+    pub safe func reserve(count: int) {
+        let me = this;
+        if (count > me.capacity) {
+            me.hashes = Vector(LogicalType(LOGICAL_TYPE_ID_UBIGINT), true, false, count);
+            let found = SelectionVector();
+            found.initialize(count);
+            me.found = found;
+            me.capacity = count;
+        }
+    }
+}
+
+## BFTableFilter
+pub class BloomTableFilter : TableFilter {
+    let filter: BloomFilter;
+    ## True for A = B, which no NULL passes; false for A IS NOT DISTINCT FROM B.
+    pub let filtersNullValues: bool;
+    pub let keyColumnName: string;
+    pub let keyType: LogicalType;
+
+    pub func constructor(filter: BloomFilter, filtersNullValues: bool, keyColumnName: string, keyType: LogicalType) {
+        super(TABLE_FILTER_TYPE_BLOOM_FILTER);
+        this.filter = filter;
+        this.filtersNullValues = filtersNullValues;
+        this.keyColumnName = keyColumnName;
+        this.keyType = keyType;
+    }
+
+    ## Filter: keeps in `sel` the rows among its first `count` that pass, and gives how many they are.
+    pub safe func filterKeys(keys: Vector, sel: SelectionVector, count: int, state: BloomFilterState): int {
+        state.reserve(count);
+        let hashes = state.hashes;
+        if (sel.isSet()) {
+            let sliced = vectorReferring(keys);
+            sliced.slice(sel, count);
+            hashVector(sliced, hashes, count);
+        } else {
+            hashVector(keys, hashes, count);
+        }
+        var kept = 0;
+        if (hashes.isConstant()) {
+            if (this.filter.hasHash(load64(hashes.data))) {
+                return count;
+            }
+        } else {
+            hashes.flatten(count);
+            kept = this.filter.lookupHashes(hashes, state.found, count);
+        }
+        if (kept == count) {
+            return count;
+        }
+        let chosen = sel;
+        if (chosen.isSet()) {
+            for (i in 0..kept) {
+                chosen.set(i, chosen.get(state.found.get(i)));
+            }
+        } else {
+            chosen.initializeFrom(state.found);
+        }
+        return kept;
+    }
+
+    pub func filterValue(value: Value): bool { return this.filter.hasHash(value.hash()); }
+
+    ## By looking up every number that there may be, when they are few.
+    pub override func checkStatistics(stats: BaseStatistics): int {
+        let physical = stats.valueType.internalType();
+        if (not isIntegralPhysicalType(physical) or not hasMinMax(stats)) {
+            return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+        }
+        let least = stats.least;
+        let isWide = physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128;
+        let range = subWrap(stats.largest.lower, least.lower);
+        let taken = if (isWide and unsignedLess(stats.largest.lower, least.lower)) { 1 } else { 0 };
+        let isFar = isWide and stats.largest.upper != addWrap(least.upper, taken);
+        # upstream takes the difference in the type of the column, and for a TINYINT it may not fit
+        let widest = if (physical == PHYSICAL_TYPE_INT8) { 127 } else { WIDEST_RANGE };
+        if (isFar or range < 0 or range > widest) {
+            return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+        }
+        var hits = 0;
+        for (i in 0..range + 1) {
+            let lower = addWrap(least.lower, i);
+            var hash = 0;
+            if (isWide) {
+                let carry = if (unsignedLess(lower, least.lower)) { 1 } else { 0 };
+                hash = hashHugeint(addWrap(least.upper, carry), lower);
+            } else if (physical == PHYSICAL_TYPE_INT64 or physical == PHYSICAL_TYPE_UINT64) {
+                hash = hash64(lower);
+            } else {
+                hash = hash32(lower);
+            }
+            if (this.filter.hasHash(hash)) {
+                hits = hits + 1;
+            }
+        }
+        if (hits == 0) {
+            return FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE;
+        }
+        return if (hits == range + 1) { FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE } else {
+            FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE
+        };
+    }
+
+    pub override func appendTo(columnName: string, out: FilterText): void {
+        out.add(columnName + " IN BF(" + this.keyColumnName + ")");
+    }
+
+    pub override func copy(): TableFilter {
+        return BloomTableFilter(this.filter, this.filtersNullValues, this.keyColumnName, this.keyType);
+    }
+
+    ## Never, as upstream has it.
+    pub override func equals(other: TableFilter): bool { return false; }
+
+    pub override func toExpression(column: Expression): Expression {
+        return BoundConstantExpression(booleanValue(true));
+    }
+}

@@ -1,0 +1,812 @@
+@mode(host.dual)
+
+# Takes the columns out of a plan that nothing above uses, and lets scans read single fields of structs.
+# Upstream: src/optimizer/remove_unused_columns.cpp, src/include/duckdb/optimizer/remove_unused_columns.hpp; what finds
+# the columns is in base_column_pruner.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (DISTINCT_TYPE_DISTINCT_ON, LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COPY_TO_FILE, LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELETE, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_INSERT, LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_MERGE_INTO,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PIVOT, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_UNION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_UPDATE);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (InternalException);
+from common.types.logical_type import (LogicalType, structInfo);
+from common.types.value import (integerValue, varcharValue);
+from function.aggregate.distributive.count import (countStarFunction);
+from function.function_binder import (FunctionBinder);
+from function.scalar.struct.struct_extract import (indexExtractFunction, keyExtractFunction);
+from function.function import (ArgumentList);
+from optimizer.base_column_pruner import (BaseColumnPruner, ExpressionSlot, ExtractTarget, PUSHDOWN_EXTRACT_DISABLED,
+    PUSHDOWN_EXTRACT_ENABLED, ReferencedColumn, ReferencedColumns);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from planner.binder_base import (BinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cte import (LogicalCTE);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_distinct import (LogicalDistinct);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_set_operation import (LogicalSetOperation);
+
+## MaterializedCTEInfo: which columns the readers of a CTE use.
+class CteUse {
+    # a column counts once for each reader
+    var tables: list[int] = [];
+    var columns: list[int] = [];
+    var expectedReaders: list[int] = [];
+    var seenReaders: list[int] = [];
+    pub var usesAll: bool = true;
+
+    pub func constructor() {}
+
+    pub safe func setUsesAll(usesAll: bool) {
+        let me = this;
+        me.usesAll = usesAll;
+    }
+
+    ## GatherCTEScans
+    pub safe func expectReaders(cteIndex: int, op: LogicalOperator) {
+        let me = this;
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+            let reader: LogicalCTERef = op as LogicalCTERef;
+            if (reader.cteIndex != cteIndex) {
+                return;
+            }
+            if (not me.expectedReaders.contains(reader.tableIndex)) {
+                me.expectedReaders.push(reader.tableIndex);
+            }
+        }
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            me.expectReaders(cteIndex, child);
+        }
+    }
+
+    func hasColumn(tableIndex: int, column: int): bool {
+        for (i in 0..this.tables.length()) {
+            if (this.tables[i] == tableIndex and this.columns[i] == column) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub safe func addReader(reader: LogicalCTERef, used: list[ColumnBinding]) {
+        let me = this;
+        if (not me.seenReaders.contains(reader.tableIndex)) {
+            me.seenReaders.push(reader.tableIndex);
+        }
+        for (binding in used) {
+            if (binding.tableIndex == reader.tableIndex and not me.hasColumn(binding.tableIndex, binding.columnIndex)) {
+                me.tables.push(binding.tableIndex);
+                me.columns.push(binding.columnIndex);
+            }
+        }
+        if (reader.chunkTypes.length() == me.tables.length()) {
+            me.usesAll = true;
+        }
+    }
+
+    pub func hasSeenAll(): bool {
+        if (this.expectedReaders.length() != this.seenReaders.length()) {
+            return false;
+        }
+        for (reader in this.expectedReaders) {
+            if (not this.seenReaders.contains(reader)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## Of `count` columns those that a reader uses; the first one when none does.
+    pub func usedColumns(count: int): list[int] {
+        if (this.columns.length() == 0) {
+            return [0];
+        }
+        var out: list[int] = [];
+        for (i in 0..count) {
+            if (this.columns.contains(i)) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+}
+
+## What the pruners of a plan share.
+class PrunerState {
+    pub let binder: BinderBase;
+    pub let context: ClientContextBase;
+    var ctes: dict[int, CteUse] = {};
+    ## Whether there was a CTE at all so far.
+    pub var hasCtes: bool = false;
+
+    pub func constructor(binder: BinderBase) {
+        this.binder = binder;
+        this.context = binder.context;
+    }
+
+    pub safe func cteUse(cteIndex: int): CteUse {
+        let me = this;
+        me.hasCtes = true;
+        match (me.ctes.get(cteIndex)) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = CteUse();
+        me.ctes[cteIndex] = made;
+        return made;
+    }
+
+    pub func knownCteUse(cteIndex: int): CteUse {
+        match (this.ctes.get(cteIndex)) {
+            Some(known) => { return known; }
+            None => { throw InternalException("Could not find CTE definition for CTE reference"); }
+        }
+    }
+}
+
+## ConstructStructExtractFromPath
+func extractPath(context: ClientContextBase, source: Expression, path: ColumnIndex): Expression {
+    let info = structInfo(source.returnType);
+    let field = path.primaryIndex();
+    let isUnnamed = info.isUnnamed();
+    let function = if (isUnnamed) { indexExtractFunction() } else { keyExtractFunction() };
+    let key = if (isUnnamed) { integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), field + 1) }
+        else { varcharValue(info.childNames[field]) };
+    let arguments: list[Expression] = [source, BoundConstantExpression(key)];
+    let list = ArgumentList(arguments);
+    let binding = function.binding;
+    let bindInfo = binding.bind(context, function, list);
+    let out = BoundFunctionExpression(function.returnType, function, arguments, bindInfo);
+    if (not path.hasChildren()) {
+        return out;
+    }
+    let below = path.children[0];
+    return extractPath(context, out, below);
+}
+
+## The paths of fields that have a column already.
+class PlacedPaths {
+    var paths: list[ColumnIndex] = [];
+    var places: list[int] = [];
+
+    pub func constructor() {}
+
+    pub func find(path: ColumnIndex): int {
+        for (i in 0..this.paths.length()) {
+            if (this.paths[i].equals(path)) {
+                return this.places[i];
+            }
+        }
+        return -1;
+    }
+
+    pub safe func add(path: ColumnIndex, place: int) {
+        let me = this;
+        me.paths.push(path);
+        me.places.push(place);
+    }
+}
+
+## The fields of the columns of a projection.
+class ProjectedExtracts : ExtractTarget {
+    let context: ClientContextBase;
+    let placed: PlacedPaths;
+    pub var expressions: list[Expression] = [];
+    # the column that the fields are of: its number in the projection and what it refers to
+    var number: int = 0;
+    var source: BoundColumnRefExpression? = None;
+
+    pub func constructor(context: ClientContextBase) {
+        super();
+        this.context = context;
+        this.placed = PlacedPaths();
+    }
+
+    pub safe func add(expression: Expression) {
+        let me = this;
+        me.expressions.push(expression);
+    }
+
+    pub safe func start(number: int, source: BoundColumnRefExpression) {
+        let me = this;
+        me.number = number;
+        me.source = Some(source);
+    }
+
+    pub override func placeOf(path: ColumnIndex, castType: LogicalType?): int {
+        let below: list[ColumnIndex] = [path];
+        let whole = ColumnIndex(this.number, below);
+        let known = this.placed.find(whole);
+        if (known >= 0) {
+            return known;
+        }
+        let column = this.source!;
+        let extract = extractPath(this.context, column.copy(), path);
+        let place = this.expressions.length();
+        this.placed.add(whole, place);
+        match (castType) {
+            Some(targetType) => {
+                let casts = this.context.castFunctions();
+                let cast = addCastToType(casts, extract, targetType);
+                this.add(cast);
+            }
+            None => { this.add(extract); }
+        }
+        return place;
+    }
+}
+
+## The columns that a scan is to read.
+class ScannedExtracts : ExtractTarget {
+    let placed: PlacedPaths;
+    pub var columns: list[ColumnIndex] = [];
+    ## The place that each had in the scan before.
+    pub var origins: list[int] = [];
+    # the column that the fields are of
+    var number: int = 0;
+    var origin: int = 0;
+    var columnType: LogicalType? = None;
+
+    pub func constructor() {
+        super();
+        this.placed = PlacedPaths();
+    }
+
+    pub safe func add(column: ColumnIndex, origin: int) {
+        let me = this;
+        me.columns.push(column);
+        me.origins.push(origin);
+    }
+
+    pub safe func start(number: int, origin: int, columnType: LogicalType) {
+        let me = this;
+        me.number = number;
+        me.origin = origin;
+        me.columnType = Some(columnType);
+    }
+
+    pub override func placeOf(path: ColumnIndex, castType: LogicalType?): int {
+        let below: list[ColumnIndex] = [path];
+        let whole = ColumnIndex(this.number, below);
+        whole.setPushdownExtractType(this.columnType!, castType);
+        let known = this.placed.find(whole);
+        if (known >= 0) {
+            return known;
+        }
+        let place = this.columns.length();
+        this.placed.add(whole, place);
+        this.add(whole, this.origin);
+        return place;
+    }
+}
+
+## GetColumnIdsIndexForFilter
+func placeOfFiltered(columns: list[ColumnIndex], wanted: int): int {
+    for (i in 0..columns.length()) {
+        if (columns[i].primaryIndex() == wanted) {
+            return i;
+        }
+    }
+    throw InternalException("Could not find column index for table filter");
+}
+
+## The places, in the new list of columns, of those that leave the scan.
+func projectedPlaces(used: list[int], usedOrFiltered: list[int], origins: list[int]): list[int] {
+    var places: list[int] = [];
+    var at = 0;
+    for (wanted in used) {
+        if (not usedOrFiltered.contains(wanted)) {
+            continue;
+        }
+        while (at < origins.length() and origins[at] <= wanted) {
+            if (origins[at] == wanted) {
+                places.push(at);
+            }
+            at = at + 1;
+        }
+    }
+    return places;
+}
+
+func isColumn(expression: Expression): bool { return expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF; }
+
+pub class RemoveUnusedColumns : BaseColumnPruner {
+    let state: PrunerState;
+    ## Whether all columns are used, as those of the whole plan are.
+    var usesEverything: bool;
+
+    pub func constructor(state: PrunerState, usesEverything: bool) {
+        super();
+        this.state = state;
+        this.usesEverything = usesEverything;
+    }
+
+    func nested(usesEverything: bool): RemoveUnusedColumns { return RemoveUnusedColumns(this.state, usesEverything); }
+
+    func columnAt(tableIndex: int, i: int): ReferencedColumn? {
+        let binding = ColumnBinding(tableIndex, i);
+        let references: ReferencedColumns = this.references;
+        return references.find(binding);
+    }
+
+    func entryAt(tableIndex: int, i: int): ReferencedColumn {
+        match (this.columnAt(tableIndex, i)) {
+            Some(column) => { return column; }
+            None => { throw InternalException("A column that is used is not known"); }
+        }
+    }
+
+    ## A new pruner for the expressions of the operator and what is below it.
+    safe func visitBelow(op: LogicalOperator, usesEverything: bool) {
+        let pruner = this.nested(usesEverything);
+        pruner.visitOperatorExpressions(op);
+        let child = op.children[0];
+        pruner.visitOperator(child);
+    }
+
+    ## A new pruner for each child, of which all is needed.
+    safe func visitWholeChildren(op: LogicalOperator) {
+        for (i in 0..op.children.length()) {
+            let pruner = this.nested(true);
+            let child = op.children[i];
+            pruner.visitOperator(child);
+        }
+    }
+
+    ## ClearUnusedExpressions: the numbers of the columns of the table that are used, up to `count`. With `moves` those
+    ## that refer to them get the places that they have then.
+    func usedColumns(tableIndex: int, count: int, moves: bool = true): list[int] {
+        var out: list[int] = [];
+        var next = 0;
+        for (i in 0..count) {
+            match (this.columnAt(tableIndex, i)) {
+                Some(column) => {
+                    out.push(i);
+                    if (not moves) {
+                        continue;
+                    }
+                    if (column.isSplit()) {
+                        next = next + column.paths.length();
+                        continue;
+                    }
+                    if (i != next) {
+                        let moved = ColumnBinding(tableIndex, next);
+                        moveColumns(column, moved);
+                    }
+                    next = next + 1;
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    ## CheckPushdownExtract, for a projection
+    func checkProjection(projection: LogicalProjection) {
+        for (i in 0..projection.expressions.length()) {
+            let expression = projection.expressions[i];
+            match (this.columnAt(projection.tableIndex, i)) {
+                Some(column) => {
+                    if (column.fields.length() > 0 and expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF
+                        and expression.returnType.id == LOGICAL_TYPE_ID_STRUCT
+                        and column.extractSupport != PUSHDOWN_EXTRACT_DISABLED) {
+                        column.setExtractSupport(PUSHDOWN_EXTRACT_ENABLED);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## CheckPushdownExtract, for a scan
+    func checkScan(get: LogicalGet) {
+        let columns = get.columnIds.ids;
+        for (i in 0..columns.length()) {
+            match (this.columnAt(get.tableIndex, i)) {
+                Some(column) => {
+                    if (column.extracts.length() > 0 and column.extractSupport != PUSHDOWN_EXTRACT_DISABLED) {
+                        let binding = get.function.binding;
+                        let isSupported = binding.supportsPushdownExtract(get.bindData, columns[i].primaryIndex());
+                        column.setExtractSupport(if (isSupported) { PUSHDOWN_EXTRACT_ENABLED }
+                            else { PUSHDOWN_EXTRACT_DISABLED });
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## A projection keeps the expressions that are used (RewriteExpressions is in it). Upstream looks once more for the
+    ## columns in the new ones, which are looked at again with the operator.
+    safe func pruneProjection(projection: LogicalProjection) {
+        this.checkProjection(projection);
+        let out = ProjectedExtracts(this.state.context);
+        let used = this.usedColumns(projection.tableIndex, projection.expressions.length());
+        for (i in used) {
+            let expression = projection.expressions[i];
+            let column = this.entryAt(projection.tableIndex, i);
+            if (column.isSplit()) {
+                out.start(i, expression as BoundColumnRefExpression);
+                column.replaceExtracts(out);
+            } else {
+                out.add(expression);
+            }
+        }
+        if (out.expressions.length() == 0) {
+            out.add(BoundConstantExpression(integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), 42)));
+        }
+        let changed = projection;
+        changed.setExpressions(out.expressions);
+    }
+
+    safe func pruneAggregates(aggregate: LogicalAggregate) {
+        var kept: list[Expression] = [];
+        let used = this.usedColumns(aggregate.aggregateIndex, aggregate.expressions.length());
+        for (i in used) {
+            let expression = aggregate.expressions[i];
+            kept.push(expression);
+        }
+        if (kept.length() == 0 and aggregate.groups.length() == 0) {
+            let functions = FunctionBinder(this.state.context);
+            let countStar = countStarFunction();
+            let count = functions.bindAggregateFunction(countStar, []);
+            kept.push(count);
+        }
+        let changed = aggregate;
+        changed.setExpressions(kept);
+    }
+
+    ## With X = Y in an inner join, what refers to Y can refer to X, so that the join need not keep Y. Not for numbers
+    ## with a point: 0 and -0 are equal, but differ.
+    safe func joinColumns(join: LogicalComparisonJoin) {
+        for (i in 0..join.conditions.length()) {
+            let condition = join.conditions[i];
+            let left = condition.left;
+            let right = condition.right;
+            if (condition.comparison != EXPRESSION_TYPE_COMPARE_EQUAL or not isColumn(left) or not isColumn(right)
+                or left.returnType.isFloating() or right.returnType.isFloating()) {
+                continue;
+            }
+            let leftColumn: BoundColumnRefExpression = left as BoundColumnRefExpression;
+            let rightColumn: BoundColumnRefExpression = right as BoundColumnRefExpression;
+            let old = rightColumn.binding;
+            let references: ReferencedColumns = this.references;
+            match (references.find(old)) {
+                Some(entry) => {
+                    for (column in entry.columns) {
+                        column.setBinding(leftColumn.binding);
+                        this.addColumn(column);
+                    }
+                    this.references.forget(old);
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## UNION ALL: each part gets a projection with the columns that are used.
+    safe func pruneUnion(union: LogicalSetOperation) {
+        if (not union.setopAll or this.usesEverything) {
+            this.visitWholeChildren(union);
+            return;
+        }
+        var used = this.usedColumns(union.tableIndex, union.columnCount);
+        if (used.length() >= union.columnCount) {
+            this.visitWholeChildren(union);
+            return;
+        }
+        if (used.length() == 0) {
+            used = [0];
+        }
+        let changed = union;
+        changed.setColumnCount(used.length());
+        for (i in 0..union.children.length()) {
+            let child = union.children[i];
+            let projection = this.projectionOn(child, used);
+            if (child.hasEstimatedCardinality) {
+                projection.setEstimatedCardinality(child.estimatedCardinality);
+            }
+            changed.setChildAt(i, projection);
+            let pruner = this.nested(true);
+            pruner.visitOperator(projection);
+        }
+    }
+
+    safe func projectionOn(op: LogicalOperator, columns: list[int]): LogicalProjection {
+        let child = op;
+        child.resolveOperatorTypes();
+        let bindings = child.columnBindings();
+        var expressions: list[Expression] = [];
+        for (column in columns) {
+            let columnType = child.types[column];
+            let binding = bindings[column];
+            let made = BoundColumnRefExpression("", columnType, binding);
+            expressions.push(made);
+        }
+        let out = LogicalProjection(this.state.binder.generateTableIndex(), expressions);
+        out.addChild(child);
+        return out;
+    }
+
+    ## RemoveColumnsFromLogicalGet
+    modifier func pruneScan(get: LogicalGet) {
+        if (this.usesEverything or not get.function.projectionPushdown) {
+            return;
+        }
+        let old = get.columnIds.ids;
+        let used = this.usedColumns(get.tableIndex, old.length(), false);
+        # a field that a filter uses would need another filter
+        this.disableExtract();
+        for (i in 0..get.tableFilters.filters.length()) {
+            let one = get.tableFilters.filters[i];
+            let place = placeOfFiltered(old, one.column);
+            let index = ColumnIndex(one.column);
+            let columnType = get.columnTypeOf(index);
+            let binding = ColumnBinding(get.tableIndex, place);
+            let column = BoundColumnRefExpression("", columnType, binding);
+            let filter = one.filter;
+            let condition = filter.toExpression(column);
+            if (condition.isScalar()) {
+                let slot = ExpressionSlot(column);
+                this.visitSlot(slot);
+            } else {
+                let slot = ExpressionSlot(condition);
+                this.visitSlot(slot);
+            }
+        }
+        this.checkScan(get);
+        let usedOrFiltered = this.usedColumns(get.tableIndex, old.length());
+        let scanned = ScannedExtracts();
+        for (place in usedOrFiltered) {
+            let id = old[place];
+            let entry = this.entryAt(get.tableIndex, place);
+            if (entry.isSplit()) {
+                let columnType = get.columnTypeOf(id);
+                scanned.start(id.primaryIndex(), place, columnType);
+                entry.replaceExtracts(scanned);
+            } else if (id.isPushdownExtract()) {
+                # other optimizers run this one again
+                scanned.add(id, place);
+            } else {
+                let whole = ColumnIndex(id.primaryIndex(), entry.fields);
+                scanned.add(whole, place);
+            }
+        }
+        if (scanned.columns.length() == 0) {
+            let any = get.anyColumn();
+            let first = ColumnIndex(any);
+            scanned.add(first, any);
+        }
+        let changed = get;
+        changed.setColumnIds(scanned.columns);
+        if (get.function.filterPrune) {
+            let places = projectedPlaces(used, usedOrFiltered, scanned.origins);
+            safe {
+                changed.setProjectionIds(places);
+            }
+        }
+    }
+
+    ## A materialized CTE keeps the columns that its readers use.
+    safe func pruneCte(cte: LogicalCTE) {
+        let use = this.state.cteUse(cte.tableIndex);
+        let query = cte.children[1];
+        use.expectReaders(cte.tableIndex, query);
+        use.setUsesAll(false);
+        let readers = this.nested(true);
+        readers.visitOperator(query);
+        if (not use.hasSeenAll()) {
+            throw InternalException("CTE pruning did not traverse the entire plan. This is a bug in the optimizer.");
+        }
+        let definition = cte.children[0];
+        let pruner = this.nested(true);
+        if (use.usesAll) {
+            pruner.visitOperator(definition);
+            return;
+        }
+        let all = definition.columnBindings();
+        let used = use.usedColumns(all.length());
+        let projection = this.projectionOn(definition, used);
+        let changed = cte;
+        changed.setChildAt(0, projection);
+        pruner.visitOperator(projection);
+        let replacer = ColumnBindingReplacer();
+        let readerPruner = CteReaderPruner(cte.tableIndex, used, replacer);
+        readerPruner.visitOperator(query);
+        replacer.visitOperator(query);
+    }
+
+    ## What is to be done with operators before their expressions and children are visited; true if these are done too.
+    modifier func prune(op: LogicalOperator): bool {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            if (not this.usesEverything) {
+                this.pruneAggregates(op as LogicalAggregate);
+            }
+            this.visitBelow(op, this.usesEverything);
+            return true;
+        }
+        if (isComparisonJoin(kind)) {
+            let join: LogicalComparisonJoin = op as LogicalComparisonJoin;
+            if (not this.usesEverything and join.joinType == JOIN_TYPE_INNER) {
+                this.joinColumns(join);
+            }
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION) {
+            this.pruneUnion(op as LogicalSetOperation);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT) {
+            this.visitWholeChildren(op);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            if (not this.usesEverything) {
+                this.pruneProjection(op as LogicalProjection);
+            }
+            this.visitBelow(op, false);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INSERT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UPDATE
+            or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELETE or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_MERGE_INTO) {
+            this.visitBelow(op, true);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            this.visitOperatorExpressions(op);
+            this.pruneScan(op as LogicalGet);
+            # a function with a table has a child
+            this.visitWholeChildren(op);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT) {
+            let distinct: LogicalDistinct = op as LogicalDistinct;
+            if (distinct.distinctType != DISTINCT_TYPE_DISTINCT_ON) {
+                this.usesEverything = true;
+            }
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE) {
+            let cte: LogicalCTE = op as LogicalCTE;
+            this.state.cteUse(cte.tableIndex);
+            this.usesEverything = true;
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE) {
+            this.pruneCte(op as LogicalCTE);
+            return true;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+            if (not this.state.hasCtes) {
+                this.usesEverything = true;
+                return false;
+            }
+            let reader: LogicalCTERef = op as LogicalCTERef;
+            let use = this.state.knownCteUse(reader.cteIndex);
+            let references: ReferencedColumns = this.references;
+            let used = references.allBindings();
+            use.addReader(reader, used);
+            return false;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COPY_TO_FILE or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PIVOT) {
+            this.usesEverything = true;
+        }
+        return false;
+    }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        if (this.prune(op)) {
+            return;
+        }
+        this.visitOperatorExpressions(op);
+        this.visitOperatorChildren(op);
+        if (isComparisonJoin(op.operatorType)) {
+            keepDifferentConditions(op as LogicalComparisonJoin);
+        }
+    }
+}
+
+func isComparisonJoin(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_ASOF_JOIN
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN;
+}
+
+safe func moveColumns(column: ReferencedColumn, place: ColumnBinding) {
+    for (one in column.columns) {
+        one.setBinding(place);
+    }
+}
+
+## With one name for equal columns, conditions of a join graph with a circle can be the same.
+safe func keepDifferentConditions(join: LogicalComparisonJoin) {
+    var kept: list[JoinCondition] = [];
+    for (condition in join.conditions) {
+        var isKnown = false;
+        for (other in kept) {
+            if (condition.comparison == other.comparison and condition.left.equals(other.left)
+                and condition.right.equals(other.right)) {
+                isKnown = true;
+                break;
+            }
+        }
+        if (not isKnown) {
+            kept.push(condition);
+        }
+    }
+    let changed = join;
+    changed.setConditions(kept);
+}
+
+## CTERefPruner: the readers of the CTE get only the columns that are left, and the replacer learns where these went.
+class CteReaderPruner : LogicalOperatorVisitor {
+    let cteIndex: int;
+    let used: list[int];
+    let replacer: ColumnBindingReplacer;
+
+    pub func constructor(cteIndex: int, used: list[int], replacer: ColumnBindingReplacer) {
+        super();
+        this.cteIndex = cteIndex;
+        this.used = used;
+        this.replacer = replacer;
+    }
+
+    safe func pruneReader(reader: LogicalCTERef) {
+        var types: list[LogicalType] = [];
+        for (i in 0..reader.chunkTypes.length()) {
+            if (this.used.contains(i)) {
+                if (types.length() != i) {
+                    let old = ColumnBinding(reader.tableIndex, i);
+                    let place = ColumnBinding(reader.tableIndex, types.length());
+                    this.replacer.add(old, place);
+                }
+                types.push(reader.chunkTypes[i]);
+            }
+        }
+        let changed = reader;
+        changed.setTypes(types);
+        changed.setChunkTypes(types);
+    }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+            let reader: LogicalCTERef = op as LogicalCTERef;
+            if (reader.cteIndex == this.cteIndex) {
+                this.pruneReader(reader);
+            }
+            return;
+        }
+        this.visitOperatorChildren(op);
+    }
+}
+
+pub func removeUnusedColumns(binder: BinderBase, plan: LogicalOperator) {
+    let state = PrunerState(binder);
+    let pruner = RemoveUnusedColumns(state, true);
+    safe {
+        pruner.visitOperator(plan);
+    }
+}

@@ -1,0 +1,473 @@
+@mode(host.dual)
+
+# Takes joins with the duplicate-eliminated columns of a DELIM_JOIN out where they add nothing, and makes the DELIM_JOIN
+# an ordinary join when none is left.
+# Upstream: src/optimizer/deliminator.cpp, src/include/duckdb/optimizer/deliminator.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, TABLE_FILTER_TYPE_IS_NOT_NULL);
+from common.enum_util import (EXPRESSION_TYPE_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_DISTINCT_FROM,
+    EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL, JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_MARK,
+    JOIN_TYPE_SEMI, JOIN_TYPE_SINGLE, LOGICAL_TYPE_ID_BOOLEAN);
+from common.enums.expression_type import (flipComparison);
+from common.types.logical_type import (LogicalType);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_operator_expression import (BoundOperatorExpression);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_delim_get import (LogicalDelimGet);
+from planner.operator.logical_filter import (LogicalFilter);
+from planner.operator.logical_get import (LogicalGet);
+
+## JoinWithDelimGet: where the join is, as the child of another operator.
+class JoinPlace {
+    pub let parent: LogicalOperator;
+    pub let child: int;
+    pub let depth: int;
+
+    pub func constructor(parent: LogicalOperator, child: int, depth: int) {
+        this.parent = parent;
+        this.child = child;
+        this.depth = depth;
+    }
+
+    pub func join(): LogicalComparisonJoin {
+        let op = this.parent.children[this.child];
+        return op as LogicalComparisonJoin;
+    }
+
+    pub safe func replace(op: LogicalOperator) {
+        let parent = this.parent;
+        parent.setChildAt(this.child, op);
+    }
+}
+
+class DelimCandidate {
+    pub let delimJoin: LogicalComparisonJoin;
+    ## The deepest ones first.
+    pub var joins: list[JoinPlace] = [];
+    pub var delimGetCount: int = 0;
+    ## Whether all conditions of the joins looked at so far are equalities.
+    pub var areEqualities: bool = true;
+
+    pub func constructor(delimJoin: LogicalComparisonJoin) { this.delimJoin = delimJoin; }
+
+    pub safe func countDelimGet() {
+        let me = this;
+        me.delimGetCount = me.delimGetCount + 1;
+    }
+
+    pub safe func setInequality() {
+        let me = this;
+        me.areEqualities = false;
+    }
+
+    pub safe func addJoin(place: JoinPlace) {
+        let me = this;
+        var sorted: list[JoinPlace] = [];
+        var isPlaced = false;
+        for (other in me.joins) {
+            if (not isPlaced and place.depth > other.depth) {
+                sorted.push(place);
+                isPlaced = true;
+            }
+            sorted.push(other);
+        }
+        if (not isPlaced) {
+            sorted.push(place);
+        }
+        me.joins = sorted;
+    }
+
+    ## FindJoinWithDelimGet
+    pub func findJoins(parent: LogicalOperator, child: int, depth: int) {
+        let op = parent.children[child];
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+            this.findJoins(op, 0, depth + 1);
+        } else if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET) {
+            this.countDelimGet();
+        } else {
+            for (i in 0..op.children.length()) {
+                this.findJoins(op, i, depth + 1);
+            }
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN and (isDelimSide(op, 0)
+            or isDelimSide(op, 1))) {
+            this.addJoin(JoinPlace(parent, child, depth));
+        }
+    }
+}
+
+class DelimCandidates {
+    pub var items: list[DelimCandidate] = [];
+
+    pub func constructor() {}
+
+    ## FindCandidates
+    pub safe func collect(op: LogicalOperator) {
+        let me = this;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            me.collect(child);
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_JOIN) {
+            let candidate = DelimCandidate(op as LogicalComparisonJoin);
+            candidate.findJoins(op, 1, 0);
+            me.items.push(candidate);
+        }
+    }
+}
+
+## OperatorIsDelimGet, for a child of the operator
+func isDelimSide(op: LogicalOperator, child: int): bool {
+    let side = op.children[child];
+    if (side.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+        let below = side.children[0];
+        return below.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET;
+    }
+    return side.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_DELIM_GET;
+}
+
+## IsEqualityJoinCondition
+func isEquality(condition: JoinCondition): bool {
+    return condition.comparison == EXPRESSION_TYPE_COMPARE_EQUAL
+        or condition.comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM;
+}
+
+func comparesNulls(comparison: int): bool {
+    return comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM
+        or comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM;
+}
+
+## HasSelection
+func hasSelection(op: LogicalOperator): bool {
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+        return true;
+    }
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        let get: LogicalGet = op as LogicalGet;
+        for (i in 0..get.tableFilters.filters.length()) {
+            let one = get.tableFilters.filters[i];
+            let filter = one.filter;
+            if (filter.filterType != TABLE_FILTER_TYPE_IS_NOT_NULL) {
+                return true;
+            }
+        }
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        if (hasSelection(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The columns that the right sides of the conditions are, from operator to operator.
+class TracedColumns {
+    pub var bindings: list[ColumnBinding] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(binding: ColumnBinding) {
+        let me = this;
+        me.bindings.push(binding);
+    }
+
+    ## Of the right sides of all conditions; false when one is no column.
+    pub func start(conditions: list[JoinCondition]): bool {
+        for (condition in conditions) {
+            let right = condition.right;
+            if (right.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+                return false;
+            }
+            let column: BoundColumnRefExpression = right as BoundColumnRefExpression;
+            this.add(column.binding);
+        }
+        return true;
+    }
+
+    ## FindAndReplaceBindings: what the columns are below the projection, up to the first one that is no column there.
+    safe func throughProjection(op: LogicalOperator) {
+        let me = this;
+        let current = op.columnBindings();
+        for (i in 0..me.bindings.length()) {
+            let wanted = me.bindings[i];
+            var place = 0;
+            while (place < op.expressions.length() and not current[place].equals(wanted)) {
+                place = place + 1;
+            }
+            if (place == op.expressions.length()) {
+                return;
+            }
+            let expression = op.expressions[place];
+            if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+                return;
+            }
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            me.bindings[i] = column.binding;
+        }
+    }
+
+    ## The child of the operator, or None when columns cannot be followed through it.
+    pub func below(op: LogicalOperator): LogicalOperator? {
+        if (op.children.length() != 1) {
+            return None;
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            this.throughProjection(op);
+        } else if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            return None;
+        }
+        return Some(op.children[0]);
+    }
+
+    ## Follows the columns down to that operator.
+    pub func reaches(op: LogicalOperator, wanted: LogicalOperator): bool {
+        if (op == wanted) {
+            return true;
+        }
+        match (this.below(op)) {
+            Some(next) => { return this.reaches(next, wanted); }
+            None => { return false; }
+        }
+    }
+
+    ## Follows the columns down to an aggregate.
+    pub func aggregateBelow(op: LogicalOperator): LogicalAggregate? {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            return Some(op as LogicalAggregate);
+        }
+        match (this.below(op)) {
+            Some(next) => { return this.aggregateBelow(next); }
+            None => { return None; }
+        }
+    }
+
+    pub func has(binding: ColumnBinding): bool {
+        for (one in this.bindings) {
+            if (one.equals(binding)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+safe func changeComparison(condition: JoinCondition, comparison: int) {
+    let changed = condition;
+    changed.setComparison(comparison);
+}
+
+## The condition of the DELIM_JOIN that does what a condition of the removed join did; false when there is none.
+func takeCondition(delimJoin: LogicalComparisonJoin, index: int, original: int): bool {
+    let condition = delimJoin.conditions[index];
+    var comparison = original;
+    if (comparesNulls(condition.comparison)) {
+        if (comparison == EXPRESSION_TYPE_COMPARE_EQUAL) {
+            comparison = EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM;
+        } else if (comparison == EXPRESSION_TYPE_COMPARE_NOTEQUAL) {
+            comparison = EXPRESSION_TYPE_COMPARE_DISTINCT_FROM;
+        } else if (not comparesNulls(comparison)) {
+            return false;
+        }
+    }
+    comparison = flipComparison(comparison);
+    # a join with = or <> had left the NULLs out, which this one has to do now
+    if (delimJoin.joinType != JOIN_TYPE_MARK and not comparesNulls(original)) {
+        if (comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) {
+            comparison = EXPRESSION_TYPE_COMPARE_NOTEQUAL;
+        } else if (comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+            comparison = EXPRESSION_TYPE_COMPARE_EQUAL;
+        }
+    }
+    changeComparison(condition, comparison);
+    return true;
+}
+
+func hasOneEquality(conditions: list[JoinCondition]): bool {
+    for (condition in conditions) {
+        if (isEquality(condition)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## Finds the condition whose column of the DELIM_GET is this one.
+func takeFrom(delimJoin: LogicalComparisonJoin, index: int, join: LogicalComparisonJoin, delimSide: int,
+    traced: ColumnBinding): bool {
+    for (i in 0..join.conditions.length()) {
+        let condition = join.conditions[i];
+        let side = if (delimSide == 0) { condition.left } else { condition.right };
+        let column: BoundColumnRefExpression = side as BoundColumnRefExpression;
+        if (column.binding.equals(traced)) {
+            return takeCondition(delimJoin, index, condition.comparison);
+        }
+    }
+    return false;
+}
+
+## RemoveInequalityJoinWithDelimGet: whether the DELIM_JOIN can do what the join did.
+func canMoveInequality(candidate: DelimCandidate, join: LogicalComparisonJoin, delimSide: int): bool {
+    let delimJoin = candidate.delimJoin;
+    let joinType = delimJoin.joinType;
+    if (candidate.delimGetCount != 1 or delimJoin.conditions.length() != join.conditions.length()) {
+        return false;
+    }
+    if (joinType == JOIN_TYPE_SINGLE or joinType == JOIN_TYPE_MARK) {
+        # these joins need an equality
+        if (not hasOneEquality(join.conditions)) {
+            return false;
+        }
+    } else if (joinType != JOIN_TYPE_ANTI and joinType != JOIN_TYPE_SEMI) {
+        return false;
+    }
+    let traced = TracedColumns();
+    if (not traced.start(delimJoin.conditions)) {
+        return false;
+    }
+    if (not traced.reaches(delimJoin.children[1], join)) {
+        return false;
+    }
+    var areFound = true;
+    for (i in 0..delimJoin.conditions.length()) {
+        if (not takeFrom(delimJoin, i, join, delimSide, traced.bindings[i])) {
+            areFound = false;
+        }
+    }
+    return areFound;
+}
+
+## The scan itself or below its filter.
+func delimGetOf(side: LogicalOperator): LogicalDelimGet {
+    let isFilter = side.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER;
+    let found: LogicalOperator = if (isFilter) { side.children[0] } else { side };
+    return found as LogicalDelimGet;
+}
+
+## RemoveJoinWithDelimGet
+func removeJoin(plan: LogicalOperator, candidate: DelimCandidate, place: JoinPlace): bool {
+    let join = place.join();
+    if (join.joinType != JOIN_TYPE_INNER and join.joinType != JOIN_TYPE_SEMI) {
+        return false;
+    }
+    let delimSide = if (isDelimSide(join, 0)) { 0 } else { 1 };
+    var conditions: list[Expression] = [];
+    let source = join.children[delimSide];
+    if (source.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+        for (i in 0..source.expressions.length()) {
+            conditions.push(source.expressions[i].copy());
+        }
+    }
+    let delimGet = delimGetOf(source);
+    if (join.conditions.length() != delimGet.chunkTypes.length()) {
+        # the join adds information
+        return false;
+    }
+    let replacer = ColumnBindingReplacer();
+    for (i in 0..join.conditions.length()) {
+        let condition = join.conditions[i];
+        if (not isEquality(condition)) {
+            candidate.setInequality();
+        }
+        let delimPart = if (delimSide == 0) { condition.left } else { condition.right };
+        let otherPart = if (delimSide == 0) { condition.right } else { condition.left };
+        if (delimPart.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF
+            or otherPart.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+            return false;
+        }
+        let delimColumn: BoundColumnRefExpression = delimPart as BoundColumnRefExpression;
+        let otherColumn: BoundColumnRefExpression = otherPart as BoundColumnRefExpression;
+        safe {
+            replacer.add(delimColumn.binding, otherColumn.binding);
+        }
+        if (not comparesNulls(condition.comparison)) {
+            let own: list[Expression] = [otherPart.copy()];
+            let isNotNull = BoundOperatorExpression(EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL,
+                LogicalType(LOGICAL_TYPE_ID_BOOLEAN), own);
+            conditions.push(isNotNull);
+        }
+    }
+    if (not candidate.areEqualities and not canMoveInequality(candidate, join, delimSide)) {
+        return false;
+    }
+    let other = join.children[1 - delimSide];
+    if (conditions.length() == 0) {
+        place.replace(other);
+    } else {
+        let filter = LogicalFilter(conditions);
+        safe {
+            filter.addChild(other);
+        }
+        place.replace(filter);
+    }
+    safe {
+        replacer.visitOperator(plan);
+    }
+    return true;
+}
+
+## TrySwitchSingleToLeft: a SINGLE join whose right side has each key once is a LEFT join.
+func canBeLeftJoin(join: LogicalComparisonJoin): bool {
+    for (i in 0..join.conditions.length()) {
+        if (not isEquality(join.conditions[i])) {
+            return false;
+        }
+    }
+    let traced = TracedColumns();
+    if (not traced.start(join.conditions)) {
+        return false;
+    }
+    match (traced.aggregateBelow(join.children[1])) {
+        Some(aggregate) => { return hasOneRowPerKey(aggregate, traced); }
+        None => { return false; }
+    }
+}
+
+func hasOneRowPerKey(aggregate: LogicalAggregate, traced: TracedColumns): bool {
+    if (aggregate.groupingFunctions.length() > 0) {
+        return false;
+    }
+    for (i in 0..aggregate.groups.length()) {
+        if (not traced.has(ColumnBinding(aggregate.groupIndex, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## Optimize
+pub func removeDelimJoins(plan: LogicalOperator) {
+    let candidates = DelimCandidates();
+    candidates.collect(plan);
+    for (k in 0..candidates.items.length()) {
+        let candidate = candidates.items[k];
+        let delimJoin = candidate.delimJoin;
+        # with a selection the join keeps the right side small: the deepest one stays
+        let first = if (candidate.joins.length() > 0 and hasSelection(delimJoin)) { 1 } else { 0 };
+        var areRemoved = first == 0;
+        for (i in first..candidate.joins.length()) {
+            if (not removeJoin(plan, candidate, candidate.joins[i])) {
+                areRemoved = false;
+            }
+        }
+        safe {
+            if (areRemoved and candidate.joins.length() == candidate.delimGetCount) {
+                delimJoin.setOperatorType(LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN);
+                delimJoin.setDuplicateEliminatedColumns([]);
+            }
+            if (delimJoin.joinType == JOIN_TYPE_SINGLE and canBeLeftJoin(delimJoin)) {
+                delimJoin.setJoinType(JOIN_TYPE_LEFT);
+            }
+        }
+    }
+}

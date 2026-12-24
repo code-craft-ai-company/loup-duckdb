@@ -151,6 +151,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - A struct that an `abstract func` returns leaks natively, as a string or list does: give the method a body instead.
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.
+  In `CTEInlining` the object was freed too early instead, and the next one took its place in the memory.
+- `out = f(out);`, where `f` returns its parameter on one path and on another a `let` of an inner block, leaks the
+  object natively, once for each call: `let next = f(out); out = next;` (small program, E08.3).
+- `let current = found ?? Thing(x);` with an object that is made there ends the program natively once `current` goes
+  back into `found` (small program, E08.35): look at the option with `match`, or make the object first.
 - A field read off the result of a call (`parseJson(cell).text`) leaks the object natively: bind the object first.
 - A call that throws inside the arguments of a call inside the arguments of a third one, `f(g(h(x), 2), y)`, leaks
   what the callers hold: bind the inner result first.
@@ -200,6 +205,15 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   A list of objects from a call leaks as an argument of a method that can be overridden, not of a plain function.
 - `catch (E as error) { if (…) { throw error; } }` leaks the error natively when it is not thrown again: keep it in an
   option and look at it after the `catch` (measured in a small program, E07.41).
+- **A method called on an inherited field leaks a count of what it gives when that is an option or a list**, natively
+  (`this.references.find(b)` where `references` is a field of the base class; found with a small program, E08). Bind the
+  field with its type first: `let references: ReferencedColumns = this.references;`.
+- More that leaks natively: a call on an element of a list that gives a list of objects
+  (`op.children[0].columnBindings()`: bind the child); an element of a list inside the call of a `match`
+  (`match (map.of(bindings[i]))`: bind it); `list.push(x.copy())` (bind the copy); an `if` expression that gives an
+  object, as an argument (write a function); a cast of a call (`f(x) as T`: bind the call first).
+- `this.one(task)`, where `one` puts its argument in a list and gives that to another method of the same object, leaks
+  the argument natively. A plain function does not (`setTask` in `source/parallel/pipeline_event.loup`, E10).
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
   `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
   `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the

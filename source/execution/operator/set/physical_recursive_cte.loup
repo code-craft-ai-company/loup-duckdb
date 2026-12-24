@@ -1,0 +1,429 @@
+@mode(host.dual)
+
+# WITH RECURSIVE: runs the pipelines of the second query again and again over the rows of the step before.
+# Upstream: src/execution/operator/set/physical_recursive_cte.cpp,
+# src/include/duckdb/execution/operator/set/physical_recursive_cte.hpp.
+#
+# With UNION a hash table leaves out the rows that were there before. With USING KEY a hash table has the last row of
+# each key: the recurring table is a copy of that, and it is what the query gives in the end.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (AGGREGATE_TYPE_NON_DISTINCT, PHYSICAL_OPERATOR_TYPE_CTE_SCAN,
+    PHYSICAL_OPERATOR_TYPE_DELIM_SCAN, PHYSICAL_OPERATOR_TYPE_RECURSIVE_CTE, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_POINTER);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.numeric import (uint64ToString);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.aggregate_hashtable import (AggregateScanState, GroupedAggregateHashTable);
+from execution.operator.aggregate.aggregate_filter import (aggregateObjectsOf);
+from execution.physical_operator import (ExecutionContext, MetaPipeline, MetaPipelineList, PhysicalOperator, Pipeline,
+    PipelineBuildState, PipelineList, putEstimatedCardinality);
+from execution.physical_operator_states import (GlobalSinkState, OperatorSinkInput, OperatorSourceInput);
+from parallel.event import (Event);
+from parallel.executor import (Executor);
+from planner.expression import (Expression);
+from platform.thread import (Lock);
+
+## Which columns are the key of USING KEY, and the aggregates that keep the last value of the others.
+pub class RecursiveKey {
+    pub let keys: list[int];
+    pub let keyTypes: list[LogicalType];
+    pub let payload: list[int];
+    pub let payloadTypes: list[LogicalType];
+    pub let aggregates: list[Expression];
+
+    pub func constructor(keys: list[int], keyTypes: list[LogicalType], payload: list[int],
+        payloadTypes: list[LogicalType], aggregates: list[Expression]) {
+        this.keys = keys;
+        this.keyTypes = keyTypes;
+        this.payload = payload;
+        this.payloadTypes = payloadTypes;
+        this.aggregates = aggregates;
+    }
+
+    ## Adds the rows of a chunk to the table.
+    pub func addTo(table: GroupedAggregateHashTable, chunk: DataChunk) {
+        let keyRows = DataChunk();
+        keyRows.initializeEmpty(this.keyTypes);
+        referTo(keyRows, chunk, this.keys, true);
+        let payloadRows = DataChunk();
+        payloadRows.initializeEmpty(this.payloadTypes);
+        referTo(payloadRows, chunk, this.payload, true);
+        table.addChunkOf(keyRows, payloadRows, AGGREGATE_TYPE_NON_DISTINCT);
+    }
+}
+
+## The rows that a table of USING KEY has.
+class RecursiveKeyScan {
+    let key: RecursiveKey;
+    let state: AggregateScanState;
+    let keyRows: DataChunk;
+    let payloadRows: DataChunk;
+
+    pub func constructor(key: RecursiveKey, table: GroupedAggregateHashTable) {
+        let keyRows = DataChunk();
+        keyRows.initialize(key.keyTypes);
+        let payloadRows = DataChunk();
+        payloadRows.initialize(key.payloadTypes);
+        this.key = key;
+        this.state = AggregateScanState();
+        this.keyRows = keyRows;
+        this.payloadRows = payloadRows;
+        table.initializeScan(this.state);
+    }
+
+    ## The next rows, in the columns of the query; false at the end.
+    pub func next(table: GroupedAggregateHashTable, result: DataChunk): bool {
+        let found = table.scan(this.state, this.keyRows, this.payloadRows);
+        referTo(result, this.keyRows, this.key.keys, false);
+        referTo(result, this.payloadRows, this.key.payload, false);
+        result.setCardinality(this.keyRows.count);
+        return found;
+    }
+}
+
+## PopulateChunk: the columns `columns` of `source` become those of `target`, or the other way round.
+func referTo(target: DataChunk, source: DataChunk, columns: list[int], isChoice: bool) {
+    for (i in 0..columns.length()) {
+        let from_ = if (isChoice) { columns[i] } else { i };
+        let to = if (isChoice) { i } else { columns[i] };
+        let vector = target.data[to];
+        vector.reference(source.data[from_]);
+    }
+    target.setCardinality(source.count);
+}
+
+class RecursiveCteState : GlobalSinkState {
+    let lock: Lock;
+    ## Of UNION or USING KEY.
+    pub let table: GroupedAggregateHashTable?;
+    let newGroups: SelectionVector;
+    pub var keyScan: RecursiveKeyScan? = None;
+    ## intermediate_table: the rows of this step.
+    pub let rows: ColumnDataCollection;
+    pub var scan: ColumnDataScanState;
+    var isInitialized: bool = false;
+    pub var finishedScan: bool = false;
+
+    pub func constructor(rows: ColumnDataCollection, table: GroupedAggregateHashTable?) {
+        super();
+        this.table = table;
+        this.newGroups = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.lock = Lock();
+        this.rows = rows;
+        this.scan = ColumnDataScanState();
+    }
+
+    pub func append(chunk: DataChunk, key: RecursiveKey?) {
+        this.lock.acquire();
+        try {
+            match (this.table) {
+                Some(table) => {
+                    match (key) {
+                        Some(columns) => { columns.addTo(table, chunk); }
+                        None => { this.dropKnown(table, chunk); }
+                    }
+                }
+                None => {}
+            }
+            if (chunk.count > 0) {
+                this.rows.append(chunk);
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## ProbeHT: leaves only the rows that the table did not have.
+    func dropKnown(table: GroupedAggregateHashTable, chunk: DataChunk) {
+        let addresses = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        let count = table.findOrCreateGroups(chunk, addresses, this.newGroups);
+        chunk.slice(this.newGroups, count);
+    }
+
+    pub func knownRows(): GroupedAggregateHashTable {
+        match (this.table) {
+            Some(table) => { return table; }
+            None => { throw InternalException("This recursive CTE has no hash table"); }
+        }
+    }
+
+    ## The scan of the result with USING KEY, which starts with the first step.
+    pub safe func scanOfKeys(key: RecursiveKey): RecursiveKeyScan {
+        let me = this;
+        match (me.keyScan) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = RecursiveKeyScan(key, this.knownRows());
+        me.keyScan = Some(made);
+        return made;
+    }
+
+    pub safe func restartScan() {
+        let me = this;
+        me.scan = ColumnDataScanState();
+        me.rows.initializeScan(me.scan);
+        me.isInitialized = true;
+        me.finishedScan = false;
+    }
+
+    pub safe func startScan() {
+        if (not this.isInitialized) {
+            this.restartScan();
+        }
+    }
+
+    pub safe func setFinishedScan(value: bool) {
+        let me = this;
+        me.finishedScan = value;
+    }
+}
+
+pub class PhysicalRecursiveCTE : PhysicalOperator {
+    pub let cteName: string;
+    pub let tableIndex: int;
+    ## Whether the recurring table is read; if not, no rows are copied into it.
+    let refRecurring: bool;
+    ## The rows of the step before, which the second query reads.
+    let workingTable: ColumnDataCollection;
+    ## All rows so far.
+    let recurringTable: ColumnDataCollection;
+    let unionAll: bool;
+    let key: RecursiveKey?;
+    var recursive: MetaPipeline? = None;
+
+    pub func constructor(cteName: string, tableIndex: int, types: list[LogicalType], top: PhysicalOperator,
+        bottom: PhysicalOperator, estimatedCardinality: int, workingTable: ColumnDataCollection,
+        recurringTable: ColumnDataCollection, refRecurring: bool, unionAll: bool, key: RecursiveKey?) {
+        super(PHYSICAL_OPERATOR_TYPE_RECURSIVE_CTE, types, estimatedCardinality);
+        this.cteName = cteName;
+        this.tableIndex = tableIndex;
+        this.workingTable = workingTable;
+        this.recurringTable = recurringTable;
+        this.refRecurring = refRecurring;
+        this.unionAll = unionAll;
+        this.key = key;
+        this.children = [top, bottom];
+    }
+
+    # ---- sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let rows = clientCollection(context, this.types);
+        return RecursiveCteState(rows, this.newTable(context));
+    }
+
+    func newTable(context: ClientContextBase): GroupedAggregateHashTable? {
+        match (this.key) {
+            Some(key) => {
+                let objects = aggregateObjectsOf(key.aggregates);
+                let made = GroupedAggregateHashTable(context, key.keyTypes, key.payloadTypes, objects);
+                return Some(made);
+            }
+            None => {}
+        }
+        if (this.unionAll) {
+            return None;
+        }
+        let made = GroupedAggregateHashTable(context, this.types, [], []);
+        return Some(made);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let state: RecursiveCteState = input.globalState as RecursiveCteState;
+        state.append(chunk, this.key);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    # ---- source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let sinkState = this.sinkState();
+        let state: RecursiveCteState = sinkState as RecursiveCteState;
+        match (this.key) {
+            Some(key) => { return this.getKeyedData(chunk, state, key); }
+            None => {}
+        }
+        state.startScan();
+        while (chunk.count == 0) {
+            if (not state.finishedScan) {
+                # what this step has given
+                state.rows.scan(state.scan, chunk);
+                if (chunk.count == 0) {
+                    state.setFinishedScan(true);
+                }
+                continue;
+            }
+            # the rows of this step are what the next one works on
+            if (this.refRecurring and state.rows.count > 0) {
+                this.keepRows(state.rows);
+            }
+            this.runStep(state);
+            if (state.rows.count == 0) {
+                state.setFinishedScan(true);
+                break;
+            }
+            state.restartScan();
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    ## The rows of this step go to the working table, and those of the next one take their place.
+    func runStep(state: RecursiveCteState) {
+        this.workingTable.reset();
+        this.workingTable.combine(state.rows);
+        state.rows.reset();
+        this.executeRecursivePipelines();
+    }
+
+    ## With USING KEY nothing comes out before the last step has run; then every call runs one more, on no rows.
+    func getKeyedData(chunk: DataChunk, state: RecursiveCteState, key: RecursiveKey): int {
+        let result = state.scanOfKeys(key);
+        let table = state.knownRows();
+        while (true) {
+            if (this.refRecurring and state.rows.count > 0) {
+                this.recurringTable.reset();
+                let scan = RecursiveKeyScan(key, table);
+                let rows = DataChunk();
+                rows.initialize(this.types);
+                while (scan.next(table, rows)) {
+                    this.recurringTable.append(rows);
+                }
+            }
+            this.runStep(state);
+            if (state.rows.count == 0) {
+                break;
+            }
+        }
+        result.next(table, chunk);
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    ## Adds copies of the rows to the recurring table: `combine` would take them away.
+    func keepRows(rows: ColumnDataCollection) {
+        let scan = ColumnDataScanState();
+        rows.initializeScan(scan);
+        let chunk = DataChunk();
+        rows.initializeScanChunk(scan, chunk);
+        while (rows.scan(scan, chunk)) {
+            this.recurringTable.append(chunk);
+        }
+    }
+
+    func executeRecursivePipelines() {
+        match (this.recursive) {
+            Some(metaPipeline) => { this.executeAgain(metaPipeline); }
+            None => { throw InternalException("Missing meta pipeline for recursive CTE"); }
+        }
+    }
+
+    func executeAgain(metaPipeline: MetaPipeline) {
+        let found = PipelineList();
+        metaPipeline.collectPipelines(found, true);
+        for (i in 0..found.items.length()) {
+            let pipeline = found.items[i];
+            let sink = pipeline.sinkOperator();
+            if (sink != this) {
+                sink.setSinkState(None);
+            }
+            for (k in 0..pipeline.operators.length()) {
+                let op = pipeline.operators[k];
+                op.setOperatorState(None);
+            }
+            pipeline.clearSource();
+        }
+        let again = MetaPipelineList();
+        metaPipeline.collectMetaPipelines(again, true, false);
+        let executor: Executor = metaPipeline.executor as Executor;
+        let events = executor.reschedulePipelines(again.items);
+        while (true) {
+            executor.workOnTasks();
+            executor.throwIfFailed();
+            if (allFinished(events)) {
+                break;
+            }
+        }
+        for (i in 0..events.length()) {
+            let event = events[i];
+            event.release();
+        }
+    }
+
+    # ---- pipelines
+
+    pub override safe func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        let me = this;
+        this.setOperatorState(None);
+        this.setSinkState(None);
+        let state = metaPipeline.state;
+        current.setSource(this);
+        # the first query gives the rows to start with
+        let initial = metaPipeline.createChildMetaPipeline(current, this);
+        let top = this.children[0];
+        initial.build(top);
+        let recursive = MetaPipeline(metaPipeline.executor, state, Some(this));
+        me.recursive = Some(recursive);
+        state.addRecursiveCte(recursive);
+        recursive.setRecursiveCte();
+        let bottom = this.children[1];
+        recursive.build(bottom);
+        dependOnScans(bottom, state, current);
+    }
+
+    pub override safe func forgetPipelines(): void {
+        let me = this;
+        me.recursive = None;
+    }
+
+    pub override func sources(): list[PhysicalOperator] {
+        let own: PhysicalOperator = this;
+        return [own];
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("CTE Name", this.cteName);
+        out.put("Table Index", uint64ToString(this.tableIndex));
+        putEstimatedCardinality(out, this.estimatedCardinality);
+        return out;
+    }
+}
+
+func allFinished(events: list[Event]): bool {
+    for (i in 0..events.length()) {
+        if (not events[i].isFinished()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## GatherColumnDataScans: `current` waits for the pipelines whose rows the plan reads.
+func dependOnScans(op: PhysicalOperator, state: PipelineBuildState, current: Pipeline) {
+    if (op.operatorType == PHYSICAL_OPERATOR_TYPE_DELIM_SCAN or op.operatorType == PHYSICAL_OPERATOR_TYPE_CTE_SCAN) {
+        match (state.findCte(op)) {
+            Some(made) => { current.addDependency(made); }
+            None => {}
+        }
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        dependOnScans(child, state, current);
+    }
+}

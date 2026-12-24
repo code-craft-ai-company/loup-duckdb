@@ -3,8 +3,11 @@
 # A session with a catalog "memory" whose entries come from the infos that the reference serialized: what plans that
 # change tables need to be read back, and queries that read from them.
 
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (STATISTICS_TYPE_NUMERIC_STATS, STATISTICS_TYPE_STRING_STATS);
 from common.index_map import (IndexSet);
 from common.string_util import (lower);
+from function.partition_stats import (PartitionRowGroup, PartitionStatistics);
 from function.table.table_scan import (TableScanBindData, tableScanFunction);
 from hex_stream import (streamOfHex);
 from catalog.catalog_entry import (Catalog, CatalogTransaction, ClientContextBase, SchemaCatalogEntry,
@@ -32,6 +35,11 @@ from parser.parsed_data.create_view_info import (CreateViewInfo);
 from parser.peg.matcher import (loadPegMatcher, PegMatcher);
 from planner.binder.statement.bind_constraints import (bindUniqueConstraint);
 from storage.serialization.deserialize_create_info import (CreateInfoDeserializer);
+from storage.serialization.serialize_statistics import (readStatistics);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.node_statistics import (NodeStatistics);
+from storage.statistics.string_stats import (maxText, minText);
+from storage.storage_index import (StorageIndex);
 from storage.table_storage_info import (IndexInfo, TableStorageInfo);
 
 class SessionDatabase : AttachedDatabaseBase {
@@ -78,7 +86,35 @@ func indexesOf(table: TableCatalogEntry): list[IndexInfo] {
     return out;
 }
 
+## The rows of a table, that are in one row group of a file, as after opening a database again.
+class SessionRows : PartitionRowGroup {
+    let table: SessionTable;
+
+    pub func constructor(table: SessionTable) {
+        super();
+        this.table = table;
+    }
+
+    pub override func getColumnStatistics(column: StorageIndex): BaseStatistics? {
+        let columns = this.table.columns;
+        return this.table.storedStatistics(columns.physicalToLogical(column.index));
+    }
+
+    pub override func minMaxIsExact(stats: BaseStatistics, column: StorageIndex): bool {
+        if (stats.kind != STATISTICS_TYPE_STRING_STATS) {
+            return stats.kind == STATISTICS_TYPE_NUMERIC_STATS;
+        }
+        let length = stats.maxStringLength;
+        return stats.hasMaxStringLength and length == maxText(stats).byteLength()
+            and length == minText(stats).byteLength();
+    }
+}
+
 class SessionTable : TableCatalogEntry {
+    var rowCount: int = 0;
+    ## The statistics of each column as the reference wrote them, "" for none.
+    var columnStatistics: list[string] = [];
+
     pub func constructor(catalog: Catalog, schema: SchemaCatalogEntry, info: CreateTableInfo) {
         super(catalog, schema, info);
     }
@@ -87,6 +123,49 @@ class SessionTable : TableCatalogEntry {
         let function = tableScanFunction();
         let data = TableScanBindData(this);
         return TableScan(function, data);
+    }
+
+    pub safe func setRows(rowCount: int, statistics: list[string]) {
+        let me = this;
+        me.rowCount = rowCount;
+        me.columnStatistics = statistics;
+    }
+
+    pub override func getCardinality(context: ClientContextBase): NodeStatistics {
+        return NodeStatistics(true, this.rowCount, true, this.rowCount);
+    }
+
+    pub override func getStatistics(context: ClientContextBase, column: ColumnIndex): BaseStatistics? {
+        return this.storedStatistics(column.primaryIndex());
+    }
+
+    pub override func getPartitionStatistics(context: ClientContextBase): list[PartitionStatistics] {
+        if (this.rowCount == 0) {
+            return [];
+        }
+        let rows = SessionRows(this);
+        let all = PartitionStatistics(0, this.rowCount, true, Some(rows));
+        var out: list[PartitionStatistics] = [];
+        out.push(all);
+        return out;
+    }
+
+    pub func storedStatistics(index: int): BaseStatistics? {
+        if (index >= 0 and index < this.columns.logicalColumnCount() and this.columnStatistics.length() == 0) {
+            let column = this.columns.columnAt(index);
+            return if (column.isGenerated()) { None } else { Some(emptyStatistics(column.columnType)) };
+        }
+        if (index >= this.columnStatistics.length() or this.columnStatistics[index] == "") {
+            return None;
+        }
+        let stream = streamOfHex(this.columnStatistics[index]);
+        let source = BinaryDeserializer(stream);
+        let definition = this.columns.columnAt(index);
+        safe {
+            source.onObjectBegin();
+            let out = readStatistics(source, definition.columnType);
+            return Some(out);
+        }
     }
 
     pub override func getStorageInfo(context: ClientContextBase): TableStorageInfo {
@@ -209,10 +288,13 @@ pub class TableSession : ClientContextBase {
         if (info.catalog != "other") {
             return me.catalog;
         }
-        if (me.other == None) {
-            me.other = Some(openCatalog("other"));
+        match (me.other) {
+            Some(found) => { return found; }
+            None => {}
         }
-        return me.other!;
+        let made = openCatalog("other");
+        me.other = Some(made);
+        return made;
     }
 
     ## Adds a schema, a table, a view, a macro, a type or a sequence, with the schema that it is in.
@@ -234,6 +316,31 @@ pub class TableSession : ClientContextBase {
             schema.createSequence(transaction, info as CreateSequenceInfo);
         } else if (kind != CATALOG_TYPE_SCHEMA_ENTRY) {
             schema.createMacro(transaction, info as CreateMacroInfo);
+        }
+    }
+
+    func catalogNamed(name: string): DuckCatalog {
+        match (this.findCatalog(name)) {
+            Some(found) => { return found as DuckCatalog; }
+            None => { throw InternalException("No catalog " + name); }
+        }
+    }
+
+    ## Says how many rows a table has, and the statistics of its columns: "catalog.schema.table", the number, and the
+    ## bytes for each column, with tabs between.
+    pub func setTableRows(line: string) {
+        let fields = line.split("\t");
+        let names = fields[0].split(".");
+        let catalog = this.catalogNamed(names[0]);
+        let transaction = systemCatalogTransaction();
+        let lookup = EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, names[2]);
+        let schema = schemaOf(catalog, names[1]);
+        match (schema.lookupEntry(transaction, lookup)) {
+            Some(entry) => {
+                let table: SessionTable = entry as SessionTable;
+                table.setRows(fields[1].to_int(), fields.slice(2, fields.length()));
+            }
+            None => { throw InternalException("No table " + fields[0]); }
         }
     }
 

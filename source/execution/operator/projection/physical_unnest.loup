@@ -1,0 +1,280 @@
+@mode(host.dual)
+
+# The operator that makes a row of each element of a list.
+# Upstream: src/execution/operator/projection/physical_unnest.cpp,
+# src/include/duckdb/execution/operator/projection/physical_unnest.hpp.
+# `unnestChunk` stands for ExecuteInternal, which the table function unnest uses too.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT,
+    PHYSICAL_OPERATOR_TYPE_UNNEST);
+from common.enum_util import (LOGICAL_TYPE_ID_SQLNULL);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector);
+from common.types.vector import (Vector, constantReference, constantSetNull, flatSetNull, listBuffer,
+    UnifiedVectorFormat);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (executorOf, ExpressionExecutor);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator);
+from execution.physical_operator_states import (GlobalOperatorState, OperatorState);
+from os.memory import (load64);
+from planner.expression import (Expression);
+from planner.expression.bound_unnest_expression import (BoundUnnestExpression);
+
+## One UNNEST: its lists, and which elements the rows of the next chunk have.
+class UnnestedColumn {
+    pub var lists: UnifiedVectorFormat? = None;
+    pub let elements: SelectionVector;
+    ## The rows for which its list is too short.
+    pub let missing: SelectionVector;
+    pub var missingCount: int = 0;
+
+    pub func constructor() {
+        this.elements = roomForChunk();
+        this.missing = roomForChunk();
+    }
+
+    pub safe func setLists(lists: UnifiedVectorFormat) {
+        let me = this;
+        me.lists = Some(lists);
+    }
+
+    pub safe func forgetMissing() {
+        let me = this;
+        me.missingCount = 0;
+    }
+
+    ## The length of the list of a row, and 0 for NULL.
+    pub func lengthAt(row: int): int { return this.entryPart(row, 8); }
+
+    func entryPart(row: int, part: int): int {
+        match (this.lists) {
+            Some(lists) => {
+                if (not lists.isValid(row)) {
+                    return 0;
+                }
+                return load64(lists.data + lists.index(row) * 16 + part);
+            }
+            None => { return 0; }
+        }
+    }
+
+    ## The elements from `position` on of the list at `row` for the rows of the result from `first` on.
+    pub safe func select(row: int, position: int, first: int, count: int) {
+        let me = this;
+        let offset = this.entryPart(row, 0);
+        let length = this.lengthAt(row);
+        var there = if (length > position) { length - position } else { 0 };
+        if (there > count) {
+            there = count;
+        }
+        for (i in 0..there) {
+            me.elements.set(first + i, offset + position + i);
+        }
+        for (i in there..count) {
+            # any element will do: NULL goes over it
+            me.elements.set(first + i, 0);
+            me.missing.set(me.missingCount, first + i);
+            me.missingCount = me.missingCount + 1;
+        }
+    }
+}
+
+func roomForChunk(): SelectionVector {
+    let out = SelectionVector();
+    safe {
+        out.initialize(STANDARD_VECTOR_SIZE);
+    }
+    return out;
+}
+
+## UnnestOperatorState
+pub class UnnestPosition : OperatorState {
+    pub let lists: DataChunk;
+    pub var columns: list[UnnestedColumn] = [];
+    let executor: ExpressionExecutor;
+    ## For each row of the input the length of its longest list.
+    var lengths: list[int] = [];
+    ## Where the next chunk begins.
+    pub var row: int = 0;
+    pub var position: int = 0;
+    var isFirst: bool = true;
+    ## The row of the input of each row of the result.
+    pub let inputRows: SelectionVector;
+
+    pub func constructor(context: ClientContextBase, selectList: list[Expression]) {
+        super();
+        var children: list[Expression] = [];
+        var types: list[LogicalType] = [];
+        for (i in 0..selectList.length()) {
+            let unnest: BoundUnnestExpression = selectList[i] as BoundUnnestExpression;
+            let child = unnest.child;
+            children.push(child);
+            types.push(child.returnType);
+            let column = UnnestedColumn();
+            this.columns.push(column);
+        }
+        this.executor = executorOf(children, Some(context));
+        let lists = DataChunk();
+        lists.initialize(types);
+        this.lists = lists;
+        this.inputRows = roomForChunk();
+    }
+
+    ## PrepareInput, for a new input.
+    pub safe func prepare(input: DataChunk) {
+        let me = this;
+        if (not me.isFirst) {
+            return;
+        }
+        me.isFirst = false;
+        me.lists.reset();
+        me.executor.execute(input, me.lists);
+        for (i in 0..me.columns.length()) {
+            let lists = me.lists.data[i].toUnifiedFormat(input.count);
+            me.columns[i].setLists(lists);
+        }
+        var lengths: list[int] = [];
+        for (row in 0..input.count) {
+            var longest = 0;
+            for (i in 0..me.columns.length()) {
+                let length = me.columns[i].lengthAt(row);
+                if (length > longest) {
+                    longest = length;
+                }
+            }
+            lengths.push(longest);
+        }
+        me.lengths = lengths;
+    }
+
+    ## Reset: all rows of the input are done.
+    pub safe func startOver() {
+        let me = this;
+        me.row = 0;
+        me.position = 0;
+        me.isFirst = true;
+    }
+
+    ## Chooses the elements of the next chunk; gives how many rows it has.
+    pub safe func chooseRows(rows: int): int {
+        let me = this;
+        for (i in 0..me.columns.length()) {
+            me.columns[i].forgetMissing();
+        }
+        var made = 0;
+        while (made < STANDARD_VECTOR_SIZE and me.row < rows) {
+            let length = me.lengths[me.row];
+            var count = length - me.position;
+            if (count > STANDARD_VECTOR_SIZE - made) {
+                count = STANDARD_VECTOR_SIZE - made;
+            }
+            if (count > 0) {
+                for (i in 0..count) {
+                    me.inputRows.set(made + i, me.row);
+                }
+                for (i in 0..me.columns.length()) {
+                    me.columns[i].select(me.row, me.position, made, count);
+                }
+                made = made + count;
+                me.position = me.position + count;
+            }
+            if (me.position == length) {
+                me.row = me.row + 1;
+                me.position = 0;
+            }
+        }
+        return made;
+    }
+}
+
+func hasElements(lists: Vector): bool {
+    let t = lists.valueType;
+    if (t.id == LOGICAL_TYPE_ID_SQLNULL) {
+        return false;
+    }
+    let holder = listBuffer(lists);
+    let child = holder.child;
+    return holder.size > 0 and child.valueType.id != LOGICAL_TYPE_ID_SQLNULL;
+}
+
+## The elements of column `index` into `chunk` at `target`.
+func storeElements(state: UnnestPosition, index: int, chunk: DataChunk, target: int, count: int) {
+    let lists = state.lists.data[index];
+    let result = chunk.data[target];
+    if (not hasElements(lists)) {
+        # there is nothing to take out of UNNEST(NULL) and UNNEST([])
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        constantSetNull(result);
+        return;
+    }
+    let column = state.columns[index];
+    let elements = listBuffer(lists).child;
+    result.reference(elements);
+    result.slice(column.elements, count);
+    if (column.missingCount > 0) {
+        result.flatten(count);
+        for (i in 0..column.missingCount) {
+            flatSetNull(result, column.missing.get(i));
+        }
+    }
+}
+
+## The next rows for `input`, with its own columns before those of the lists if `includeInput`.
+pub func unnestChunk(input: DataChunk, chunk: DataChunk, state: UnnestPosition, includeInput: bool = true): int {
+    while (true) {
+        state.prepare(input);
+        if (state.row >= input.count) {
+            state.startOver();
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let first = state.row;
+        let count = state.chooseRows(input.count);
+        chunk.setCardinality(count);
+        if (count == 0) {
+            continue;
+        }
+        var offset = 0;
+        if (includeInput) {
+            offset = input.columnCount();
+            let isOneRow = state.inputRows.get(count - 1) == first;
+            for (i in 0..offset) {
+                if (isOneRow) {
+                    constantReference(chunk.data[i], input.data[i], first, input.count);
+                    chunk.data[i].setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+                } else {
+                    chunk.data[i].reference(input.data[i]);
+                    chunk.data[i].slice(state.inputRows, count);
+                }
+            }
+        }
+        for (i in 0..state.columns.length()) {
+            storeElements(state, i, chunk, offset + i, count);
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+}
+
+pub class PhysicalUnnest : PhysicalOperator {
+    ## BoundUnnestExpressions
+    pub let selectList: list[Expression];
+
+    pub func constructor(types: list[LogicalType], selectList: list[Expression], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_UNNEST, types, estimatedCardinality);
+        this.selectList = selectList;
+    }
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        return UnnestPosition(context.client, this.selectList);
+    }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: UnnestPosition = state as UnnestPosition;
+        return unnestChunk(input, chunk, own);
+    }
+}

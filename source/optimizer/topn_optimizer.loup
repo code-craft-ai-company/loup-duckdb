@@ -1,0 +1,157 @@
+@mode(host.dual)
+
+# Makes ORDER BY with LIMIT a Top-N.
+# Upstream: src/optimizer/topn_optimizer.cpp, src/include/duckdb/optimizer/topn_optimizer.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N, PHYSICAL_TYPE_VARCHAR,
+    LIMIT_NODE_TYPE_CONSTANT_VALUE, LIMIT_NODE_TYPE_EXPRESSION_VALUE, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION);
+from common.enum_util import (EXPRESSION_TYPE_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, LOGICAL_TYPE_ID_VARCHAR, ORDER_BY_NULL_TYPE_NULLS_FIRST,
+    ORDER_TYPE_ASCENDING);
+from common.numeric import (unsignedLess, unsignedToDouble);
+from common.types.logical_type import (isIntegralPhysicalType);
+from common.types.value import (minimumValue, varcharValue);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownColumn);
+from optimizer.join_filter_pushdown_optimizer import (PushdownTargets);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.filter.conjunction_filter import (conjunctionOr);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.dynamic_filter import (DynamicFilter, DynamicFilterData);
+from planner.filter.null_filter import (isNullFilter);
+from planner.filter.optional_filter import (OptionalFilter);
+from planner.logical_operator import (estimateBelow, LogicalOperator);
+from planner.operator.logical_limit import (LogicalLimit);
+from planner.operator.logical_order import (LogicalOrder);
+from planner.operator.logical_top_n import (LogicalTopN);
+
+## CanOptimize. With `estimates` the rows below are estimated first.
+pub func canBeTopN(op: LogicalOperator, estimates: bool = false): bool {
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT) {
+        return false;
+    }
+    let limit: LogicalLimit = op as LogicalLimit;
+    if (limit.limit.nodeType != LIMIT_NODE_TYPE_CONSTANT_VALUE
+        or limit.offset.nodeType == LIMIT_NODE_TYPE_EXPRESSION_VALUE) {
+        return false;
+    }
+    var child = op.children[0];
+    if (estimates) {
+        estimateBelow(child);
+    }
+    if (child.hasEstimatedCardinality) {
+        var rows = unsignedToDouble(limit.limit.constantValue());
+        if (limit.offset.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE) {
+            rows = rows + unsignedToDouble(limit.offset.constantValue());
+        }
+        # to sort all is faster than to keep more than 0.7% of the rows
+        if (rows > unsignedToDouble(child.estimatedCardinality) * 0.007 and rows > 5000.0) {
+            return false;
+        }
+    }
+    while (child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        let below = child.children[0];
+        child = below;
+    }
+    return child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY;
+}
+
+func isSortedBy(op: LogicalTopN): bool {
+    let first = op.orders[0];
+    let expression = first.expression;
+    let returnType = expression.returnType;
+    return expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF
+        and (isIntegralPhysicalType(returnType.internalType()) or returnType.id == LOGICAL_TYPE_ID_VARCHAR);
+}
+
+## PushdownDynamicFilters: the scan leaves out what the last row of the result so far shows to be too late.
+safe func pushDynamicFilters(op: LogicalTopN) {
+    if (not isSortedBy(op) or op.dynamicFilter != None) {
+        return;
+    }
+    let first = op.orders[0];
+    let column: BoundColumnRefExpression = first.expression as BoundColumnRefExpression;
+    let wanted = JoinFilterPushdownColumn(column.binding);
+    let columns: list[JoinFilterPushdownColumn] = [wanted];
+    let targets = PushdownTargets();
+    let below = op.children[0];
+    targets.search(below, columns);
+    if (targets.found.length() == 0) {
+        return;
+    }
+    let isAscending = first.orderType == ORDER_TYPE_ASCENDING;
+    let isOnly = op.orders.length() == 1;
+    let comparison = if (isAscending) {
+        if (isOnly) { EXPRESSION_TYPE_COMPARE_LESSTHAN } else { EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO }
+    } else {
+        if (isOnly) { EXPRESSION_TYPE_COMPARE_GREATERTHAN } else { EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO }
+    };
+    let isText = column.returnType.internalType() == PHYSICAL_TYPE_VARCHAR;
+    let least = if (isText) { varcharValue("") } else { minimumValue(column.returnType) };
+    let filter = ConstantFilter(comparison, least);
+    let shared_ = DynamicFilterData(filter);
+    let changed = op;
+    changed.setDynamicFilter(shared_);
+    for (target in targets.found) {
+        let get = target.get;
+        let place = target.columns[0].binding.columnIndex;
+        let dynamicFilter = DynamicFilter(Some(shared_));
+        let id = get.columnIds.ids[place];
+        if (first.nullOrder == ORDER_BY_NULL_TYPE_NULLS_FIRST) {
+            let either = conjunctionOr();
+            let isNull = isNullFilter();
+            either.add(isNull);
+            either.add(dynamicFilter);
+            let optional = OptionalFilter(either);
+            get.tableFilters.pushFilter(id.primaryIndex(), optional);
+        } else {
+            let optional = OptionalFilter(dynamicFilter);
+            get.tableFilters.pushFilter(id.primaryIndex(), optional);
+        }
+    }
+}
+
+## The Top-N of the LIMIT and the ORDER BY below it, with the projections that were between them above it.
+safe func withTopN(limit: LogicalLimit): LogicalOperator {
+    var projections: list[LogicalOperator] = [];
+    var child = limit.children[0];
+    while (child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        projections.push(child);
+        let below = child.children[0];
+        child = below;
+    }
+    let order: LogicalOrder = child as LogicalOrder;
+    let count = limit.limit.constantValue();
+    let isSkipping = limit.offset.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE;
+    let top = LogicalTopN(order.orders, count, if (isSkipping) { limit.offset.constantValue() } else { 0 });
+    let below = order.children[0];
+    top.addChild(below);
+    let isFewer = below.hasEstimatedCardinality and unsignedLess(below.estimatedCardinality, count);
+    top.setEstimatedCardinality(if (isFewer) { below.estimatedCardinality } else { count });
+    var out: LogicalOperator = top;
+    for (i in 0..projections.length()) {
+        let projection = projections[projections.length() - 1 - i];
+        projection.setChildAt(0, out);
+        out = projection;
+    }
+    return out;
+}
+
+## Optimize: what belongs in the place of the operator.
+pub safe func makeTopN(op: LogicalOperator): LogicalOperator {
+    var out = op;
+    if (canBeTopN(op, true)) {
+        let better = withTopN(op as LogicalLimit);
+        out = better;
+    }
+    if (out.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N) {
+        pushDynamicFilters(out as LogicalTopN);
+    }
+    for (i in 0..out.children.length()) {
+        let child = out.children[i];
+        let better = makeTopN(child);
+        out.setChildAt(i, better);
+    }
+    return out;
+}

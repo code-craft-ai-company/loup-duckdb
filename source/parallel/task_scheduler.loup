@@ -1,0 +1,337 @@
+@mode(host.dual)
+
+# The threads of a database and the tasks they take.
+# Upstream: src/parallel/task_scheduler.cpp, src/include/duckdb/parallel/task_scheduler.hpp.
+# The queue is upstream's of a build without threads, a list for each producer under one lock, with the semaphore of the
+# other. Which producer a thread serves next goes round; upstream's queue promises no order between producers either.
+# The interpreter has one thread: there the scheduler has no threads of its own, and whoever waits does the work.
+# Not ported here yet: flushing the allocators of idle threads (E13), pinning threads to processors, which the runtime
+# has no call for (pin_threads), GetEstimatedCPUId.
+
+from common.engine_enums import (TASK_EXECUTION_MODE_PROCESS_ALL, TASK_EXECUTION_MODE_PROCESS_PARTIAL,
+    TASK_EXECUTION_RESULT_TASK_BLOCKED, TASK_EXECUTION_RESULT_TASK_NOT_FINISHED);
+from common.exception import (InternalException, SyntaxException);
+from os.threads import (hasThreads);
+from parallel.task import (ProducerToken, EngineTask);
+from platform.thread import (AtomicWord, Lock, RunningThread, Semaphore, sleepMicros, startThread, ThreadBody);
+
+## Semaphore wait of ExecuteTasks
+const TASK_TIMEOUT_MICROS: int = 5000;
+
+## ConcurrentQueue
+pub class TaskQueue {
+    let lock: Lock;
+    ## How many tasks there are; a thread that wakes may find that another was faster.
+    pub let semaphore: Semaphore;
+    var producers: list[ProducerToken] = [];
+    var next: int = 0;
+    var count: int = 0;
+
+    pub func constructor() {
+        this.lock = Lock();
+        this.semaphore = Semaphore();
+    }
+
+    pub safe func addProducer(token: ProducerToken) {
+        let me = this;
+        this.lock.acquire();
+        me.producers.push(token);
+        this.lock.release();
+    }
+
+    ## ~QueueProducerToken
+    pub safe func removeProducer(token: ProducerToken) {
+        let me = this;
+        this.lock.acquire();
+        var kept: list[ProducerToken] = [];
+        for (i in 0..me.producers.length()) {
+            let producer = me.producers[i];
+            if (producer != token) {
+                kept.push(producer);
+            }
+        }
+        me.count = me.count - token.size();
+        token.clear();
+        me.producers = kept;
+        me.next = 0;
+        this.lock.release();
+    }
+
+    pub safe func enqueue(token: ProducerToken, tasks: list[EngineTask]) {
+        let me = this;
+        this.lock.acquire();
+        for (i in 0..tasks.length()) {
+            let task = tasks[i];
+            token.push(task);
+        }
+        me.count = me.count + tasks.length();
+        this.lock.release();
+        this.semaphore.signal(tasks.length());
+    }
+
+    pub safe func dequeueFromProducer(token: ProducerToken): EngineTask? {
+        let me = this;
+        this.lock.acquire();
+        let found = token.size() > 0;
+        if (found) {
+            me.count = me.count - 1;
+        }
+        let task = token.pop();
+        this.lock.release();
+        return task;
+    }
+
+    pub safe func dequeue(): EngineTask? {
+        let me = this;
+        this.lock.acquire();
+        let place = me.nextProducer();
+        if (place < 0) {
+            this.lock.release();
+            return None;
+        }
+        me.next = place + 1;
+        me.count = me.count - 1;
+        let producer = me.producers[place];
+        let task = producer.pop();
+        this.lock.release();
+        return task;
+    }
+
+    func nextProducer(): int {
+        let total = this.producers.length();
+        for (i in 0..total) {
+            let place = (this.next + i) % total;
+            if (this.producers[place].size() > 0) {
+                return place;
+            }
+        }
+        return -1;
+    }
+
+    pub func tasksInQueue(): int {
+        this.lock.acquire();
+        let count = this.count;
+        this.lock.release();
+        return count;
+    }
+
+    pub func producerCount(): int {
+        this.lock.acquire();
+        let count = this.producers.length();
+        this.lock.release();
+        return count;
+    }
+
+    pub func taskCountForProducer(token: ProducerToken): int {
+        this.lock.acquire();
+        let count = token.size();
+        this.lock.release();
+        return count;
+    }
+}
+
+## ThreadExecuteTasks
+class WorkerBody : ThreadBody {
+    let scheduler: TaskScheduler;
+    let marker: AtomicWord;
+
+    pub func constructor(scheduler: TaskScheduler, marker: AtomicWord) {
+        super();
+        this.scheduler = scheduler;
+        this.marker = marker;
+    }
+
+    pub override func run(): void { this.scheduler.executeForever(this.marker); }
+}
+
+pub class TaskScheduler {
+    pub let queue: TaskQueue;
+    let threadLock: Lock;
+    var threads: list[RunningThread] = [];
+    ## A thread ends once its marker is 0.
+    var markers: list[AtomicWord] = [];
+    let requestedThreadCount: AtomicWord;
+    let currentThreadCount: AtomicWord;
+    let externalThreads: AtomicWord;
+    ## The setting scheduler_process_partial.
+    let processPartial: AtomicWord;
+
+    pub func constructor() {
+        this.queue = TaskQueue();
+        this.threadLock = Lock();
+        this.requestedThreadCount = AtomicWord();
+        this.currentThreadCount = AtomicWord(1);
+        this.externalThreads = AtomicWord(1);
+        this.processPartial = AtomicWord();
+    }
+
+    ## ~TaskScheduler. The threads hold the scheduler, so it has to be called.
+    pub func close() {
+        this.threadLock.acquire();
+        this.relaunchInternal(0, 0);
+        this.threadLock.release();
+    }
+
+    pub func createProducer(): ProducerToken {
+        let token = ProducerToken();
+        this.queue.addProducer(token);
+        return token;
+    }
+
+    ## ~ProducerToken
+    pub func removeProducer(token: ProducerToken) { this.queue.removeProducer(token); }
+
+    pub func scheduleTask(token: ProducerToken, task: EngineTask) {
+        let tasks: list[EngineTask] = [task];
+        this.queue.enqueue(token, tasks);
+    }
+
+    pub func scheduleTasks(token: ProducerToken, tasks: list[EngineTask]) { this.queue.enqueue(token, tasks); }
+
+    pub func taskFromProducer(token: ProducerToken): EngineTask? { return this.queue.dequeueFromProducer(token); }
+
+    ## ExecuteForever: what a thread of the scheduler does until its marker is 0.
+    pub func executeForever(marker: AtomicWord) {
+        while (marker.load() != 0) {
+            this.queue.semaphore.wait();
+            match (this.queue.dequeue()) {
+                Some(task) => {
+                    let mode: int = if (this.processesPartially()) {
+                        TASK_EXECUTION_MODE_PROCESS_PARTIAL
+                    } else {
+                        TASK_EXECUTION_MODE_PROCESS_ALL
+                    };
+                    this.settle(task, task.execute(mode));
+                }
+                None => {
+                    if (this.queue.tasksInQueue() > 0) {
+                        # another thread took what this one was woken for, and more is there
+                        this.queue.semaphore.signal(1);
+                    }
+                }
+            }
+        }
+    }
+
+    ## What becomes of a task that has run.
+    func settle(task: EngineTask, result: int) {
+        if (result == TASK_EXECUTION_RESULT_TASK_NOT_FINISHED) {
+            match (task.token) {
+                Some(token) => { this.scheduleTask(token, task); }
+                None => { throw InternalException("A task without its queue"); }
+            }
+        } else if (result == TASK_EXECUTION_RESULT_TASK_BLOCKED) {
+            task.deschedule();
+        } else {
+            task.destroy();
+        }
+    }
+
+    ## ExecuteTasks until the marker is 0, so many are done or none is left; gives how many it did.
+    pub func executeTasksWhile(marker: AtomicWord, maximum: int): int {
+        var completed = 0;
+        while (marker.load() != 0 and completed < maximum) {
+            match (this.queue.dequeue()) {
+                Some(task) => {
+                    if (this.runWhole(task)) {
+                        completed = completed + 1;
+                    }
+                }
+                None => { return completed; }
+            }
+        }
+        return completed;
+    }
+
+    ## ExecuteTasks: at most so many, for as long as there are any.
+    pub func executeTasks(maximum: int) {
+        for (i in 0..maximum) {
+            this.queue.semaphore.waitFor(TASK_TIMEOUT_MICROS);
+            match (this.queue.dequeue()) {
+                Some(task) => {
+                    try {
+                        this.runWhole(task);
+                    } catch (Exception as e) {
+                        return;
+                    }
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    ## Whether it is done rather than blocked.
+    func runWhole(task: EngineTask): bool {
+        let result = task.execute(TASK_EXECUTION_MODE_PROCESS_ALL);
+        if (result == TASK_EXECUTION_RESULT_TASK_NOT_FINISHED) {
+            throw InternalException("Task should not return TASK_NOT_FINISHED in PROCESS_ALL mode");
+        }
+        this.settle(task, result);
+        return result != TASK_EXECUTION_RESULT_TASK_BLOCKED;
+    }
+
+    ## The setting threads, which counts the external ones, such as the thread that runs the query.
+    pub func setThreads(total: int, external: int) {
+        if (total == 0) {
+            throw SyntaxException("Number of threads must be positive!");
+        }
+        if (total < external) {
+            throw SyntaxException("Number of threads can't be smaller than number of external threads!");
+        }
+        this.requestedThreadCount.store(total - external);
+        this.externalThreads.store(external);
+    }
+
+    pub func setProcessPartial(value: bool) { this.processPartial.store(if (value) { 1 } else { 0 }); }
+
+    pub func processesPartially(): bool { return this.processPartial.load() != 0; }
+
+    pub func relaunchThreads() {
+        this.threadLock.acquire();
+        this.relaunchInternal(this.requestedThreadCount.load(), this.externalThreads.load());
+        this.threadLock.release();
+    }
+
+    safe func relaunchInternal(wanted: int, external: int) {
+        let me = this;
+        if (not hasThreads()) {
+            this.currentThreadCount.store(wanted + external);
+            return;
+        }
+        if (me.threads.length() > wanted) {
+            # fewer than there are: all end first
+            for (i in 0..me.markers.length()) {
+                me.markers[i].store(0);
+            }
+            this.signal(me.threads.length());
+            for (i in 0..me.threads.length()) {
+                me.threads[i].waitForEnd();
+            }
+            me.threads = [];
+            me.markers = [];
+        }
+        while (me.threads.length() < wanted) {
+            let marker = AtomicWord(1);
+            let body = WorkerBody(this, marker);
+            let thread = startThread(body);
+            me.threads.push(thread);
+            me.markers.push(marker);
+        }
+        this.currentThreadCount.store(me.threads.length() + external);
+    }
+
+    ## NumberOfThreads, with the external ones.
+    pub func numberOfThreads(): int { return this.currentThreadCount.load(); }
+
+    pub func numberOfTasks(): int { return this.queue.tasksInQueue(); }
+
+    pub func producerCount(): int { return this.queue.producerCount(); }
+
+    pub func taskCountForProducer(token: ProducerToken): int { return this.queue.taskCountForProducer(token); }
+
+    ## Signal: wake so many threads to look for work.
+    pub func signal(count: int) { this.queue.semaphore.signal(count); }
+}
+
+## YieldThread
+pub func yieldThread() { sleepMicros(1); }

@@ -1,0 +1,523 @@
+@mode(host.dual)
+
+# Computes a part of a plan that occurs more than once only once, as a materialized CTE.
+# Upstream: src/optimizer/common_subplan_optimizer.cpp, src/include/duckdb/optimizer/common_subplan_optimizer.hpp
+# (the signatures of the parts: source/optimizer/plan_signature.loup).
+# Upstream knows an operator by the pointer to it that its parent has. Here that is a PlanPlace: the parent and the
+# number of the child; the plan itself is the child of an operator that is only there for this.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE);
+from common.enum_util import (CTE_MATERIALIZE_DEFAULT);
+from common.numeric import (unsignedDivide, unsignedLess);
+from common.standard_sort import (ElementOrder, standardOrder);
+from common.types.logical_type import (LogicalType);
+from common.unordered_order import (unorderedOrder);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from optimizer.cte_inlining import (endsInAggregateOrDistinct);
+from optimizer.plan_signature import (PlanSignature, SignatureMaker);
+from planner.binder_base import (BinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_cross_product import (createCrossProduct);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_materialized_cte import (LogicalMaterializedCTE);
+from planner.operator.logical_projection import (LogicalProjection);
+
+class PlanPlace {
+    let parent: LogicalOperator;
+    let child: int;
+
+    pub func constructor(parent: LogicalOperator, child: int) {
+        this.parent = parent;
+        this.child = child;
+    }
+
+    pub func get(): LogicalOperator { return this.parent.children[this.child]; }
+
+    pub func put(op: LogicalOperator) {
+        safe {
+            let parent = this.parent;
+            parent.setChildAt(this.child, op);
+        }
+    }
+}
+
+## OperatorInfo
+class VisitedOperator {
+    pub let place: PlanPlace;
+    ## The number of the operator above, itself for the first one.
+    pub let parent: int;
+    pub let depth: int;
+    pub var signature: PlanSignature? = None;
+
+    pub func constructor(place: PlanPlace, parent: int, depth: int) {
+        this.place = place;
+        this.parent = parent;
+        this.depth = depth;
+    }
+
+    pub safe func setSignature(signature: PlanSignature) {
+        let me = this;
+        me.signature = Some(signature);
+    }
+}
+
+class Subplan {
+    ## The number of the operator.
+    pub let operator_: int;
+    ## Its columns, numbered so that the same ones of like subplans have the same numbers.
+    pub let bindings: list[ColumnBinding];
+
+    pub func constructor(operator_: int, bindings: list[ColumnBinding]) {
+        this.operator_ = operator_;
+        this.bindings = bindings;
+    }
+
+    ## Whether no column is there twice.
+    pub func hasOwnColumns(): bool {
+        var seen: dict[int, bool] = {};
+        for (binding in this.bindings) {
+            let number = binding.number();
+            if (seen.containsKey(number)) {
+                return false;
+            }
+            seen[number] = true;
+        }
+        return true;
+    }
+
+    pub func placeOf(wanted: ColumnBinding): int {
+        for (i in 0..this.bindings.length()) {
+            if (this.bindings[i].equals(wanted)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+}
+
+## SubplanInfo: the like ones.
+class SubplanGroup {
+    pub let signature: PlanSignature;
+    pub let tables: list[int];
+    pub var subplans: list[Subplan] = [];
+    ## The number of the lowest operator above all of them.
+    pub var ancestor: int;
+
+    pub func constructor(signature: PlanSignature, tables: list[int], first: int) {
+        this.signature = signature;
+        this.tables = tables;
+        this.ancestor = first;
+    }
+
+    pub safe func add(subplan: Subplan, ancestor: int) {
+        let me = this;
+        me.subplans.push(subplan);
+        me.ancestor = ancestor;
+    }
+
+    pub func operatorCount(): int { return this.subplans.length() * this.signature.operatorCount; }
+
+    ## Moves the subplan with the most columns to the front.
+    safe func putWidestFirst() {
+        let me = this;
+        var widest = 0;
+        for (i in 0..me.subplans.length()) {
+            if (me.subplans[i].bindings.length() > me.subplans[widest].bindings.length()) {
+                widest = i;
+            }
+        }
+        if (widest > 0) {
+            let first = me.subplans[0];
+            let best = me.subplans[widest];
+            me.subplans[0] = best;
+            me.subplans[widest] = first;
+        }
+    }
+
+    ## Whether the first one has all columns of the others, and none has a column twice.
+    pub func canBeShared(): bool {
+        this.putWidestFirst();
+        let first = this.subplans[0];
+        for (i in 0..this.subplans.length()) {
+            let subplan = this.subplans[i];
+            if (not subplan.hasOwnColumns()) {
+                return false;
+            }
+            for (binding in subplan.bindings) {
+                if (first.placeOf(binding) < 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}
+
+class BySize : ElementOrder {
+    let groups: list[SubplanGroup];
+
+    pub func constructor(groups: list[SubplanGroup]) {
+        super();
+        this.groups = groups;
+    }
+
+    pub override func isLess(a: int, b: int): bool {
+        return this.groups[a].signature.operatorCount < this.groups[b].signature.operatorCount;
+    }
+}
+
+## GetSubplanStats
+class ScanTotals {
+    pub var count: int = 0;
+    pub var mostRows: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func add(op: LogicalOperator) {
+        let me = this;
+        if (op.children.length() == 0) {
+            me.count = me.count + 1;
+            if (op.hasEstimatedCardinality) {
+                let rows = op.estimatedCardinality;
+                me.mostRows = if (unsignedLess(me.mostRows, rows)) { rows } else { me.mostRows };
+            }
+        }
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            me.add(child);
+        }
+    }
+}
+
+## ShouldMaterialize
+func isWorthSharing(op: LogicalOperator): bool {
+    if (endsInAggregateOrDistinct(op)) {
+        return true;
+    }
+    if (not op.hasEstimatedCardinality) {
+        return false;
+    }
+    let totals = ScanTotals();
+    totals.add(op);
+    if (totals.count < 2) {
+        return false;
+    }
+    let rows = op.estimatedCardinality;
+    return not unsignedLess(2048, rows) or unsignedLess(rows, unsignedDivide(totals.mostRows, 2));
+}
+
+func columnReferences(types: list[LogicalType], bindings: list[ColumnBinding]): list[Expression] {
+    var out: list[Expression] = [];
+    for (i in 0..bindings.length()) {
+        let columnType = types[i];
+        let binding = bindings[i];
+        let column = BoundColumnRefExpression("", columnType, binding);
+        out.push(column);
+    }
+    return out;
+}
+
+## CommonSubplanFinder and CommonSubplanOptimizer
+pub class CommonSubplanOptimizer {
+    let binder: BinderBase;
+    let root: PlanPlace;
+    let maker: SignatureMaker;
+    var visited: list[VisitedOperator] = [];
+    var groups: list[SubplanGroup] = [];
+    ## The tables that leave operators, and their numbers among all like ones.
+    var tables: dict[int, int] = {};
+    ## The first CTE that was made here.
+    var firstCte: int = -1;
+
+    pub func constructor(binder: BinderBase, plan: LogicalOperator) {
+        this.binder = binder;
+        # the second side is never looked at
+        let holder = createCrossProduct(plan, plan);
+        this.root = PlanPlace(holder, 0);
+        this.maker = SignatureMaker();
+    }
+
+    ## Optimize
+    pub safe func optimized(): LogicalOperator {
+        let me = this;
+        var place = me.root;
+        var op = place.get();
+        while (op.children.length() == 1) {
+            let next = PlanPlace(op, 0);
+            place = next;
+            let below = op.children[0];
+            op = below;
+        }
+        me.visit(place, 0, 0);
+        let shared_ = me.sharedGroups();
+        let order = BySize(shared_);
+        var number = 1;
+        for (i in standardOrder(order, shared_.length())) {
+            let group = shared_[i];
+            let subplan = group.subplans[0];
+            let first = me.placeOf(subplan.operator_).get();
+            if (isWorthSharing(first)) {
+                me.share(group, "__common_subplan_" + number.to_string());
+                number = number + 1;
+            }
+        }
+        return me.root.get();
+    }
+
+    func placeOf(number: int): PlanPlace {
+        let item = this.visited[number];
+        return item.place;
+    }
+
+    # ---- FindCommonSubplans
+
+    safe func visit(place: PlanPlace, parent: int, depth: int) {
+        let me = this;
+        let number = me.visited.length();
+        let item = VisitedOperator(place, parent, depth);
+        me.visited.push(item);
+        let op = place.get();
+        var children: list[int] = [];
+        for (i in 0..op.children.length()) {
+            children.push(me.visited.length());
+            let below = PlanPlace(op, i);
+            me.visit(below, number, depth + 1);
+        }
+        if (number > 0) {
+            me.sign(item, op, children, number);
+        }
+    }
+
+    ## CreatePlanSignature
+    safe func sign(item: VisitedOperator, op: LogicalOperator, children: list[int], number: int) {
+        let me = this;
+        var signatures: list[PlanSignature] = [];
+        for (child in children) {
+            let below = me.visited[child];
+            match (below.signature) {
+                Some(signature) => { signatures.push(signature); }
+                None => { return; }
+            }
+        }
+        match (me.maker.signature(op, signatures)) {
+            Some(signature) => {
+                item.setSignature(signature);
+                me.addSubplan(op, signature, number);
+            }
+            None => {}
+        }
+    }
+
+    func groupOf(signature: PlanSignature): int {
+        for (i in 0..this.groups.length()) {
+            let group = this.groups[i];
+            if (group.signature.equals(signature)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    safe func addSubplan(op: LogicalOperator, signature: PlanSignature, number: int) {
+        let me = this;
+        let own = op.tableIndexes();
+        let at = me.groupOf(signature);
+        if (at < 0) {
+            var tables: list[int] = [];
+            for (table in own) {
+                let next = me.tables.length();
+                tables.push(next);
+                if (not me.tables.containsKey(table)) {
+                    me.tables[table] = next;
+                }
+            }
+            let group = SubplanGroup(signature, tables, number);
+            let subplan = Subplan(number, me.canonicalBindings(op));
+            group.add(subplan, number);
+            me.groups.push(group);
+            return;
+        }
+        let group = me.groups[at];
+        for (i in 0..own.length()) {
+            if (not me.tables.containsKey(own[i])) {
+                me.tables[own[i]] = group.tables[i];
+            }
+        }
+        let subplan = Subplan(number, me.canonicalBindings(op));
+        group.add(subplan, me.commonAncestor(group.ancestor, number));
+    }
+
+    ## GetCanonicalBindings
+    func canonicalBindings(op: LogicalOperator): list[ColumnBinding] {
+        var out: list[ColumnBinding] = [];
+        for (binding in op.columnBindings()) {
+            let canonical = ColumnBinding(this.tables[binding.tableIndex], this.maker.columnOf(binding));
+            out.push(canonical);
+        }
+        return out;
+    }
+
+    ## LowestCommonAncestor
+    func commonAncestor(first: int, second: int): int {
+        var a = first;
+        var b = second;
+        while (this.visited[a].depth > this.visited[b].depth) {
+            a = this.visited[a].parent;
+        }
+        while (this.visited[b].depth > this.visited[a].depth) {
+            b = this.visited[b].parent;
+        }
+        while (a != b) {
+            a = this.visited[a].parent;
+            b = this.visited[b].parent;
+        }
+        return a;
+    }
+
+    # ---- FilterSubplans
+
+    ## Whether the operators above are the same too, and as many are saved with them.
+    func isPartOfBetter(group: SubplanGroup): bool {
+        let first = this.visited[group.subplans[0].operator_];
+        let above = this.visited[first.parent];
+        match (above.signature) {
+            Some(signature) => {
+                let at = this.groupOf(signature);
+                if (at < 0) {
+                    return false;
+                }
+                let better = this.groups[at];
+                return better.operatorCount() >= group.operatorCount();
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Those that are worth it, in the order of upstream's hash table.
+    func sharedGroups(): list[SubplanGroup] {
+        var hashes: list[int] = [];
+        for (group in this.groups) {
+            hashes.push(group.signature.hash);
+        }
+        var out: list[SubplanGroup] = [];
+        for (i in unorderedOrder(hashes)) {
+            let group = this.groups[i];
+            if (group.signature.operatorCount > 1 and group.subplans.length() > 1 and not this.isPartOfBetter(group)
+                and group.canBeShared()) {
+                out.push(group);
+            }
+        }
+        return out;
+    }
+
+    # ---- ConvertSubplansToCTEs
+
+    ## What reads the CTE in the place of a subplan.
+    func reader(op: LogicalOperator, cte: int, types: list[LogicalType], names: list[string],
+        columns: list[int]): LogicalOperator {
+        let table = this.binder.generateTableIndex();
+        let reference = LogicalCTERef(table, cte, types, names);
+        if (op.hasEstimatedCardinality) {
+            safe {
+                reference.setEstimatedCardinality(op.estimatedCardinality);
+            }
+        }
+        var isWhole = columns.length() == types.length();
+        for (i in 0..columns.length()) {
+            isWhole = isWhole and columns[i] == i;
+        }
+        if (isWhole) {
+            return reference;
+        }
+        var expressions: list[Expression] = [];
+        for (column in columns) {
+            let columnType = types[column];
+            let binding = ColumnBinding(table, column);
+            let expression = BoundColumnRefExpression("", columnType, binding);
+            expressions.push(expression);
+        }
+        let projection = LogicalProjection(this.binder.generateTableIndex(), expressions);
+        safe {
+            projection.addChild(reference);
+        }
+        return projection;
+    }
+
+    safe func share(group: SubplanGroup, name: string) {
+        let me = this;
+        let cteIndex = me.binder.generateTableIndex();
+        if (me.firstCte < 0) {
+            me.firstCte = cteIndex;
+        }
+        let plan = me.root.get();
+        plan.resolveOperatorTypes();
+        let first = group.subplans[0];
+        let firstPlace = me.placeOf(first.operator_);
+        let definition = firstPlace.get();
+        let types = definition.types;
+        var names: list[string] = [];
+        for (i in 0..types.length()) {
+            names.push(name + "_col_" + (i + 1).to_string());
+        }
+        let replacer = ColumnBindingReplacer();
+        var readers: list[LogicalOperator] = [];
+        for (i in 0..group.subplans.length()) {
+            let subplan = group.subplans[i];
+            var columns: list[int] = [];
+            for (binding in subplan.bindings) {
+                columns.push(first.placeOf(binding));
+            }
+            let op = me.placeOf(subplan.operator_).get();
+            let reader = me.reader(op, cteIndex, types, names, columns);
+            let ofPlan = op.columnBindings();
+            let ofReader = reader.columnBindings();
+            replacer.addAll(ofPlan, ofReader);
+            readers.push(reader);
+        }
+        let ancestor = me.placeOf(group.ancestor);
+        let rest = ancestor.get();
+        let bindings = definition.columnBindings();
+        let references = columnReferences(types, bindings);
+        let projection = LogicalProjection(me.binder.generateTableIndex(), references);
+        projection.addChild(definition);
+        let cte = LogicalMaterializedCTE(name, cteIndex, types.length(), CTE_MATERIALIZE_DEFAULT);
+        cte.addChild(projection);
+        cte.addChild(rest);
+        for (i in 0..group.subplans.length()) {
+            let subplan = group.subplans[i];
+            let reader = readers[i];
+            me.placeOf(subplan.operator_).put(reader);
+        }
+        ancestor.put(cte);
+        replacer.stopAt(cte);
+        let whole = me.root.get();
+        replacer.visitOperator(whole);
+        replacer.visitOperator(rest);
+        me.sinkBelowOlder(ancestor, cteIndex);
+    }
+
+    ## A CTE that was made earlier has to be above the later one.
+    safe func sinkBelowOlder(place: PlanPlace, cteIndex: int) {
+        var at = place;
+        while (true) {
+            let cte = at.get();
+            let below = cte.children[1];
+            if (below.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE) {
+                return;
+            }
+            let older: LogicalMaterializedCTE = below as LogicalMaterializedCTE;
+            if (older.tableIndex < this.firstCte or older.tableIndex >= cteIndex) {
+                return;
+            }
+            let rest = older.children[1];
+            older.setChildAt(1, cte);
+            at.put(older);
+            cte.setChildAt(1, rest);
+            let next = PlanPlace(older, 1);
+            at = next;
+        }
+    }
+}

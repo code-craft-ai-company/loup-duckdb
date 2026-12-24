@@ -1,0 +1,767 @@
+@mode(host.dual)
+
+# GROUP BY, with GROUPING SETS: a hash table for each set. DISTINCT aggregates have tables of their own, whose rows go
+# into these at the end.
+# Upstream: src/execution/operator/aggregate/physical_hash_aggregate.cpp,
+# src/include/duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (ORDER_PRESERVATION_TYPE_NO_ORDER, PHYSICAL_OPERATOR_TYPE_HASH_GROUP_BY,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_BLOCKED, SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    TASK_EXECUTION_RESULT_TASK_BLOCKED, TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.enum_util import (LOGICAL_TYPE_ID_SQLNULL);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.memory_configuration import (threadsOf);
+from execution.operator.aggregate.aggregate_filter import (AggregateFilterData, AggregateFilterDataSet,
+    aggregateObjectsOf);
+from execution.operator.aggregate.distinct_aggregate_data import (DistinctAggregateData, DistinctAggregates,
+    distinctAggregatesOf);
+from execution.operator.aggregate.grouped_aggregate_data import (aggregateAt, columnIndexOf, groupedAggregateData,
+    GroupedAggregateData);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline, putEstimatedCardinality);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorSinkInput, OperatorSourceInput);
+from execution.progress_data import (ProgressData);
+from execution.radix_partitioned_hashtable import (RadixPartitionedHashTable);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.interrupt import (InterruptState);
+from parallel.pipeline_event import (BasePipelineEvent, setTask);
+from parallel.task import (EngineTask);
+from parallel.thread_context import (ThreadContext);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from platform.thread import (AtomicWord);
+
+## HashAggregateGroupingData: the tables of a grouping set.
+class HashAggregateGrouping {
+    pub let table: RadixPartitionedHashTable;
+    pub let distinct: DistinctAggregateData;
+
+    pub func constructor(table: RadixPartitionedHashTable, distinct: DistinctAggregateData) {
+        this.table = table;
+        this.distinct = distinct;
+    }
+}
+
+## HashAggregateGroupingGlobalState
+class GroupingGlobalState {
+    pub let table: GlobalSinkState;
+    pub let distinct: list[GlobalSinkState];
+
+    pub func constructor(grouping: HashAggregateGrouping, context: ClientContextBase) {
+        this.table = grouping.table.makeGlobalSinkState(context);
+        this.distinct = grouping.distinct.makeGlobalStates(context);
+    }
+}
+
+## HashAggregateGroupingLocalState
+class GroupingLocalState {
+    pub let table: LocalSinkState;
+    pub let distinct: list[LocalSinkState];
+
+    pub func constructor(grouping: HashAggregateGrouping, context: ExecutionContext) {
+        this.table = grouping.table.makeLocalSinkState(context);
+        this.distinct = grouping.distinct.makeLocalStates(context);
+    }
+}
+
+## HashAggregateGlobalSinkState
+class HashAggregateGlobalSink : GlobalSinkState {
+    pub let groupings: list[GroupingGlobalState];
+
+    pub func constructor(op: PhysicalHashAggregate, context: ClientContextBase) {
+        super();
+        var groupings: list[GroupingGlobalState] = [];
+        for (i in 0..op.groupings.length()) {
+            let made = GroupingGlobalState(op.groupings[i], context);
+            groupings.push(made);
+        }
+        this.groupings = groupings;
+    }
+}
+
+## HashAggregateLocalSinkState
+class HashAggregateLocalSink : LocalSinkState {
+    ## The arguments of the aggregates, and their filters.
+    pub let payload: DataChunk;
+    pub let groupings: list[GroupingLocalState];
+    ## Only for the DISTINCT aggregates: the hash table filters for the others.
+    pub let filters: AggregateFilterDataSet;
+
+    pub func constructor(op: PhysicalHashAggregate, context: ExecutionContext) {
+        super();
+        let payload = DataChunk();
+        payload.initializeEmpty(op.data.payloadTypes);
+        this.payload = payload;
+        var groupings: list[GroupingLocalState] = [];
+        for (i in 0..op.groupings.length()) {
+            let made = GroupingLocalState(op.groupings[i], context);
+            groupings.push(made);
+        }
+        this.groupings = groupings;
+        let objects = aggregateObjectsOf(op.data.aggregates);
+        this.filters = AggregateFilterDataSet(context.client, objects, op.data.payloadTypes);
+    }
+}
+
+## CreateGroupChunkTypes: a chunk with the groups where the input has them.
+func groupChunkTypes(groups: list[Expression]): list[LogicalType] {
+    var types: list[LogicalType] = [];
+    let unknown = LogicalType(LOGICAL_TYPE_ID_SQLNULL);
+    for (i in 0..groups.length()) {
+        let column = columnIndexOf(groups[i]);
+        while (types.length() <= column) {
+            types.push(unknown);
+        }
+        types[column] = groups[i].returnType;
+    }
+    return types;
+}
+
+## The aggregates with their filters referring to the payload, where these are behind all arguments.
+func moveFilters(aggregates: list[Expression]) {
+    var next = 0;
+    for (i in 0..aggregates.length()) {
+        let aggregate = aggregateAt(aggregates, i);
+        next = next + aggregate.children.length();
+    }
+    for (i in 0..aggregates.length()) {
+        let aggregate = aggregateAt(aggregates, i);
+        match (aggregate.filter) {
+            Some(filter) => {
+                let moved: Expression = BoundReferenceExpression(filter.alias, filter.returnType, next);
+                safe {
+                    aggregate.setFilter(Some(moved));
+                }
+                next = next + 1;
+            }
+            None => {}
+        }
+    }
+}
+
+## Where the arguments and the filters of aggregates come from. The filters refer to the payload when this is made.
+pub class AggregatePayload {
+    let aggregates: list[Expression];
+    ## filter_indexes: the column of the input that is the filter of each aggregate, or -1.
+    pub let filterColumns: list[int];
+    pub let hasFilters: bool;
+
+    pub func constructor(aggregates: list[Expression]) {
+        var filterColumns: list[int] = [];
+        var hasFilters = false;
+        for (i in 0..aggregates.length()) {
+            match (aggregateAt(aggregates, i).filter) {
+                Some(filter) => {
+                    filterColumns.push(columnIndexOf(filter));
+                    hasFilters = true;
+                }
+                None => { filterColumns.push(-1); }
+            }
+        }
+        moveFilters(aggregates);
+        this.aggregates = aggregates;
+        this.filterColumns = filterColumns;
+        this.hasFilters = hasFilters;
+    }
+
+    ## The payload gets the columns of the input.
+    pub func refer(payload: DataChunk, chunk: DataChunk) {
+        var next = 0;
+        for (i in 0..this.aggregates.length()) {
+            let aggregate = aggregateAt(this.aggregates, i);
+            for (k in 0..aggregate.children.length()) {
+                let column = columnIndexOf(aggregate.children[k]);
+                let target = payload.data[next];
+                target.reference(chunk.data[column]);
+                next = next + 1;
+            }
+        }
+        for (i in 0..this.filterColumns.length()) {
+            if (this.filterColumns[i] >= 0) {
+                let target = payload.data[next];
+                target.reference(chunk.data[this.filterColumns[i]]);
+                next = next + 1;
+            }
+        }
+        payload.setCardinality(chunk.count);
+    }
+}
+
+pub class PhysicalHashAggregate : PhysicalOperator {
+    pub let groupingSets: list[list[int]];
+    pub let data: GroupedAggregateData;
+    pub let groupings: list[HashAggregateGrouping];
+    pub let distinct: DistinctAggregates;
+    ## input_group_types
+    let inputGroupTypes: list[LogicalType];
+    ## The numbers of the aggregates that are not DISTINCT.
+    let nonDistinct: list[int];
+    let input: AggregatePayload;
+
+    ## `allValid`: no group is NULL; `distinctValid`: nor any argument of a DISTINCT aggregate.
+    pub func constructor(types: list[LogicalType], aggregates: list[Expression], groups: list[Expression],
+        estimatedCardinality: int, groupingSets: list[list[int]] = [], groupingFunctions: list[list[int]] = [],
+        allValid: bool = false, distinctValid: bool = false) {
+        super(PHYSICAL_OPERATOR_TYPE_HASH_GROUP_BY, types, estimatedCardinality);
+        var sets: list[list[int]] = groupingSets;
+        if (sets.length() == 0) {
+            var all: list[int] = [];
+            for (i in 0..groups.length()) {
+                all.push(i);
+            }
+            sets.push(all);
+        }
+        var nonDistinct: list[int] = [];
+        for (i in 0..aggregates.length()) {
+            let aggregate = aggregateAt(aggregates, i);
+            if (not aggregate.isDistinct()) {
+                nonDistinct.push(i);
+            }
+        }
+        let input = AggregatePayload(aggregates);
+        let data = groupedAggregateData(groups, aggregates, groupingFunctions);
+        let distinct = distinctAggregatesOf(aggregates);
+        var groupings: list[HashAggregateGrouping] = [];
+        for (i in 0..sets.length()) {
+            let table = RadixPartitionedHashTable(sets[i], data, allValid);
+            let tables = DistinctAggregateData(distinct, aggregates, sets[i], groups, allValid and distinctValid);
+            let made = HashAggregateGrouping(table, tables);
+            groupings.push(made);
+        }
+        this.groupingSets = sets;
+        this.data = data;
+        this.distinct = distinct;
+        this.groupings = groupings;
+        this.inputGroupTypes = groupChunkTypes(groups);
+        this.nonDistinct = nonDistinct;
+        this.input = input;
+    }
+
+    ## CanSkipRegularSink: when all aggregates are DISTINCT, and no filter can make a group go missing.
+    func skipsRegularSink(): bool {
+        return not this.input.hasFilters and this.data.aggregates.length() > 0 and this.nonDistinct.length() == 0;
+    }
+
+    ## SetMultiScan: the result is read more than once.
+    pub func setMultiScan(state: GlobalSinkState) {
+        let whole: HashAggregateGlobalSink = state as HashAggregateGlobalSink;
+        for (i in 0..this.groupings.length()) {
+            this.groupings[i].table.setMultiScan(whole.groupings[i].table);
+        }
+    }
+
+    # ---- sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func sinkOrderDependent(): bool { return false; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return HashAggregateGlobalSink(this, context);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return HashAggregateLocalSink(this, context);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let whole: HashAggregateGlobalSink = input.globalState as HashAggregateGlobalSink;
+        let local: HashAggregateLocalSink = input.localState as HashAggregateLocalSink;
+        if (this.distinct.any()) {
+            for (i in 0..this.groupings.length()) {
+                this.sinkDistinct(i, chunk, whole.groupings[i], local);
+            }
+        }
+        if (this.skipsRegularSink()) {
+            return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let payload = local.payload;
+        this.input.refer(payload, chunk);
+        let interrupt = InterruptState();
+        for (i in 0..this.groupings.length()) {
+            let state = OperatorSinkInput(whole.groupings[i].table, local.groupings[i].table, interrupt);
+            this.groupings[i].table.sink(chunk, state, payload, this.nonDistinct);
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## SinkDistinctGrouping
+    func sinkDistinct(grouping: int, chunk: DataChunk, whole: GroupingGlobalState, local: HashAggregateLocalSink) {
+        let tables = this.groupings[grouping].distinct.tables;
+        let nothing = DataChunk();
+        let interrupt = InterruptState();
+        for (i in 0..tables.length()) {
+            let state = OperatorSinkInput(whole.distinct[i], local.groupings[grouping].distinct[i], interrupt);
+            let owner = this.distinct.owners[i];
+            if (this.input.filterColumns[owner] < 0) {
+                tables[i].sink(chunk, state, nothing, []);
+                continue;
+            }
+            let filter = local.filters.filterOf(owner);
+            let left = DataChunk();
+            if (this.filterInput(owner, chunk, filter, left) > 0) {
+                tables[i].sink(left, state, nothing, []);
+            }
+        }
+    }
+
+    ## The groups and the arguments of the rows that pass the filter of an aggregate go to `left`, which has the columns
+    ## of the input.
+    func filterInput(owner: int, chunk: DataChunk, filter: AggregateFilterData, left: DataChunk): int {
+        let aggregate = aggregateAt(this.data.aggregates, owner);
+        let flags = DataChunk();
+        flags.initializeEmpty(this.data.payloadTypes);
+        match (aggregate.filter) {
+            Some(expression) => {
+                let target = flags.data[columnIndexOf(expression)];
+                target.reference(chunk.data[this.input.filterColumns[owner]]);
+            }
+            None => {}
+        }
+        flags.setCardinality(chunk.count);
+        let count = filter.select(flags);
+        if (count == 0) {
+            return 0;
+        }
+        let types = chunk.getTypes();
+        left.initializeEmpty(types);
+        for (i in 0..this.data.groups.length()) {
+            this.sliceColumn(columnIndexOf(this.data.groups[i]), chunk, filter, left, count);
+        }
+        for (i in 0..aggregate.children.length()) {
+            this.sliceColumn(columnIndexOf(aggregate.children[i]), chunk, filter, left, count);
+        }
+        left.setCardinality(count);
+        return count;
+    }
+
+    func sliceColumn(column: int, chunk: DataChunk, filter: AggregateFilterData, left: DataChunk, count: int) {
+        let target = left.data[column];
+        target.reference(chunk.data[column]);
+        target.slice(filter.passed, count);
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let whole: HashAggregateGlobalSink = input.globalState as HashAggregateGlobalSink;
+        let local: HashAggregateLocalSink = input.localState as HashAggregateLocalSink;
+        for (i in 0..this.groupings.length()) {
+            this.groupings[i].distinct.combine(whole.groupings[i].distinct, local.groupings[i].distinct);
+        }
+        if (not this.skipsRegularSink()) {
+            for (i in 0..this.groupings.length()) {
+                this.groupings[i].table.combine(whole.groupings[i].table, local.groupings[i].table);
+            }
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    # ---- finalize
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let whole: HashAggregateGlobalSink = state as HashAggregateGlobalSink;
+        if (not this.distinct.any()) {
+            this.finalizeTables(whole);
+            return SINK_FINALIZE_TYPE_READY;
+        }
+        # FinalizeDistinct: what the DISTINCT tables have goes into the others first
+        for (i in 0..this.groupings.length()) {
+            this.groupings[i].distinct.finalizeSinks(whole.groupings[i].distinct);
+        }
+        let next = HashAggregateDistinctEvent(pipeline, this, whole);
+        event.insertEvent(next);
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub func finalizeTables(state: HashAggregateGlobalSink) {
+        for (i in 0..this.groupings.length()) {
+            this.groupings[i].table.finalizeSink(state.groupings[i].table);
+        }
+    }
+
+    ## The groups where the input has them, for rows that come from a DISTINCT table.
+    pub func newGroupChunk(): DataChunk {
+        let out = DataChunk();
+        out.initializeEmpty(this.inputGroupTypes);
+        return out;
+    }
+
+    # ---- source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSource(): bool { return true; }
+
+    pub override func sourceOrder(): int { return ORDER_PRESERVATION_TYPE_NO_ORDER; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return HashAggregateGlobalSource(this, context);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext,
+        globalState: GlobalSourceState): LocalSourceState {
+        return HashAggregateLocalSource(this, context);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let sinkState = this.sinkState();
+        let sink: HashAggregateGlobalSink = sinkState as HashAggregateGlobalSink;
+        let source: HashAggregateGlobalSource = input.globalState as HashAggregateGlobalSource;
+        let local: HashAggregateLocalSource = input.localState as HashAggregateLocalSource;
+        while (true) {
+            let index = local.startTable(source);
+            if (index >= this.groupings.length()) {
+                break;
+            }
+            let state = OperatorSourceInput(source.tables[index], local.tables[index], input.interrupt);
+            let result = this.groupings[index].table.getData(chunk, sink.groupings[index].table, state);
+            if (result == SOURCE_RESULT_TYPE_BLOCKED) {
+                return result;
+            }
+            if (chunk.count != 0) {
+                return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            local.leaveTable(source);
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let sinkState = this.sinkState();
+        let sink: HashAggregateGlobalSink = sinkState as HashAggregateGlobalSink;
+        let source: HashAggregateGlobalSource = globalState as HashAggregateGlobalSource;
+        let out = ProgressData();
+        for (i in 0..this.groupings.length()) {
+            let one = this.groupings[i].table.progress(sink.groupings[i].table, source.tables[i]);
+            out.add(one);
+        }
+        return out;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        var groups: list[string] = [];
+        for (i in 0..this.data.groups.length()) {
+            groups.push(this.data.groups[i].getName());
+        }
+        out.put("Groups", groups.join("\n"));
+        out.put("Aggregates", aggregateNames(this.data.aggregates));
+        putEstimatedCardinality(out, this.estimatedCardinality);
+        return out;
+    }
+}
+
+## The names of the aggregates and their filters, for EXPLAIN.
+pub func aggregateNames(aggregates: list[Expression]): string {
+    var names: list[string] = [];
+    for (i in 0..aggregates.length()) {
+        let aggregate = aggregateAt(aggregates, i);
+        var name = aggregate.getName();
+        match (aggregate.filter) {
+            Some(filter) => { name = name + " Filter: " + filter.getName(); }
+            None => {}
+        }
+        names.push(name);
+    }
+    return names.join("\n");
+}
+
+# ---- the source's states
+
+class HashAggregateGlobalSource : GlobalSourceState {
+    let op: PhysicalHashAggregate;
+    ## The table that is read now.
+    pub let stateIndex: AtomicWord;
+    pub let tables: list[GlobalSourceState];
+
+    pub func constructor(op: PhysicalHashAggregate, context: ClientContextBase) {
+        super();
+        var tables: list[GlobalSourceState] = [];
+        for (i in 0..op.groupings.length()) {
+            let made = op.groupings[i].table.makeGlobalSourceState(context);
+            tables.push(made);
+        }
+        this.op = op;
+        this.stateIndex = AtomicWord();
+        this.tables = tables;
+    }
+
+    pub override func maxThreads(): int {
+        let sinkState = this.op.sinkState();
+        let sink: HashAggregateGlobalSink = sinkState as HashAggregateGlobalSink;
+        var threads = 0;
+        for (i in 0..this.op.groupings.length()) {
+            threads = threads + this.op.groupings[i].table.maxThreads(sink.groupings[i].table);
+        }
+        return if (threads < 1) { 1 } else { threads };
+    }
+}
+
+class HashAggregateLocalSource : LocalSourceState {
+    ## radix_idx, or -1
+    var index: int = -1;
+    pub let tables: list[LocalSourceState];
+
+    pub func constructor(op: PhysicalHashAggregate, context: ExecutionContext) {
+        super();
+        var tables: list[LocalSourceState] = [];
+        for (i in 0..op.groupings.length()) {
+            let made = op.groupings[i].table.makeLocalSourceState(context);
+            tables.push(made);
+        }
+        this.tables = tables;
+    }
+
+    pub safe func startTable(source: HashAggregateGlobalSource): int {
+        let me = this;
+        if (me.index < 0) {
+            me.index = source.stateIndex.load();
+        }
+        return me.index;
+    }
+
+    ## There is nothing left in the table: on to the next, or to where the others are.
+    pub safe func leaveTable(source: HashAggregateGlobalSource) {
+        let me = this;
+        source.acquire();
+        let next = me.index + 1;
+        if (next > source.stateIndex.load()) {
+            source.stateIndex.store(next);
+        }
+        me.index = source.stateIndex.load();
+        source.release();
+    }
+}
+
+# ---- DISTINCT aggregates at the end
+
+## HashAggregateDistinctFinalizeEvent
+class HashAggregateDistinctEvent : BasePipelineEvent {
+    let op: PhysicalHashAggregate;
+    let state: HashAggregateGlobalSink;
+    ## For each grouping set and each aggregate; None for those that are not DISTINCT.
+    var sources: list[list[GlobalSourceState?]] = [];
+
+    pub func constructor(pipeline: Pipeline, op: PhysicalHashAggregate, state: HashAggregateGlobalSink) {
+        super(pipeline);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override safe func schedule(): void {
+        let me = this;
+        let context = me.executor.context;
+        # CreateGlobalSources
+        var count = 0;
+        for (i in 0..me.op.groupings.length()) {
+            let tables = me.op.groupings[i].distinct.tables;
+            var sources: list[GlobalSourceState?] = [];
+            for (k in 0..me.op.distinct.tableOf.length()) {
+                let table = me.op.distinct.tableOf[k];
+                if (table < 0) {
+                    sources.push(None);
+                    continue;
+                }
+                count = count + tables[table].maxThreads(me.state.groupings[i].distinct[table]);
+                let source = tables[table].makeGlobalSourceState(context);
+                sources.push(Some(source));
+            }
+            me.sources.push(sources);
+        }
+        let threads = threadsOf(context);
+        if (count > threads) {
+            count = threads;
+        }
+        if (count < 1) {
+            count = 1;
+        }
+        var tasks: list[EngineTask] = [];
+        for (i in 0..count) {
+            let task = HashAggregateDistinctTask(me.pipeline, me, me.op, me.state);
+            tasks.push(task);
+        }
+        me.setTasks(tasks);
+    }
+
+    pub func sourceOf(grouping: int, aggregate: int): GlobalSourceState {
+        match (this.sources[grouping][aggregate]) {
+            Some(source) => { return source; }
+            None => { throw InternalException("This aggregate is not DISTINCT"); }
+        }
+    }
+
+    pub override func finishEvent() {
+        let next = HashAggregateFinalizeEvent(this.pipeline, this.op, this.state);
+        this.insertEvent(next);
+    }
+}
+
+## HashAggregateDistinctFinalizeTask: reads the DISTINCT tables, together with the other tasks, into the main ones.
+class HashAggregateDistinctTask : EventTask {
+    let pipeline: Pipeline;
+    let op: PhysicalHashAggregate;
+    let state: HashAggregateGlobalSink;
+    ## Where it was when it had to wait.
+    var grouping: int = 0;
+    var aggregate: int = 0;
+    var local: LocalSinkState? = None;
+    var source: LocalSourceState? = None;
+
+    pub func constructor(pipeline: Pipeline, event: Event, op: PhysicalHashAggregate, state: HashAggregateGlobalSink) {
+        super(event);
+        this.pipeline = pipeline;
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override func taskType(): string { return "HashAggregateDistinctFinalizeTask"; }
+
+    pub override safe func releaseStates() {
+        let me = this;
+        me.local = None;
+        me.source = None;
+    }
+
+    pub override safe func executeTask(mode: int): int {
+        let me = this;
+        while (me.grouping < me.op.groupings.length()) {
+            if (me.addGrouping() == TASK_EXECUTION_RESULT_TASK_BLOCKED) {
+                return TASK_EXECUTION_RESULT_TASK_BLOCKED;
+            }
+            me.aggregate = 0;
+            me.local = None;
+            me.grouping = me.grouping + 1;
+        }
+        me.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+
+    safe func localSink(table: RadixPartitionedHashTable, context: ExecutionContext): LocalSinkState {
+        let me = this;
+        match (me.local) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = table.makeLocalSinkState(context);
+        me.local = Some(made);
+        return made;
+    }
+
+    safe func localSource(table: RadixPartitionedHashTable, context: ExecutionContext): LocalSourceState {
+        let me = this;
+        match (me.source) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = table.makeLocalSourceState(context);
+        me.source = Some(made);
+        return made;
+    }
+
+    ## AggregateDistinctGrouping
+    safe func addGrouping(): int {
+        let me = this;
+        let op = me.op;
+        let grouping = op.groupings[me.grouping];
+        let state = me.state.groupings[me.grouping];
+        let thread = ThreadContext();
+        let context = ExecutionContext(me.executor.context, thread, Some(me.pipeline));
+        let interrupt = InterruptState(Some(me));
+        let local = me.localSink(grouping.table, context);
+        let sinkInput = OperatorSinkInput(state.table, local, interrupt);
+        let event: HashAggregateDistinctEvent = me.event as HashAggregateDistinctEvent;
+        let groups = op.newGroupChunk();
+        let payload = DataChunk();
+        payload.initializeEmpty(op.data.payloadTypes);
+        var next = 0;
+        for (i in 0..me.aggregate) {
+            next = next + aggregateAt(op.data.aggregates, i).children.length();
+        }
+        while (me.aggregate < op.data.aggregates.length()) {
+            let first = next;
+            next = next + aggregateAt(op.data.aggregates, me.aggregate).children.length();
+            let index = op.distinct.tableOf[me.aggregate];
+            if (index < 0) {
+                me.aggregate = me.aggregate + 1;
+                continue;
+            }
+            let table = grouping.distinct.tables[index];
+            let source = me.localSource(table, context);
+            let globalSource = event.sourceOf(me.grouping, me.aggregate);
+            let sourceInput = OperatorSourceInput(globalSource, source, interrupt);
+            let output = DataChunk();
+            let types = grouping.distinct.outputTypes(index);
+            output.initialize(types);
+            while (true) {
+                output.reset();
+                let result = table.getData(output, state.distinct[index], sourceInput);
+                if (result == SOURCE_RESULT_TYPE_BLOCKED) {
+                    return TASK_EXECUTION_RESULT_TASK_BLOCKED;
+                }
+                if (result == SOURCE_RESULT_TYPE_FINISHED) {
+                    break;
+                }
+                let groupCount = op.data.groups.length();
+                for (i in 0..groupCount) {
+                    let target = groups.data[columnIndexOf(op.data.groups[i])];
+                    target.reference(output.data[i]);
+                }
+                groups.setCardinality(output.count);
+                for (i in 0..next - first) {
+                    let target = payload.data[first + i];
+                    target.reference(output.data[groupCount + i]);
+                }
+                payload.setCardinality(output.count);
+                grouping.table.sink(groups, sinkInput, payload, [me.aggregate]);
+            }
+            me.source = None;
+            me.aggregate = me.aggregate + 1;
+        }
+        grouping.table.combine(state.table, local);
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
+
+## HashAggregateFinalizeEvent and its task, when the DISTINCT rows are in the main tables.
+class HashAggregateFinalizeEvent : BasePipelineEvent {
+    let op: PhysicalHashAggregate;
+    let state: HashAggregateGlobalSink;
+
+    pub func constructor(pipeline: Pipeline, op: PhysicalHashAggregate, state: HashAggregateGlobalSink) {
+        super(pipeline);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override func schedule(): void {
+        let task = HashAggregateFinalizeTask(this, this.op, this.state);
+        setTask(this, task);
+    }
+}
+
+class HashAggregateFinalizeTask : EventTask {
+    let op: PhysicalHashAggregate;
+    let state: HashAggregateGlobalSink;
+
+    pub func constructor(event: Event, op: PhysicalHashAggregate, state: HashAggregateGlobalSink) {
+        super(event);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override func taskType(): string { return "HashAggregateFinalizeTask"; }
+
+    pub override func executeTask(mode: int): int {
+        this.op.finalizeTables(this.state);
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}

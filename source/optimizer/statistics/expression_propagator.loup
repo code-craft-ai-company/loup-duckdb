@@ -1,0 +1,518 @@
+@mode(host.dual)
+
+# What is known of the result of an expression, from what is known of the columns that it reads. An expression whose
+# result turns out to be the same for all rows is replaced by it, and a function may choose a faster way.
+# Upstream: PropagateExpression of src/optimizer/statistics_propagator.cpp and the files of
+# src/optimizer/statistics/expression; HandleFilter, ExpressionIsConstant, ExpressionIsConstantOrNull and
+# UpdateFilterStatistics of src/optimizer/statistics/operator/propagate_filter.cpp.
+# Upstream keeps the statistics in the expression while it verifies queries, which nothing here does yet.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE,
+    FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE, FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL,
+    FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL, FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_AGGREGATE, EXPRESSION_CLASS_BOUND_BETWEEN,
+    EXPRESSION_CLASS_BOUND_CASE, EXPRESSION_CLASS_BOUND_CAST, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_CLASS_BOUND_COMPARISON, EXPRESSION_CLASS_BOUND_CONJUNCTION, EXPRESSION_CLASS_BOUND_CONSTANT,
+    EXPRESSION_CLASS_BOUND_FUNCTION, EXPRESSION_CLASS_BOUND_OPERATOR, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_CONJUNCTION_AND, EXPRESSION_TYPE_OPERATOR_COALESCE, EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL,
+    EXPRESSION_TYPE_OPERATOR_IS_NULL, EXPRESSION_TYPE_VALUE_CONSTANT);
+from common.enums.expression_type import (flipComparison);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, booleanValue);
+from execution.constant_evaluation import (evaluateConstant, tryEvaluateConstant);
+from function.aggregate_function import (AggregateStatisticsInput);
+from function.scalar.generic.constant_or_null import (constantOrNullOf, isConstantOrNull);
+from function.scalar_function import (StatisticsInput);
+from optimizer.statistics.expression.propagate_cast import (tryPropagateCast);
+from optimizer.statistics.expression.propagate_comparison import (comparesNulls, propagateComparison, updateForColumns,
+    updateForConstant);
+from optimizer.statistics.statistics_map import (StatisticsMap);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_between_expression import (BoundBetweenExpression);
+from planner.expression.bound_case_expression import (BoundCaseExpression);
+from planner.expression.bound_cast_expression import (BoundCastExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_conjunction_expression import (BoundConjunctionExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_operator_expression import (BoundOperatorExpression);
+from storage.statistics.base_statistics import (BaseStatistics, copyOfStatistics, unknownStatistics);
+from storage.statistics.node_statistics import (NodeStatistics);
+from storage.statistics.statistics_operations import (mergeStatistics, statisticsOfConstant);
+
+## An expression, or what replaces it, and what is known of its result.
+pub class PropagatedExpression {
+    pub let expression: Expression;
+    pub let stats: BaseStatistics?;
+
+    pub func constructor(expression: Expression, stats: BaseStatistics? = None) {
+        this.expression = expression;
+        this.stats = stats;
+    }
+}
+
+## A condition, or what replaces it, and for which rows it holds (FILTER_PROPAGATE_RESULT_...).
+pub class HandledFilter {
+    pub let expression: Expression;
+    pub let result: int;
+
+    pub func constructor(expression: Expression, result: int) {
+        this.expression = expression;
+        this.result = result;
+    }
+}
+
+func constantResult(value: Value): PropagatedExpression {
+    let constant = BoundConstantExpression(value);
+    let stats = statisticsOfConstant(value);
+    return PropagatedExpression(constant, Some(stats));
+}
+
+func knownBoolean(value: bool): PropagatedExpression { return constantResult(booleanValue(value)); }
+
+## The replacement for a comparison that has the same result for all rows whose `inputs` are not NULL. None when that is
+## not known.
+func replacedComparison(result: int, inputs: list[Expression]): PropagatedExpression? {
+    if (result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+        return Some(knownBoolean(true));
+    }
+    if (result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE) {
+        return Some(knownBoolean(false));
+    }
+    if (result == FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL) {
+        let replacement = constantOrNullOf(inputs, booleanValue(true));
+        return Some(PropagatedExpression(replacement));
+    }
+    if (result == FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL) {
+        let replacement = constantOrNullOf(inputs, booleanValue(false));
+        return Some(PropagatedExpression(replacement));
+    }
+    return None;
+}
+
+func isAnyOf(result: int, a: int, b: int): bool { return a == result or b == result; }
+
+## What both comparisons of a BETWEEN say together, FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE when it is not one
+## result.
+func resultOfBoth(lower: int, upper: int): int {
+    if (lower == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE and upper == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+        return FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE;
+    }
+    if (isAnyOf(FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE, lower, upper)) {
+        return FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE;
+    }
+    if (isAnyOf(FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL, lower, upper)) {
+        return FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL;
+    }
+    if (lower == FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL and upper == FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL) {
+        return FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL;
+    }
+    return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+}
+
+## PropagateComparison, when something is known of both.
+func comparedKnown(left: BaseStatistics?, right: BaseStatistics?, comparison: int): int {
+    match (left) {
+        Some(ofLeft) => {
+            match (right) {
+                Some(ofRight) => { return propagateComparison(ofLeft, ofRight, comparison); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+}
+
+func isKnown(stats: BaseStatistics?): bool {
+    match (stats) {
+        Some(known) => { return true; }
+        None => { return false; }
+    }
+}
+
+## CreateUnknown when nothing is known.
+func knownOrUnknown(stats: BaseStatistics?, t: LogicalType): BaseStatistics {
+    match (stats) {
+        Some(known) => { return known; }
+        None => { return unknownStatistics(t); }
+    }
+}
+
+## ExpressionIsConstant
+func isConstantValue(expression: Expression, wanted: bool): bool {
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_CONSTANT) {
+        let constant: BoundConstantExpression = expression as BoundConstantExpression;
+        let value = constant.value;
+        return not value.isNull and (value.number != 0) == wanted;
+    }
+    if (not expression.isFoldable()) {
+        return false;
+    }
+    match (tryEvaluateConstant(expression)) {
+        Some(value) => { return not value.isNull and (value.number != 0) == wanted; }
+        None => { return false; }
+    }
+}
+
+## ExpressionIsConstantOrNull
+func isConstantOrNullValue(expression: Expression, wanted: bool): bool {
+    return expression.exprClass == EXPRESSION_CLASS_BOUND_FUNCTION
+        and isConstantOrNull(expression, booleanValue(wanted));
+}
+
+pub class ExpressionPropagator {
+    let context: ClientContextBase;
+    pub let map: StatisticsMap;
+    ## What is known of the rows that the aggregates read.
+    var nodeStats: NodeStatistics? = None;
+
+    pub func constructor(context: ClientContextBase, map: StatisticsMap) {
+        this.context = context;
+        this.map = map;
+    }
+
+    pub safe func setNodeStatistics(stats: NodeStatistics?) {
+        let me = this;
+        me.nodeStats = stats;
+    }
+
+    ## PropagateExpression
+    pub func propagated(expression: Expression): PropagatedExpression {
+        let kind = expression.exprClass;
+        if (kind == EXPRESSION_CLASS_BOUND_CONSTANT) {
+            let constant: BoundConstantExpression = expression as BoundConstantExpression;
+            let stats = statisticsOfConstant(constant.value);
+            return PropagatedExpression(expression, Some(stats));
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            let stats = this.map.of(column.binding);
+            return PropagatedExpression(expression, copyOfStatistics(stats));
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_FUNCTION) {
+            return this.ofFunction(expression as BoundFunctionExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_COMPARISON) {
+            return this.ofComparison(expression as BoundComparisonExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_CONJUNCTION) {
+            return this.ofConjunction(expression as BoundConjunctionExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_CAST) {
+            return this.ofCast(expression as BoundCastExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_OPERATOR) {
+            return this.ofOperator(expression as BoundOperatorExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_CASE) {
+            return this.ofCase(expression as BoundCaseExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_BETWEEN) {
+            return this.ofBetween(expression as BoundBetweenExpression);
+        }
+        if (kind == EXPRESSION_CLASS_BOUND_AGGREGATE) {
+            return this.ofAggregate(expression as BoundAggregateExpression);
+        }
+        for (i in 0..expression.childCount()) {
+            this.child(expression, i);
+        }
+        return PropagatedExpression(expression);
+    }
+
+    ## PropagateExpression of a child, which its replacement takes the place of.
+    pub func child(expression: Expression, index: int): BaseStatistics? {
+        let whole = expression;
+        let child = expression.childAt(index);
+        let next = this.propagated(child);
+        safe {
+            whole.setChild(index, next.expression);
+        }
+        return next.stats;
+    }
+
+    ## Of the first `count` children, with CreateUnknown where nothing is known.
+    func childStatistics(expression: Expression, count: int): list[BaseStatistics] {
+        var out: list[BaseStatistics] = [];
+        for (i in 0..count) {
+            let found = this.child(expression, i);
+            let child = expression.childAt(i);
+            let stats = knownOrUnknown(found, child.returnType);
+            out.push(stats);
+        }
+        return out;
+    }
+
+    func ofFunction(call: BoundFunctionExpression): PropagatedExpression {
+        let stats = this.childStatistics(call, call.children.length());
+        let binding = call.function.binding;
+        if (not binding.hasStatistics()) {
+            return PropagatedExpression(call);
+        }
+        let input = StatisticsInput(call, stats);
+        binding.propagateStatistics(this.context, input);
+        match (input.replacement) {
+            Some(replacement) => { return PropagatedExpression(replacement, input.result); }
+            None => { return PropagatedExpression(call, input.result); }
+        }
+    }
+
+    func ofAggregate(call: BoundAggregateExpression): PropagatedExpression {
+        let stats = this.childStatistics(call, call.children.length());
+        let binding = call.function.binding;
+        if (not binding.hasStatistics()) {
+            return PropagatedExpression(call);
+        }
+        let input = AggregateStatisticsInput(call, stats, this.nodeStats);
+        binding.propagateStatistics(this.context, input);
+        return PropagatedExpression(call, input.result);
+    }
+
+    func ofComparison(comparison: BoundComparisonExpression): PropagatedExpression {
+        let left = this.child(comparison, 0);
+        let right = this.child(comparison, 1);
+        let result = comparedKnown(left, right, comparison.exprType);
+        let inputs: list[Expression] = [comparison.left, comparison.right];
+        match (replacedComparison(result, inputs)) {
+            Some(replacement) => { return replacement; }
+            None => { return PropagatedExpression(comparison); }
+        }
+    }
+
+    func ofBetween(between: BoundBetweenExpression): PropagatedExpression {
+        let input = this.child(between, 0);
+        let lower = this.child(between, 1);
+        let upper = this.child(between, 2);
+        let lowerResult = comparedKnown(input, lower, between.lowerComparisonType());
+        let upperResult = comparedKnown(input, upper, between.upperComparisonType());
+        let inputs: list[Expression] = [between.input, between.lower, between.upper];
+        match (replacedComparison(resultOfBoth(lowerResult, upperResult), inputs)) {
+            Some(replacement) => { return PropagatedExpression(replacement.expression); }
+            None => {}
+        }
+        if (lowerResult == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+            let rest = BoundComparisonExpression(between.upperComparisonType(), between.input, between.upper);
+            return PropagatedExpression(rest);
+        }
+        if (upperResult == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+            let rest = BoundComparisonExpression(between.lowerComparisonType(), between.input, between.lower);
+            return PropagatedExpression(rest);
+        }
+        return PropagatedExpression(between);
+    }
+
+    func ofCase(cases: BoundCaseExpression): PropagatedExpression {
+        let last = cases.childCount() - 1;
+        let results: list[BaseStatistics?] = [this.child(cases, last)];
+        for (i in 0..last) {
+            let stats = this.child(cases, i);
+            if (i % 2 == 1) {
+                results.push(stats);
+            }
+        }
+        return PropagatedExpression(cases, mergedKnown(results));
+    }
+
+    func ofCast(cast: BoundCastExpression): PropagatedExpression {
+        match (this.child(cast, 0)) {
+            Some(stats) => {
+                let source = cast.child.returnType;
+                match (tryPropagateCast(stats, source, cast.returnType)) {
+                    Some(result) => {
+                        if (cast.tryCast) {
+                            result.setHasNull();
+                        }
+                        return PropagatedExpression(cast, Some(result));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return PropagatedExpression(cast);
+    }
+
+    func ofConjunction(conjunction: BoundConjunctionExpression): PropagatedExpression {
+        let isAnd = conjunction.exprType == EXPRESSION_TYPE_CONJUNCTION_AND;
+        var kept: list[Expression] = [];
+        for (i in 0..conjunction.children.length()) {
+            this.child(conjunction, i);
+            let child = conjunction.children[i];
+            if (not child.isFoldable()) {
+                kept.push(child);
+                continue;
+            }
+            let value = evaluateConstant(child);
+            if (value.isNull) {
+                kept.push(child);
+                continue;
+            }
+            let isTrue = value.number != 0;
+            if (isTrue != isAnd) {
+                # FALSE in an AND, TRUE in an OR: the result, whatever the others are
+                return knownBoolean(isTrue);
+            }
+        }
+        if (kept.length() == 0) {
+            return knownBoolean(isAnd);
+        }
+        if (kept.length() == 1) {
+            return PropagatedExpression(kept[0]);
+        }
+        let changed = conjunction;
+        safe {
+            changed.setChildren(kept);
+        }
+        return PropagatedExpression(conjunction);
+    }
+
+    func ofOperator(call: BoundOperatorExpression): PropagatedExpression {
+        var stats: list[BaseStatistics] = [];
+        for (i in 0..call.children.length()) {
+            match (this.child(call, i)) {
+                Some(known) => { stats.push(known); }
+                None => {}
+            }
+        }
+        if (stats.length() < call.children.length()) {
+            return PropagatedExpression(call);
+        }
+        if (call.exprType == EXPRESSION_TYPE_OPERATOR_COALESCE) {
+            return ofCoalesce(call, stats);
+        }
+        let asksForNull = call.exprType == EXPRESSION_TYPE_OPERATOR_IS_NULL;
+        if (asksForNull or call.exprType == EXPRESSION_TYPE_OPERATOR_IS_NOT_NULL) {
+            if (not stats[0].hasNull) {
+                return knownBoolean(not asksForNull);
+            }
+            if (not stats[0].hasNoNull) {
+                return knownBoolean(asksForNull);
+            }
+        }
+        return PropagatedExpression(call);
+    }
+
+    # ---- filters
+
+    ## HandleFilter
+    pub func handledFilter(condition: Expression): HandledFilter {
+        let next = this.propagated(condition);
+        let filter = next.expression;
+        if (isConstantValue(filter, true)) {
+            return HandledFilter(filter, FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE);
+        }
+        if (isConstantOrNullValue(filter, true)) {
+            return HandledFilter(filter, FILTER_PROPAGATE_RESULT_FILTER_TRUE_OR_NULL);
+        }
+        if (isConstantValue(filter, false) or isConstantOrNullValue(filter, false)) {
+            return HandledFilter(filter, FILTER_PROPAGATE_RESULT_FILTER_FALSE_OR_NULL);
+        }
+        this.updateForFilter(filter);
+        return HandledFilter(filter, FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE);
+    }
+
+    ## UpdateFilterStatistics with a condition: what is known of its columns for the rows for which it holds.
+    pub func updateForFilter(condition: Expression) {
+        if (condition.exprClass == EXPRESSION_CLASS_BOUND_BETWEEN) {
+            let between: BoundBetweenExpression = condition as BoundBetweenExpression;
+            this.updateForComparison(between.input, between.lower, between.lowerComparisonType());
+            this.updateForComparison(between.input, between.upper, between.upperComparisonType());
+        } else if (condition.exprClass == EXPRESSION_CLASS_BOUND_COMPARISON) {
+            let comparison: BoundComparisonExpression = condition as BoundComparisonExpression;
+            this.updateForComparison(comparison.left, comparison.right, comparison.exprType);
+        }
+    }
+
+    ## The statistics of a column that an expression is; None for another expression.
+    func ofColumn(expression: Expression): BaseStatistics? {
+        if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+            return None;
+        }
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        return this.map.of(column.binding);
+    }
+
+    ## UpdateFilterStatistics with the two sides of a comparison that holds.
+    pub func updateForComparison(left: Expression, right: Expression, comparison: int) {
+        match (this.ofColumn(left)) {
+            Some(ofLeft) => {
+                if (not comparesNulls(comparison)) {
+                    ofLeft.setCannotHaveNull();
+                }
+                if (right.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+                    let constant: BoundConstantExpression = right as BoundConstantExpression;
+                    updateForConstant(ofLeft, comparison, constant.value);
+                }
+            }
+            None => {}
+        }
+        match (this.ofColumn(right)) {
+            Some(ofRight) => {
+                if (not comparesNulls(comparison)) {
+                    ofRight.setCannotHaveNull();
+                }
+                if (left.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+                    let constant: BoundConstantExpression = left as BoundConstantExpression;
+                    updateForConstant(ofRight, flipComparison(comparison), constant.value);
+                }
+                match (this.ofColumn(left)) {
+                    Some(ofLeft) => { updateForColumns(ofLeft, ofRight, comparison); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+## The merged statistics, None when nothing is known of one.
+func mergedKnown(all: list[BaseStatistics?]): BaseStatistics? {
+    for (i in 0..all.length()) {
+        if (not isKnown(all[i])) {
+            return None;
+        }
+    }
+    let first = all[0];
+    match (first) {
+        Some(out) => {
+            for (i in 1..all.length()) {
+                match (all[i]) {
+                    Some(more) => { mergeStatistics(out, more); }
+                    None => {}
+                }
+            }
+            return Some(out);
+        }
+        None => { return None; }
+    }
+}
+
+## COALESCE without what is always NULL, and what comes after an argument that never is.
+func ofCoalesce(call: BoundOperatorExpression, stats: list[BaseStatistics]): PropagatedExpression {
+    let count = call.children.length();
+    var children: list[Expression] = [];
+    var kept: list[BaseStatistics?] = [];
+    for (i in 0..count) {
+        let isLast = children.length() + count - i == 1;
+        if (not stats[i].hasNoNull and not isLast) {
+            continue;
+        }
+        children.push(call.children[i]);
+        kept.push(Some(stats[i]));
+        if (stats[i].hasNoNull and not stats[i].hasNull) {
+            break;
+        }
+    }
+    let result = mergedKnown(kept);
+    if (children.length() == 1) {
+        return PropagatedExpression(children[0], result);
+    }
+    let changed = call;
+    safe {
+        changed.setChildren(children);
+    }
+    return PropagatedExpression(call, result);
+}

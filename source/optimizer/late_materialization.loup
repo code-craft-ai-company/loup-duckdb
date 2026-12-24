@@ -1,0 +1,439 @@
+@mode(host.dual)
+
+# Lets LIMIT, Top-N and SAMPLE work with the columns that they need only, and fetches the others afterwards for the rows
+# that are left, by the numbers of the rows.
+# Upstream: src/optimizer/late_materialization.cpp, src/optimizer/late_materialization_helper.cpp,
+# src/include/duckdb/optimizer/late_materialization.hpp, src/include/duckdb/optimizer/late_materialization_helper.hpp.
+
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (LIMIT_NODE_TYPE_CONSTANT_VALUE, LIMIT_NODE_TYPE_UNSET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_SEMI,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.exception import (InternalException);
+from common.numeric import (unsignedLess);
+from common.table_column import (VirtualColumn);
+from optimizer.base_column_pruner import (ReferencedColumns, BaseColumnPruner, ExpressionSlot);
+from optimizer.remove_unused_columns import (removeUnusedColumns);
+from planner.binder_base import (BinderBase);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_limit import (LogicalLimit);
+from planner.operator.logical_order import (LogicalOrder);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_sample import (LogicalSample);
+from planner.operator.logical_top_n import (LogicalTopN);
+
+const LIMIT_MAX_VAL: int = 1000000;
+
+## GetOrInsertRowIds: the places of the columns in the scan, which reads them from now on.
+safe func placesOfRowIds(get: LogicalGet, columns: list[VirtualColumn]): list[int] {
+    var out: list[int] = [];
+    var ids = get.columnIds.ids;
+    var projected = get.projectionIds;
+    for (column in columns) {
+        var place = -1;
+        for (i in 0..ids.length()) {
+            if (place < 0 and ids[i].primaryIndex() == column.index) {
+                place = i;
+            }
+        }
+        if (place < 0) {
+            place = ids.length();
+            let id = ColumnIndex(column.index);
+            ids.push(id);
+            if (projected.length() > 0) {
+                projected.push(place);
+            }
+        }
+        out.push(place);
+    }
+    let changed = get;
+    changed.setColumnIds(ids);
+    changed.setProjectionIds(projected);
+    return out;
+}
+
+func bindingsAt(table: int, places: list[int]): list[ColumnBinding] {
+    var out: list[ColumnBinding] = [];
+    for (place in places) {
+        let moved = ColumnBinding(table, place);
+        out.push(moved);
+    }
+    return out;
+}
+
+func rowIdReferences(columns: list[VirtualColumn], bindings: list[ColumnBinding]): list[Expression] {
+    var out: list[Expression] = [];
+    for (i in 0..columns.length()) {
+        let column = columns[i];
+        let binding = bindings[i];
+        let expression = BoundColumnRefExpression(column.name, column.columnType, binding);
+        out.push(expression);
+    }
+    return out;
+}
+
+## ReplaceTableReferences
+safe func moveToTable(expression: Expression, table: int) {
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        let place = column.binding.columnIndex;
+        let moved = ColumnBinding(table, place);
+        column.setBinding(moved);
+    }
+    for (i in 0..expression.childCount()) {
+        let child = expression.childAt(i);
+        moveToTable(child, table);
+    }
+}
+
+## ReplaceTopLevelTableIndex
+safe func renumberTop(root: LogicalOperator, table: int) {
+    var op = root;
+    while (true) {
+        let kind = op.operatorType;
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            let projection: LogicalProjection = op as LogicalProjection;
+            projection.setTableIndex(table);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            let get: LogicalGet = op as LogicalGet;
+            get.setTableIndex(table);
+            return;
+        }
+        if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+            for (i in 0..op.expressionCount()) {
+                let expression = op.expressionAt(i);
+                moveToTable(expression, table);
+            }
+        } else if (kind != LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT) {
+            throw InternalException("Unsupported operator type in LateMaterialization::ReplaceTopLevelTableIndex");
+        }
+        let below = op.children[0];
+        op = below;
+    }
+}
+
+## GetExpression: what the operator has as this column.
+func expressionOfColumn(op: LogicalOperator, column: int): Expression {
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        let get: LogicalGet = op as LogicalGet;
+        let id = get.columnIds.ids[column];
+        let name = get.columnNameOf(id);
+        let columnType = get.columnTypeOf(id);
+        let binding = ColumnBinding(get.tableIndex, column);
+        return BoundColumnRefExpression(name, columnType, binding);
+    }
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        let expression = op.expressionAt(column);
+        return expression.copy();
+    }
+    throw InternalException("Unsupported operator type for LateMaterialization::GetExpression");
+}
+
+## ReplaceExpressionReferences: the expression with what the operator has in the place of its columns.
+safe func inlined(expression: Expression, op: LogicalOperator): Expression {
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        return expressionOfColumn(op, column.binding.columnIndex);
+    }
+    let changed = expression;
+    for (i in 0..expression.childCount()) {
+        let child = expression.childAt(i);
+        let better = inlined(child, op);
+        changed.setChild(i, better);
+    }
+    return expression;
+}
+
+## The same with one projection after the other.
+func inlinedThrough(expression: Expression, projections: list[LogicalOperator], first: int): Expression {
+    if (first == projections.length()) {
+        return expression;
+    }
+    let next = projections[first];
+    let better = inlined(expression, next);
+    return inlinedThrough(better, projections, first + 1);
+}
+
+## ConstructRHS: lets the scan below read the row ids, and passes them up. Gives them as they leave `op`.
+safe func passRowIds(op: LogicalOperator, columns: list[VirtualColumn]): list[ColumnBinding] {
+    var stack: list[LogicalOperator] = [];
+    var child = op.children[0];
+    while (child.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        stack.push(child);
+        let below = child.children[0];
+        child = below;
+    }
+    let get: LogicalGet = child as LogicalGet;
+    var out = bindingsAt(get.tableIndex, placesOfRowIds(get, columns));
+    var count = get.columnBindings().length();
+    for (i in 0..stack.length()) {
+        let above = stack[stack.length() - 1 - i];
+        if (above.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+            let projection: LogicalProjection = above as LogicalProjection;
+            var places: list[int] = [];
+            let references = rowIdReferences(columns, out);
+            for (reference in references) {
+                places.push(projection.expressionCount());
+                projection.addExpression(reference);
+            }
+            out = bindingsAt(projection.tableIndex, places);
+            count = projection.expressionCount();
+        } else if (above.hasProjectionMap()) {
+            var kept = above.projectionMapOf(0);
+            kept.push(count - 1);
+            above.setProjectionMap(0, kept);
+        }
+    }
+    return out;
+}
+
+pub class LateMaterialization : BaseColumnPruner {
+    let binder: BinderBase;
+    let maxRows: int;
+
+    pub func constructor(binder: BinderBase) {
+        super();
+        this.binder = binder;
+        this.maxRows = binder.context.lateMaterializationMaxRows();
+    }
+
+    ## Visits the expressions of the projection that are used so far. False when it cannot be moved.
+    func passesProjection(projection: LogicalProjection): bool {
+        let count = projection.expressionCount();
+        for (i in 0..count) {
+            let expression = projection.expressionAt(i);
+            if (expression.isVolatile()) {
+                return false;
+            }
+        }
+        var used: list[int] = [];
+        let references: ReferencedColumns = this.references;
+        let bindings = references.allBindings();
+        for (binding in bindings) {
+            if (binding.tableIndex == projection.tableIndex) {
+                used.push(binding.columnIndex);
+            }
+            this.references.forget(binding);
+        }
+        for (i in 0..count) {
+            if (used.contains(i)) {
+                let expression = projection.expressionAt(i);
+                let slot = ExpressionSlot(expression, i, Some(projection));
+                this.visitSlot(slot);
+            }
+        }
+        return true;
+    }
+
+    ## The columns that tell the rows of the scan apart.
+    func rowIdsOf(get: LogicalGet): list[VirtualColumn] {
+        var out: list[VirtualColumn] = [];
+        match (get.getTable()) {
+            Some(table) => {
+                for (id in table.getRowIdColumns()) {
+                    if (not get.virtualColumns.has(id)) {
+                        throw InternalException("Row id column id not found in virtual column list");
+                    }
+                    let column = get.virtualColumns.at(id);
+                    out.push(column);
+                }
+            }
+            None => {
+                throw InternalException("Function supports late materialization but not get_row_id_columns");
+            }
+        }
+        if (out.length() == 0) {
+            throw InternalException("Row Id Columns must not be empty");
+        }
+        return out;
+    }
+
+    ## TryLateMaterialization: the plan that takes the place of the operator, None when it stays.
+    modifier func betterPlan(op: LogicalOperator): LogicalOperator? {
+        var projections: list[LogicalOperator] = [];
+        this.visitOperatorExpressions(op);
+        var child = op.children[0];
+        while (child.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            if (child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+                projections.push(child);
+                if (not this.passesProjection(child as LogicalProjection)) {
+                    return None;
+                }
+            } else if (child.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+                this.visitOperatorExpressions(child);
+            } else {
+                return None;
+            }
+            let below = child.children[0];
+            child = below;
+        }
+        let get: LogicalGet = child as LogicalGet;
+        if (this.references.count() >= get.columnIds.ids.length() or not get.function.lateMaterialization) {
+            return None;
+        }
+        let out = this.joinedPlan(op, get, projections);
+        removeUnusedColumns(this.binder, out);
+        return Some(out);
+    }
+
+    ## The columns as the first projection has them, or else the scan, computed from the scan `whole`.
+    func finalColumns(projections: list[LogicalOperator], whole: LogicalGet, count: int): list[Expression] {
+        var out: list[Expression] = [];
+        if (projections.length() == 0) {
+            for (i in 0..count) {
+                let column = expressionOfColumn(whole, i);
+                out.push(column);
+            }
+            return out;
+        }
+        let first = projections[0];
+        for (i in 0..first.expressionCount()) {
+            let expression = first.expressionAt(i);
+            let copied = expression.copy();
+            let below = inlinedThrough(copied, projections, 1);
+            let last = inlined(below, whole);
+            out.push(last);
+        }
+        return out;
+    }
+
+    ## A scan that gets the rows, joined with the numbers of those that are left after the operator.
+    func joinedPlan(op: LogicalOperator, get: LogicalGet, projections: list[LogicalOperator]): LogicalOperator {
+        let rowIds = this.rowIdsOf(get);
+        let whole = get.anotherScan(this.binder.generateTableIndex());
+        let count = whole.columnIds.ids.length();
+        let left = bindingsAt(whole.tableIndex, placesOfRowIds(whole, rowIds));
+        let columns = this.finalColumns(projections, whole, count);
+        let isTopN = op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N;
+        var orders: list[BoundOrderByNode] = [];
+        if (isTopN) {
+            let top: LogicalTopN = op as LogicalTopN;
+            for (order in top.orders) {
+                let copied = order.copy();
+                orders.push(copied);
+            }
+        } else {
+            for (reference in rowIdReferences(rowIds, left)) {
+                let order = BoundOrderByNode(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_LAST, reference);
+                orders.push(order);
+            }
+        }
+        let passed = passRowIds(op, rowIds);
+        # what is above keeps the number that it knows
+        let table = passed[0].tableIndex;
+        let below = this.binder.generateTableIndex();
+        renumberTop(op, below);
+        var right: list[ColumnBinding] = [];
+        for (binding in passed) {
+            let moved = ColumnBinding(below, binding.columnIndex);
+            right.push(moved);
+        }
+        let join = LogicalComparisonJoin(JOIN_TYPE_SEMI);
+        let leftKeys = rowIdReferences(rowIds, left);
+        let rightKeys = rowIdReferences(rowIds, right);
+        safe {
+            join.addChild(whole);
+            join.addChild(op);
+            for (i in 0..rowIds.length()) {
+                let leftKey = leftKeys[i];
+                let rightKey = rightKeys[i];
+                let condition = JoinCondition(leftKey, rightKey, EXPRESSION_TYPE_COMPARE_EQUAL);
+                join.addCondition(condition);
+            }
+        }
+        let projection = LogicalProjection(table, columns);
+        if (isTopN) {
+            # the order is by columns of the projection
+            for (order in orders) {
+                let expression = order.expression;
+                moveToTable(expression, table);
+            }
+            let order = LogicalOrder(orders);
+            safe {
+                projection.addChild(join);
+                order.addChild(projection);
+            }
+            return order;
+        }
+        # the order is by the row ids, which the projection leaves out
+        let order = LogicalOrder(orders);
+        safe {
+            order.addChild(join);
+            projection.addChild(order);
+        }
+        return projection;
+    }
+
+    ## OptimizeLargeLimit
+    func isWorthLargeLimit(limit: LogicalLimit, count: int, hasOffset: bool): bool {
+        if (not hasOffset and not this.binder.context.preserveInsertionOrder() or unsignedLess(LIMIT_MAX_VAL, count)) {
+            return false;
+        }
+        var child = limit.children[0];
+        while (child.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            if (child.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+                return false;
+            }
+            let below = child.children[0];
+            child = below;
+        }
+        let get: LogicalGet = child as LogicalGet;
+        return get.tableFilters.filters.length() == 0;
+    }
+
+    func isCandidate(op: LogicalOperator): bool {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT) {
+            let limit: LogicalLimit = op as LogicalLimit;
+            if (limit.limit.nodeType != LIMIT_NODE_TYPE_CONSTANT_VALUE) {
+                return false;
+            }
+            let count = limit.limit.constantValue();
+            let hasOffset = limit.offset.nodeType != LIMIT_NODE_TYPE_UNSET;
+            if (unsignedLess(this.maxRows, count)) {
+                return this.isWorthLargeLimit(limit, count, hasOffset);
+            }
+            return hasOffset;
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N) {
+            let top: LogicalTopN = op as LogicalTopN;
+            return not unsignedLess(this.maxRows, top.limit);
+        }
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_SAMPLE) {
+            let sample: LogicalSample = op as LogicalSample;
+            let options = sample.sampleOptions;
+            return not options.isPercentage and not unsignedLess(this.maxRows, options.sampleSize.number);
+        }
+        return false;
+    }
+
+    ## Optimize: what belongs in the place of the operator.
+    pub modifier func optimized(op: LogicalOperator): LogicalOperator {
+        if (this.isCandidate(op)) {
+            match (this.betterPlan(op)) {
+                Some(better) => { return better; }
+                None => {}
+            }
+        }
+        let changed = op;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            let better = this.optimized(child);
+            safe {
+                changed.setChildAt(i, better);
+            }
+        }
+        return op;
+    }
+}

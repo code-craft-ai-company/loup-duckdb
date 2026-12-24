@@ -1,0 +1,206 @@
+@mode(host.dual)
+
+# Without groups, SUM(x + C) is SUM(x) + C * COUNT(x).
+# Upstream: src/optimizer/sum_rewriter.cpp, src/include/duckdb/optimizer/sum_rewriter.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT, LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_UNION);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_VALUE_CONSTANT);
+from function.aggregate.distributive.count import (countFunction);
+from function.function_binder import (FunctionBinder);
+from optimizer.bind_scalar_function import (bindOptimizerFunction);
+from optimizer.matcher.expression_matcher import (AggregateExpressionMatcher, Bindings, constantMatcher,
+    ExpressionMatcher, FunctionExpressionMatcher, INTEGER_TYPES, MATCH_SOME, MATCH_UNORDERED, SMALL_INTEGER_TYPES,
+    StableExpressionMatcher);
+from optimizer.rule import (putChild);
+from planner.binder_base import (BinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_projection import (LogicalProjection);
+
+## SUM(x + C) or SUM(C + x)
+func sumMatcher(): ExpressionMatcher {
+    let constant = constantMatcher();
+    let added = StableExpressionMatcher();
+    let arithmetic = FunctionExpressionMatcher(["+"], MATCH_SOME);
+    let out = AggregateExpressionMatcher(["sum"], MATCH_UNORDERED);
+    safe {
+        arithmetic.setTypes(INTEGER_TYPES);
+        constant.setTypes(SMALL_INTEGER_TYPES);
+        added.setTypes(SMALL_INTEGER_TYPES);
+        arithmetic.addMatcher(constant);
+        arithmetic.addMatcher(added);
+        out.addMatcher(arithmetic);
+    }
+    return out;
+}
+
+## Whether the columns of the operator have other numbers than those below it.
+func hidesColumns(kind: int): bool {
+    return kind == LOGICAL_OPERATOR_TYPE_LOGICAL_UNION or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_EXCEPT
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_INTERSECT or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE
+        or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION;
+}
+
+## The aggregates that a projection has now: column i of the one table is column i of the other.
+class MovedAggregates {
+    pub let aggregateIndex: int;
+    pub let projectionIndex: int;
+    pub let count: int;
+
+    pub func constructor(aggregateIndex: int, projectionIndex: int, count: int) {
+        this.aggregateIndex = aggregateIndex;
+        this.projectionIndex = projectionIndex;
+        this.count = count;
+    }
+}
+
+pub class SumRewriterOptimizer : LogicalOperatorVisitor {
+    let binder: BinderBase;
+    let matcher: ExpressionMatcher;
+    ## aggregate_map
+    var moved: list[MovedAggregates] = [];
+
+    pub func constructor(binder: BinderBase) {
+        super();
+        this.binder = binder;
+        this.matcher = sumMatcher();
+    }
+
+    ## Optimize: what belongs in the place of the operator.
+    pub modifier func optimized(op: LogicalOperator): LogicalOperator {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            let out = this.withoutSums(op);
+            this.visitOperator(out);
+            return out;
+        }
+        this.visitOperator(op);
+        return op;
+    }
+
+    ## StandardVisitOperator
+    modifier func visitStandard(op: LogicalOperator) {
+        let changed = op;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            let better = this.optimized(child);
+            safe {
+                changed.setChildAt(i, better);
+            }
+        }
+        if (this.moved.length() > 0) {
+            this.visitOperatorExpressions(op);
+        }
+    }
+
+    pub override modifier func visitOperator(op: LogicalOperator) {
+        if (hidesColumns(op.operatorType)) {
+            let below = SumRewriterOptimizer(this.binder);
+            safe {
+                below.visitStandard(op);
+            }
+            return;
+        }
+        this.visitStandard(op);
+    }
+
+    pub override modifier func visitReplace(expression: Expression): Expression {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+            let table = column.binding.tableIndex;
+            let index = column.binding.columnIndex;
+            for (aggregates in this.moved) {
+                if (aggregates.aggregateIndex == table and index < aggregates.count) {
+                    safe {
+                        let moved = ColumnBinding(aggregates.projectionIndex, index);
+                        column.setBinding(moved);
+                    }
+                    break;
+                }
+            }
+            return expression;
+        }
+        this.visitExpressionChildren(expression);
+        return expression;
+    }
+
+    ## SUM(x) + C * COUNT(x); `count` is the column with COUNT(x).
+    func finalResult(sum: Expression, constant: Expression, count: Expression): Expression {
+        let context = this.binder.context;
+        let casts = context.castFunctions();
+        let castCount = addCastToType(casts, count, sum.returnType);
+        let castConstant = addCastToType(casts, constant, sum.returnType);
+        let product = bindOptimizerFunction(context, "*", castCount, castConstant);
+        return bindOptimizerFunction(context, "+", sum, product);
+    }
+
+    ## RewriteSums
+    modifier func withoutSums(op: LogicalOperator): LogicalOperator {
+        let aggregate: LogicalAggregate = op as LogicalAggregate;
+        if (aggregate.groups.length() > 0) {
+            return op;
+        }
+        let count = aggregate.expressions.length();
+        var rewritten: list[int] = [];
+        var constants: list[Expression] = [];
+        let binder = FunctionBinder(this.binder.context);
+        for (i in 0..count) {
+            let expression = aggregate.expressions[i];
+            let bindings = Bindings();
+            if (not this.matcher.matches(expression, bindings)) {
+                continue;
+            }
+            let addition: BoundFunctionExpression = bindings.found[1] as BoundFunctionExpression;
+            let first = addition.children[0];
+            let place = if (first.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) { 0 } else { 1 };
+            constants.push(addition.children[place]);
+            let added = addition.children[1 - place];
+            putChild(expression, 0, added.copy());
+            let counted: list[Expression] = [added];
+            let counting = binder.bindAggregateFunction(countFunction(), counted);
+            safe {
+                aggregate.addExpression(counting);
+            }
+            rewritten.push(i);
+        }
+        if (rewritten.length() == 0) {
+            return op;
+        }
+        let projectionIndex = this.binder.generateTableIndex();
+        var columns: list[Expression] = [];
+        var done = 0;
+        for (i in 0..count) {
+            let expression = aggregate.expressions[i];
+            let column = BoundColumnRefExpression("", expression.returnType,
+                ColumnBinding(aggregate.aggregateIndex, i));
+            if (not rewritten.contains(i)) {
+                columns.push(column);
+                continue;
+            }
+            let counting = aggregate.expressions[count + done];
+            let counted = BoundColumnRefExpression("", counting.returnType,
+                ColumnBinding(aggregate.aggregateIndex, count + done));
+            let result = this.finalResult(column, constants[done], counted);
+            columns.push(result);
+            done = done + 1;
+        }
+        this.moved.push(MovedAggregates(aggregate.aggregateIndex, projectionIndex, count));
+        let out = LogicalProjection(projectionIndex, columns);
+        safe {
+            if (op.hasEstimatedCardinality) {
+                out.setEstimatedCardinality(op.estimatedCardinality);
+            }
+            out.addChild(op);
+        }
+        return out;
+    }
+}

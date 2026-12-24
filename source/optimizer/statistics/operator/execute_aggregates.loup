@@ -1,0 +1,344 @@
+@mode(host.dual)
+
+# Answers min, max and count(*) of a whole table from what is known of its partitions, without a scan.
+# Upstream: TryExecuteAggregates of src/optimizer/statistics/operator/propagate_aggregate.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE,
+    FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, STATISTICS_TYPE_NUMERIC_STATS, STATISTICS_TYPE_STRING_STATS);
+from common.column_index import (ColumnIndex);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_AGGREGATE, EXPRESSION_TYPE_BOUND_COLUMN_REF,
+    LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.numeric import (unsignedLess);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, integerValue, varcharValue);
+from function.partition_stats import (PartitionStatistics);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.logical_operator import (LogicalOperator, typesOf);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_dummy_scan import (LogicalDummyScan);
+from planner.operator.logical_expression_get import (LogicalExpressionGet);
+from planner.operator.logical_get import (LogicalGet);
+from planner.table_filter import (TableFilter);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf, numberLess);
+from storage.statistics.string_stats import (MAX_STRING_MINMAX_SIZE, maxText, minText);
+from storage.storage_index import (StorageIndex);
+
+## An aggregate that partitions can answer: count(*), or min or max of a column.
+class EagerAggregate {
+    pub let name: string;
+    ## None for count(*).
+    pub var column: ColumnBinding? = None;
+    pub var place: StorageIndex? = None;
+
+    pub func constructor(name: string) { this.name = name; }
+
+    pub safe func setColumn(column: ColumnBinding) { let me = this; me.column = Some(column); }
+
+    pub safe func setPlace(place: StorageIndex) { let me = this; me.place = Some(place); }
+}
+
+func eagerAggregate(expression: Expression): EagerAggregate? {
+    if (expression.exprClass != EXPRESSION_CLASS_BOUND_AGGREGATE) {
+        return None;
+    }
+    let aggregate: BoundAggregateExpression = expression as BoundAggregateExpression;
+    if (aggregate.filter != None) {
+        return None;
+    }
+    let out = EagerAggregate(aggregate.function.name);
+    if (out.name == "count_star") {
+        return Some(out);
+    }
+    if ((out.name != "min" and out.name != "max") or aggregate.children.length() != 1
+        or aggregate.children[0].exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        return None;
+    }
+    let column: BoundColumnRefExpression = aggregate.children[0] as BoundColumnRefExpression;
+    let t = column.returnType;
+    if (t.id != LOGICAL_TYPE_ID_VARCHAR and not t.isNumeric() and not t.isTemporal()) {
+        return None;
+    }
+    out.setColumn(column.binding);
+    return Some(out);
+}
+
+func eagerAggregates(op: LogicalAggregate): list[EagerAggregate]? {
+    var out: list[EagerAggregate] = [];
+    for (i in 0..op.expressions.length()) {
+        match (eagerAggregate(op.expressions[i])) {
+            Some(found) => { out.push(found); }
+            None => { return None; }
+        }
+    }
+    return Some(out);
+}
+
+## The scan below projections, to whose columns the aggregates change. None when there is none.
+func scanOf(op: LogicalAggregate, aggregates: list[EagerAggregate]): LogicalGet? {
+    var below = op.children[0];
+    while (below.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        for (aggregate in aggregates) {
+            match (aggregate.column) {
+                Some(binding) => {
+                    let expression = below.expressions[binding.columnIndex];
+                    if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+                        return None;
+                    }
+                    let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+                    aggregate.setColumn(column.binding);
+                }
+                None => {}
+            }
+        }
+        let next = below.children[0];
+        below = next;
+    }
+    if (below.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        return None;
+    }
+    return Some(below as LogicalGet);
+}
+
+## A filter of the scan, with the place of its column in the storage.
+class PlacedFilter {
+    pub let place: StorageIndex;
+    pub let filter: TableFilter;
+
+    pub func constructor(place: StorageIndex, filter: TableFilter) {
+        this.place = place;
+        this.filter = filter;
+    }
+}
+
+func placedFilters(get: LogicalGet): list[PlacedFilter]? {
+    var out: list[PlacedFilter] = [];
+    for (item in get.tableFilters.filters) {
+        let column = ColumnIndex(item.column);
+        match (get.storageIndexOf(column)) {
+            Some(place) => { out.push(PlacedFilter(place, item.filter)); }
+            None => { return None; }
+        }
+    }
+    return Some(out);
+}
+
+func statisticsAt(partition: PartitionStatistics, place: StorageIndex): BaseStatistics? {
+    match (partition.rowGroup) {
+        Some(rows) => { return rows.getColumnStatistics(place); }
+        None => { return None; }
+    }
+}
+
+const ALL_ROWS: int = FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE;
+const NO_ROWS: int = FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE;
+const UNKNOWN_ROWS: int = -1;
+
+## Whether the filters keep all rows of the partition or none.
+func rowsKept(partition: PartitionStatistics, filters: list[PlacedFilter]): int {
+    var out = ALL_ROWS;
+    for (item in filters) {
+        match (statisticsAt(partition, item.place)) {
+            Some(stats) => {
+                let result = item.filter.checkStatistics(stats);
+                if (result == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE) {
+                    return NO_ROWS;
+                }
+                if (result != FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_TRUE) {
+                    out = UNKNOWN_ROWS;
+                }
+            }
+            None => { return UNKNOWN_ROWS; }
+        }
+    }
+    return out;
+}
+
+## The partitions that are read. None when a filter keeps a part of one.
+func readPartitions(get: LogicalGet, all: list[PartitionStatistics]): list[PartitionStatistics]? {
+    match (placedFilters(get)) {
+        Some(filters) => {
+            var out: list[PartitionStatistics] = [];
+            for (partition in all) {
+                let kept = rowsKept(partition, filters);
+                if (kept == UNKNOWN_ROWS) {
+                    return None;
+                }
+                if (kept == ALL_ROWS) {
+                    out.push(partition);
+                }
+            }
+            return Some(out);
+        }
+        None => { return None; }
+    }
+}
+
+## TryGetValueFromStats: the statistics of a column whose smallest and largest value are in it.
+func exactStatistics(partition: PartitionStatistics, place: StorageIndex): BaseStatistics? {
+    match (partition.rowGroup) {
+        Some(rows) => {
+            match (rows.getColumnStatistics(place)) {
+                Some(stats) => {
+                    if (not rows.minMaxIsExact(stats, place)) {
+                        return None;
+                    }
+                    if (stats.kind == STATISTICS_TYPE_NUMERIC_STATS) {
+                        return if (hasMinMax(stats)) { Some(stats) } else { None };
+                    }
+                    if (stats.kind != STATISTICS_TYPE_STRING_STATS
+                        or unsignedLess(stats.largest.lower, stats.least.lower) or not stats.hasMaxStringLength
+                        or stats.maxStringLength > MAX_STRING_MINMAX_SIZE) {
+                        return None;
+                    }
+                    return Some(stats);
+                }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+func isBefore(a: BaseStatistics, b: BaseStatistics, isMin: bool): bool {
+    let first = if (isMin) { a.least } else { b.largest };
+    let second = if (isMin) { b.least } else { a.largest };
+    if (a.kind == STATISTICS_TYPE_STRING_STATS) {
+        return unsignedLess(first.lower, second.lower);
+    }
+    return numberLess(a.valueType.internalType(), first, second);
+}
+
+## The smallest or largest value of a column of all partitions.
+func extremeOf(partitions: list[PartitionStatistics], place: StorageIndex, isMin: bool): Value? {
+    var found: list[BaseStatistics] = [];
+    for (partition in partitions) {
+        match (exactStatistics(partition, place)) {
+            Some(stats) => { found.push(stats); }
+            None => { return None; }
+        }
+    }
+    var best = 0;
+    for (i in 1..found.length()) {
+        if (isBefore(found[i], found[best], isMin)) {
+            best = i;
+        }
+    }
+    let stats = found[best];
+    if (stats.kind == STATISTICS_TYPE_STRING_STATS) {
+        let text = if (isMin) { minText(stats) } else { maxText(stats) };
+        return Some(varcharValue(text));
+    }
+    return Some(if (isMin) { minOf(stats) } else { maxOf(stats) });
+}
+
+## All rows, None when some count is not exact.
+func rowCount(partitions: list[PartitionStatistics]): Value? {
+    var count = 0;
+    for (partition in partitions) {
+        if (not partition.isExactCount) {
+            return None;
+        }
+        count = count + partition.count;
+    }
+    return Some(integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), count));
+}
+
+func eagerResult(aggregate: EagerAggregate, partitions: list[PartitionStatistics]): Value? {
+    match (aggregate.place) {
+        Some(place) => { return extremeOf(partitions, place, aggregate.name == "min"); }
+        None => { return rowCount(partitions); }
+    }
+}
+
+## The places of the columns in the storage: false when one has none, as a generated column.
+func findPlaces(get: LogicalGet, aggregates: list[EagerAggregate]): bool {
+    for (aggregate in aggregates) {
+        match (aggregate.column) {
+            Some(binding) => {
+                match (get.storageIndexOf(get.columnIds.ids[binding.columnIndex])) {
+                    Some(place) => { aggregate.setPlace(place); }
+                    None => { return false; }
+                }
+            }
+            None => {}
+        }
+    }
+    return true;
+}
+
+func partitionsOf(context: ClientContextBase, get: LogicalGet): list[PartitionStatistics]? {
+    let binding = get.function.binding;
+    if (not binding.hasPartitionStatistics() or get.extraInfo.sampleOptions != None) {
+        return None;
+    }
+    let all = binding.partitionStatistics(context, get.bindData);
+    if (get.tableFilters.isEmpty()) {
+        return Some(all);
+    }
+    return readPartitions(get, all);
+}
+
+## The row of results, None when the partitions do not know one.
+func eagerRow(op: LogicalAggregate, aggregates: list[EagerAggregate],
+    partitions: list[PartitionStatistics]): list[Expression]? {
+    var out: list[Expression] = [];
+    for (i in 0..aggregates.length()) {
+        match (eagerResult(aggregates[i], partitions)) {
+            Some(value) => {
+                let constant = BoundConstantExpression(value);
+                safe {
+                    constant.setAlias(op.expressions[i].alias);
+                }
+                out.push(constant);
+            }
+            None => { return None; }
+        }
+    }
+    return Some(out);
+}
+
+## TryExecuteAggregates: a table of one row instead of the aggregates, None when they have to run.
+pub func executedAggregates(context: ClientContextBase, op: LogicalAggregate): LogicalOperator? {
+    if (op.groups.length() > 0) {
+        return None;
+    }
+    match (eagerAggregates(op)) {
+        Some(aggregates) => {
+            match (scanOf(op, aggregates)) {
+                Some(get) => {
+                    match (partitionsOf(context, get)) {
+                        Some(partitions) => {
+                            if (partitions.length() == 0 or not findPlaces(get, aggregates)) {
+                                return None;
+                            }
+                            match (eagerRow(op, aggregates, partitions)) {
+                                Some(row) => { return Some(tableOfRow(op, row)); }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+func tableOfRow(op: LogicalAggregate, row: list[Expression]): LogicalOperator {
+    let out = LogicalExpressionGet(op.aggregateIndex, typesOf(row), [row]);
+    let source = LogicalDummyScan(op.groupIndex);
+    safe {
+        out.addChild(source);
+    }
+    return out;
+}

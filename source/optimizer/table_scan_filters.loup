@@ -1,0 +1,502 @@
+@mode(host.dual)
+
+# Which conditions a scan takes over, and as which table filters.
+# Upstream: GenerateTableScanFilters, TryPushdownGenericExpression, IsDenseRange, ContainsNull, FindNextLegalUTF8 and
+# what they call, of src/optimizer/filter_combiner.cpp.
+
+from common.column_index import (ColumnIndex);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_CLASS_BOUND_COMPARISON,
+    EXPRESSION_CLASS_BOUND_CONJUNCTION, EXPRESSION_CLASS_BOUND_CONSTANT, EXPRESSION_CLASS_BOUND_FUNCTION,
+    EXPRESSION_TYPE_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_IN, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM,
+    EXPRESSION_TYPE_CONJUNCTION_OR, EXPRESSION_TYPE_VALUE_CONSTANT, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UHUGEINT);
+from common.enums.expression_type import (flipComparison);
+from common.exception import (InternalException, InvalidInputException);
+from common.string_util import (ciEquals, isValidUtf8);
+from common.types.hugeint import (Hugeint, hugeint, hugeintOf, subtract128);
+from common.types.logical_type import (isNumericPhysicalType, LogicalType, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_VARCHAR,
+    structInfo);
+from common.types.string_type import (bytesOfText);
+from common.types.value import (Value, varcharValue);
+from lib.unicode.grapheme import (codepointAt);
+from lib.unicode.utf8 import (storeCodepoint);
+from optimizer.filter_combiner import (EquivalenceSet, FilterCombiner);
+from os.memory import (loadString, store8);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_conjunction_expression import (BoundConjunctionExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_operator_expression import (BoundOperatorExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression_iterator import (changeExpressionClass, ExpressionAction, ExpressionChange,
+    visitExpressionClass);
+from planner.column_binding import (ColumnBinding);
+from planner.filter.conjunction_filter import (conjunctionOr);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.expression_filter import (ExpressionFilter);
+from planner.filter.in_filter import (InFilter);
+from planner.filter.null_filter import (isNotNullFilter, isNullFilter);
+from planner.filter.optional_filter import (OptionalFilter);
+from planner.filter.struct_filter import (StructFilter);
+from planner.operator.logical_get import (LogicalGet);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_set import (TableFilterSet);
+
+# FilterPushdownResult
+pub const PUSHDOWN_NOT: int = 0;
+pub const PUSHDOWN_PARTLY: int = 1;
+pub const PUSHDOWN_FULLY: int = 2;
+
+## Texts are UTF-8: whether the byte begins a character.
+func beginsCharacter(byte: int): bool { return (byte & 192) != 128; }
+
+## FindNextLegalUTF8: the text with the next character in the place of its last one; None when there is no next one.
+pub func nextText(text: string): string? {
+    var start = text.byteLength() - 1;
+    while (start >= 0 and not beginsCharacter(text.byteAt(start))) {
+        start = start - 1;
+    }
+    if (start < 0) {
+        throw InvalidInputException("Invalid UTF8 found in string \"" + text + "\"");
+    }
+    var codepoint = codepointAt(text, start) + 1;
+    if (codepoint >= 55296 and codepoint <= 57343) {
+        codepoint = 57344;
+    }
+    let bytes = bytesOfText(text + "    ");
+    let size = storeCodepoint(bytes.address + start, codepoint);
+    if (size < 0) {
+        return None;
+    }
+    return Some(loadString(bytes.address, start + size));
+}
+
+## The text with one more in its last byte, which not always gives a text.
+func withNextByte(text: string): string {
+    let last = text.byteLength() - 1;
+    var bytes: list[int] = [];
+    for (i in 0..last) {
+        bytes.push(text.byteAt(i));
+    }
+    let changed = (text.byteAt(last) + 1) & 255;
+    bytes.push(changed);
+    if (not isValidUtf8(bytes)) {
+        throw InvalidInputException("Invalid unicode (byte sequence mismatch) detected in value construction");
+    }
+    let raw = bytesOfText(text);
+    store8(raw.address + last, changed);
+    return loadString(raw.address, last + 1);
+}
+
+func isLessThan(a: Value, b: Value): bool { return b.greaterThan(a); }
+
+func sortedValues(values: list[Value]): list[Value] {
+    var out: list[Value] = [];
+    for (value in values) {
+        # insertion sort: the lists are short
+        out.push(value);
+        var k = out.length() - 1;
+        while (k > 0 and isLessThan(value, out[k - 1])) {
+            out[k] = out[k - 1];
+            k = k - 1;
+        }
+        out[k] = value;
+    }
+    return out;
+}
+
+## Whether sorting the values is what IsDenseRange does with them, as a side effect.
+func canBeDense(t: LogicalType): bool { return t.isIntegral() and t.id != LOGICAL_TYPE_ID_UHUGEINT; }
+
+func asHugeint(value: Value): Hugeint {
+    if (value.valueType.id == LOGICAL_TYPE_ID_HUGEINT) {
+        return hugeint(value.upper, value.number);
+    }
+    return if (value.valueType.id == LOGICAL_TYPE_ID_UBIGINT) { hugeint(0, value.number) } else {
+        hugeintOf(value.number) };
+}
+
+## IsDenseRange of sorted values: 1, 2, 3.
+pub func isDenseRange(sorted: list[Value]): bool {
+    for (i in 1..sorted.length()) {
+        let high = asHugeint(sorted[i]);
+        let low = asHugeint(sorted[i - 1]);
+        let gap = subtract128(high, low);
+        # a difference that does not fit is no 1 either
+        if (gap.lower != 1 or gap.upper != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## TypeSupportsConstantFilter
+func canBeCompared(t: LogicalType): bool {
+    let physical = t.internalType();
+    return isNumericPhysicalType(physical) or physical == PHYSICAL_TYPE_VARCHAR or physical == PHYSICAL_TYPE_BOOL;
+}
+
+func isStructExtract(expression: Expression): bool {
+    if (expression.exprClass != EXPRESSION_CLASS_BOUND_FUNCTION) {
+        return false;
+    }
+    let call: BoundFunctionExpression = expression as BoundFunctionExpression;
+    return call.function.name == "struct_extract" or call.function.name == "struct_extract_at";
+}
+
+## TryGetBoundColumnIndex: the column of the scan that an expression is or takes a field out of.
+func columnBehind(columns: list[ColumnIndex], expression: Expression): ColumnIndex? {
+    if (expression.exprType == EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        return Some(columns[column.binding.columnIndex]);
+    }
+    if (isStructExtract(expression)) {
+        let child = expression.childAt(0);
+        return columnBehind(columns, child);
+    }
+    return None;
+}
+
+## StructType::GetChildIndexUnsafe
+func fieldPlace(t: LogicalType, name: string): int {
+    let names = structInfo(t).childNames;
+    for (i in 0..names.length()) {
+        if (ciEquals(names[i], name)) {
+            return i;
+        }
+    }
+    throw InternalException("Could not find child with name \"" + name + "\" in struct type \"" + t.toString() + "\"");
+}
+
+## PushDownFilterIntoExpr
+func throughFields(expression: Expression, filter: TableFilter): TableFilter {
+    if (not isStructExtract(expression)) {
+        return filter;
+    }
+    let call: BoundFunctionExpression = expression as BoundFunctionExpression;
+    let below = call.children[0];
+    let key: BoundConstantExpression = call.children[1] as BoundConstantExpression;
+    if (call.function.name == "struct_extract") {
+        let name = key.value.text;
+        let ofField = StructFilter(fieldPlace(below.returnType, name), name, filter);
+        return throughFields(below, ofField);
+    }
+    let ofPlace = StructFilter(key.value.number - 1, "", filter);
+    return throughFields(below, ofPlace);
+}
+
+## The column and the constant of `f(column, constant)`.
+class ColumnAndConstant {
+    pub let column: ColumnIndex;
+    pub let constant: Value;
+
+    pub func constructor(column: ColumnIndex, constant: Value) {
+        this.column = column;
+        this.constant = constant;
+    }
+}
+
+## GenerateTableScanFilters: the filters of a scan, and how far each condition that remains was pushed down.
+pub class TableScanFilters {
+    pub let filters: TableFilterSet;
+    pub var results: list[int] = [];
+    let columns: list[ColumnIndex];
+
+    pub func constructor(columns: list[ColumnIndex]) {
+        this.filters = TableFilterSet();
+        this.columns = columns;
+    }
+
+    safe func addResult(result: int) {
+        let me = this;
+        me.results.push(result);
+    }
+
+    pub func generate(combiner: FilterCombiner) {
+        for (i in 0..combiner.sets.length()) {
+            let one = combiner.sets[i];
+            this.pushConstants(one);
+        }
+        var i = 0;
+        while (i < combiner.remaining.items.length()) {
+            let expression = combiner.remaining.items[i];
+            let result = this.pushExpression(expression);
+            if (result == PUSHDOWN_FULLY) {
+                combiner.remaining.removeAt(i);
+                continue;
+            }
+            this.addResult(result);
+            i = i + 1;
+        }
+    }
+
+    ## TryPushdownConstantFilter
+    func pushConstants(one: EquivalenceSet) {
+        if (one.constants.length() == 0 or one.entries.length() != 1) {
+            return;
+        }
+        let first = one.constants[0];
+        if (not canBeCompared(first.constant.valueType)) {
+            return;
+        }
+        let expression = one.entries[0];
+        match (columnBehind(this.columns, expression)) {
+            Some(column) => {
+                if (column.isPushdownExtract()) {
+                    return;
+                }
+                for (i in 0..one.constants.length()) {
+                    let info = one.constants[i];
+                    let compared = ConstantFilter(info.comparison, info.constant);
+                    let filter = throughFields(expression, compared);
+                    this.filters.pushFilter(column.primaryIndex(), filter);
+                }
+                one.take();
+            }
+            None => {}
+        }
+    }
+
+    ## TryPushdownExpression
+    func pushExpression(expression: Expression): int {
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_FUNCTION) {
+            let call: BoundFunctionExpression = expression as BoundFunctionExpression;
+            if (call.function.name == "prefix") {
+                return this.pushPrefix(call);
+            }
+            return if (call.function.name == "~~") { this.pushLike(call) } else { PUSHDOWN_NOT };
+        }
+        if (expression.exprType == EXPRESSION_TYPE_COMPARE_IN) {
+            return this.pushIn(expression as BoundOperatorExpression);
+        }
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_CONJUNCTION
+            and expression.exprType == EXPRESSION_TYPE_CONJUNCTION_OR) {
+            return this.pushOr(expression as BoundConjunctionExpression);
+        }
+        return PUSHDOWN_NOT;
+    }
+
+    func partsOf(call: BoundFunctionExpression): ColumnAndConstant? {
+        let first = call.children[0];
+        let second = call.children[1];
+        if (first.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF or second.exprType != EXPRESSION_TYPE_VALUE_CONSTANT) {
+            return None;
+        }
+        let reference: BoundColumnRefExpression = first as BoundColumnRefExpression;
+        let constant: BoundConstantExpression = second as BoundConstantExpression;
+        let column = this.columns[reference.binding.columnIndex];
+        return Some(ColumnAndConstant(column, constant.value));
+    }
+
+    func pushComparison(column: ColumnIndex, comparison: int, constant: Value) {
+        let filter = ConstantFilter(comparison, constant);
+        this.filters.pushFilter(column.primaryIndex(), filter);
+    }
+
+    ## TryPushdownPrefixFilter
+    func pushPrefix(call: BoundFunctionExpression): int {
+        match (this.partsOf(call)) {
+            Some(parts) => {
+                let prefix = parts.constant.text;
+                if (prefix == "" or parts.column.isPushdownExtract()) {
+                    return PUSHDOWN_NOT;
+                }
+                this.pushComparison(parts.column, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, varcharValue(prefix));
+                match (nextText(prefix)) {
+                    Some(next) => {
+                        this.pushComparison(parts.column, EXPRESSION_TYPE_COMPARE_LESSTHAN, varcharValue(next));
+                        return PUSHDOWN_FULLY;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return PUSHDOWN_NOT;
+    }
+
+    ## TryPushdownLikeFilter
+    func pushLike(call: BoundFunctionExpression): int {
+        match (this.partsOf(call)) {
+            Some(parts) => {
+                if (parts.column.isPushdownExtract()) {
+                    return PUSHDOWN_NOT;
+                }
+                if (parts.constant.isNull) {
+                    # nothing passes this one and the LIKE
+                    this.filters.pushFilter(parts.column.primaryIndex(), isNotNullFilter());
+                    return PUSHDOWN_FULLY;
+                }
+                return this.pushPattern(parts.column, parts.constant.text);
+            }
+            None => { return PUSHDOWN_NOT; }
+        }
+    }
+
+    func pushPattern(column: ColumnIndex, pattern: string): int {
+        let size = pattern.byteLength();
+        var end = 0;
+        while (end < size and pattern.byteAt(end) != 37 and pattern.byteAt(end) != 95) {
+            end = end + 1;
+        }
+        if (end == size) {
+            this.pushComparison(column, EXPRESSION_TYPE_COMPARE_EQUAL, varcharValue(pattern));
+            return PUSHDOWN_FULLY;
+        }
+        if (end == 0) {
+            return PUSHDOWN_NOT;
+        }
+        let bytes = bytesOfText(pattern);
+        let prefix = loadString(bytes.address, end);
+        let next = withNextByte(prefix);
+        this.pushComparison(column, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, varcharValue(prefix));
+        this.pushComparison(column, EXPRESSION_TYPE_COMPARE_LESSTHAN, varcharValue(next));
+        return PUSHDOWN_PARTLY;
+    }
+
+    ## TryPushdownInFilter
+    func pushIn(call: BoundOperatorExpression): int {
+        let first = call.children[0];
+        if (first.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            return PUSHDOWN_NOT;
+        }
+        let reference: BoundColumnRefExpression = first as BoundColumnRefExpression;
+        let column = this.columns[reference.binding.columnIndex];
+        if (column.isPushdownExtract()) {
+            return PUSHDOWN_NOT;
+        }
+        var values: list[Value] = [];
+        for (i in 1..call.children.length()) {
+            let child = call.children[i];
+            if (child.exprType != EXPRESSION_TYPE_VALUE_CONSTANT) {
+                return PUSHDOWN_NOT;
+            }
+            let constant: BoundConstantExpression = child as BoundConstantExpression;
+            if (constant.value.isNull) {
+                return PUSHDOWN_NOT;
+            }
+            values.push(constant.value);
+        }
+        let t = values[0].valueType;
+        if (values.length() == 1 and canBeCompared(t)) {
+            this.pushComparison(column, EXPRESSION_TYPE_COMPARE_EQUAL, values[0]);
+            return PUSHDOWN_FULLY;
+        }
+        if (canBeDense(t)) {
+            values = sortedValues(values);
+            if (isDenseRange(values)) {
+                this.pushComparison(column, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, values[0]);
+                this.pushComparison(column, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, values[values.length() - 1]);
+                return PUSHDOWN_FULLY;
+            }
+        }
+        # only to leave out row groups
+        let listed = InFilter(values);
+        this.filters.pushFilter(column.primaryIndex(), OptionalFilter(listed));
+        return PUSHDOWN_PARTLY;
+    }
+
+    ## TryPushdownOrClause: comparisons of the same column with constants.
+    func pushOr(either: BoundConjunctionExpression): int {
+        let filter = conjunctionOr();
+        var primary = 0;
+        for (i in 0..either.children.length()) {
+            let child = either.children[i];
+            if (child.exprClass != EXPRESSION_CLASS_BOUND_COMPARISON) {
+                return PUSHDOWN_NOT;
+            }
+            let comparison: BoundComparisonExpression = child as BoundComparisonExpression;
+            let left = comparison.left;
+            let right = comparison.right;
+            let isPlain = left.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF
+                and right.exprClass == EXPRESSION_CLASS_BOUND_CONSTANT;
+            let isFlipped = left.exprClass == EXPRESSION_CLASS_BOUND_CONSTANT
+                and right.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF;
+            if (not isPlain and not isFlipped) {
+                return PUSHDOWN_NOT;
+            }
+            let side: Expression = if (isPlain) { left } else { right };
+            let reference: BoundColumnRefExpression = side as BoundColumnRefExpression;
+            let constant: BoundConstantExpression = (if (isPlain) { right } else { left }) as BoundConstantExpression;
+            let column = this.columns[reference.binding.columnIndex];
+            if (i == 0) {
+                primary = column.primaryIndex();
+                if (column.isPushdownExtract()) {
+                    return PUSHDOWN_NOT;
+                }
+            } else if (primary != column.primaryIndex()) {
+                return PUSHDOWN_NOT;
+            }
+            let kind = if (isPlain) { comparison.exprType } else { flipComparison(comparison.exprType) };
+            if (not constant.value.isNull) {
+                filter.add(ConstantFilter(kind, constant.value));
+            } else if (kind == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) {
+                filter.add(isNotNullFilter());
+            } else if (kind == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+                filter.add(isNullFilter());
+            }
+            # any other comparison with NULL never lets a row pass, so it adds nothing to an OR
+        }
+        this.filters.pushFilter(primary, OptionalFilter(filter));
+        return PUSHDOWN_PARTLY;
+    }
+}
+
+## ExtractColumnBindings, but only whether all columns are the same one, and which.
+class OneColumn : ExpressionAction {
+    pub var binding: ColumnBinding? = None;
+    pub var isOne: bool = true;
+
+    pub func constructor() { super(); }
+
+    pub override modifier func apply(expression: Expression) {
+        let column: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        match (this.binding) {
+            Some(known) => {
+                if (not known.equals(column.binding)) {
+                    this.isOne = false;
+                }
+            }
+            None => { this.binding = Some(column.binding); }
+        }
+    }
+}
+
+## ReplaceWithBoundReference
+class ColumnToReference : ExpressionChange {
+    pub func constructor() { super(); }
+
+    pub override modifier func apply(expression: Expression): Expression {
+        return BoundReferenceExpression(expression.alias, expression.returnType, 0);
+    }
+}
+
+## TryPushdownGenericExpression: whether the scan takes the expression as it is.
+pub func pushGenericExpression(get: LogicalGet, expression: Expression): bool {
+    if (not get.function.binding.supportsPushdownExpression()) {
+        return false;
+    }
+    let seen = OneColumn();
+    visitExpressionClass(expression, EXPRESSION_CLASS_BOUND_COLUMN_REF, seen);
+    if (not seen.isOne) {
+        return false;
+    }
+    match (seen.binding) {
+        Some(binding) => {
+            let column = get.columnIds.ids[binding.columnIndex];
+            if (column.isPushdownExtract()) {
+                return false;
+            }
+            let own = expression.copy();
+            let change = ColumnToReference();
+            let filter = changeExpressionClass(own, EXPRESSION_CLASS_BOUND_COLUMN_REF, change);
+            get.tableFilters.pushFilter(column.primaryIndex(), ExpressionFilter(filter));
+            return true;
+        }
+        None => { return false; }
+    }
+}

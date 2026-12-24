@@ -1,0 +1,200 @@
+@mode(host.dual)
+
+# An aggregate over whole partitions is computed once for each partition and joined to the rows.
+# Upstream: src/optimizer/window_self_join.cpp, src/include/duckdb/optimizer/window_self_join.hpp.
+
+from common.engine_enums import (AGGREGATE_TYPE_DISTINCT, AGGREGATE_TYPE_NON_DISTINCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_DUMMY_SCAN,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EXPRESSION_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_WINDOW_AGGREGATE,
+    JOIN_TYPE_INNER, WINDOW_BOUNDARY_CURRENT_ROW_GROUPS, WINDOW_BOUNDARY_CURRENT_ROW_RANGE,
+    WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING, WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_EXCLUDE_MODE_NO_OTHER);
+from common.exception import (DuckDBException);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from planner.binder_base import (BinderBase);
+from planner.bound_result_modifier import (copyBoundOrders);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (copyBoundExpressions, Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_deep_copy import (deepCopyPlan);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_window import (LogicalWindow);
+from planner.plan_context import (PlanContext);
+from planner.table_index_generator import (TableIndexGenerator);
+
+## TranslateAggregate
+func aggregateOf(window: BoundWindowExpression): Expression {
+    let function = window.aggregate!;
+    let children = copyBoundExpressions(window.children);
+    var filter: Expression? = None;
+    match (window.filterExpr) {
+        Some(condition) => { filter = Some(condition.copy()); }
+        None => {}
+    }
+    let kind = if (window.distinct) { AGGREGATE_TYPE_DISTINCT } else { AGGREGATE_TYPE_NON_DISTINCT };
+    let out = BoundAggregateExpression(function, children, filter, window.bindInfo.copy(), kind);
+    if (window.argOrders.length() > 0) {
+        safe {
+            out.setOrders(copyBoundOrders(window.argOrders));
+        }
+    }
+    return out;
+}
+
+## CanOptimize: whether the function has the same value for all rows of a partition, and the partitions of `first`.
+func isOverWholePartition(window: BoundWindowExpression, first: BoundWindowExpression): bool {
+    if (window.exprType != EXPRESSION_TYPE_WINDOW_AGGREGATE or window.orders.length() > 0
+        or window.partitions.length() == 0 or window.excludeClause != WINDOW_EXCLUDE_MODE_NO_OTHER
+        or not window.partitionsAreEquivalent(first)) {
+        return false;
+    }
+    # without ORDER BY a frame of ROWS is still a part only
+    if (window.start != WINDOW_BOUNDARY_UNBOUNDED_PRECEDING and window.start != WINDOW_BOUNDARY_CURRENT_ROW_RANGE
+        and window.start != WINDOW_BOUNDARY_CURRENT_ROW_GROUPS) {
+        return false;
+    }
+    return window.end == WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING or window.end == WINDOW_BOUNDARY_CURRENT_ROW_RANGE
+        or window.end == WINDOW_BOUNDARY_CURRENT_ROW_GROUPS;
+}
+
+## CanOptimize of a plan: whether it is cheap to run twice.
+pub func isSimplePlan(op: LogicalOperator): bool {
+    let kind = op.operatorType;
+    if (kind != LOGICAL_OPERATOR_TYPE_LOGICAL_GET and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_EXPRESSION_GET
+        and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION
+        and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY
+        and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_DUMMY_SCAN and kind != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+        return false;
+    }
+    if (op.children.length() == 0) {
+        return true;
+    }
+    let child = op.children[0];
+    return isSimplePlan(child);
+}
+
+func windowAt(window: LogicalWindow, index: int): BoundWindowExpression {
+    let expression = window.expressions[index];
+    return expression as BoundWindowExpression;
+}
+
+pub class WindowSelfJoinOptimizer {
+    let binder: BinderBase;
+    let replacer: ColumnBindingReplacer;
+
+    pub func constructor(binder: BinderBase) {
+        this.binder = binder;
+        this.replacer = ColumnBindingReplacer();
+    }
+
+    ## Optimize
+    pub func optimized(plan: LogicalOperator): LogicalOperator {
+        let out = this.rewritten(plan);
+        let replacer = this.replacer;
+        if (replacer.replacements.length() > 0) {
+            safe {
+                replacer.visitOperator(out);
+            }
+        }
+        return out;
+    }
+
+    ## OptimizeInternal
+    func rewritten(op: LogicalOperator): LogicalOperator {
+        let changed = op;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            let better = this.rewritten(child);
+            safe {
+                changed.setChildAt(i, better);
+            }
+        }
+        if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW) {
+            return op;
+        }
+        let window: LogicalWindow = op as LogicalWindow;
+        let below = op.children[0];
+        if (not isSimplePlan(below)) {
+            return op;
+        }
+        let first = windowAt(window, 0);
+        for (i in 0..window.expressions.length()) {
+            let one = windowAt(window, i);
+            if (not isOverWholePartition(one, first)) {
+                return op;
+            }
+        }
+        match (this.copied(below)) {
+            Some(copy) => { return this.joined(window, first.partitions, copy); }
+            None => { return op; }
+        }
+    }
+
+    func copied(plan: LogicalOperator): LogicalOperator? {
+        var out: LogicalOperator? = None;
+        let state = this.binder.globalState;
+        let context = this.binder.context;
+        let tables = TableIndexGenerator(state.boundTables);
+        try {
+            out = Some(deepCopyPlan(plan, context.castFunctions(), tables, {}, Some(PlanContext(context))));
+            state.setBoundTables(tables.boundTables);
+        } catch (DuckDBException as error) {
+            # not every plan can be copied
+            out = None;
+        }
+        return out;
+    }
+
+    ## The rows joined with an aggregate over `copy`.
+    func joined(window: LogicalWindow, partitions: list[Expression], copy: LogicalOperator): LogicalOperator {
+        let rows = window.children[0];
+        let local = ColumnBindingReplacer();
+        let aggregateIndex = this.binder.generateTableIndex();
+        let groupIndex = this.binder.generateTableIndex();
+        var aggregates: list[Expression] = [];
+        for (i in 0..window.expressions.length()) {
+            let one = windowAt(window, i);
+            aggregates.push(aggregateOf(one));
+        }
+        let aggregate = LogicalAggregate(groupIndex, aggregateIndex, aggregates);
+        safe {
+            let ofRows = rows.columnBindings();
+            let ofCopy = copy.columnBindings();
+            local.addAll(ofRows, ofCopy);
+            let groups = copyBoundExpressions(partitions);
+            aggregate.setGroups(groups);
+            aggregate.addChild(copy);
+            local.visitOperator(aggregate);
+            aggregate.resolveOperatorTypes();
+        }
+        let join = LogicalComparisonJoin(JOIN_TYPE_INNER);
+        for (i in 0..partitions.length()) {
+            let partition = partitions[i];
+            let left = partition.copy();
+            let group = ColumnBinding(groupIndex, i);
+            let right = BoundColumnRefExpression("", partition.returnType, group);
+            let condition = JoinCondition(left, right, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM);
+            safe {
+                join.addCondition(condition);
+            }
+        }
+        let replacer = this.replacer;
+        safe {
+            join.addChild(rows);
+            join.addChild(aggregate);
+            join.resolveOperatorTypes();
+            for (i in 0..window.expressions.length()) {
+                let old = ColumnBinding(window.windowIndex, i);
+                let replacement = ColumnBinding(aggregateIndex, i);
+                replacer.add(old, replacement);
+            }
+        }
+        return join;
+    }
+}

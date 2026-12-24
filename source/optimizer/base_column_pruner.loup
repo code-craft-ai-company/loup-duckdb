@@ -1,0 +1,446 @@
+@mode(host.dual)
+
+# Finds which columns, and which fields of columns, the expressions of a plan use.
+# Upstream: src/optimizer/remove_unused_columns.cpp, src/include/duckdb/optimizer/remove_unused_columns.hpp, their
+# BaseColumnPruner, ReferencedColumn and what these need.
+# Not ported here yet: HandleVariantExtract (with variant_extract, E18).
+
+from common.column_index import (ColumnIndex);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_CAST, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_CLASS_BOUND_FUNCTION, EXPRESSION_CLASS_BOUND_REF, LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (InternalException);
+from common.types.logical_type import (LogicalType);
+from function.scalar.struct.struct_extract import (StructExtractBindData);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (BoundCastExpression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_visitor import (LogicalOperatorVisitor);
+
+# PushdownExtractSupport
+pub const PUSHDOWN_EXTRACT_UNCHECKED: int = 0;
+pub const PUSHDOWN_EXTRACT_DISABLED: int = 1;
+pub const PUSHDOWN_EXTRACT_ENABLED: int = 2;
+
+## Where an expression is, so that another one can take its place: upstream has pointers to pointers for it.
+pub class ExpressionSlot {
+    let op: LogicalOperator?;
+    let parent: Expression?;
+    let index: int;
+    pub let expression: Expression;
+
+    pub func constructor(expression: Expression, index: int = 0, op: LogicalOperator? = None,
+        parent: Expression? = None) {
+        this.expression = expression;
+        this.index = index;
+        this.op = op;
+        this.parent = parent;
+    }
+
+    ## The place of an expression below this one.
+    pub func below(index: int): ExpressionSlot {
+        let parent = this.expression;
+        let child = parent.childAt(index);
+        return ExpressionSlot(child, index, None, Some(parent));
+    }
+
+    pub safe func replace(replacement: Expression) {
+        match (this.op) {
+            Some(op) => { op.setExpression(this.index, replacement); }
+            None => {}
+        }
+        match (this.parent) {
+            Some(parent) => { parent.setChild(this.index, replacement); }
+            None => {}
+        }
+    }
+}
+
+## ReferencedExtractComponent: one call that takes a field out, and the cast around it if there is one.
+class ExtractComponent {
+    let extract: ExpressionSlot;
+    var around: ExpressionSlot? = None;
+
+    pub func constructor(extract: ExpressionSlot) { this.extract = extract; }
+
+    pub safe func setCast(around: ExpressionSlot) {
+        let me = this;
+        me.around = Some(around);
+    }
+
+    ## The type of the cast.
+    pub func castType(): LogicalType? {
+        match (this.around) {
+            Some(slot) => {
+                let cast = slot.expression;
+                return Some(cast.returnType);
+            }
+            None => { return None; }
+        }
+    }
+
+    pub func outer(): ExpressionSlot { return this.around ?? this.extract; }
+}
+
+## A chain of calls that takes a field out of a column, and out of that field, ...
+class ExtractChain {
+    pub var column: BoundColumnRefExpression? = None;
+    ## From the column up.
+    pub var components: list[ExtractComponent] = [];
+    var steps: list[ColumnIndex] = [];
+
+    pub func constructor() {}
+
+    safe func setColumn(column: BoundColumnRefExpression) {
+        let me = this;
+        me.column = Some(column);
+    }
+
+    safe func add(slot: ExpressionSlot, step: ColumnIndex) {
+        let me = this;
+        me.components.push(ExtractComponent(slot));
+        me.steps.push(step);
+    }
+
+    ## HandleExtractRecursive with HandleStructExtract: false when the expression is no such chain.
+    pub func collect(slot: ExpressionSlot): bool {
+        let expression = slot.expression;
+        if (expression.exprClass != EXPRESSION_CLASS_BOUND_FUNCTION) {
+            return false;
+        }
+        let call: BoundFunctionExpression = expression as BoundFunctionExpression;
+        let name = call.function.name;
+        if (name != "struct_extract_at" and name != "struct_extract" and name != "array_extract") {
+            return false;
+        }
+        let info = call.bindInfo;
+        if (info.isNone()) {
+            return false;
+        }
+        let child = call.children[0];
+        if (child.returnType.id != LOGICAL_TYPE_ID_STRUCT) {
+            return false;
+        }
+        let data: StructExtractBindData = info as StructExtractBindData;
+        if (child.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            this.setColumn(child as BoundColumnRefExpression);
+        } else if (not this.collect(slot.below(0))) {
+            return false;
+        }
+        this.add(slot, ColumnIndex(data.index));
+        return true;
+    }
+
+    pub func setCast(slot: ExpressionSlot) {
+        let last = this.components[this.components.length() - 1];
+        last.setCast(slot);
+        let step = this.steps[this.steps.length() - 1];
+        let cast = slot.expression;
+        step.setType(cast.returnType);
+    }
+
+    ## The path of the field below the column.
+    pub func path(): ColumnIndex {
+        var at = this.steps.length() - 1;
+        var out = this.steps[at].copyStep([]);
+        while (at > 0) {
+            at = at - 1;
+            let below: list[ColumnIndex] = [out];
+            let step = this.steps[at].copyStep(below);
+            out = step;
+        }
+        return out;
+    }
+}
+
+## ReferencedStructExtract
+pub class ReferencedExtract {
+    ## The place of the column that the calls are around, in `columns` of ReferencedColumn.
+    pub let columnPlace: int;
+    pub let components: list[ExtractComponent];
+    pub let path: ColumnIndex;
+
+    pub func constructor(columnPlace: int, components: list[ExtractComponent], path: ColumnIndex) {
+        this.columnPlace = columnPlace;
+        this.components = components;
+        this.path = path;
+    }
+}
+
+## What finds a place for a field that is no longer taken out above, but below: the number of its new column.
+pub abstract class ExtractTarget {
+    pub func constructor() {}
+
+    pub abstract func placeOf(path: ColumnIndex, castType: LogicalType?): int;
+}
+
+## The first `depth` steps below the first one of a path without branches.
+func shortenedPath(path: ColumnIndex, depth: int): ColumnIndex {
+    if (depth == 0 or not path.hasChildren()) {
+        return path.copyStep([]);
+    }
+    let below: list[ColumnIndex] = [shortenedPath(path.children[0], depth - 1)];
+    return path.copyStep(below);
+}
+
+func pathLength(path: ColumnIndex): int {
+    return if (path.hasChildren()) { 1 + pathLength(path.children[0]) } else { 1 };
+}
+
+func placeOfPath(paths: list[ColumnIndex], wanted: ColumnIndex): int {
+    for (i in 0..paths.length()) {
+        if (paths[i].equals(wanted)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## FindShortestMatchingPath: how many steps below its first one the path needs to be one of `paths`; -1 for never.
+func shortestMatch(paths: list[ColumnIndex], path: ColumnIndex): int {
+    for (depth in 0..pathLength(path)) {
+        let shortened = shortenedPath(path, depth);
+        if (placeOfPath(paths, shortened) >= 0) {
+            return depth;
+        }
+    }
+    return -1;
+}
+
+func sameField(a: ColumnIndex, b: ColumnIndex): bool {
+    if (a.hasIndex != b.hasIndex) {
+        return false;
+    }
+    if (a.hasIndex) {
+        return a.primaryIndex() == b.primaryIndex();
+    }
+    return a.fieldName() == b.fieldName();
+}
+
+## MergeChildColumns: the fields with one more. No fields at all stand for the whole column.
+func mergedFields(fields: list[ColumnIndex], added: ColumnIndex): list[ColumnIndex] {
+    if (fields.length() == 0) {
+        return fields;
+    }
+    for (field in fields) {
+        if (sameField(field, added)) {
+            var below: list[ColumnIndex] = [];
+            if (added.hasChildren()) {
+                below = mergedFields(field.children, added.children[0]);
+            }
+            field.setChildren(below);
+            return fields;
+        }
+    }
+    var out = fields;
+    out.push(added);
+    return out;
+}
+
+## A column with all that refers to it.
+pub class ReferencedColumn {
+    pub var columns: list[BoundColumnRefExpression] = [];
+    pub var extracts: list[ReferencedExtract] = [];
+    ## The fields that are used, none for the whole column.
+    pub var fields: list[ColumnIndex] = [];
+    ## PUSHDOWN_EXTRACT_...: whether a column can be made for each of the fields.
+    pub var extractSupport: int = PUSHDOWN_EXTRACT_UNCHECKED;
+    ## The paths to the fields, without those that are inside of others.
+    pub var paths: list[ColumnIndex] = [];
+
+    pub func constructor() {}
+
+    safe func addColumn(column: BoundColumnRefExpression) {
+        let me = this;
+        me.columns.push(column);
+    }
+
+    safe func setFields(fields: list[ColumnIndex]) {
+        let me = this;
+        me.fields = fields;
+    }
+
+    safe func addField(field: ColumnIndex) {
+        let me = this;
+        me.fields = if (me.columns.length() == 0) { [field] } else { mergedFields(me.fields, field) };
+    }
+
+    pub safe func setExtractSupport(support: int) {
+        let me = this;
+        me.extractSupport = support;
+    }
+
+    ## AddPath
+    safe func addPath(path: ColumnIndex) {
+        let me = this;
+        if (me.fields.length() == 0 or shortestMatch(me.paths, path) >= 0) {
+            return;
+        }
+        var kept: list[ColumnIndex] = [];
+        for (one in me.paths) {
+            if (not one.isChildPathOf(path)) {
+                kept.push(one);
+            }
+        }
+        kept.push(path);
+        me.paths = kept;
+    }
+
+    safe func addExtract(chain: ExtractChain, path: ColumnIndex) {
+        let me = this;
+        me.addPath(path);
+        me.extracts.push(ReferencedExtract(me.columns.length() - 1, chain.components, path));
+    }
+
+    ## Whether each of its fields becomes a column of its own.
+    pub func isSplit(): bool {
+        return this.fields.length() > 0 and this.extractSupport == PUSHDOWN_EXTRACT_ENABLED;
+    }
+
+    ## WritePushdownExtractColumns: puts columns in the place of the calls that took fields out.
+    pub func replaceExtracts(target: ExtractTarget) {
+        for (extract in this.extracts) {
+            let depth = shortestMatch(this.paths, extract.path);
+            if (depth < 0) {
+                throw InternalException("This path wasn't found in the registered paths for this expression at all!?");
+            }
+            let component = extract.components[depth];
+            let slot = component.outer();
+            let old = slot.expression;
+            let path = shortenedPath(extract.path, depth);
+            let place = target.placeOf(path, component.castType());
+            let column = this.columns[extract.columnPlace];
+            slot.replace(BoundColumnRefExpression(column.alias, old.returnType,
+                ColumnBinding(column.binding.tableIndex, place), column.depth));
+        }
+    }
+}
+
+## column_binding_map_t<ReferencedColumn>
+pub class ReferencedColumns {
+    var items: dict[int, ReferencedColumn] = {};
+    pub var bindings: dict[int, ColumnBinding] = {};
+
+    pub func constructor() {}
+
+    pub func find(binding: ColumnBinding): ReferencedColumn? { return this.items.get(binding.number()); }
+
+    pub func has(binding: ColumnBinding): bool { return this.items.containsKey(binding.number()); }
+
+    pub func count(): int { return this.items.length(); }
+
+    ## All that are referenced, in any order.
+    pub func allBindings(): list[ColumnBinding] {
+        var out: list[ColumnBinding] = [];
+        for (number in this.bindings.keys()) {
+            let binding = this.bindings[number];
+            out.push(binding);
+        }
+        return out;
+    }
+
+    ## The entry of the column, which is made if there is none.
+    pub safe func entryOf(binding: ColumnBinding): ReferencedColumn {
+        let me = this;
+        let number = binding.number();
+        match (me.items.get(number)) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = ReferencedColumn();
+        me.items[number] = made;
+        me.bindings[number] = binding;
+        return made;
+    }
+
+    pub safe func forget(binding: ColumnBinding) {
+        let me = this;
+        let number = binding.number();
+        me.items.remove(number);
+        me.bindings.remove(number);
+    }
+}
+
+pub class BaseColumnPruner : LogicalOperatorVisitor {
+    pub let references: ReferencedColumns;
+    ## BaseColumnPrunerMode: from now on each field that is used keeps its column whole.
+    var disablesExtract: bool = false;
+
+    pub func constructor() {
+        super();
+        this.references = ReferencedColumns();
+    }
+
+    pub modifier func disableExtract() { this.disablesExtract = true; }
+
+    ## AddBinding: a use of the whole column.
+    pub func addColumn(column: BoundColumnRefExpression) {
+        let entry = this.references.entryOf(column.binding);
+        entry.addColumn(column);
+        entry.setFields([]);
+    }
+
+    func addChain(chain: ExtractChain) {
+        let column = chain.column!;
+        let path = chain.path();
+        let entry = this.references.entryOf(column.binding);
+        entry.addField(path.copy());
+        entry.addColumn(column);
+        if (this.disablesExtract) {
+            entry.setExtractSupport(PUSHDOWN_EXTRACT_DISABLED);
+        }
+        entry.addExtract(chain, path);
+    }
+
+    ## HandleExtractExpression
+    func isExtract(slot: ExpressionSlot): bool {
+        let chain = ExtractChain();
+        if (not chain.collect(slot)) {
+            return false;
+        }
+        this.addChain(chain);
+        return true;
+    }
+
+    ## A field that is cast right away.
+    func isCastExtract(slot: ExpressionSlot): bool {
+        let expression = slot.expression;
+        if (expression.exprClass != EXPRESSION_CLASS_BOUND_CAST) {
+            return false;
+        }
+        let cast: BoundCastExpression = expression as BoundCastExpression;
+        let chain = ExtractChain();
+        if (cast.tryCast or not chain.collect(slot.below(0))) {
+            return false;
+        }
+        chain.setCast(slot);
+        this.addChain(chain);
+        return true;
+    }
+
+    ## VisitExpression
+    pub func visitSlot(slot: ExpressionSlot) {
+        if (this.isCastExtract(slot) or this.isExtract(slot)) {
+            return;
+        }
+        let expression = slot.expression;
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            this.addColumn(expression as BoundColumnRefExpression);
+        }
+        if (expression.exprClass == EXPRESSION_CLASS_BOUND_REF) {
+            throw InternalException("BoundReferenceExpression should not be used here yet!");
+        }
+        for (i in 0..expression.childCount()) {
+            this.visitSlot(slot.below(i));
+        }
+    }
+
+    pub override modifier func visitOperatorExpressions(op: LogicalOperator) {
+        for (i in 0..op.expressionCount()) {
+            let expression = op.expressionAt(i);
+            this.visitSlot(ExpressionSlot(expression, i, Some(op)));
+        }
+    }
+}

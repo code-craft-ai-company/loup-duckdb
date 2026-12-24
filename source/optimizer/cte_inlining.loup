@@ -1,0 +1,263 @@
+@mode(host.dual)
+
+# Puts the definition of a materialized CTE where the CTE is read, when it is read once or when that is likely better.
+# Upstream: src/optimizer/cte_inlining.cpp, src/include/duckdb/optimizer/cte_inlining.hpp.
+
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF, LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT, LOGICAL_OPERATOR_TYPE_LOGICAL_GET, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_PREPARE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N, LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW);
+from common.enum_util import (CTE_MATERIALIZE_ALWAYS, CTE_MATERIALIZE_NEVER, EXPRESSION_CLASS_BOUND_FUNCTION);
+from common.exception import (DuckDBException, EXCEPTION_NOT_IMPLEMENTED);
+from common.string_util import (lower);
+from function.scalar.generic.error import (errorFunction);
+from planner.binder_base import (BinderBase);
+from planner.bound_parameter_map import (NamedParameter);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from planner.expression.bound_parameter_data import (BoundParameterData);
+from planner.logical_operator import (LogicalOperator);
+from planner.logical_operator_deep_copy import (deepCopyPlan);
+from planner.operator.logical_cte import (LogicalCTE);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_materialized_cte import (LogicalMaterializedCTE);
+from planner.operator.logical_prepare import (LogicalPrepare);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.plan_context import (PlanContext);
+from planner.table_index_generator import (TableIndexGenerator);
+
+## CountBaseTableReferences
+func countTableScans(op: LogicalOperator): int {
+    var count = if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_GET) { 1 } else { 0 };
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        count = count + countTableScans(child);
+    }
+    return count;
+}
+
+## CountCTEReferences
+func countCteReads(op: LogicalOperator, cteIndex: int): int {
+    if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+        let read: LogicalCTERef = op as LogicalCTERef;
+        if (read.cteIndex == cteIndex) {
+            return 1;
+        }
+    }
+    var count = 0;
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        count = count + countCteReads(child, cteIndex);
+    }
+    return count;
+}
+
+## Whether an operator of these types is the plan or below it, as long as each has one child.
+func hasOnTop(op: LogicalOperator, kinds: list[int]): bool {
+    if (kinds.contains(op.operatorType)) {
+        return true;
+    }
+    if (op.children.length() != 1) {
+        return false;
+    }
+    let child = op.children[0];
+    return hasOnTop(child, kinds);
+}
+
+## ContainsLimit
+func containsLimit(op: LogicalOperator): bool {
+    return hasOnTop(op, [LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT, LOGICAL_OPERATOR_TYPE_LOGICAL_TOP_N]);
+}
+
+## EndsInAggregateOrDistinct
+pub func endsInAggregateOrDistinct(op: LogicalOperator): bool {
+    return hasOnTop(op, [LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT,
+        LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW]);
+}
+
+## PreventInlining::VisitExpression: whether the expression calls a volatile function. One that throws an error is none.
+func callsVolatile(expression: Expression): bool {
+    if (expression.exprClass == EXPRESSION_CLASS_BOUND_FUNCTION) {
+        let call: BoundFunctionExpression = expression as BoundFunctionExpression;
+        if (call.function.equals(errorFunction())) {
+            return false;
+        }
+        if (call.isVolatile()) {
+            return true;
+        }
+    }
+    for (i in 0..expression.childCount()) {
+        let child = expression.childAt(i);
+        if (callsVolatile(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## PreventInlining: a plan that may give something else each time it runs.
+func preventsInlining(op: LogicalOperator): bool {
+    for (i in 0..op.expressionCount()) {
+        let expression = op.expressionAt(i);
+        if (callsVolatile(expression)) {
+            return true;
+        }
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        if (preventsInlining(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## Whether a CTE that is read more than once is worth a copy of its definition for each time.
+func isWorthCopies(cte: LogicalMaterializedCTE, readCount: int): bool {
+    if (cte.materialize == CTE_MATERIALIZE_NEVER) {
+        return true;
+    }
+    let definition = cte.children[0];
+    if (preventsInlining(definition) or endsInAggregateOrDistinct(definition)) {
+        return false;
+    }
+    let scans = countTableScans(definition);
+    if (scans > 2 and scans * readCount > 10) {
+        return false;
+    }
+    # a CTE is computed whole, although above a LIMIT not all of it may be needed
+    let reader = cte.children[1];
+    return containsLimit(reader) or definition.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_EMPTY_RESULT;
+}
+
+pub class CTEInlining {
+    let binder: BinderBase;
+    ## Of a prepared statement: the parameters of a copy have to be the same ones.
+    var parameters: dict[string, BoundParameterData] = {};
+    ## Whether every read of the CTE could be replaced.
+    var success: bool = true;
+
+    pub func constructor(binder: BinderBase) { this.binder = binder; }
+
+    modifier func takeParameters(parameters: list[NamedParameter]) {
+        for (parameter in parameters) {
+            this.parameters[lower(parameter.name)] = parameter.data;
+        }
+    }
+
+    ## TryInlining: what belongs in the place of the operator.
+    pub modifier func inlinedPlan(op: LogicalOperator): LogicalOperator {
+        if (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PREPARE) {
+            let prepare: LogicalPrepare = op as LogicalPrepare;
+            this.takeParameters(prepare.prepared.parameters);
+        }
+        let changed = op;
+        for (i in 0..op.children.length()) {
+            let child = op.children[i];
+            let better = this.inlinedPlan(child);
+            safe {
+                changed.setChildAt(i, better);
+            }
+        }
+        if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE) {
+            return op;
+        }
+        let cte: LogicalMaterializedCTE = op as LogicalMaterializedCTE;
+        let readCount = countCteReads(op, cte.tableIndex);
+        if (readCount == 0) {
+            return op.children[1];
+        }
+        if (cte.materialize == CTE_MATERIALIZE_ALWAYS or (readCount > 1 and not isWorthCopies(cte, readCount))) {
+            return op;
+        }
+        this.success = true;
+        let reader = op.children[1];
+        let better = this.withDefinition(reader, cte, readCount > 1);
+        safe {
+            changed.setChildAt(1, better);
+        }
+        return if (this.success) { better } else { op };
+    }
+
+    func copiedDefinition(definition: LogicalOperator): LogicalOperator? {
+        var failure: DuckDBException? = None;
+        let state = this.binder.globalState;
+        let tables = TableIndexGenerator(state.boundTables);
+        try {
+            let copied = deepCopyPlan(definition, this.binder.context.castFunctions(), tables, this.parameters,
+                Some(PlanContext(this.binder.context)));
+            state.setBoundTables(tables.boundTables);
+            return Some(copied);
+        } catch (DuckDBException as error) {
+            failure = Some(error);
+        }
+        match (failure) {
+            Some(error) => {
+                if (error.kind != EXCEPTION_NOT_IMPLEMENTED) {
+                    throw error;
+                }
+            }
+            None => {}
+        }
+        return None;
+    }
+
+    ## None when a copy is needed and cannot be made. (A `var` that takes the copy inside of a `match` lost it
+    ## natively.)
+    func sourceOf(cte: LogicalCTE, needsCopy: bool): LogicalOperator? {
+        let definition = cte.children[0];
+        if (needsCopy) {
+            return this.copiedDefinition(definition);
+        }
+        return Some(definition);
+    }
+
+    ## Inline: the plan with the definition of the CTE where it reads it.
+    modifier func withDefinition(op: LogicalOperator, cte: LogicalCTE, needsCopy: bool): LogicalOperator {
+        if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+            let changed = op;
+            for (i in 0..op.children.length()) {
+                let child = op.children[i];
+                let better = this.withDefinition(child, cte, needsCopy);
+                safe {
+                    changed.setChildAt(i, better);
+                }
+            }
+            return op;
+        }
+        let read: LogicalCTERef = op as LogicalCTERef;
+        if (read.cteIndex != cte.tableIndex) {
+            return op;
+        }
+        match (this.sourceOf(cte, needsCopy)) {
+            Some(source) => { return definitionAsTable(source, cte, read.tableIndex); }
+            None => {
+                this.success = false;
+                return op;
+            }
+        }
+    }
+}
+
+## The definition with the number of a table, as its reader knows it.
+func definitionAsTable(source: LogicalOperator, cte: LogicalCTE, table: int): LogicalOperator {
+    let definition = cte.children[0];
+    safe {
+        definition.resolveOperatorTypes();
+    }
+    var columns: list[Expression] = [];
+    let bindings = source.columnBindings();
+    for (i in 0..bindings.length()) {
+        let columnType = definition.types[i];
+        let binding = bindings[i];
+        let column = BoundColumnRefExpression("", columnType, binding);
+        columns.push(column);
+    }
+    let out = LogicalProjection(table, columns);
+    safe {
+        out.addChild(source);
+    }
+    return out;
+}

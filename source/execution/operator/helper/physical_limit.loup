@@ -1,0 +1,282 @@
+@mode(host.dual)
+
+# LIMIT and OFFSET for sources that number their batches: each thread keeps as many rows as could be needed, and the
+# rows of the lowest batches are the answer.
+# Upstream: src/execution/operator/helper/physical_limit.cpp,
+# src/include/duckdb/execution/operator/helper/physical_limit.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LIMIT_NODE_TYPE_CONSTANT_VALUE, LIMIT_NODE_TYPE_EXPRESSION_VALUE,
+    LIMIT_NODE_TYPE_UNSET, PHYSICAL_OPERATOR_TYPE_LIMIT, SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_RESULT_TYPE_FINISHED,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT);
+from common.exception import (BinderException);
+from common.numeric import (unsignedLess);
+from common.types.batched_data_collection import (BatchedChunkScanState, BatchedDataCollection);
+from common.types.column.client_collection import (clientBatches);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.value import (Value);
+from execution.expression_executor import (executorOf);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState,
+    OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput);
+from function.cast.value_cast import (castValueAs);
+from planner.bound_result_modifier import (BoundLimitNode);
+from planner.expression import (Expression);
+from platform.thread import (Lock);
+
+## PhysicalLimit::MAX_LIMIT_VALUE
+pub const MAX_LIMIT_VALUE: int = 4611686018427387904;
+
+const MAX_ROW: int = 9223372036854775807;
+
+## A limit and an offset, each -1 as long as it is not known.
+pub class LimitRange {
+    pub var limit: int = -1;
+    pub var offset: int = -1;
+
+    ## SetInitialLimits
+    pub func constructor(limit: BoundLimitNode, offset: BoundLimitNode) {
+        if (limit.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE) {
+            this.limit = limit.constantValue();
+        } else if (limit.nodeType == LIMIT_NODE_TYPE_UNSET) {
+            this.limit = MAX_LIMIT_VALUE;
+        }
+        if (offset.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE) {
+            this.offset = offset.constantValue();
+        } else if (offset.nodeType == LIMIT_NODE_TYPE_UNSET) {
+            this.offset = 0;
+        }
+    }
+
+    pub safe func set(limit: int, offset: int) {
+        let me = this;
+        me.limit = limit;
+        me.offset = offset;
+    }
+}
+
+## How many rows have come so far.
+pub class RowPosition {
+    pub var at: int = 0;
+
+    pub func constructor(at: int = 0) { this.at = at; }
+
+    pub safe func moveBy(count: int) {
+        let me = this;
+        me.at = me.at + count;
+    }
+}
+
+## GetDelimiter: what the expression of a limit gives for the first row.
+pub func delimiterOf(context: ExecutionContext, input: DataChunk, expression: Expression): Value {
+    let out = DataChunk();
+    out.initialize([expression.returnType]);
+    let executor = executorOf([expression], Some(context.client));
+    let count = input.count;
+    input.setCardinality(1);
+    executor.execute(input, out);
+    input.setCardinality(count);
+    return out.getValue(0, 0);
+}
+
+pub func rowCountOf(context: ExecutionContext, input: DataChunk, expression: Expression, unset: int): int {
+    let value = delimiterOf(context, input, expression);
+    if (value.isNull) {
+        return unset;
+    }
+    let count = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+    let number = count.number;
+    if (unsignedLess(MAX_LIMIT_VALUE, number)) {
+        throw BinderException("Max value " + number.to_string() + " for LIMIT/OFFSET is "
+            + MAX_LIMIT_VALUE.to_string());
+    }
+    return number;
+}
+
+## The row after the last one. A sum that does not fit is more than any query gives.
+pub func rangeEnd(limit: int, offset: int): int {
+    return if (limit > MAX_ROW - offset) { MAX_ROW } else { limit + offset };
+}
+
+## ComputeOffset: how many rows are looked at in all, or -1 when no more are needed.
+pub func computeOffset(context: ExecutionContext, input: DataChunk, range: LimitRange, currentOffset: int,
+    limit: BoundLimitNode, offset: BoundLimitNode): int {
+    if (range.limit < 0) {
+        let expression = limit.expressionOf(LIMIT_NODE_TYPE_EXPRESSION_VALUE);
+        range.set(rowCountOf(context, input, expression, MAX_LIMIT_VALUE), range.offset);
+    }
+    if (range.offset < 0) {
+        let expression = offset.expressionOf(LIMIT_NODE_TYPE_EXPRESSION_VALUE);
+        range.set(range.limit, rowCountOf(context, input, expression, 0));
+    }
+    let end = rangeEnd(range.limit, range.offset);
+    return if (range.limit == 0 or currentOffset >= end) { -1 } else { end };
+}
+
+## HandleOffset: leaves the rows of `input` between offset and limit, -1 for none; false when the offset is further on.
+pub func handleOffset(input: DataChunk, position: RowPosition, offset: int, limit: int): bool {
+    let count = input.count;
+    let at = position.at;
+    if (at < offset) {
+        if (at + count <= offset) {
+            position.moveBy(count);
+            return false;
+        }
+        let start = offset - at;
+        var left = count - start;
+        if (limit >= 0 and limit < left) {
+            left = limit;
+        }
+        let kept = selectionWithRoom(left);
+        for (i in 0..left) {
+            kept.set(i, start + i);
+        }
+        input.slice(kept, left);
+    } else if (limit >= 0 and at + count >= rangeEnd(limit, offset)) {
+        input.setCardinality(rangeEnd(limit, offset) - at);
+    }
+    position.moveBy(count);
+    return true;
+}
+
+class LimitGlobalState : GlobalSinkState {
+    pub let lock: Lock;
+    pub var limit: int = 0;
+    pub var offset: int = 0;
+    pub let data: BatchedDataCollection;
+
+    pub func constructor(data: BatchedDataCollection) {
+        super();
+        this.lock = Lock();
+        this.data = data;
+    }
+
+    pub safe func take(range: LimitRange, data: BatchedDataCollection) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (range.limit >= 0) {
+                me.limit = range.limit;
+            }
+            if (range.offset >= 0) {
+                me.offset = range.offset;
+            }
+            me.data.merge(data);
+        } finally {
+            me.lock.release();
+        }
+    }
+}
+
+class LimitLocalState : LocalSinkState {
+    pub let position: RowPosition;
+    pub let range: LimitRange;
+    pub let data: BatchedDataCollection;
+
+    pub func constructor(range: LimitRange, data: BatchedDataCollection) {
+        super();
+        this.position = RowPosition();
+        this.range = range;
+        this.data = data;
+    }
+}
+
+class LimitSourceState : GlobalSourceState {
+    pub var initialized: bool = false;
+    pub let position: RowPosition;
+    pub let scan: BatchedChunkScanState;
+
+    pub func constructor() {
+        super();
+        this.position = RowPosition();
+        this.scan = BatchedChunkScanState();
+    }
+
+    pub safe func start() {
+        let me = this;
+        me.initialized = true;
+    }
+}
+
+pub class PhysicalLimit : PhysicalOperator {
+    pub let limit: BoundLimitNode;
+    pub let offset: BoundLimitNode;
+
+    pub func constructor(types: list[LogicalType], limit: BoundLimitNode, offset: BoundLimitNode,
+        estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_LIMIT, types, estimatedCardinality);
+        this.limit = limit;
+        this.offset = offset;
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func sinkOrderDependent(): bool { return true; }
+
+    pub override func requiredPartitionInfo(): OperatorPartitionInfo { return OperatorPartitionInfo(true); }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let data = clientBatches(context, this.types);
+        return LimitGlobalState(data);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let range = LimitRange(this.limit, this.offset);
+        let data = clientBatches(context.client, this.types);
+        return LimitLocalState(range, data);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let own: LimitLocalState = input.localState as LimitLocalState;
+        let at = own.position.at;
+        let end = computeOffset(context, chunk, own.range, at, this.limit, this.offset);
+        if (end < 0) {
+            return SINK_RESULT_TYPE_FINISHED;
+        }
+        if (end - at < chunk.count) {
+            chunk.setCardinality(end - at);
+        }
+        own.data.append(chunk, own.partitionInfo.batchIndex);
+        own.position.moveBy(chunk.count);
+        return if (own.position.at == end) { SINK_RESULT_TYPE_FINISHED } else { SINK_RESULT_TYPE_NEED_MORE_INPUT };
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: LimitGlobalState = input.globalState as LimitGlobalState;
+        let own: LimitLocalState = input.localState as LimitLocalState;
+        all.take(own.range, own.data);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return LimitSourceState();
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let sink = this.sinkState();
+        let all: LimitGlobalState = sink as LimitGlobalState;
+        let state: LimitSourceState = input.globalState as LimitSourceState;
+        while (state.position.at < rangeEnd(all.limit, all.offset)) {
+            if (not state.initialized) {
+                all.data.initializeScan(state.scan);
+                state.start();
+            }
+            all.data.scan(state.scan, chunk);
+            if (chunk.count == 0) {
+                return SOURCE_RESULT_TYPE_FINISHED;
+            }
+            if (handleOffset(chunk, state.position, all.offset, all.limit)) {
+                break;
+            }
+            chunk.reset();
+        }
+        return if (chunk.count > 0) { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT } else { SOURCE_RESULT_TYPE_FINISHED };
+    }
+}
