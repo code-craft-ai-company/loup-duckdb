@@ -5,7 +5,7 @@
 # CatalogSearchPath::Set of src/catalog/catalog_search_path.cpp, PhysicalSet::GetDataInternal and
 # PhysicalReset::GetDataInternal of src/execution/operator/helper/.
 # Not ported here yet: results that are read while the query runs (E24.10), PREPARE by the program (E24.11), the states
-# that extensions register (E24.2), the profiler, the progress bar and the log (E03), VerifyQuery (E35), the lock around
+# that extensions register (E24.2), the progress bar and the log (E03), VerifyQuery (E35), the lock around
 # all of it (E24.2).
 
 from catalog.catalog import (CatalogEntryRetriever, getSchema);
@@ -15,11 +15,12 @@ from catalog.catalog_search_path import (CatalogSearchEntry, CatalogSearchPath, 
     searchEntriesToString);
 from catalog.entry_lookup_info import (EntryLookupInfo);
 from common.constants import (SYSTEM_CATALOG, TEMP_CATALOG);
-from common.engine_enums import (explainOutputTypeFromString, defaultOrderByNullTypeFromString, lambdaSyntaxFromString,
+from common.engine_enums import (METRIC_TYPE_ALL_OPTIMIZERS, METRIC_TYPE_PHYSICAL_PLANNER, METRIC_TYPE_PLANNER,
+    explainOutputTypeFromString, defaultOrderByNullTypeFromString, lambdaSyntaxFromString,
     PENDING_EXECUTION_RESULT_BLOCKED, PENDING_EXECUTION_RESULT_NO_TASKS_AVAILABLE,
     physicalTableScanExecutionStrategyFromString, windowAggregationModeFromString);
-from common.enum_util import (CATALOG_TYPE_SCHEMA_ENTRY, ON_ENTRY_NOT_FOUND_RETURN_NULL, ORDER_TYPE_ASCENDING,
-    ORDER_TYPE_DESCENDING, SET_SCOPE_GLOBAL, SET_SCOPE_SESSION, STATEMENT_TYPE_INVALID_STATEMENT,
+from common.enum_util import (EXPLAIN_TYPE_EXPLAIN_ANALYZE, CATALOG_TYPE_SCHEMA_ENTRY, ON_ENTRY_NOT_FOUND_RETURN_NULL,
+    ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING, SET_SCOPE_GLOBAL, SET_SCOPE_SESSION, STATEMENT_TYPE_INVALID_STATEMENT,
     TRANSACTION_INVALIDATION_POLICY_ALL_ERRORS_INVALIDATE_TRANSACTION, transactionInvalidationPolicyFromString);
 from common.enums.statement_type import (statementTypeToString);
 from common.error_data import (ErrorData, errorOf, noError);
@@ -48,6 +49,7 @@ from main.extension.extension_entries import (EXTENSION_SETTINGS);
 from main.extension.extension_helper import (addExtensionInstallHint, findExtensionInEntries);
 from main.materialized_query_result import (failedResult, materializedResult);
 from main.prepared_statement_data import (PreparedStatementData);
+from main.query_profiler import (QueryProfiler);
 from main.query_result import (QueryResult);
 from main.setting_info import (SettingInfo);
 from main.settings.access_settings import (checkLock);
@@ -65,6 +67,7 @@ from parser.parser_options import (ParserOptions);
 from parser.peg.matcher import (PegMatcher);
 from parser.query_node import (SelectStatement);
 from parser.sql_statement import (SQLStatement);
+from parser.statement.explain_statement import (ExplainStatement);
 from parser.tableref import (TableRef);
 from planner.binder import (Binder);
 from planner.binder.bind_logical_type import (bindLogicalType);
@@ -93,6 +96,14 @@ func unknownSetting(context: ClientContext, name: string): CatalogException {
         + candidatesErrorMessage(names, name, "Did you mean"));
 }
 
+func isExplainAnalyze(statement: SQLStatement): bool {
+    if (not (statement instanceof ExplainStatement)) {
+        return false;
+    }
+    let explained: ExplainStatement = statement as ExplainStatement;
+    return explained.explainType == EXPLAIN_TYPE_EXPLAIN_ANALYZE;
+}
+
 pub class ClientContext : ClientContextBase {
     pub let database: DatabaseInstance;
     pub let config: ClientConfig;
@@ -111,6 +122,8 @@ pub class ClientContext : ClientContextBase {
     ## active_query: the one that runs now, and its text.
     var executor: Executor? = None;
     var running: string = "";
+    ## client_data->profiler
+    let profiler: QueryProfiler;
 
     pub func constructor(database: DatabaseInstance) {
         super();
@@ -121,6 +134,7 @@ pub class ClientContext : ClientContextBase {
         this.temporary = AttachedDatabase(TEMP_CATALOG, ATTACHED_DATABASE_TEMP, database.oids, database.validity);
         this.path = CatalogSearchPath();
         this.files = OpenerFileSystem(database.files, Some(ClientContextFileOpener(database, this.config)));
+        this.profiler = QueryProfiler(this.config, this.files, database.buffers);
     }
 
     ## What needs the connection itself. Has to be called first.
@@ -219,7 +233,7 @@ pub class ClientContext : ClientContextBase {
     }
 
     pub override func attachDatabase(info: AttachInfo): void {
-        let connection = InnerConnection(this.database);
+        let connection = InnerConnection(this.database, Some(this));
         try {
             runAttach(this.database, this, info, connection);
         } finally {
@@ -484,6 +498,16 @@ pub class ClientContext : ClientContextBase {
         }
     }
 
+    pub override func queryProfiler(): QueryProfiler? { return Some(this.profiler); }
+
+    pub override func setLocalSetting(name: string, value: Value): void {
+        setCustomSetting(this.database, this.config, this.requiredInfo(name), SET_SCOPE_SESSION, value);
+    }
+
+    pub override func resetLocalSetting(name: string): void {
+        resetCustomSetting(this.database, this.config, this.requiredInfo(name), SET_SCOPE_SESSION);
+    }
+
     pub override func immediateTransactionMode(): bool { return this.booleanSetting("immediate_transaction_mode"); }
 
     pub override func explainOutput(): int { return explainOutputTypeFromString(this.textSetting("explain_output")); }
@@ -692,6 +716,12 @@ pub class ClientContext : ClientContextBase {
 
     ## EndQueryInternal: gives the error of the commit.
     func endQuery(success: bool, spoils: bool): ErrorData {
+        let error = this.endTransaction(success, spoils);
+        this.profiler.endQuery();
+        return error;
+    }
+
+    func endTransaction(success: bool, spoils: bool): ErrorData {
         let own = this.own();
         try {
             if (own.hasActiveTransaction()) {
@@ -742,20 +772,27 @@ pub class ClientContext : ClientContextBase {
     ## CreatePreparedStatementInternal
     func planStatement(statement: SQLStatement): PreparedStatementData {
         let binder = Binder(this);
+        let profiler = this.profiler;
         try {
+            profiler.startPhase(METRIC_TYPE_PLANNER);
             let planner = Planner(binder);
             let data = planner.prepareStatement(statement);
+            profiler.endPhase();
             if (not data.properties.boundAllParameters) {
                 return data;
             }
             var plan = planner.root();
             if (this.enableOptimizer() and plan.requireOptimizer()) {
                 let optimizer = Optimizer(binder);
+                profiler.startPhase(METRIC_TYPE_ALL_OPTIMIZERS);
                 let better = optimizer.optimize(plan);
                 plan = better;
+                profiler.endPhase();
             }
+            profiler.startPhase(METRIC_TYPE_PHYSICAL_PLANNER);
             let generator = PhysicalPlanGenerator(this);
             let root = generator.plan(plan);
+            profiler.endPhase();
             data.setPhysicalPlan(Some(root));
             return data;
         } finally {
@@ -795,6 +832,7 @@ pub class ClientContext : ClientContextBase {
     pub func runStatement(statement: SQLStatement): QueryResult {
         let query = statement.query;
         this.setRunning(query);
+        this.profiler.startQuery(query, isExplainAnalyze(statement));
         try {
             this.beginQuery();
         } catch (DuckDBException as thrown) {
@@ -919,11 +957,15 @@ pub class ClientContext : ClientContextBase {
 pub class InnerConnection : ReplayConnection {
     let database: DatabaseInstance;
     var made: ClientContext? = None;
+    let attaching: ClientContextBase?;
 
-    pub func constructor(database: DatabaseInstance) {
+    pub func constructor(database: DatabaseInstance, attacher: ClientContextBase? = None) {
         super();
         this.database = database;
+        this.attaching = attacher;
     }
+
+    pub override func attacher(): ClientContextBase? { return this.attaching; }
 
     safe func client(): ClientContext {
         let me = this;

@@ -266,3 +266,11 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
   the rule before going down; a child too far gives a wrong answer, or no end. `Expression` itself always stays.
 - `leafOf` and `nameText` of a node that starts with an empty optional never return: ask `hasAt` first.
 - A child that does not exist reads as whatever stands there, and natively it can end the program.
+- Natively a function that ends in `return bytesFromInts(z.out);`, where `z` is a local object that is not used
+  afterwards, reads the list after `z` was freed: bind the field first (`let out = z.out;`).
+- An import cycle is not reported by `loup check`. The interpreter then fails with "unsupported intrinsic or unknown
+  function 'X$constructor$default$1'".
+- A private function with the name of another module's function that has default arguments breaks the native build.
+- A `let` bound to a `match`, or an `if` with `xs.slice(…)` in one branch, needs its type written as well.
+- `(1 << 63) - 1` throws: use `INT64_MAX >> (63 - bits)`.
+- `enum` cannot be a folder or a file in a module's path (`enums` can).
