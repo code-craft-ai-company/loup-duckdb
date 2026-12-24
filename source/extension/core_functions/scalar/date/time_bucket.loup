@@ -1,0 +1,320 @@
+@mode(host.dual)
+
+# time_bucket: the beginning of the interval of a given width that a date or timestamp lies in; and age.
+# Upstream: extension/core_functions/scalar/date/{time_bucket,age}.cpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_TIMESTAMP);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (NotImplementedException, OutOfRangeException);
+from common.numeric import (INT32_MAX, INT32_MIN, subWrap);
+from common.types.data_chunk import (DataChunk);
+from common.types.date import (civilMonth, civilOf, civilYear, dateFromParts);
+from common.types.datetime import (isFiniteDate, isFiniteTimestamp);
+from common.types.interval import (dateAdd, Interval, intervalMicros, invertInterval, timestampAdd, timestampAge);
+from common.types.logical_type import (LogicalType);
+from common.types.timestamp import (timestampDate, timestampOf);
+from common.types.vector import (constantIsNull, constantSetNull, Vector);
+from common.vector_operations.binary_executor import (BinaryKernel, executeBinary);
+from common.vector_operations.ternary_executor import (executeTernary, TernaryKernel);
+from common.vector_operations.unary_executor import (executeUnary, UnaryKernel);
+from execution.expression_executor_state import (ExpressionState);
+from extension.core_functions.scalar.date.date_part import (intervalAt, isFiniteAt, OF_DATE, OF_TIMESTAMP,
+    temporalSize, temporalType);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar_function import (BinaryBody, ScalarBody, ScalarFunction);
+from os.memory import (load64, loadSigned32, store32, store64);
+
+# Buckets begin at 2000-01-03, a Monday, or at 2000-01-01 when they are months wide, as in TimescaleDB.
+const ORIGIN_MICROS: int = 946857600000000;
+const ORIGIN_MONTHS: int = 360;
+
+## ClassifyBucketWidth and ClassifyBucketWidthErrorThrow: whether the width is one of months.
+func isMonths(width: Interval): bool {
+    if (width.months == 0) {
+        if (intervalMicros(width) <= 0) {
+            throw NotImplementedException("Period must be greater than 0");
+        }
+        return false;
+    }
+    if (width.days != 0 or width.micros != 0) {
+        throw NotImplementedException("Month intervals cannot have day or time component");
+    }
+    if (width.months < 0) {
+        throw NotImplementedException("Period must be greater than 0");
+    }
+    return true;
+}
+
+func subtractedMicros(a: int, b: int): int {
+    let out = subWrap(a, b);
+    if ((a ^ b) < 0 and (a ^ out) < 0) {
+        throw OutOfRangeException("Overflow in subtraction of INT64 (" + a.to_string() + " - " + b.to_string()
+            + ")!");
+    }
+    return out;
+}
+
+func subtractedMonths(a: int, b: int): int {
+    let out = a - b;
+    if (out < INT32_MIN or out > INT32_MAX) {
+        throw OutOfRangeException("Overflow in subtraction of INT32 (" + a.to_string() + " - " + b.to_string()
+            + ")!");
+    }
+    return out;
+}
+
+## WidthConvertibleToMicrosCommon
+func bucketOfMicros(width: int, value: int, origin: int): int {
+    let start = origin % width;
+    let moved = subtractedMicros(value, start);
+    var out = moved / width * width;
+    if (moved < 0 and moved % width != 0) {
+        out = subtractedMicros(out, width);
+    }
+    return out + start;
+}
+
+## WidthConvertibleToMonthsCommon: a date
+func bucketOfMonths(width: int, value: int, origin: int): int {
+    let start = origin % width;
+    let moved = subtractedMonths(value, start);
+    var out = moved / width * width;
+    if (moved < 0 and moved % width != 0) {
+        out = subtractedMonths(out, width);
+    }
+    out = out + start;
+    if (out < 0 and out % 12 != 0) {
+        return dateFromParts(1970 + out / 12 - 1, out % 12 + 13, 1);
+    }
+    return dateFromParts(1970 + out / 12, out % 12 + 1, 1);
+}
+
+func epochMonths(days: int): int {
+    let civil = civilOf(days);
+    return (civilYear(civil) - 1970) * 12 + civilMonth(civil) - 1;
+}
+
+func valueAt(kind: int, a: int): int { return if (kind == OF_DATE) { loadSigned32(a) } else { load64(a) }; }
+
+func storeValue(kind: int, a: int, v: int) {
+    if (kind == OF_DATE) {
+        store32(a, v);
+    } else {
+        store64(a, v);
+    }
+}
+
+func microsOf(kind: int, v: int): int { return if (kind == OF_DATE) { timestampOf(v, 0) } else { v }; }
+
+func daysOf(kind: int, v: int): int { return if (kind == OF_DATE) { v } else { timestampDate(v) }; }
+
+func isFiniteValue(kind: int, v: int): bool {
+    return if (kind == OF_DATE) { isFiniteDate(v) } else { isFiniteTimestamp(v) };
+}
+
+func added(kind: int, v: int, by: Interval): int {
+    return if (kind == OF_DATE) { dateAdd(v, by) } else { timestampAdd(v, by) };
+}
+
+func bucketOf(kind: int, width: Interval, v: int, originMicros: int, originMonths: int): int {
+    if (isMonths(width)) {
+        let days = bucketOfMonths(width.months, epochMonths(daysOf(kind, v)), originMonths);
+        return if (kind == OF_DATE) { days } else { timestampOf(days, 0) };
+    }
+    let micros = bucketOfMicros(intervalMicros(width), microsOf(kind, v), originMicros);
+    return if (kind == OF_DATE) { timestampDate(micros) } else { micros };
+}
+
+class Bucket : BinaryKernel {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super(16, temporalSize(kind), temporalSize(kind));
+        this.kind = kind;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let v = valueAt(this.kind, right);
+        let width = intervalAt(left);
+        if (isFiniteValue(this.kind, v)) {
+            storeValue(this.kind, result, bucketOf(this.kind, width, v, ORIGIN_MICROS, ORIGIN_MONTHS));
+        } else {
+            checkWidth(width);
+            storeValue(this.kind, result, v);
+        }
+        return true;
+    }
+}
+
+func checkWidth(width: Interval) { let _ = isMonths(width); }
+
+## OffsetTernaryOperator: the buckets are moved by an interval.
+class BucketWithOffset : TernaryKernel {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super(16, temporalSize(kind), 16, temporalSize(kind));
+        this.kind = kind;
+    }
+
+    pub override func row(a: int, b: int, c: int, result: int): bool {
+        let v = valueAt(this.kind, b);
+        let width = intervalAt(a);
+        if (not isFiniteValue(this.kind, v)) {
+            checkWidth(width);
+            storeValue(this.kind, result, v);
+            return true;
+        }
+        let offset = intervalAt(c);
+        let back = invertInterval(offset);
+        var out = 0;
+        if (isMonths(width)) {
+            let moved = added(this.kind, v, back);
+            let days = bucketOfMonths(width.months, epochMonths(daysOf(this.kind, moved)), ORIGIN_MONTHS);
+            out = added(this.kind, microsOrDays(this.kind, days), offset);
+        } else {
+            let moved = timestampAdd(microsOf(this.kind, v), back);
+            let bucket = timestampAdd(bucketOfMicros(intervalMicros(width), moved, ORIGIN_MICROS), offset);
+            out = if (this.kind == OF_DATE) { timestampDate(bucket) } else { bucket };
+        }
+        storeValue(this.kind, result, out);
+        return true;
+    }
+}
+
+func microsOrDays(kind: int, days: int): int { return if (kind == OF_DATE) { days } else { timestampOf(days, 0) }; }
+
+## OriginTernaryOperator: a bucket begins at a given time; none for an infinite one.
+class BucketWithOrigin : TernaryKernel {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super(16, temporalSize(kind), temporalSize(kind), temporalSize(kind));
+        this.kind = kind;
+    }
+
+    pub override func row(a: int, b: int, c: int, result: int): bool {
+        let origin = valueAt(this.kind, c);
+        if (not isFiniteValue(this.kind, origin)) {
+            return false;
+        }
+        let v = valueAt(this.kind, b);
+        let width = intervalAt(a);
+        if (not isFiniteValue(this.kind, v)) {
+            checkWidth(width);
+            storeValue(this.kind, result, v);
+        } else if (isMonths(width)) {
+            storeValue(this.kind, result, bucketOf(this.kind, width, v, 0, epochMonths(daysOf(this.kind, origin))));
+        } else {
+            storeValue(this.kind, result, bucketOf(this.kind, width, v, microsOf(this.kind, origin), 0));
+        }
+        return true;
+    }
+}
+
+class BucketBody : ScalarBody {
+    let kind: int;
+    let hasOrigin: bool;
+
+    pub func constructor(kind: int, hasOrigin: bool) {
+        super();
+        this.kind = kind;
+        this.hasOrigin = hasOrigin;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let width = arguments.data[0];
+        let given = arguments.data[1];
+        if (width.isConstant() and constantIsNull(width)) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(result, true);
+        } else if (arguments.data.length() == 2) {
+            executeBinary(Bucket(this.kind), width, given, result, arguments.count);
+        } else if (this.hasOrigin) {
+            executeTernary(BucketWithOrigin(this.kind), width, given, arguments.data[2], result, arguments.count);
+        } else {
+            executeTernary(BucketWithOffset(this.kind), width, given, arguments.data[2], result, arguments.count);
+        }
+    }
+}
+
+## TimeBucketFun
+pub func timeBucketFunctions(): ScalarFunctionSet {
+    let set = ScalarFunctionSet("time_bucket");
+    let width = LogicalType(LOGICAL_TYPE_ID_INTERVAL);
+    for (more in 0..3) {
+        for (kind in [OF_DATE, OF_TIMESTAMP]) {
+            let given = temporalType(kind);
+            let arguments: list[LogicalType] = if (more == 0) { [width, given] } else if (more == 1) {
+                [width, given, width] } else { [width, given, given] };
+            let function = ScalarFunction("time_bucket", arguments, given, BucketBody(kind, more == 2));
+            safe {
+                function.setFallible();
+                set.addFunction(function);
+            }
+        }
+    }
+    return set;
+}
+
+# ---- age
+
+func storeInterval(a: int, v: Interval) {
+    store32(a, v.months);
+    store32(a + 4, v.days);
+    store64(a + 8, v.micros);
+}
+
+class Age : BinaryKernel {
+    pub func constructor() { super(8, 8, 16, true); }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        if (not isFiniteAt(OF_TIMESTAMP, left) or not isFiniteAt(OF_TIMESTAMP, right)) {
+            return false;
+        }
+        storeInterval(result, timestampAge(load64(left), load64(right)));
+        return true;
+    }
+}
+
+class AgeToday : UnaryKernel {
+    let today: int;
+
+    pub func constructor(today: int) {
+        super(8, 16, true);
+        this.today = today;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        if (not isFiniteAt(OF_TIMESTAMP, input)) {
+            return false;
+        }
+        storeInterval(result, timestampAge(this.today, load64(input)));
+        return true;
+    }
+}
+
+## AgeFunctionStandard: since the midnight, in UTC, before the transaction began
+class AgeTodayBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let context = state.root.getContext("age");
+        let today = timestampOf(timestampDate(context.transactionStart()), 0);
+        executeUnary(AgeToday(today), arguments.data[0], result, arguments.count);
+    }
+}
+
+## AgeFun
+pub func ageFunctions(): ScalarFunctionSet {
+    let set = ScalarFunctionSet("age");
+    let time = LogicalType(LOGICAL_TYPE_ID_TIMESTAMP);
+    let out = LogicalType(LOGICAL_TYPE_ID_INTERVAL);
+    let short = ScalarFunction("age", [time], out, AgeTodayBody());
+    let long = ScalarFunction("age", [time, time], out, BinaryBody(Age()));
+    safe {
+        set.addFunction(short);
+        set.addFunction(long);
+    }
+    return set;
+}
