@@ -1,0 +1,667 @@
+@mode(host.dual)
+
+# The updates of a column, one chain of versions for each vector that has any.
+# Upstream: src/storage/table/update_segment.cpp, src/include/duckdb/storage/table/update_segment.hpp.
+# An update without a transaction gives its version up right away; upstream, too, but after it was put in the chain.
+
+from common.allocator import (Allocator);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL);
+from common.exception import (TransactionException);
+from common.numeric import (floatOfBits);
+from common.operator.comparison_operators import (comparisonOf);
+from common.standard_sort import (ElementOrder, standardOrder);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BIT, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.string_type import (isInlined, stringData, StringHeap, stringSize);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from common.vector_operations.binary_executor import (BinaryTest);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (copyMemory, load32, load64, load8, loadDouble, store32, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+from platform.thread import (Lock, SharedLock);
+from storage.buffer.block_handle import (BufferManager);
+from storage.compression.fixed_size_uncompressed import (copyValue, updateNumbers);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.string_stats import (updateString);
+from storage.table.data_table_info import (StoredTable);
+from transaction.transaction_data import (TransactionData);
+from transaction.undo_buffer_allocator import (UndoBufferAllocator);
+from transaction.update_info import (NEWEST_VERSION, UpdateInfo, updateInfoSize, UpdateTarget);
+
+class RowIdOrder : ElementOrder {
+    let sel: SelectionVector;
+    let ids: int;
+
+    pub func constructor(sel: SelectionVector, ids: int) {
+        super();
+        this.sel = sel;
+        this.ids = ids;
+    }
+
+    pub override func isLess(a: int, b: int): bool {
+        return load64(this.ids + this.sel.get(a) * 8) < load64(this.ids + this.sel.get(b) * 8);
+    }
+}
+
+## The rows of `sel` in the order of their ids, without those whose id is there already. Gives how many are left.
+## Upstream: SortSelectionVector.
+safe func sortByIds(sel: SelectionVector, count: int, ids: int): int {
+    var isSorted = true;
+    for (i in 1..count) {
+        if (load64(ids + sel.get(i) * 8) <= load64(ids + sel.get(i - 1) * 8)) {
+            isSorted = false;
+            break;
+        }
+    }
+    if (isSorted) {
+        return count;
+    }
+    let order = RowIdOrder(sel, ids);
+    let places = standardOrder(order, count);
+    let sorted = selectionWithRoom(count);
+    var kept = 0;
+    var before = 0;
+    for (place in places) {
+        let row = sel.get(place);
+        let id = load64(ids + row * 8);
+        if (kept == 0 or id != before) {
+            sorted.set(kept, row);
+            kept = kept + 1;
+        }
+        before = id;
+    }
+    let target = sel;
+    target.initializeFrom(sorted);
+    return kept;
+}
+
+pub class UpdateSegment : UpdateTarget {
+    let bufferManager: BufferManager;
+    pub let valueType: LogicalType;
+    let physical: int;
+    let size: int;
+    let lock: SharedLock;
+    let statsLock: Lock;
+    let stats: BaseStatistics;
+    ## The strings of all versions.
+    let heap: StringHeap;
+    let allocator: UndoBufferAllocator;
+    ## The first one of each vector's chain. There is a segment from the first update on, upstream's root likewise.
+    var vectors: list[UpdateInfo?] = [];
+
+    pub func constructor(bufferManager: BufferManager, allocator: Allocator, valueType: LogicalType) {
+        super();
+        this.bufferManager = bufferManager;
+        this.valueType = valueType;
+        this.physical = valueType.internalType();
+        this.size = physicalTypeSize(this.physical);
+        this.lock = SharedLock();
+        this.statsLock = Lock();
+        this.stats = emptyStatistics(valueType);
+        this.heap = StringHeap(allocator);
+        this.allocator = UndoBufferAllocator(bufferManager);
+    }
+
+    ## GetStatistics
+    pub func statistics(): BaseStatistics {
+        this.statsLock.acquire();
+        let out = this.stats.copy();
+        this.statsLock.release();
+        return out;
+    }
+
+    ## GetUpdateNode
+    func newest(vectorIndex: int): UpdateInfo? {
+        if (vectorIndex >= this.vectors.length()) {
+            return None;
+        }
+        return this.vectors[vectorIndex];
+    }
+
+    # ---- reading
+
+    ## The values of the rows from `start` to `end` of the vector go to the result, from `offset` on.
+    func mergeInto(info: UpdateInfo, result: Vector, start: int, end: int, offset: int) {
+        let handle = info.pin();
+        let rows = info.rows(handle);
+        let values = info.values(handle);
+        let size = this.size;
+        if (this.physical == PHYSICAL_TYPE_BIT) {
+            safe {
+                for (i in 0..info.count) {
+                    let row = load32(rows + i * 4);
+                    if (row >= end) {
+                        break;
+                    }
+                    if (row >= start) {
+                        result.validity.set(offset + row - start, load8(values + i) != 0);
+                    }
+                }
+            }
+            return;
+        }
+        if (info.count == STANDARD_VECTOR_SIZE and start == 0 and end == STANDARD_VECTOR_SIZE) {
+            copyMemory(result.data + offset * size, values, size * STANDARD_VECTOR_SIZE);
+            return;
+        }
+        for (i in 0..info.count) {
+            let row = load32(rows + i * 4);
+            if (row >= end) {
+                break;
+            }
+            if (row >= start) {
+                copyValue(values + i * size, result.data + (offset + row - start) * size, size);
+            }
+        }
+    }
+
+    ## Each version that the transaction needs, from the newest to the oldest. Upstream: UpdatesForTransaction.
+    func mergeVersions(first: UpdateInfo, transaction: TransactionData, result: Vector, start: int, end: int,
+        offset: int) {
+        var at: UpdateInfo? = Some(first);
+        while (true) {
+            match (at) {
+                Some(info) => {
+                    if (info.appliesTo(transaction.startTime, transaction.transactionId)) {
+                        this.mergeInto(info, result, start, end, offset);
+                    }
+                    at = info.next;
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    pub func fetchUpdates(transaction: TransactionData, vectorIndex: int, result: Vector) {
+        this.lock.acquireShared();
+        try {
+            match (this.newest(vectorIndex)) {
+                Some(info) => { this.mergeVersions(info, transaction, result, 0, STANDARD_VECTOR_SIZE, 0); }
+                None => {}
+            }
+        } finally {
+            this.lock.releaseShared();
+        }
+    }
+
+    ## The row from the start of the row group.
+    pub func fetchRow(transaction: TransactionData, row: int, result: Vector, resultIndex: int) {
+        let vectorIndex = row / STANDARD_VECTOR_SIZE;
+        let inVector = row - vectorIndex * STANDARD_VECTOR_SIZE;
+        this.lock.acquireShared();
+        try {
+            match (this.newest(vectorIndex)) {
+                Some(info) => {
+                    this.mergeVersions(info, transaction, result, inVector, inVector + 1, resultIndex);
+                }
+                None => {}
+            }
+        } finally {
+            this.lock.releaseShared();
+        }
+    }
+
+    ## What all transactions together have written.
+    pub func fetchCommittedRange(startRow: int, count: int, result: Vector) {
+        let endRow = startRow + count;
+        let first = startRow / STANDARD_VECTOR_SIZE;
+        let last = (endRow - 1) / STANDARD_VECTOR_SIZE;
+        this.lock.acquireShared();
+        try {
+            for (v in first..last + 1) {
+                match (this.newest(v)) {
+                    Some(info) => {
+                        let base = v * STANDARD_VECTOR_SIZE;
+                        let start = if (v == first) { startRow - base } else { 0 };
+                        let end = if (v == last) { endRow - base } else { STANDARD_VECTOR_SIZE };
+                        this.mergeInto(info, result, start, end, base + start - startRow);
+                    }
+                    None => {}
+                }
+            }
+        } finally {
+            this.lock.releaseShared();
+        }
+    }
+
+    pub func hasUncommittedUpdates(vectorIndex: int): bool {
+        this.lock.acquireShared();
+        let found = this.newest(vectorIndex);
+        let out = match (found) {
+            Some(info) => { not info.next.is_none() }
+            None => { false }
+        };
+        this.lock.releaseShared();
+        return out;
+    }
+
+    ## Whether one of the vectors of these rows has updates, the vector of `endRow` too.
+    pub func hasUpdates(startRow: int, endRow: int): bool {
+        var out = false;
+        this.lock.acquireShared();
+        for (v in startRow / STANDARD_VECTOR_SIZE..endRow / STANDARD_VECTOR_SIZE + 1) {
+            if (not this.newest(v).is_none()) {
+                out = true;
+                break;
+            }
+        }
+        this.lock.releaseShared();
+        return out;
+    }
+
+    # ---- giving up versions
+
+    ## RollbackUpdate: what the rows had before is what they have now.
+    pub override safe func rollbackUpdate(info: UpdateInfo) {
+        this.lock.acquire();
+        try {
+            match (this.newest(info.vectorIndex)) {
+                Some(newest) => {
+                    let from_ = info.pin();
+                    let to = newest.pin();
+                    let rows = info.rows(from_);
+                    let values = info.values(from_);
+                    let newestRows = newest.rows(to);
+                    let newestValues = newest.values(to);
+                    var at = 0;
+                    for (i in 0..info.count) {
+                        let row = load32(rows + i * 4);
+                        while (load32(newestRows + at * 4) < row) {
+                            at = at + 1;
+                        }
+                        copyValue(values + i * this.size, newestValues + at * this.size, this.size);
+                    }
+                }
+                None => { return; }
+            }
+            this.unlink(info);
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    pub override func cleanupUpdate(info: UpdateInfo) {
+        this.lock.acquire();
+        this.unlink(info);
+        this.lock.release();
+    }
+
+    ## CleanupUpdateInternal
+    func unlink(info: UpdateInfo) {
+        var at = this.newest(info.vectorIndex);
+        while (true) {
+            match (at) {
+                Some(here) => {
+                    let next = here.next;
+                    match (next) {
+                        Some(other) => {
+                            if (other == info) {
+                                here.setNext(info.next);
+                                info.setNext(None);
+                                return;
+                            }
+                        }
+                        None => {}
+                    }
+                    at = next;
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    # ---- writing
+
+    ## UpdateStringStatistics and its like for the other types. Of a column's values `sel` gets those that are not
+    ## NULL, as the validity is a column of its own. The strings of the update are in the heap after this.
+    safe func updateStatistics(update: UnifiedVectorFormat, count: int, sel: SelectionVector): int {
+        let words = update.validity.words;
+        let stats = this.stats;
+        var hasNull = false;
+        var hasNoNull = false;
+        for (i in 0..count) {
+            if (rowIsValid(words, update.index(i))) {
+                hasNoNull = true;
+            } else {
+                hasNull = true;
+            }
+        }
+        if (hasNull) {
+            stats.setHasNull();
+        }
+        if (hasNoNull) {
+            stats.setHasNoNull();
+        }
+        if (this.physical == PHYSICAL_TYPE_BIT) {
+            return count;
+        }
+        if (this.physical == PHYSICAL_TYPE_VARCHAR) {
+            for (i in 0..count) {
+                let row = update.index(i);
+                if (rowIsValid(words, row)) {
+                    let value = update.data + row * 16;
+                    updateString(stats, stringData(value), stringSize(value));
+                    if (not isInlined(value)) {
+                        this.heap.addStringT(value, value);
+                    }
+                }
+            }
+        } else {
+            updateNumbers(stats, this.physical, update.data, update.rows, words, 0, count);
+        }
+        if (not hasNull) {
+            return count;
+        }
+        let target = sel;
+        target.initialize(STANDARD_VECTOR_SIZE);
+        var kept = 0;
+        for (i in 0..count) {
+            if (rowIsValid(words, update.index(i))) {
+                target.set(kept, i);
+                kept = kept + 1;
+            }
+        }
+        return kept;
+    }
+
+    ## GetEffectiveUpdates: the rows of `sel` that get another value than they have.
+    safe func effectiveUpdates(update: UnifiedVectorFormat, ids: int, count: int, sel: SelectionVector, base: Vector,
+        firstId: int): int {
+        let words = update.validity.words;
+        let size = this.size;
+        let isValidity = this.physical == PHYSICAL_TYPE_BIT;
+        let isDouble = this.physical == PHYSICAL_TYPE_DOUBLE;
+        let isFloat = this.physical == PHYSICAL_TYPE_FLOAT;
+        let test: BinaryTest? = if (isValidity) { None } else {
+            Some(comparisonOf(EXPRESSION_TYPE_COMPARE_EQUAL, this.physical))
+        };
+        let out = selectionWithRoom(count);
+        var kept = 0;
+        for (i in 0..count) {
+            let row = sel.get(i);
+            let from_ = update.index(row);
+            let original = load64(ids + row * 8) - firstId;
+            let isValid = rowIsValid(base.validity.words, original);
+            var isSame = false;
+            if (isValidity) {
+                isSame = isValid == rowIsValid(words, from_);
+            } else if (isValid) {
+                let a = update.data + from_ * size;
+                let b = base.data + original * size;
+                if (isDouble) {
+                    # NaN is not the same as NaN here
+                    isSame = loadDouble(a) == loadDouble(b);
+                } else if (isFloat) {
+                    isSame = floatOfBits(load32(a)) == floatOfBits(load32(b));
+                } else {
+                    let equal = test!;
+                    isSame = equal.test(a, b);
+                }
+            }
+            if (not isSame) {
+                out.set(kept, row);
+                kept = kept + 1;
+            }
+        }
+        let target = sel;
+        target.initializeFrom(out);
+        return kept;
+    }
+
+    ## A value of the update.
+    func copyUpdate(update: UnifiedVectorFormat, row: int, to: int) {
+        let from_ = update.index(row);
+        if (this.physical == PHYSICAL_TYPE_BIT) {
+            store8(to, if (rowIsValid(update.validity.words, from_)) { 1 } else { 0 });
+        } else {
+            copyValue(update.data + from_ * this.size, to, this.size);
+        }
+    }
+
+    ## A value that the segments of the column have. What is in the place of a NULL is of no use.
+    func copyBase(base: Vector, row: int, to: int) {
+        let isValid = rowIsValid(base.validity.words, row);
+        if (this.physical == PHYSICAL_TYPE_BIT) {
+            store8(to, if (isValid) { 1 } else { 0 });
+        } else if (this.physical == PHYSICAL_TYPE_VARCHAR) {
+            if (isValid) {
+                this.heap.addStringT(to, base.data + row * 16);
+            } else {
+                store64(to, 0);
+                store64(to + 8, 0);
+            }
+        } else {
+            copyValue(base.data + row * this.size, to, this.size);
+        }
+    }
+
+    ## CheckForConflicts: none of the rows may have a newer version of someone else. Gives the one of this transaction.
+    func ownVersion(first: UpdateInfo, transaction: TransactionData, ids: int, sel: SelectionVector, count: int,
+        firstId: int): UpdateInfo? {
+        var own: UpdateInfo? = None;
+        var at = first.next;
+        while (true) {
+            match (at) {
+                Some(info) => {
+                    let version = info.version.load();
+                    if (version == transaction.transactionId) {
+                        own = Some(info);
+                    } else if (version > transaction.startTime) {
+                        let handle = info.pin();
+                        let rows = info.rows(handle);
+                        var i = 0;
+                        var j = 0;
+                        while (i < count and j < info.count) {
+                            let id = load64(ids + sel.get(i) * 8) - firstId;
+                            let row = load32(rows + j * 4);
+                            if (id == row) {
+                                throw TransactionException("Conflict on update!");
+                            }
+                            if (id < row) {
+                                i = i + 1;
+                            } else {
+                                j = j + 1;
+                            }
+                        }
+                    }
+                    at = info.next;
+                }
+                None => { return own; }
+            }
+        }
+        return own;
+    }
+
+    ## The rows' numbers in the vector.
+    func setRows(info: UpdateInfo, rows: int, ids: int, sel: SelectionVector, count: int, firstId: int) {
+        info.setCount(count);
+        for (i in 0..count) {
+            store32(rows + i * 4, load64(ids + sel.get(i) * 8) - firstId);
+        }
+    }
+
+    func newInfo(transaction: TransactionData, table: StoredTable, columnIndex: int, vectorIndex: int,
+        rowGroupStart: int): UpdateInfo {
+        match (transaction.transaction) {
+            Some(owner) => {
+                return owner.createUpdateInfo(this, table, this.size, columnIndex, vectorIndex, rowGroupStart);
+            }
+            None => {
+                # nobody asks for the old values: memory that is gone with the version
+                let own = UndoBufferAllocator(this.bufferManager);
+                let place = own.allocate(updateInfoSize(this.size));
+                return UpdateInfo(place, transaction.transactionId, columnIndex, vectorIndex, rowGroupStart);
+            }
+        }
+    }
+
+    ## `base` has the vector as the segments of the column have it, `ids` are the addresses of the row ids. All of them
+    ## are of one vector.
+    pub safe func update(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector, ids: int,
+        valueCount: int, base: Vector, rowGroupStart: int) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            let update = values.toUnifiedFormat(valueCount);
+            let sel = SelectionVector();
+            me.statsLock.acquire();
+            var count = me.updateStatistics(update, valueCount, sel);
+            me.statsLock.release();
+            if (count == 0) {
+                return;
+            }
+            count = sortByIds(sel, count, ids);
+            let vectorIndex = (load64(ids + sel.get(0) * 8) - rowGroupStart) / STANDARD_VECTOR_SIZE;
+            let firstId = rowGroupStart + vectorIndex * STANDARD_VECTOR_SIZE;
+            match (me.newest(vectorIndex)) {
+                Some(newest) => {
+                    var node: UpdateInfo;
+                    match (me.ownVersion(newest, transaction, ids, sel, count, firstId)) {
+                        Some(own) => { node = own; }
+                        None => {
+                            node = me.newInfo(transaction, table, columnIndex, vectorIndex, rowGroupStart);
+                            if (not transaction.transaction.is_none()) {
+                                node.setNext(newest.next);
+                                newest.setNext(Some(node));
+                            } else {
+                                newest.setNext(None);
+                            }
+                        }
+                    }
+                    me.mergeOld(newest, node, ids, sel, count, firstId, base);
+                    me.mergeNew(newest, update, ids, sel, count, firstId);
+                }
+                None => {
+                    count = me.effectiveUpdates(update, ids, count, sel, base, firstId);
+                    if (count == 0) {
+                        return;
+                    }
+                    me.addVector(transaction, table, columnIndex, vectorIndex, rowGroupStart, update, ids, sel, count,
+                        base);
+                }
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## The first update of a vector.
+    safe func addVector(transaction: TransactionData, table: StoredTable, columnIndex: int, vectorIndex: int,
+        rowGroupStart: int, update: UnifiedVectorFormat, ids: int, sel: SelectionVector, count: int, base: Vector) {
+        let me = this;
+        let firstId = rowGroupStart + vectorIndex * STANDARD_VECTOR_SIZE;
+        let place = me.allocator.allocate(updateInfoSize(me.size));
+        let newest = UpdateInfo(place, NEWEST_VERSION, columnIndex, vectorIndex, rowGroupStart);
+        let node = me.newInfo(transaction, table, columnIndex, vectorIndex, rowGroupStart);
+        let newestHandle = newest.pin();
+        let nodeHandle = node.pin();
+        let rows = newest.rows(newestHandle);
+        me.setRows(newest, rows, ids, sel, count, firstId);
+        me.setRows(node, node.rows(nodeHandle), ids, sel, count, firstId);
+        let newValues = newest.values(newestHandle);
+        let oldValues = node.values(nodeHandle);
+        for (i in 0..count) {
+            me.copyUpdate(update, sel.get(i), newValues + i * me.size);
+            me.copyBase(base, load32(rows + i * 4), oldValues + i * me.size);
+        }
+        if (not transaction.transaction.is_none()) {
+            newest.setNext(Some(node));
+        }
+        while (me.vectors.length() <= vectorIndex) {
+            me.vectors.push(None);
+        }
+        me.vectors[vectorIndex] = Some(newest);
+    }
+
+    ## The first half of MergeUpdateLoopInternal: what the rows had until now goes to the version of the transaction,
+    ## unless that has something older for them.
+    func mergeOld(newest: UpdateInfo, node: UpdateInfo, ids: int, sel: SelectionVector, count: int, firstId: int,
+        base: Vector) {
+        let size = this.size;
+        let newestHandle = newest.pin();
+        let nodeHandle = node.pin();
+        let newestRows = newest.rows(newestHandle);
+        let newestValues = newest.values(newestHandle);
+        let nodeRows = node.rows(nodeHandle);
+        let nodeValues = node.values(nodeHandle);
+        let room = (4 + size) * STANDARD_VECTOR_SIZE;
+        let rows = allocateBytes(room);
+        let values = rows + 4 * STANDARD_VECTOR_SIZE;
+        var n = 0;
+        var inNewest = 0;
+        var inNode = 0;
+        for (i in 0..count) {
+            let row = load64(ids + sel.get(i) * 8) - firstId;
+            while (inNode < node.count and load32(nodeRows + inNode * 4) < row) {
+                store32(rows + n * 4, load32(nodeRows + inNode * 4));
+                copyValue(nodeValues + inNode * size, values + n * size, size);
+                n = n + 1;
+                inNode = inNode + 1;
+            }
+            store32(rows + n * 4, row);
+            if (inNode < node.count and load32(nodeRows + inNode * 4) == row) {
+                copyValue(nodeValues + inNode * size, values + n * size, size);
+                n = n + 1;
+                inNode = inNode + 1;
+                continue;
+            }
+            while (inNewest < newest.count and load32(newestRows + inNewest * 4) < row) {
+                inNewest = inNewest + 1;
+            }
+            if (inNewest < newest.count and load32(newestRows + inNewest * 4) == row) {
+                copyValue(newestValues + inNewest * size, values + n * size, size);
+            } else {
+                this.copyBase(base, row, values + n * size);
+            }
+            n = n + 1;
+        }
+        while (inNode < node.count) {
+            store32(rows + n * 4, load32(nodeRows + inNode * 4));
+            copyValue(nodeValues + inNode * size, values + n * size, size);
+            n = n + 1;
+            inNode = inNode + 1;
+        }
+        node.setCount(n);
+        copyMemory(nodeRows, rows, n * 4);
+        copyMemory(nodeValues, values, n * size);
+        freeBytes(rows, room);
+    }
+
+    ## Its second half: the new values go to the first one of the chain.
+    func mergeNew(newest: UpdateInfo, update: UnifiedVectorFormat, ids: int, sel: SelectionVector, count: int,
+        firstId: int) {
+        let size = this.size;
+        let handle = newest.pin();
+        let oldRows = newest.rows(handle);
+        let oldValues = newest.values(handle);
+        let room = (4 + size) * STANDARD_VECTOR_SIZE;
+        let rows = allocateBytes(room);
+        let values = rows + 4 * STANDARD_VECTOR_SIZE;
+        var n = 0;
+        var i = 0;
+        var j = 0;
+        while (i < count or j < newest.count) {
+            let row = if (i < count) { load64(ids + sel.get(i) * 8) - firstId } else { STANDARD_VECTOR_SIZE };
+            let oldRow = if (j < newest.count) { load32(oldRows + j * 4) } else { STANDARD_VECTOR_SIZE };
+            if (row <= oldRow) {
+                store32(rows + n * 4, row);
+                this.copyUpdate(update, sel.get(i), values + n * size);
+                i = i + 1;
+                if (row == oldRow) {
+                    j = j + 1;
+                }
+            } else {
+                store32(rows + n * 4, oldRow);
+                copyValue(oldValues + j * size, values + n * size, size);
+                j = j + 1;
+            }
+            n = n + 1;
+        }
+        newest.setCount(n);
+        copyMemory(oldRows, rows, n * 4);
+        copyMemory(oldValues, values, n * size);
+        freeBytes(rows, room);
+    }
+}

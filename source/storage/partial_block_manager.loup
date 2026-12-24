@@ -1,0 +1,293 @@
+@mode(host.dual)
+
+# Puts several small segments into one block. A block that is not full waits here for more.
+# Upstream: src/storage/partial_block_manager.cpp, src/include/duckdb/storage/partial_block_manager.hpp.
+# PartialBlock::AddSegmentToTail and CreatePartialBlock know columns: they are where those are (E13.24).
+
+from common.exception import (InternalException);
+from os.memory import (fillMemory);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BlockHandle, BlockManager);
+from storage.storage_info import (INVALID_BLOCK);
+
+pub const PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT: int = 0;
+pub const PARTIAL_BLOCK_TYPE_APPEND_TO_TABLE: int = 1;
+pub const PARTIAL_BLOCK_TYPE_IN_MEMORY_CHECKPOINT: int = 2;
+
+pub const DEFAULT_MAX_USE_COUNT: int = 1048576;
+
+## PartialBlockState: `offset` is where the next segment goes.
+pub struct PartialBlockState {
+    pub blockId: int;
+    pub blockSize: int;
+    pub offset: int;
+    pub useCount: int;
+}
+
+struct UninitializedRegion {
+    start: int;
+    end: int;
+}
+
+pub abstract class PartialBlock {
+    pub var state: PartialBlockState;
+    pub let blockManager: BlockManager;
+    pub var blockHandle: BlockHandle?;
+    ## Between segments, where nobody writes.
+    var regions: list[UninitializedRegion] = [];
+
+    pub func constructor(state: PartialBlockState, blockManager: BlockManager, blockHandle: BlockHandle?) {
+        this.state = state;
+        this.blockManager = blockManager;
+        this.blockHandle = blockHandle;
+    }
+
+    pub modifier func setState(state: PartialBlockState) { this.state = state; }
+
+    ## Where the next segment goes, and one more user of the block.
+    pub modifier func addUser() {
+        let old = this.state;
+        this.state = PartialBlockState(blockId = old.blockId, blockSize = old.blockSize, offset = old.offset,
+            useCount = old.useCount + 1);
+    }
+
+    pub modifier func moveTo(offset: int) {
+        let old = this.state;
+        this.state = PartialBlockState(blockId = old.blockId, blockSize = old.blockSize, offset = offset,
+            useCount = old.useCount);
+    }
+
+    pub modifier func addUninitializedRegion(start: int, end: int) {
+        this.regions.push(UninitializedRegion(start = start, end = end));
+    }
+
+    ## Flush: writes the block to the file.
+    pub abstract modifier func flush(freeSpace: int);
+    ## Takes what another block has, to `offset`.
+    pub abstract modifier func merge(other: PartialBlock, offset: int, otherSize: int);
+    pub abstract modifier func clear();
+
+    ## FlushInternal: nothing of what was in the memory before gets into the file.
+    pub func clearUnused(freeSpace: int) {
+        if (freeSpace == 0 and this.regions.length() == 0) {
+            return;
+        }
+        match (this.blockHandle) {
+            Some(block) => {
+                match (this.blockManager.bufferManager.pin(block)) {
+                    Some(pin) => {
+                        for (region in this.regions) {
+                            fillMemory(pin.ptr() + region.start, 0, region.end - region.start);
+                        }
+                        fillMemory(pin.ptr() + this.blockManager.blockSize() - freeSpace, 0, freeSpace);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        throw InternalException("A partial block has no memory");
+    }
+}
+
+## Where a segment goes. `block` is there when others are in the block already; whoever gets an allocation without one
+## makes it, for registerPartialBlock.
+pub class PartialBlockAllocation {
+    pub let blockManager: BlockManager;
+    pub let allocationSize: int;
+    pub var state: PartialBlockState;
+    pub var block: PartialBlock?;
+
+    pub func constructor(blockManager: BlockManager, allocationSize: int, state: PartialBlockState,
+        block: PartialBlock?) {
+        this.blockManager = blockManager;
+        this.allocationSize = allocationSize;
+        this.state = state;
+        this.block = block;
+    }
+
+    pub modifier func setBlock(block: PartialBlock) { this.block = Some(block); }
+
+    pub func partialBlock(): PartialBlock {
+        match (this.block) {
+            Some(block) => { return block; }
+            None => {}
+        }
+        throw InternalException("A PartialBlockAllocation without a block");
+    }
+}
+
+pub class PartialBlockManager {
+    pub let blockManager: BlockManager;
+    pub let kind: int;
+    ## For whoever asks for a place and then registers it.
+    pub let lock: Lock;
+    ## A block that is fuller than this is full.
+    let maxPartialBlockSize: int;
+    let maxUseCount: int;
+    ## partially_filled_blocks: by how much space is left, and those with the same in the order they came.
+    var blocks: list[PartialBlock] = [];
+    var spaces: list[int] = [];
+
+    pub func constructor(blockManager: BlockManager, kind: int, maxPartialBlockSize: int = -1,
+        maxUseCount: int = DEFAULT_MAX_USE_COUNT) {
+        this.blockManager = blockManager;
+        this.kind = kind;
+        this.lock = Lock();
+        this.maxPartialBlockSize = if (maxPartialBlockSize >= 0) {
+            maxPartialBlockSize
+        } else {
+            blockManager.blockSize() / 5 * 4
+        };
+        this.maxUseCount = maxUseCount;
+    }
+
+    ## lower_bound: the first block with that much space.
+    func placeFor(size: int): int {
+        var i = 0;
+        while (i < this.spaces.length() and this.spaces[i] < size) {
+            i = i + 1;
+        }
+        return i;
+    }
+
+    modifier func insertBlock(space: int, block: PartialBlock) {
+        # behind those with the same space
+        let place = this.placeFor(space + 1);
+        this.blocks.push(block);
+        this.spaces.push(space);
+        var i = this.spaces.length() - 1;
+        while (i > place) {
+            let before: PartialBlock = this.blocks[i - 1];
+            this.blocks[i] = before;
+            this.spaces[i] = this.spaces[i - 1];
+            i = i - 1;
+        }
+        this.blocks[place] = block;
+        this.spaces[place] = space;
+    }
+
+    modifier func removeBlock(place: int): PartialBlock {
+        let block: PartialBlock = this.blocks[place];
+        for (i in place + 1..this.spaces.length()) {
+            let next: PartialBlock = this.blocks[i];
+            this.blocks[i - 1] = next;
+            this.spaces[i - 1] = this.spaces[i];
+        }
+        this.blocks.pop();
+        this.spaces.pop();
+        return block;
+    }
+
+    ## HasBlockAllocation
+    func hasPlaceFor(size: int): bool {
+        return size <= this.maxPartialBlockSize and this.placeFor(size) < this.spaces.length();
+    }
+
+    ## GetBlockAllocation
+    pub modifier func allocate(size: int): PartialBlockAllocation {
+        if (this.hasPlaceFor(size)) {
+            let block = this.removeBlock(this.placeFor(size));
+            safe {
+                block.addUser();
+            }
+            if (this.kind == PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT) {
+                this.blockManager.increaseBlockReferenceCount(block.state.blockId);
+            }
+            return PartialBlockAllocation(this.blockManager, size, block.state, Some(block));
+        }
+        return PartialBlockAllocation(this.blockManager, size, this.newBlock(), None);
+    }
+
+    ## AllocateBlock
+    func newBlock(): PartialBlockState {
+        let id = if (this.kind == PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT) { this.newBlockId() } else { INVALID_BLOCK };
+        return PartialBlockState(blockId = id, blockSize = this.blockManager.blockSize(), offset = 0, useCount = 1);
+    }
+
+    ## GetFreeBlockId
+    pub func newBlockId(): int {
+        return if (this.kind == PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT) {
+            this.blockManager.newBlockIdForCheckpoint()
+        } else {
+            this.blockManager.newBlockId()
+        };
+    }
+
+    ## RegisterPartialBlock: once the segment is in the block. The block waits for more, or is written.
+    pub modifier func register(allocation: PartialBlockAllocation) {
+        let block = allocation.partialBlock();
+        let state = block.state;
+        var end = state.offset;
+        if (state.useCount < this.maxUseCount) {
+            let used = allocation.allocationSize + state.offset;
+            end = (used + 7) & -8;
+            safe {
+                if (end != used) {
+                    block.addUninitializedRegion(used, end);
+                }
+                block.moveTo(end);
+            }
+            let left = state.blockSize - end;
+            if (left >= this.blockManager.blockSize() - this.maxPartialBlockSize) {
+                this.insertBlock(left, block);
+                return;
+            }
+        }
+        safe {
+            block.flush(state.blockSize - end);
+        }
+    }
+
+    ## Merge: the blocks of the other one, which has none then.
+    pub modifier func merge(other: PartialBlockManager) {
+        let count = other.blocks.length();
+        for (i in 0..count) {
+            let block: PartialBlock = other.blocks[i];
+            let space = other.spaces[i];
+            let used = this.blockManager.blockSize() - space;
+            if (this.hasPlaceFor(used)) {
+                let allocation = this.allocate(used);
+                let target = allocation.partialBlock();
+                safe {
+                    target.merge(block, allocation.state.offset, used);
+                }
+                this.register(allocation);
+            } else {
+                this.insertBlock(space, block);
+            }
+        }
+        let source = other;
+        safe {
+            source.forgetBlocks();
+        }
+    }
+
+    pub modifier func forgetBlocks() {
+        this.blocks = [];
+        this.spaces = [];
+    }
+
+    ## ClearBlocks, and Rollback: nothing is written.
+    pub modifier func clearBlocks() {
+        for (i in 0..this.blocks.length()) {
+            let block: PartialBlock = this.blocks[i];
+            safe {
+                block.clear();
+            }
+        }
+        this.forgetBlocks();
+    }
+
+    ## FlushPartialBlocks
+    pub modifier func flush() {
+        for (i in 0..this.blocks.length()) {
+            let block: PartialBlock = this.blocks[i];
+            safe {
+                block.flush(this.spaces[i]);
+            }
+        }
+        this.forgetBlocks();
+    }
+}

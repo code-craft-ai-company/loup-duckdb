@@ -150,6 +150,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   and numbers are fine.
 - A field of a struct that a call returns leaks the struct natively when it is itself an argument:
   `store(divMod(a, b).quotient, out)`. Bind the field first (`let q = divMod(a, b).quotient;`).
+- `value.isNull()` where `isNull` is a field is not an error: it works under `loup test` and crashes natively.
+- A struct as a `pub let` field of a class leaked natively with every object of it in two classes of the storage
+  (`MetadataHandle`, `MainHeader`), though not in small programs: use its fields, and look at `vobj`.
 - A struct that an `abstract func` returns leaks natively, as a string or list does: give the method a body instead.
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.

@@ -1,0 +1,300 @@
+@mode(host.scripted)
+
+# Database files block by block (E13.5, E13.13, E13.14): made-up checkpoints with blocks of data that come, are shared
+# and go, and chains of metadata. block_files.tsv has what a C++ program got that does the same steps with the reference
+# build's SingleFileBlockManager, MetadataWriter and MetadataReader: after each step the size of the file, a hash of all
+# of it, and how many blocks there are, are free and have metadata.
+
+from common.checksum import (checksum);
+from common.enums.memory_tag import (MEMORY_TAG_BASE_TABLE);
+from common.exception import (DuckDBException);
+from common.file_buffer import (FileBuffer, FILE_BUFFER_TYPE_MANAGED_BUFFER);
+from common.allocator import (defaultAllocator);
+from common.file_open_flags import (FILE_FLAGS_FILE_CREATE, FILE_FLAGS_READ, FILE_FLAGS_WRITE, FileOpenFlags);
+from common.file_system import (FileSystem, joinPath);
+from common.local_file_system import (createLocalFileSystem);
+from common.numeric import (addWrap, mulWrap, uint64ToString);
+from common.serializer.memory_stream import (readHalfWord, readWord, writeHalfWord, writeWord);
+from debug.assert import (expect, expectEq);
+from row_samples import (textOfFile);
+from os.memory import (fillMemory, store64);
+from os.threads import (hasThreads);
+from platform.env import (environmentVariable);
+from storage.block_pointer import (MetaBlockPointer);
+from storage.buffer.buffer_pool import (BufferPool);
+from storage.buffer.block_handle import (BufferManager);
+from storage.database_header import (DatabaseHeader, unsupportedStorageVersion);
+from storage.metadata.metadata_manager import (MetaBlockPointers, metadataOf);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.metadata.metadata_writer import (MetadataWriter);
+from storage.single_file_block_manager import (SingleFileBlockManager);
+from storage.standard_buffer_manager import (StandardBufferManager);
+from storage.storage_options import (StorageManagerOptions);
+from storage.storage_versions import (releasesOfStorageVersion, serializationVersionOf, storageVersionName,
+    storageVersionOf, verifyBlockAllocSize, verifyBlockHeaderSize);
+
+const FILE: string = "tests/unit/storage/block_files.tsv";
+const PAGE: int = 4096;
+
+class Numbers {
+    var x: int;
+
+    pub func constructor(seed: int) { this.x = seed; }
+
+    pub safe func below(n: int): int {
+        let me = this;
+        me.x = (me.x * 1103515245 + 12345) % 2147483648;
+        return me.x / 65536 % n;
+    }
+}
+
+class Chain {
+    pub let root: MetaBlockPointer;
+    pub let length: int;
+    pub let pointers: list[MetaBlockPointer];
+    pub let seed: int;
+
+    pub func constructor(root: MetaBlockPointer, length: int, pointers: list[MetaBlockPointer], seed: int) {
+        this.root = root;
+        this.length = length;
+        this.pointers = pointers;
+        this.seed = seed;
+    }
+}
+
+func hashOf(files: FileSystem, path: string, start: int): string {
+    let file = files.openFile(path, FileOpenFlags(FILE_FLAGS_READ));
+    let size = file.getFileSize();
+    let page = FileBuffer(defaultAllocator(), FILE_BUFFER_TYPE_MANAGED_BUFFER, 1048576, 0);
+    var h = 0;
+    var at = start;
+    while (at < size) {
+        let count = if (size - at < 1048576) { size - at } else { 1048576 };
+        file.readAt(page.buffer, count, at);
+        for (i in 0..count / PAGE) {
+            h = addWrap(mulWrap(h, 31), checksum(page.buffer + i * PAGE, PAGE));
+        }
+        at = at + count;
+    }
+    safe {
+        file.close();
+    }
+    return " " + size.to_string() + " " + uint64ToString(h);
+}
+
+func countBad(blocks: SingleFileBlockManager, chains: list[Chain]): int {
+    var bad = 0;
+    let metadata = metadataOf(blocks);
+    for (chain in chains) {
+        let reader = MetadataReader(metadata, chain.root);
+        for (i in 0..chain.length) {
+            if (readWord(reader) != chain.seed * 1000003 + i) {
+                bad = bad + 1;
+            }
+            if (i % 7 == 0 and readHalfWord(reader) != i) {
+                bad = bad + 1;
+            }
+        }
+    }
+    return bad;
+}
+
+func newChain(blocks: SingleFileBlockManager, numbers: Numbers, longest: int): Chain {
+    let pointers = MetaBlockPointers();
+    let seed = numbers.below(1000);
+    let length = 1 + numbers.below(longest);
+    let writer = MetadataWriter(metadataOf(blocks), Some(pointers));
+    var root = MetaBlockPointer(position = -1, offset = 0);
+    safe {
+        root = writer.metaPointer();
+    }
+    for (i in 0..length) {
+        writeWord(writer, seed * 1000003 + i);
+        if (i % 7 == 0) {
+            writeHalfWord(writer, i);
+        }
+    }
+    safe {
+        writer.flush();
+    }
+    return Chain(root, length, pointers.items, seed);
+}
+
+## The files of one line; the steps that differ.
+func runCase(manager: StandardBufferManager, files: FileSystem, folder: string, line: string, stepCount: int): int {
+    let fields = line.split("\t");
+    let wanted = fields[1].split(";");
+    let which = fields[0].byteAt(0) - 48;
+    let allocSize = [16384, 262144, 16384, 32768, 16384, 16384][which];
+    let version = [1, 1, 4, 6, 1, 1][which];
+    # the third database has a random identifier, and when the last one gets a newer version, upstream writes what is on
+    # its stack into the main header
+    let start = [0, 0, 0, 12288, 0, 4096][which];
+    let path = joinPath(folder, "blk_" + fields[0] + ".db");
+    let numbers = Numbers(1000 + which);
+    var blocks = SingleFileBlockManager(manager, files, path, StorageManagerOptions(allocSize, 8, version));
+    blocks.createNewDatabase();
+    var different = 0;
+    let first = "new" + hashOf(files, path, start);
+    if (first != wanted[0]) {
+        print(path + ": " + first + " but the reference has " + wanted[0]);
+        different = 1;
+    }
+    var data: list[int] = [];
+    var uses: dict[int, int] = {};
+    var chains: list[Chain] = [];
+    let steps = if (wanted.length() - 2 < stepCount) { wanted.length() - 2 } else { stepCount };
+    for (step in 0..steps) {
+        let metadata = metadataOf(blocks);
+        let gone = if (data.length() == 0) { 0 } else { numbers.below(data.length() + 1) / 2 };
+        for (i in 0..gone) {
+            let k = numbers.below(data.length());
+            let id = data[k];
+            blocks.markBlockAsModified(id);
+            uses[id] = uses[id] - 1;
+            if (uses[id] == 0) {
+                data[k] = data[data.length() - 1];
+                data.pop();
+            }
+        }
+        let more = numbers.below(if (which == 4) { 40 } else { 8 });
+        for (i in 0..more) {
+            let isPart = numbers.below(2) == 1;
+            let id = if (isPart) { blocks.newBlockIdForCheckpoint() } else { blocks.newBlockId() };
+            if (not isPart and numbers.below(3) == 0) {
+                blocks.markBlockAsModified(id);
+                continue;
+            }
+            let pin = manager.allocateBlock(MEMORY_TAG_BASE_TABLE, blocks, false);
+            fillMemory(pin.ptr(), id % 251, blocks.blockSize());
+            let handle = pin.blockHandle();
+            safe {
+                pin.destroy();
+                let written = blocks.convertToPersistent(id, handle);
+            }
+            if (not isPart) {
+                blocks.markBlockAsCheckpointed(id);
+            }
+            data.push(id);
+            uses[id] = 1;
+            if (numbers.below(4) == 0) {
+                blocks.increaseBlockReferenceCount(id);
+                uses[id] = uses[id] + 1;
+                if (numbers.below(3) == 0) {
+                    blocks.increaseBlockReferenceCount(id);
+                    uses[id] = uses[id] + 1;
+                }
+            }
+        }
+        var kept: list[Chain] = [];
+        for (chain in chains) {
+            if (numbers.below(3) == 0) {
+                metadata.clearModifiedBlocks(chain.pointers);
+                kept.push(chain);
+            }
+        }
+        chains = kept;
+        let chainCount = 1 + numbers.below(3);
+        for (i in 0..chainCount) {
+            let chain = newChain(blocks, numbers, if (which == 4) { 3000 } else { 600 });
+            chains.push(chain);
+        }
+        let header = DatabaseHeader();
+        let last: Chain = chains[chains.length() - 1];
+        safe {
+            header.setMetaBlock(last.root.position);
+            if (which == 5 and step == 10) {
+                blocks.options.setStorageVersion(4);
+            }
+        }
+        blocks.writeHeader(header);
+        if (numbers.below(2) == 1) {
+            blocks.truncateFile();
+        }
+        var got = hashOf(files, path, start) + " " + blocks.totalBlockCount().to_string() + " "
+            + blocks.freeBlockCount().to_string() + " " + metadata.blockCount().to_string();
+        if (numbers.below(5) == 0) {
+            blocks.closeFile();
+            blocks = SingleFileBlockManager(manager, files, path, StorageManagerOptions(-1, 8));
+            blocks.loadExistingDatabase();
+            got = got + " r" + blocks.freeBlockCount().to_string();
+        }
+        let bad = countBad(blocks, chains);
+        if (bad > 0) {
+            got = got + " BAD" + bad.to_string();
+        }
+        if (got != wanted[step + 1]) {
+            print(path + " step " + step.to_string() + ": " + got + " but the reference has " + wanted[step + 1]);
+            different = different + 1;
+        }
+    }
+    if (steps == wanted.length() - 2) {
+        var info = "";
+        let metadata = metadataOf(blocks);
+        let all = metadata.metadataInfo();
+        for (block in all) {
+            info = info + block.blockId.to_string() + ":" + block.freeList.length().to_string() + " ";
+        }
+        expectEq(info, fields[2], "metadata info");
+        expectEq(blocks.options.versionNumber, [64, 64, 65, 67, 64, 65][which], "version number");
+    }
+    blocks.closeFile();
+    return different;
+}
+
+@test
+func test_checkpoints() {
+    let files = createLocalFileSystem();
+    let folder = joinPath(joinPath(environmentVariable("LOUP_DUCKDB_SCRATCH"), "tmp"), "block_files");
+    files.removeDirectory(folder, None);
+    files.createDirectory(folder, None);
+    let pool = BufferPool(1099511627776);
+    let manager = StandardBufferManager(pool, files);
+    # interpreted, a hash of a file takes a second
+    let isFast = hasThreads();
+    let lines = textOfFile(FILE, 1000000).split("\n");
+    var different = 0;
+    for (i in 0..6) {
+        if (isFast or i == 0) {
+            different = different + runCase(manager, files, folder, lines[i], if (isFast) { 1000 } else { 1 });
+        }
+    }
+    files.removeDirectory(folder, None);
+    expectEq(different, 0, "steps that differ");
+    if (isFast) {
+        # the interpreter does not run a finalizer that another one leads to
+        expectEq(manager.usedMemory(), 0, "used memory");
+    }
+}
+
+func messageOf(run: func(): void): string {
+    try {
+        run();
+    } catch (DuckDBException as e) {
+        return e.message;
+    }
+    return "";
+}
+
+@test
+func test_versions() {
+    expectEq(storageVersionName(1, true), "v1.0.0+", "old");
+    expectEq(storageVersionName(4, true), "v1.2.0+", "v1.2");
+    expectEq(storageVersionName(4, false), "v1.2.0", "v1.2 without +");
+    expectEq(storageVersionName(99, true), "--UNKNOWN--", "unknown");
+    expectEq(serializationVersionOf("latest"), 7, "latest");
+    expectEq(storageVersionOf("v0.0.0"), -1, "no such release");
+    expect(releasesOfStorageVersion(64).starts_with("v0.9.0, "), "releases");
+    expect(unsupportedStorageVersion(51).message.index_of("created with DuckDB version v0.8.0 or v0.8.1.") >= 0,
+        "an old file");
+    expect(unsupportedStorageVersion(100).message.index_of("created with a newer version of DuckDB.") >= 0,
+        "a new file");
+    expectEq(messageOf(func(): void { verifyBlockAllocSize(16385); }),
+        "the block size must be a power of two, got 16385", "size");
+    expectEq(messageOf(func(): void { verifyBlockAllocSize(8192); }),
+        "the block size must be greater or equal than the minimum block size of 16384, got 8192", "size");
+    expectEq(messageOf(func(): void { verifyBlockAllocSize(524288); }),
+        "the block size must be lesser or equal than the maximum block size of 262144, got 524288", "size");
+    expectEq(messageOf(func(): void { verifyBlockHeaderSize(9); }),
+        "the block size must a multiple of 8, got 9", "header size");
+}

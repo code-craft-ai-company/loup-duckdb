@@ -1,0 +1,736 @@
+@mode(host.dual)
+
+# The blocks of a database file: which are free, which will be, and the headers that make a checkpoint count.
+# Upstream: src/storage/single_file_block_manager.cpp, src/include/duckdb/storage/single_file_block_manager.hpp.
+# The headers are in database_header.loup. What upstream looks up in the database is in StorageManagerOptions, and
+# what it tells the storage manager (the version of the file) can be read there once the file is open.
+# Not ported here yet: encryption (E13.45).
+#
+# A block is in one of these places. Free ones are in `freeBlocks`. One that was given out is in `newlyUsed` until a
+# checkpoint has it; the free list that is written still names it, for a file that is opened again does not know it. One
+# that the last checkpoint has and the next one does not is in `modified`: a crash must find it as it was. When it is
+# free after that and somebody still has a handle of it, it waits in `freeInUse`.
+
+from common.checksum import (checksum);
+from common.engine_enums import (CHECKPOINT_ABORT_DEBUG_ABORT_AFTER_FREE_LIST_WRITE, STORAGE_BLOCK_PREFETCH_NEVER,
+    STORAGE_BLOCK_PREFETCH_REMOTE_ONLY);
+from common.exception import (CatalogException, FatalException, InternalException, InvalidInputException, IOException);
+from common.file_buffer import (FileBuffer, FILE_BUFFER_TYPE_MANAGED_BUFFER);
+from common.file_open_flags import (FILE_FLAGS_DIRECT_IO, FILE_FLAGS_FILE_CREATE, FILE_FLAGS_MULTI_CLIENT_ACCESS,
+    FILE_FLAGS_NULL_IF_NOT_EXISTS, FILE_FLAGS_PARALLEL_ACCESS, FILE_FLAGS_READ, FILE_FLAGS_WRITE, FILE_LOCK_READ,
+    FILE_LOCK_WRITE, FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem);
+from common.allocator import (Allocator, defaultAllocator);
+from common.numeric import (uint64ToString);
+from common.random_engine import (RandomEngine);
+from common.serializer.memory_stream import (readHalfWord, readWord, writeHalfWord, writeWord);
+from common.sorted_int_set import (SortedIntSet);
+from common.unordered_int_map import (UnorderedIntMap);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+from platform.allocator import (allocateBytes, freeBytes);
+from platform.thread import (Lock);
+from storage.block_pointer import (MetaBlockPointer);
+from storage.buffer.block_handle import (Block, BlockManager, BufferManager);
+from storage.database_header import (checkMagicBytes, DatabaseHeader, DEPRECATED_VERSION_NUMBER,
+    MainHeader, readMainHeader, unsupportedStorageVersion);
+from storage.metadata.metadata_manager import (MetadataHandle, MetadataManager, metadataOf);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.metadata.metadata_writer import (MetadataWriter);
+from storage.storage_info import (DEFAULT_BLOCK_HEADER_SIZE, FILE_HEADER_SIZE, INVALID_BLOCK,
+    LATEST_SERIALIZATION_VERSION, VERSION_NUMBER);
+from storage.storage_options import (StorageManagerOptions);
+from storage.storage_versions import (storageVersionName, storageVersionOf);
+
+## Where block 0 is.
+const BLOCK_START: int = 12288;
+## The first version with a database identifier in every file.
+const VERSION_WITH_IDENTIFIER: int = 67;
+
+## Writes into metadata blocks that were set aside before.
+class FreeListBlockWriter : MetadataWriter {
+    let handles: list[MetadataHandle];
+    var index: int = 0;
+
+    pub func constructor(manager: MetadataManager, handles: list[MetadataHandle]) {
+        super(manager);
+        this.handles = handles;
+    }
+
+    pub override modifier func nextHandle(): MetadataHandle {
+        if (this.index >= this.handles.length()) {
+            throw InternalException("Free List Block Writer ran out of blocks, this means not enough blocks were "
+                + "allocated up front (" + this.handles.length().to_string() + " total allocated)");
+        }
+        let handle: MetadataHandle = this.handles[this.index];
+        this.index = this.index + 1;
+        return handle;
+    }
+}
+
+pub class SingleFileBlockManager : BlockManager {
+    let files: FileSystem;
+    pub let path: string;
+    pub let options: StorageManagerOptions;
+    let allocator: Allocator;
+    var file: FileHandle?;
+    let headerBuffer: FileBuffer;
+    ## 0 or 1: which of the two database headers is that of the last checkpoint.
+    var activeHeader: int = 0;
+    var metaBlockPosition: int = INVALID_BLOCK;
+    var freeListPosition: int = INVALID_BLOCK;
+    ## The next block when there is no free one.
+    var maxBlock: int = 0;
+    pub var iterationCount: int = 0;
+    let lock: Lock;
+    let freeBlocks: SortedIntSet;
+    let freeInUse: SortedIntSet;
+    let newlyUsed: SortedIntSet;
+    let modified: SortedIntSet;
+    ## The blocks with more than one user in the file, and how many: markBlockAsModified counts them down.
+    let multiUse: UnorderedIntMap;
+
+    pub func constructor(bufferManager: BufferManager, files: FileSystem, path: string,
+        options: StorageManagerOptions) {
+        super(bufferManager, options.blockAllocSize, options.blockHeaderSize);
+        this.files = files;
+        this.path = path;
+        this.options = options;
+        this.allocator = defaultAllocator();
+        this.file = None;
+        this.headerBuffer = FileBuffer(defaultAllocator(), FILE_BUFFER_TYPE_MANAGED_BUFFER,
+            FILE_HEADER_SIZE - options.blockHeaderSize, options.blockHeaderSize);
+        this.lock = Lock();
+        this.freeBlocks = SortedIntSet();
+        this.freeInUse = SortedIntSet();
+        this.newlyUsed = SortedIntSet();
+        this.modified = SortedIntSet();
+        this.multiUse = UnorderedIntMap();
+    }
+
+    func openFile(): FileHandle {
+        match (this.file) {
+            Some(file) => { return file; }
+            None => {}
+        }
+        throw InternalException("The database file \"" + this.path + "\" is not open");
+    }
+
+    ## The end of ~SingleFileBlockManager.
+    pub safe func closeFile() {
+        let me = this;
+        me.release();
+        match (me.file) {
+            Some(file) => { file.close(); }
+            None => {}
+        }
+        me.file = None;
+    }
+
+    ## GetFileFlags
+    pub func fileFlags(isNew: bool): FileOpenFlags {
+        var flags = FILE_FLAGS_READ | FILE_FLAGS_PARALLEL_ACCESS | FILE_FLAGS_MULTI_CLIENT_ACCESS;
+        if (this.options.isReadOnly) {
+            flags = flags | FILE_FLAGS_NULL_IF_NOT_EXISTS;
+        } else {
+            flags = flags | FILE_FLAGS_WRITE;
+        }
+        if (isNew) {
+            flags = flags | FILE_FLAGS_FILE_CREATE;
+        }
+        if (this.options.usesDirectIo) {
+            flags = flags | FILE_FLAGS_DIRECT_IO;
+        }
+        return FileOpenFlags(flags, if (this.options.isReadOnly) { FILE_LOCK_READ } else { FILE_LOCK_WRITE });
+    }
+
+    ## GetVersionNumber: that of files of the storage version.
+    pub func versionNumber(): int {
+        let version = this.options.storageVersion;
+        if (version < 4) {
+            return VERSION_NUMBER;
+        }
+        return storageVersionOf(storageVersionName(version, false));
+    }
+
+    pub safe func createNewDatabase() {
+        let me = this;
+        let options = me.options;
+        me.file = Some(me.files.openFile(me.path, me.fileFlags(true)));
+        let buffer = me.headerBuffer;
+        buffer.clear();
+        options.setVersionNumber(me.versionNumber());
+        let isRandom = options.versionNumber >= VERSION_WITH_IDENTIFIER;
+        makeIdentifier(options, isRandom);
+        let main = MainHeader(options.versionNumber, options.identifierLow, options.identifierHigh);
+        main.store(buffer.buffer);
+        me.checksumAndWrite(buffer, 0, true);
+
+        let header = DatabaseHeader();
+        header.setBlocks(0, me.blockAllocSize);
+        header.setSerializationCompatibility(options.storageVersion);
+        for (i in 1..3) {
+            header.store(buffer.buffer);
+            me.checksumAndWrite(buffer, FILE_HEADER_SIZE * i);
+        }
+        me.openFile().sync();
+        # so the first checkpoint goes to the first header
+        me.iterationCount = 0;
+        me.activeHeader = 1;
+        me.maxBlock = 0;
+    }
+
+    pub safe func loadExistingDatabase() {
+        let me = this;
+        let options = me.options;
+        me.file = me.files.tryOpenFile(me.path, me.fileFlags(false), None);
+        let isOpen = match (me.file) { Some(file) => true, None => false };
+        if (not isOpen) {
+            throw IOException("Cannot open database \"" + me.path + "\" in read-only mode: database does not exist");
+        }
+        checkMagicBytes(me.openFile());
+        let buffer = me.headerBuffer;
+        me.readAndChecksum(buffer, 0, true);
+        let main = readMainHeader(buffer.internalBuffer + DEFAULT_BLOCK_HEADER_SIZE);
+        options.setDbIdentifier(main.identifierLow, main.identifierHigh);
+        if (main.isEncrypted) {
+            throw CatalogException("Cannot open encrypted database \"" + me.path + "\" without a key");
+        }
+        options.setVersionNumber(main.versionNumber);
+
+        let first = DatabaseHeader();
+        me.readAndChecksum(buffer, FILE_HEADER_SIZE);
+        first.load(main, buffer.buffer);
+        let second = DatabaseHeader();
+        me.readAndChecksum(buffer, FILE_HEADER_SIZE * 2);
+        second.load(main, buffer.buffer);
+        let isFirst = first.iteration > second.iteration;
+        if (main.versionNumber == DEPRECATED_VERSION_NUMBER) {
+            throw unsupportedStorageVersion(if (isFirst) {
+                first.serializationCompatibility
+            } else {
+                second.serializationCompatibility
+            });
+        }
+        if (isFirst) {
+            me.activeHeader = 0;
+            me.start(first);
+        } else {
+            me.activeHeader = 1;
+            me.start(second);
+        }
+        me.loadFreeList();
+    }
+
+    ## Initialize
+    safe func start(header: DatabaseHeader) {
+        let me = this;
+        let options = me.options;
+        let version = header.serializationCompatibility;
+        me.freeListPosition = header.freeList;
+        me.metaBlockPosition = header.metaBlock;
+        me.iterationCount = header.iteration;
+        me.maxBlock = header.blockCount;
+        if (options.storageVersion < 0) {
+            options.setStorageVersion(version);
+        } else if (options.storageVersion < version) {
+            throw InvalidInputException("Error opening \"" + me.path + "\": cannot initialize database with storage "
+                + "version " + options.storageVersion.to_string() + " - which is lower than what the database itself "
+                + "uses (" + version.to_string()
+                + "). The storage version of an existing database cannot be lowered.");
+        }
+        if (version > LATEST_SERIALIZATION_VERSION) {
+            throw InvalidInputException("Error opening \"" + me.path + "\": file was written with a storage version "
+                + "greater than the latest version supported by this DuckDB instance. Try opening the file with a "
+                + "newer version of DuckDB.");
+        }
+        if (me.blockAllocSize >= 0 and me.blockAllocSize != header.blockAllocSize) {
+            throw InvalidInputException("Error opening \"" + me.path + "\": cannot initialize the same database with a "
+                + "different block size: provided block size: " + me.blockAllocSize.to_string()
+                + ", file block size: " + uint64ToString(header.blockAllocSize));
+        }
+        me.blockAllocSize = header.blockAllocSize;
+    }
+
+    safe func loadFreeList() {
+        let me = this;
+        if (me.freeListPosition == -1) {
+            return;
+        }
+        let metadata = metadataOf(me);
+        let reader = MetadataReader(metadata, MetaBlockPointer(position = me.freeListPosition, offset = 0), None, true);
+        me.freeBlocks.clear();
+        let freeCount = readWord(reader);
+        for (i in 0..freeCount) {
+            me.freeBlocks.insert(readWord(reader));
+        }
+        me.multiUse.clear();
+        let multiUseCount = readWord(reader);
+        for (i in 0..multiUseCount) {
+            let id = readWord(reader);
+            me.multiUse.set(id, readHalfWord(reader));
+        }
+        metadata.read(reader);
+        metadata.markBlocksAsModified();
+    }
+
+    # ---- the checksums
+
+    ## CheckChecksum of `size` bytes behind the header at `a`. An encrypted file has more in the header than the
+    ## checksum, `delta` bytes in front of it; the main header is not encrypted and has none of that.
+    func checkChecksum(a: int, size: int, isMain: bool, location: int) {
+        let delta = if (isMain) { 0 } else { this.blockHeaderSize - DEFAULT_BLOCK_HEADER_SIZE };
+        let stored = load64(a + delta);
+        let computed = if (isMain) {
+            checksum(a + DEFAULT_BLOCK_HEADER_SIZE, size + this.blockHeaderSize - DEFAULT_BLOCK_HEADER_SIZE)
+        } else {
+            checksum(a + this.blockHeaderSize, size)
+        };
+        if (stored != computed) {
+            throw IOException("Corrupt database file: computed checksum " + uint64ToString(computed)
+                + " does not match stored checksum " + uint64ToString(stored) + " in block at location "
+                + location.to_string());
+        }
+    }
+
+    func readAndChecksum(buffer: FileBuffer, location: int, isMain: bool = false) {
+        let file = this.openFile();
+        buffer.read(file, location);
+        this.checkChecksum(buffer.internalBuffer, buffer.size, isMain, location);
+    }
+
+    func checksumAndWrite(buffer: FileBuffer, location: int, isMain: bool = false) {
+        let delta = this.blockHeaderSize - DEFAULT_BLOCK_HEADER_SIZE;
+        let start = buffer.internalBuffer;
+        if (isMain and delta > 0) {
+            for (i in 0..buffer.size / 8) {
+                store64(start + DEFAULT_BLOCK_HEADER_SIZE + i * 8, load64(buffer.buffer + i * 8));
+            }
+            fillMemory(start + DEFAULT_BLOCK_HEADER_SIZE + buffer.size, 0, delta);
+            store64(start, checksum(start + DEFAULT_BLOCK_HEADER_SIZE, buffer.size + delta));
+        } else {
+            store64(start + delta, checksum(buffer.buffer, buffer.size));
+        }
+        let file = this.openFile();
+        buffer.write(file, location);
+    }
+
+    # ---- which blocks are free
+
+    pub override func isRootBlock(root: MetaBlockPointer): bool { return root.position == this.metaBlockPosition; }
+
+    ## GetFreeBlockIdInternal
+    safe func takeFreeBlock(isPartOfCheckpoint: bool): int {
+        let me = this;
+        me.lock.acquire();
+        var id = me.maxBlock;
+        if (me.freeBlocks.isEmpty()) {
+            me.maxBlock = id + 1;
+        } else {
+            id = me.freeBlocks.at(0);
+            me.freeBlocks.remove(id);
+        }
+        if (not isPartOfCheckpoint) {
+            me.newlyUsed.insert(id);
+        }
+        let isRegistered = me.blockIsRegistered(id);
+        me.lock.release();
+        if (isRegistered) {
+            throw InternalException("Free block " + id.to_string() + " is already registered");
+        }
+        return id;
+    }
+
+    pub override func newBlockId(): int { return this.takeFreeBlock(false); }
+    pub override func newBlockIdForCheckpoint(): int { return this.takeFreeBlock(true); }
+
+    pub override func peekFreeBlockId(): int {
+        this.lock.acquire();
+        let id = if (this.freeBlocks.isEmpty()) { this.maxBlock } else { this.freeBlocks.at(0) };
+        this.lock.release();
+        return id;
+    }
+
+    pub override func markBlockAsCheckpointed(blockId: int) {
+        this.lock.acquire();
+        this.newlyUsed.remove(blockId);
+        this.lock.release();
+    }
+
+    pub override safe func markBlockAsUsed(blockId: int) {
+        let me = this;
+        me.lock.acquire();
+        if (me.maxBlock <= blockId) {
+            while (me.maxBlock < blockId) {
+                me.freeBlocks.insert(me.maxBlock);
+                me.maxBlock = me.maxBlock + 1;
+            }
+            me.maxBlock = me.maxBlock + 1;
+        } else if (me.freeBlocks.contains(blockId)) {
+            me.freeBlocks.remove(blockId);
+        } else {
+            me.addUser(blockId);
+        }
+        me.lock.release();
+    }
+
+    ## IncreaseBlockReferenceCountInternal
+    func addUser(blockId: int) {
+        let users = if (this.multiUse.contains(blockId)) { this.multiUse.at(blockId) } else { 1 };
+        this.multiUse.set(blockId, users + 1);
+    }
+
+    pub override func increaseBlockReferenceCount(blockId: int) {
+        this.lock.acquire();
+        this.addUser(blockId);
+        this.lock.release();
+    }
+
+    pub override func markBlockAsModified(blockId: int) {
+        this.lock.acquire();
+        try {
+            if (this.multiUse.contains(blockId)) {
+                let users = this.multiUse.at(blockId) - 1;
+                if (users <= 1) {
+                    this.multiUse.remove(blockId);
+                } else {
+                    this.multiUse.set(blockId, users);
+                }
+                return;
+            }
+            if (this.modified.contains(blockId)) {
+                throw InternalException("MarkBlockAsModified called with already modified block id "
+                    + blockId.to_string());
+            }
+            if (this.freeBlocks.contains(blockId)) {
+                throw InternalException("MarkBlockAsModified called with already freed block id "
+                    + blockId.to_string());
+            }
+            if (this.newlyUsed.contains(blockId)) {
+                this.newlyUsed.remove(blockId);
+                this.addFreeBlock(blockId);
+            } else {
+                this.modified.insert(blockId);
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## AddFreeBlock: whether nobody has a handle of the block. When somebody has, blockHasGone frees it. With the lock.
+    func addFreeBlock(blockId: int): bool {
+        if (this.blockIsRegistered(blockId)) {
+            this.freeInUse.insert(blockId);
+            return false;
+        }
+        this.freeBlocks.insert(blockId);
+        return true;
+    }
+
+    pub override modifier func blockHasGone(blockId: int) {
+        this.lock.acquire();
+        if (this.freeInUse.contains(blockId)) {
+            this.freeInUse.remove(blockId);
+            this.freeBlocks.insert(blockId);
+        }
+        this.lock.release();
+    }
+
+    pub override func metaBlock(): int { return this.metaBlockPosition; }
+
+    pub override func totalBlockCount(): int {
+        this.lock.acquire();
+        let count = this.maxBlock;
+        this.lock.release();
+        return count;
+    }
+
+    pub override func freeBlockCount(): int {
+        this.lock.acquire();
+        let count = this.freeBlocks.size();
+        this.lock.release();
+        return count;
+    }
+
+    ## VerifyBlocks: every block has users, or is free.
+    pub override func verifyBlocks(usage: UnorderedIntMap) {
+        this.lock.acquire();
+        try {
+            let known = SortedIntSet();
+            for (id in usage.keys()) {
+                let users = usage.at(id);
+                if (id >= this.maxBlock) {
+                    throw InternalException("Block " + id.to_string()
+                        + " is used, but it is bigger than the max block " + this.maxBlock.to_string());
+                }
+                known.insert(id);
+                if (users > 1) {
+                    if (not this.multiUse.contains(id)) {
+                        throw InternalException("Block " + id.to_string() + " was used " + users.to_string()
+                            + " times, but not present in multi_use_blocks");
+                    }
+                    let counted = this.multiUse.at(id);
+                    if (counted != users) {
+                        throw InternalException("Block " + id.to_string() + " was used " + users.to_string()
+                            + " times, but multi_use_blocks says it is used " + counted.to_string() + " times");
+                    }
+                } else if (this.freeBlocks.contains(id)) {
+                    throw InternalException("Block " + id.to_string()
+                        + " was used, but it is present in the free list");
+                }
+            }
+            insertAll(known, this.newlyUsed);
+            insertAll(known, this.freeBlocks);
+            insertAll(known, this.freeInUse);
+            if (known.size() != this.maxBlock) {
+                var missing: list[int] = [];
+                for (i in 0..this.maxBlock) {
+                    if (not known.contains(i)) {
+                        missing.push(i);
+                    }
+                }
+                throw InternalException("Block verification failed - blocks \"" + joinIds(missing)
+                    + "\" were not found as being used OR marked as free\nMax block: " + this.maxBlock.to_string()
+                    + "\nBlock usage: " + joinIds(usage.keys()) + "\nFree list: " + joinIds(this.freeBlocks.values())
+                    + "\nMulti-use blocks: " + joinIds(this.multiUse.keys()) + "\nNewly used blocks: "
+                    + joinIds(this.newlyUsed.values()));
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    # ---- the blocks
+
+    pub override func inMemory(): bool { return false; }
+
+    pub override func isRemote(): bool { return not this.openFile().onDiskFile(); }
+
+    pub override func prefetches(): bool {
+        let when = this.options.blockPrefetch;
+        if (when == STORAGE_BLOCK_PREFETCH_NEVER) {
+            return false;
+        }
+        return when != STORAGE_BLOCK_PREFETCH_REMOTE_ONLY or this.isRemote();
+    }
+
+    pub override func convertBlock(blockId: int, source: FileBuffer): Block {
+        let block = Block(this.allocator, blockId, 0, this.blockHeaderSize);
+        block.takeFrom(source, this.blockHeaderSize);
+        return block;
+    }
+
+    pub override func createBlock(blockId: int, source: FileBuffer?): Block {
+        let block = match (source) {
+            Some(buffer) => this.convertBlock(blockId, buffer),
+            None => Block(this.allocator, blockId, this.blockSize(), this.blockHeaderSize)
+        };
+        block.initialize(this.options.debugInitialize);
+        return block;
+    }
+
+    ## GetBlockLocation
+    func locationOf(blockId: int): int { return BLOCK_START + blockId * this.blockAllocSize; }
+
+    pub override func readBlock(block: Block) { this.readAndChecksum(block, this.locationOf(block.id)); }
+
+    pub override func readBlocks(buffer: FileBuffer, startBlock: int, count: int) {
+        let file = this.openFile();
+        buffer.read(file, this.locationOf(startBlock));
+        for (i in 0..count) {
+            let start = buffer.internalBuffer + i * this.blockAllocSize;
+            # upstream names the address in the error, which says nothing
+            this.checkChecksum(start, this.blockSize(), false, this.locationOf(startBlock + i));
+        }
+    }
+
+    pub override func writeBlock(buffer: FileBuffer, blockId: int) {
+        this.checksumAndWrite(buffer, this.locationOf(blockId));
+    }
+
+    pub override func fileSync() { this.openFile().sync(); }
+
+    pub override safe func truncateFile() {
+        let me = this;
+        me.lock.acquire();
+        try {
+            let before = me.maxBlock;
+            while (me.freeBlocks.contains(me.maxBlock - 1)) {
+                me.maxBlock = me.maxBlock - 1;
+                me.freeBlocks.remove(me.maxBlock);
+            }
+            if (me.maxBlock < before) {
+                me.openFile().truncate(me.locationOf(me.maxBlock));
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    # ---- the end of a checkpoint
+
+    ## GetFreeListBlocks: metadata blocks for the free list. They are taken before it is written, so it does not name
+    ## them. With each the list may grow, by the block they are in.
+    func freeListBlocks(): list[MetadataHandle] {
+        let metadata = metadataOf(this);
+        let room = metadata.metadataBlockSize() - 8;
+        var out: list[MetadataHandle] = [];
+        var allocated = 0;
+        while (true) {
+            this.lock.acquire();
+            let freeCount = this.freeBlocks.size() + this.modified.size() + this.freeInUse.size()
+                + this.newlyUsed.size();
+            let multiUseCount = this.multiUse.count;
+            this.lock.release();
+            let total = 8 + 8 * freeCount + 8 + 12 * multiUseCount + 8 + 16 * metadata.blockCount();
+            if (total < allocated) {
+                break;
+            }
+            let handle = metadata.allocateHandle();
+            out.push(handle);
+            allocated = allocated + room;
+        }
+        return out;
+    }
+
+    ## The free list, for a file that is opened again.
+    func writeFreeList(metadata: MetadataManager, handles: list[MetadataHandle], freeBlocks: SortedIntSet): int {
+        let writer = FreeListBlockWriter(metadata, handles);
+        var position = 0;
+        safe {
+            let start = writer.metaPointer();
+            position = start.position;
+        }
+        writeWord(writer, freeBlocks.size());
+        for (id in freeBlocks.values()) {
+            writeWord(writer, id);
+        }
+        var multiUse: list[int] = [];
+        for (id in this.multiUse.keys()) {
+            if (not this.newlyUsed.contains(id)) {
+                multiUse.push(id);
+            }
+        }
+        writeWord(writer, multiUse.length());
+        for (id in multiUse) {
+            writeWord(writer, id);
+            writeHalfWord(writer, this.multiUse.at(id));
+        }
+        metadata.write(writer);
+        safe {
+            writer.flush();
+        }
+        return position;
+    }
+
+    pub override safe func writeHeader(header: DatabaseHeader) {
+        let me = this;
+        let target = header;
+        let options = me.options;
+        let handles = me.freeListBlocks();
+        let metadata = metadataOf(me);
+        metadata.markBlocksAsModified();
+
+        me.lock.acquire();
+        let freed = SortedIntSet();
+        try {
+            me.iterationCount = me.iterationCount + 1;
+            target.setIteration(me.iterationCount);
+            let freeBlocks = me.freeBlocks.copy();
+            for (id in me.modified.values()) {
+                freeBlocks.insert(id);
+                if (me.addFreeBlock(id)) {
+                    freed.insert(id);
+                }
+            }
+            insertAll(freeBlocks, me.newlyUsed);
+            me.modified.clear();
+            target.setFreeList(me.writeFreeList(metadata, handles, freeBlocks));
+        } finally {
+            me.lock.release();
+        }
+        metadata.flush();
+        target.setBlocks(me.totalBlockCount(), me.blockAllocSize);
+        target.setSerializationCompatibility(options.storageVersion);
+        if (options.checkpointAbort == CHECKPOINT_ABORT_DEBUG_ABORT_AFTER_FREE_LIST_WRITE) {
+            throw FatalException("Checkpoint aborted after free list write because of PRAGMA checkpoint_abort flag");
+        }
+
+        # all that the header leads to must be on the disk before the header is
+        let file = me.openFile();
+        file.sync();
+        let buffer = me.headerBuffer;
+        buffer.clear();
+        if (options.versionNumber == 64 and options.storageVersion >= 4) {
+            # the file is of a newer version from now on
+            options.setVersionNumber(65);
+            let main = MainHeader(65, 0, 0);
+            main.store(buffer.buffer);
+            me.checksumAndWrite(buffer, 0);
+            buffer.clear();
+        }
+        target.store(buffer.buffer);
+        me.checksumAndWrite(buffer, if (me.activeHeader == 1) { FILE_HEADER_SIZE } else { FILE_HEADER_SIZE * 2 });
+        me.activeHeader = 1 - me.activeHeader;
+        file.sync();
+        me.trimFreeBlocks(freed);
+    }
+
+    ## TrimFreeBlocks: tells the file system that nobody needs what is in these.
+    func trimFreeBlocks(blocks: SortedIntSet) {
+        if (not this.options.trimsFreeBlocks) {
+            return;
+        }
+        let file = this.openFile();
+        this.lock.acquire();
+        try {
+            var i = 0;
+            let count = blocks.size();
+            while (i < count) {
+                let first = blocks.at(i);
+                if (not this.freeBlocks.contains(first)) {
+                    i = i + 1;
+                    continue;
+                }
+                var last = first;
+                i = i + 1;
+                while (i < count and blocks.at(i) == last + 1 and this.freeBlocks.contains(last + 1)) {
+                    last = last + 1;
+                    i = i + 1;
+                }
+                file.trim(this.locationOf(first), (last + 1 - first) * this.blockAllocSize);
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+}
+
+func insertAll(target: SortedIntSet, source: SortedIntSet) {
+    for (id in source.values()) {
+        target.insert(id);
+    }
+}
+
+func joinIds(ids: list[int]): string {
+    var out = "";
+    for (id in ids) {
+        out = if (out == "") { id.to_string() } else { out + ", " + id.to_string() };
+    }
+    return out;
+}
+
+## GenerateDBIdentifier
+safe func makeIdentifier(target: StorageManagerOptions, isRandom: bool) {
+    let options = target;
+    if (not isRandom) {
+        options.setDbIdentifier(0, 0);
+        return;
+    }
+    let a = allocateBytes(16);
+    let engine = RandomEngine();
+    safe {
+        engine.randomData(a, 16);
+    }
+    options.setDbIdentifier(load64(a), load64(a + 8));
+    freeBytes(a, 16);
+}

@@ -1,0 +1,310 @@
+@mode(host.dual)
+
+# A column of lists: for each row where its elements end, its validity, and a column of all elements.
+# Upstream: src/storage/table/list_column_data.cpp.
+
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT);
+from common.exception import (InternalException, NotImplementedException);
+from common.types.logical_type import (LogicalType, nestedChildType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_STRUCT,
+    PHYSICAL_TYPE_UINT64);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (rowIsValid, ValidityMask);
+from common.types.vector import (emptyVector, listBuffer, listChild, UnifiedVectorFormat, Vector, vectorReferring);
+from os.memory import (load64, store64);
+from planner.table_filter import (TableFilter);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.storage_index import (StorageIndex);
+from storage.table.column_data import (ColumnData, SegmentInfoList);
+from storage.table.column_scan import (initializeColumnScan);
+from storage.table.column_segment import (BlockIdVisitor, ColumnAppendState, ColumnFetchState, ColumnScanState,
+    PrefetchState, SCAN_FLAT_VECTOR);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.standard_column_data import (pathOf);
+from storage.table.validity_column_data import (ValidityColumnData);
+from transaction.transaction_data import (TransactionData);
+
+func ubigint(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_UBIGINT); }
+
+pub class ListColumnData : ColumnData {
+    pub let validity: ValidityColumnData;
+    pub let child: ColumnData;
+
+    pub func constructor(info: DataTableInfo, columnIndex: int, valueType: LogicalType, dataType: int, isPart: bool,
+        validity: ValidityColumnData, child: ColumnData) {
+        super(info, columnIndex, valueType, dataType, isPart);
+        this.validity = validity;
+        this.child = child;
+    }
+
+    pub override safe func setDataType(dataType: int) {
+        let me = this;
+        me.dataType = dataType;
+        this.child.setDataType(dataType);
+        this.validity.setDataType(dataType);
+    }
+
+    ## Upstream has no filters for lists yet.
+    pub override func checkSegment(state: ColumnScanState, filter: TableFilter): int {
+        return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+    }
+
+    ## How many elements the rows have is only an estimate.
+    pub override func initializePrefetch(prefetch: PrefetchState, state: ColumnScanState, rows: int) {
+        super.initializePrefetch(prefetch, state, rows);
+        let validityState = state.children[0];
+        this.validity.initializePrefetch(prefetch, validityState, rows);
+        let elements = this.child.count;
+        let each = if (elements > this.count and this.count > 0) { elements / this.count } else { 1 };
+        let childState = state.children[1];
+        this.child.initializePrefetch(prefetch, childState, rows * each);
+    }
+
+    pub override func initializeScan(state: ColumnScanState) {
+        super.initializeScan(state);
+        let validityState = state.children[0];
+        this.validity.initializeScan(validityState);
+        let childState = state.children[1];
+        this.child.initializeScan(childState);
+    }
+
+    ## FetchListOffset: where the elements of a row end.
+    func listEnd(row: int): int {
+        let node = this.segments.ofRow(row);
+        let segment = node.segment;
+        let fetchState = ColumnFetchState();
+        let result = Vector(ubigint(), true, false, 1);
+        segment.fetchRow(fetchState, row - node.rowStart, result, 0);
+        return load64(result.data);
+    }
+
+    safe func setLastOffset(state: ColumnScanState, offset: int) {
+        let target = state;
+        target.lastOffset = offset;
+    }
+
+    pub override func initializeScanWithOffset(state: ColumnScanState, row: int) {
+        if (row == 0) {
+            this.initializeScan(state);
+            return;
+        }
+        super.initializeScanWithOffset(state, row);
+        let validityState = state.children[0];
+        this.validity.initializeScanWithOffset(validityState, row);
+        let start = this.listEnd(row - 1);
+        if (start < this.child.maxEntry()) {
+            let childState = state.children[1];
+            this.child.initializeScanWithOffset(childState, start);
+        }
+        this.setLastOffset(state, start);
+    }
+
+    pub override func scan(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        count: int): int {
+        return this.scanCount(state, result, count);
+    }
+
+    pub override func scanCount(state: ColumnScanState, result: Vector, count: int, resultOffset: int = 0): int {
+        if (resultOffset > 0) {
+            throw InternalException("ListColumnData::ScanCount not supported with result_offset > 0");
+        }
+        if (count == 0) {
+            return 0;
+        }
+        let ends = Vector(ubigint(), true, false, count);
+        let scanned = this.scanSegments(state, ends, count, SCAN_FLAT_VECTOR);
+        let validityState = state.children[0];
+        this.validity.scanCount(validityState, result, count);
+        let first = state.lastOffset;
+        let last = load64(ends.data + (scanned - 1) * 8);
+        var offset = 0;
+        for (i in 0..scanned) {
+            let end = load64(ends.data + i * 8) - first;
+            store64(result.data + i * 16, offset);
+            store64(result.data + i * 16 + 8, end - offset);
+            offset = end;
+        }
+        let elements = last - first;
+        let target = listBuffer(result);
+        target.reserve(elements);
+        if (elements > 0) {
+            let into = target.child;
+            let childState = state.children[1];
+            let physical = into.valueType.internalType();
+            if (physical != PHYSICAL_TYPE_STRUCT and physical != PHYSICAL_TYPE_ARRAY
+                and childState.offsetInColumn + elements > this.child.maxEntry()) {
+                throw InternalException("ListColumnData::ScanCount - internal list scan offset is out of range");
+            }
+            this.child.scanCount(childState, into, elements);
+        }
+        this.setLastOffset(state, last);
+        target.setSize(elements);
+        return scanned;
+    }
+
+    pub override func skip(state: ColumnScanState, count: int) {
+        let validityState = state.children[0];
+        this.validity.skip(validityState, count);
+        # to see how many elements that are
+        let ends = Vector(ubigint(), true, false, count);
+        let scanned = this.scanSegments(state, ends, count, SCAN_FLAT_VECTOR);
+        let last = load64(ends.data + (scanned - 1) * 8);
+        let elements = last - state.lastOffset;
+        if (elements == 0) {
+            return;
+        }
+        this.setLastOffset(state, last);
+        let childState = state.children[1];
+        this.child.skip(childState, elements);
+    }
+
+    pub override func initializeAppend(state: ColumnAppendState) {
+        this.initializeSegmentAppend(state);
+        let validityState = ColumnAppendState();
+        this.validity.initializeAppend(validityState);
+        state.addChild(validityState);
+        let childState = ColumnAppendState();
+        this.child.initializeAppend(childState);
+        state.addChild(childState);
+    }
+
+    pub override func append(stats: BaseStatistics, state: ColumnAppendState, vector: Vector, count: int) {
+        let data = vector.toUnifiedFormat(count);
+        let words = data.validity.words;
+        let start = this.child.maxEntry();
+        let mask = ValidityMask(count);
+        var elements = 0;
+        var isContiguous = true;
+        let ends = allocateBytes(count * 8);
+        try {
+            for (i in 0..count) {
+                let row = data.index(i);
+                if (rowIsValid(words, row)) {
+                    let entry = data.data + row * 16;
+                    if (load64(entry) != elements) {
+                        isContiguous = false;
+                    }
+                    elements = elements + load64(entry + 8);
+                } else {
+                    safe {
+                        mask.setInvalid(i);
+                    }
+                }
+                store64(ends + i * 8, start + elements);
+            }
+            if (elements > 0) {
+                let values = this.elementsOf(vector, data, count, elements, isContiguous);
+                let childState = state.children[1];
+                let childStats = stats.elements();
+                this.child.append(childStats, childState, values, elements);
+            }
+            let all = SelectionVector();
+            let ownData = UnifiedVectorFormat(all, ends, ValidityMask(), PHYSICAL_TYPE_UINT64);
+            this.appendToSegments(stats, state, ownData, count);
+            let validityState = state.children[0];
+            let validityData = ownData.withValidity(mask);
+            this.validity.appendData(stats, validityState, validityData, count);
+        } finally {
+            freeBytes(ends, count * 8);
+        }
+    }
+
+    ## The elements of the lists one after the other.
+    func elementsOf(vector: Vector, data: UnifiedVectorFormat, count: int, elements: int,
+        isContiguous: bool): Vector {
+        let all = listChild(vector);
+        let out = vectorReferring(all);
+        if (isContiguous) {
+            return out;
+        }
+        let sel = selectionWithRoom(elements);
+        var at = 0;
+        for (i in 0..count) {
+            let row = data.index(i);
+            if (rowIsValid(data.validity.words, row)) {
+                let entry = data.data + row * 16;
+                let offset = load64(entry);
+                for (k in 0..load64(entry + 8)) {
+                    sel.set(at, offset + k);
+                    at = at + 1;
+                }
+            }
+        }
+        out.slice(sel, elements);
+        return out;
+    }
+
+    pub override func revertAppend(newCount: int) {
+        this.revertSegments(newCount);
+        this.validity.revertAppend(newCount);
+        if (this.count > 0) {
+            let end = this.listEnd(this.count - 1);
+            this.child.revertAppend(end);
+        }
+    }
+
+    pub override func fetch(state: ColumnScanState, row: int, result: Vector): int {
+        throw NotImplementedException("List Fetch");
+    }
+
+    pub override func update(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector,
+        ids: int, count: int, rowGroupStart: int) {
+        throw NotImplementedException("List Update is not supported.");
+    }
+
+    pub override func updateColumn(transaction: TransactionData, table: StoredTable, path: list[int], values: Vector,
+        ids: int, count: int, depth: int, rowGroupStart: int) {
+        throw NotImplementedException("List Update Column is not supported");
+    }
+
+    pub override func updateStatistics(): BaseStatistics? { return None; }
+
+    pub override func fetchRow(transaction: TransactionData, state: ColumnFetchState, index: StorageIndex, row: int,
+        result: Vector, resultIndex: int) {
+        if (state.children.length() == 0) {
+            let made = ColumnFetchState();
+            state.addChild(made);
+        }
+        let start = if (row == 0) { 0 } else { this.listEnd(row - 1) };
+        let elements = this.listEnd(row) - start;
+        let validityState = state.children[0];
+        this.validity.fetchRow(transaction, validityState, index, row, result, resultIndex);
+        let target = listBuffer(result);
+        store64(result.data + resultIndex * 16, target.size);
+        store64(result.data + resultIndex * 16 + 8, elements);
+        if (elements == 0 or not rowIsValid(result.validity.words, resultIndex)) {
+            return;
+        }
+        let childType = nestedChildType(result.valueType, 0);
+        let values = Vector(childType, true, false, elements);
+        let childState = ColumnScanState();
+        initializeColumnScan(childState, childType);
+        this.child.initializeScanWithOffset(childState, start);
+        this.child.scanCount(childState, values, elements);
+        let all = SelectionVector();
+        target.append(values, all, elements, 0);
+    }
+
+    pub override func visitBlockIds(visitor: BlockIdVisitor) {
+        this.visitOwnBlockIds(visitor);
+        this.validity.visitBlockIds(visitor);
+        this.child.visitBlockIds(visitor);
+    }
+
+    pub override func isPersistent(): bool {
+        return super.isPersistent() and this.validity.isPersistent() and this.child.isPersistent();
+    }
+
+    pub override func hasAnyChanges(): bool {
+        return this.hasChanges() or this.validity.hasAnyChanges() or this.child.hasAnyChanges();
+    }
+
+    pub override func addSegmentInfo(rowGroupIndex: int, path: list[int], out: SegmentInfoList) {
+        this.addOwnSegmentInfo(rowGroupIndex, path, out);
+        let validityPath = pathOf(path, 0);
+        this.validity.addSegmentInfo(rowGroupIndex, validityPath, out);
+        let childPath = pathOf(path, 1);
+        this.child.addSegmentInfo(rowGroupIndex, childPath, out);
+    }
+}

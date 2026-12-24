@@ -817,3 +817,13 @@
 - Open: runs that do not fit into memory (E12.9), unit tests of the sort's parts (E12.22), EXCEPT ALL and INTERSECT ALL
   on windows, partitioned aggregates (E10.11), leaks of the statistics propagator in joins.
 - Next: storage (E13).
+
+## 2026-12-24: Storage, first part (E13) (cloud session)
+
+- Files: `block_pointer`, `storage_versions`, `database_header`, `storage_options`, `single_file_block_manager`,
+  `partial_block_manager` and `metadata/`. `block_files_test` compares whole files with those of the reference library.
+- Columns: `storage/table/column_segment`, `update_segment`, `column_data` and a class for each kind of column (standard,
+  validity, row ids, lists, arrays, structs, geometries), with the uncompressed and constant ways to store a segment.
+  Not tested yet: that comes with row groups and tables, through SQL. `docs/design/storage.md`.
+- `ceil`, `floor`, `trunc` and `round` (E18.21), which `INTERVAL (x) HOUR` needs.
+- Next: row groups, tables, transactions, so that CREATE TABLE and INSERT run; then checkpoints and the WAL.

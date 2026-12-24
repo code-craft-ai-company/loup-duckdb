@@ -1,0 +1,476 @@
+@mode(host.dual)
+
+# Texts: at the front of the block where each one ends, at its back the texts themselves, the first one last. Long
+# ones have a mark there that says where they are: in a block of their own in memory, or in one of the file.
+# Upstream: src/storage/compression/string_uncompressed.cpp, src/include/duckdb/storage/string_uncompressed.hpp,
+# src/include/duckdb/storage/segment/uncompressed.hpp, src/include/duckdb/storage/checkpoint/string_checkpoint_state.hpp
+# and UncompressedStringSegmentState of src/storage/checkpoint/write_overflow_strings_to_disk.cpp. Not ported here yet:
+# the analyzing and compressing half (E13.35).
+
+from common.engine_enums import (MEMORY_TAG_OVERFLOW_STRINGS, STATISTICS_TYPE_GEOMETRY_STATS);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED);
+from common.exception import (InternalException);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR);
+from common.types.selection_vector import (SelectionVector);
+from common.types.string_type import (finalizeString, setString, stringData, stringSize);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (addStringBuffer, emptyString, UnifiedVectorFormat, Vector);
+from common.types.vector_buffer import (VECTOR_BUFFER_TYPE_OPAQUE_BUFFER, VectorBuffer);
+from os.memory import (copyMemory, load32, load64, loadSigned32, store32, store64);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BlockHandle, BlockManager, BufferHandle);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.string_stats import (updateString);
+from storage.storage_info import (INVALID_BLOCK, MAXIMUM_BLOCK);
+from storage.table.column_segment import (BlockIdVisitor, ColumnFetchState, ColumnScanState, ColumnSegment,
+    ColumnSegmentState, CompressedSegmentState, CompressionAppendState, CompressionFunction, pinBlock, PrefetchState,
+    SegmentScanState);
+
+## The size of the texts, and where they end.
+pub const DICTIONARY_HEADER_SIZE: int = 8;
+## The mark of a long text: a block id and an offset.
+pub const BIG_STRING_MARKER_SIZE: int = 12;
+const DEFAULT_STRING_BLOCK_LIMIT: int = 4096;
+
+## GetStringBlockLimit: texts of this size and longer are not in the segment's block.
+pub func stringBlockLimit(blockSize: int): int {
+    let quarter = blockSize / 4 / 8 * 8;
+    return if (quarter < DEFAULT_STRING_BLOCK_LIMIT) { quarter } else { DEFAULT_STRING_BLOCK_LIMIT };
+}
+
+## Where a long text is.
+pub struct OverflowPlace {
+    pub blockId: int;
+    pub offset: int;
+}
+
+## Writes long texts of a segment that goes to the file.
+pub abstract class OverflowStringWriter {
+    pub func constructor() {}
+    pub abstract func writeString(state: UncompressedStringSegmentState, data: int, size: int): OverflowPlace;
+    pub abstract func flush();
+}
+
+pub class UncompressedStringSegmentState : CompressedSegmentState {
+    let lock: Lock;
+    ## The block in memory that takes the next long text, how full it is and how much it has room for.
+    var head: BlockHandle? = None;
+    var headOffset: int = 0;
+    var headSize: int = 0;
+    ## The blocks in memory with long texts, by id.
+    var memoryBlocks: dict[int, BlockHandle] = {};
+    ## Those of the file that were read or written.
+    var handles: dict[int, BlockHandle] = {};
+    pub var writer: OverflowStringWriter? = None;
+    ## The one that the writer writes to.
+    pub var blockManager: BlockManager? = None;
+    pub var onDiskBlocks: list[int] = [];
+
+    pub func constructor() {
+        super();
+        this.lock = Lock();
+    }
+
+    pub safe func setWriter(writer: OverflowStringWriter?, blockManager: BlockManager?) {
+        let me = this;
+        me.writer = writer;
+        me.blockManager = blockManager;
+    }
+
+    pub safe func setOnDiskBlocks(blocks: list[int]) { let me = this; me.onDiskBlocks = blocks; }
+
+    func register(manager: BlockManager, blockId: int): BlockHandle {
+        let usual = manager;
+        match (this.blockManager) {
+            Some(own) => {
+                safe {
+                    return own.registerBlock(blockId);
+                }
+            }
+            None => {}
+        }
+        safe {
+            return usual.registerBlock(blockId);
+        }
+    }
+
+    ## GetHandle
+    pub safe func handleOf(manager: BlockManager, blockId: int): BlockHandle {
+        let me = this;
+        me.lock.acquire();
+        try {
+            match (me.handles.get(blockId)) {
+                Some(known) => { return known; }
+                None => {}
+            }
+            let made = me.register(manager, blockId);
+            me.handles[blockId] = made;
+            return made;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## RegisterBlock: one more block of the file has long texts of this segment.
+    pub safe func addBlock(manager: BlockManager, blockId: int) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.handles.containsKey(blockId)) {
+                throw InternalException("UncompressedStringSegmentState::RegisterBlock - block id "
+                    + blockId.to_string() + " already exists");
+            }
+            let made = me.register(manager, blockId);
+            me.handles[blockId] = made;
+            me.onDiskBlocks.push(blockId);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## GetSegmentInfo
+    pub func info(): string {
+        if (this.onDiskBlocks.length() == 0) {
+            return "";
+        }
+        var ids: list[string] = [];
+        for (id in this.onDiskBlocks) {
+            ids.push(id.to_string());
+        }
+        return "Overflow String Block Ids: " + ids.join(", ");
+    }
+
+    ## FindOverflowBlock
+    pub func memoryBlock(blockId: int): BlockHandle {
+        this.lock.acquire();
+        let found = this.memoryBlocks.get(blockId);
+        this.lock.release();
+        match (found) {
+            Some(block) => { return block; }
+            None => { throw InternalException("The block of a long string is missing"); }
+        }
+    }
+
+    ## WriteStringMemory: a new block when the last one has no room.
+    pub safe func writeToMemory(segment: ColumnSegment, data: int, size: int): OverflowPlace {
+        let me = this;
+        let total = size + 4;
+        let manager = segment.bufferManager;
+        if (me.head.is_none() or me.headOffset + total >= me.headSize) {
+            let blockSize = segment.blockSize();
+            me.headSize = if (total > blockSize) { total } else { blockSize };
+            let made = manager.allocate(MEMORY_TAG_OVERFLOW_STRINGS, me.headSize, false);
+            let block = made.blockHandle();
+            let id = block.blockId();
+            me.lock.acquire();
+            me.memoryBlocks[id] = block;
+            me.lock.release();
+            me.headOffset = 0;
+            me.head = Some(block);
+        }
+        let block = me.head!;
+        let handle = pinBlock(manager, block);
+        let offset = me.headOffset;
+        let to = handle.ptr() + offset;
+        store32(to, size);
+        copyMemory(to + 4, data, size);
+        me.headOffset = offset + total;
+        return OverflowPlace(blockId = block.blockId(), offset = offset);
+    }
+}
+
+## A block that strings of a vector point into. Upstream: ManagedVectorBuffer.
+pub class BufferHandleBuffer : VectorBuffer {
+    pub let handle: BufferHandle;
+
+    pub func constructor(handle: BufferHandle) {
+        super(VECTOR_BUFFER_TYPE_OPAQUE_BUFFER);
+        this.handle = handle;
+    }
+}
+
+pub func stringStateOf(segment: ColumnSegment): UncompressedStringSegmentState {
+    let state = segment.state!;
+    return state as UncompressedStringSegmentState;
+}
+
+## ReadOverflowString: the string_t at `out` becomes the long text there.
+pub func readOverflowString(segment: ColumnSegment, result: Vector, out: int, blockId: int, start: int) {
+    let state = stringStateOf(segment);
+    let manager = segment.bufferManager;
+    if (blockId >= MAXIMUM_BLOCK) {
+        let block = state.memoryBlock(blockId);
+        let handle = pinBlock(manager, block);
+        let a = handle.ptr() + start;
+        let kept = BufferHandleBuffer(handle);
+        addStringBuffer(result, kept);
+        setString(out, a + 4, load32(a));
+        return;
+    }
+    let first = segment.block!;
+    let blocks = first.getBlockManager();
+    let blockSize = segment.blockSize();
+    var block = state.handleOf(blocks, blockId);
+    var handle = pinBlock(manager, block);
+    let size = load32(handle.ptr() + start);
+    var offset = start + 4;
+    var remaining = size;
+    var target = 0;
+    let isLarge = size >= blockSize;
+    if (isLarge) {
+        let room = manager.allocate(MEMORY_TAG_OVERFLOW_STRINGS, size, true);
+        target = room.ptr();
+        let kept = BufferHandleBuffer(room);
+        addStringBuffer(result, kept);
+    } else {
+        target = emptyString(result, out, size);
+    }
+    let text = target;
+    while (remaining > 0) {
+        let space = blockSize - 8 - offset;
+        let count = if (remaining < space) { remaining } else { space };
+        copyMemory(target, handle.ptr() + offset, count);
+        remaining = remaining - count;
+        offset = offset + count;
+        target = target + count;
+        if (remaining > 0) {
+            let next = load64(handle.ptr() + offset);
+            block = state.handleOf(blocks, next);
+            handle = pinBlock(manager, block);
+            offset = 0;
+        }
+    }
+    if (isLarge) {
+        setString(out, text, size);
+    } else {
+        finalizeString(out);
+    }
+}
+
+func absolute(v: int): int { return if (v < 0) { -v } else { v }; }
+
+## FetchStringFromDict: `base` is where the segment is, `end` where its texts end, from `base`.
+func fetchString(segment: ColumnSegment, result: Vector, out: int, base: int, end: int, offset: int, size: int) {
+    if (offset >= 0) {
+        setString(out, base + end - offset, size);
+    } else if (size == 0) {
+        # a NULL after a long text has the same offset
+        setString(out, base, 0);
+    } else {
+        let mark = base + end + offset;
+        readOverflowString(segment, result, out, load64(mark), loadSigned32(mark + 8));
+    }
+}
+
+pub class StringUncompressed : CompressionFunction {
+    pub func constructor() { super(COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED, PHYSICAL_TYPE_VARCHAR); }
+
+    pub override func appends(): bool { return true; }
+    pub override func selects(): bool { return true; }
+
+    pub override func initPrefetch(segment: ColumnSegment, prefetch: PrefetchState) {
+        let block = segment.block!;
+        prefetch.add(block);
+        let state = stringStateOf(segment);
+        let blocks = block.getBlockManager();
+        for (id in state.onDiskBlocks) {
+            let handle = state.handleOf(blocks, id);
+            prefetch.add(handle);
+        }
+    }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return SegmentScanState(Some(handle));
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        this.scanPartial(segment, state, count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        let scanState = state.scanState!;
+        let start = state.positionInSegment();
+        let base = scanState.block() + segment.offset;
+        let end = load32(base + 4);
+        let offsets = base + DICTIONARY_HEADER_SIZE + start * 4;
+        let out = result.data + resultOffset * 16;
+        var before = if (start > 0) { loadSigned32(offsets - 4) } else { 0 };
+        for (i in 0..count) {
+            let offset = loadSigned32(offsets + i * 4);
+            fetchString(segment, result, out + i * 16, base, end, offset, absolute(offset) - absolute(before));
+            before = offset;
+        }
+    }
+
+    pub override func select(segment: ColumnSegment, state: ColumnScanState, vectorCount: int, result: Vector,
+        sel: SelectionVector, count: int) {
+        let scanState = state.scanState!;
+        let start = state.positionInSegment();
+        let base = scanState.block() + segment.offset;
+        let end = load32(base + 4);
+        let offsets = base + DICTIONARY_HEADER_SIZE;
+        for (i in 0..count) {
+            let row = start + sel.get(i);
+            let offset = loadSigned32(offsets + row * 4);
+            let before = if (row > 0) { loadSigned32(offsets + row * 4 - 4) } else { 0 };
+            fetchString(segment, result, result.data + i * 16, base, end, offset,
+                absolute(offset) - absolute(before));
+        }
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let handle = state.handleOf(segment);
+        let base = handle.ptr() + segment.offset;
+        let end = load32(base + 4);
+        let at = base + DICTIONARY_HEADER_SIZE + row * 4;
+        let offset = loadSigned32(at);
+        let before = if (row > 0) { loadSigned32(at - 4) } else { 0 };
+        fetchString(segment, result, result.data + resultIndex * 16, base, end, offset,
+            absolute(offset) - absolute(before));
+    }
+
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? {
+        if (blockId == INVALID_BLOCK) {
+            let block = segment.block!;
+            let handle = pinBlock(segment.bufferManager, block);
+            let base = handle.ptr() + segment.offset;
+            store32(base, 0);
+            store32(base + 4, segment.size);
+        }
+        let out = UncompressedStringSegmentState();
+        match (state) {
+            Some(stored) => { out.setOnDiskBlocks(stored.blocks); }
+            None => {}
+        }
+        return Some(out);
+    }
+
+    pub override func initAppend(segment: ColumnSegment): CompressionAppendState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return CompressionAppendState(handle);
+    }
+
+    ## WriteString: a long text.
+    func writeLong(segment: ColumnSegment, data: int, size: int): OverflowPlace {
+        let state = stringStateOf(segment);
+        match (state.writer) {
+            Some(writer) => { return writer.writeString(state, data, size); }
+            None => { return state.writeToMemory(segment, data, size); }
+        }
+    }
+
+    pub override func append(state: CompressionAppendState, segment: ColumnSegment, stats: BaseStatistics,
+        data: UnifiedVectorFormat, offset: int, count: int): int {
+        let base = state.handle.ptr();
+        let end = base + load32(base + 4);
+        let offsets = base + DICTIONARY_HEADER_SIZE;
+        let first = segment.count;
+        let limit = stringBlockLimit(segment.blockSize());
+        let words = data.validity.words;
+        let isGeometry = stats.kind == STATISTICS_TYPE_GEOMETRY_STATS;
+        var used = load32(base);
+        var room = segment.size - used - first * 4 - DICTIONARY_HEADER_SIZE;
+        var hasNull = false;
+        var hasNoNull = false;
+        var added = count;
+        for (i in 0..count) {
+            if (room < 4) {
+                added = i;
+                break;
+            }
+            room = room - 4;
+            let row = data.index(offset + i);
+            let to = offsets + (first + i) * 4;
+            if (not rowIsValid(words, row)) {
+                # the end of the one before, so that its size is 0
+                hasNull = true;
+                store32(to, if (first + i > 0) { load32(to - 4) } else { 0 });
+                continue;
+            }
+            let value = data.data + row * 16;
+            let size = stringSize(value);
+            let isLong = size >= limit;
+            let needed = if (isLong) { BIG_STRING_MARKER_SIZE } else { size };
+            if (needed > room) {
+                added = i;
+                break;
+            }
+            let text = stringData(value);
+            hasNoNull = true;
+            if (isGeometry) {
+                let geometry = stats.geometry!;
+                geometry.update(text, size);
+            } else {
+                updateString(stats, text, size);
+            }
+            used = used + needed;
+            room = room - needed;
+            if (isLong) {
+                let place = this.writeLong(segment, text, size);
+                store64(end - used, place.blockId);
+                store32(end - used + 8, place.offset);
+                store32(to, (0 - used) & 4294967295);
+            } else {
+                copyMemory(end - used, text, size);
+                store32(to, used);
+            }
+            store32(base, used);
+        }
+        if (hasNoNull) {
+            stats.setHasNoNull();
+        }
+        if (hasNull) {
+            stats.setHasNull();
+        }
+        segment.addCount(added);
+        return added;
+    }
+
+    pub override func finalizeAppend(segment: ColumnSegment, stats: BaseStatistics): int {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        let base = handle.ptr();
+        let used = load32(base);
+        let end = load32(base + 4);
+        let front = DICTIONARY_HEADER_SIZE + segment.count * 4;
+        let total = front + used;
+        if (total >= block.blockSize() / 5 * 4) {
+            # it is full enough
+            return segment.size;
+        }
+        copyMemory(base + front, base + end - used, used);
+        store32(base + 4, end - (segment.size - total));
+        return total;
+    }
+
+    pub override func revertAppend(segment: ColumnSegment, newCount: int) {
+        if (newCount >= segment.count) {
+            return;
+        }
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        let base = handle.ptr();
+        let used = if (newCount == 0) { 0 } else {
+            absolute(loadSigned32(base + DICTIONARY_HEADER_SIZE + (newCount - 1) * 4))
+        };
+        store32(base, used);
+    }
+
+    pub override func serializeState(segment: ColumnSegment): ColumnSegmentState? {
+        let state = stringStateOf(segment);
+        return if (state.onDiskBlocks.length() == 0) { None } else { Some(ColumnSegmentState(state.onDiskBlocks)) };
+    }
+
+    pub override func visitBlockIds(segment: ColumnSegment, visitor: BlockIdVisitor) {
+        let state = stringStateOf(segment);
+        for (id in state.onDiskBlocks) {
+            visitor.visit(id);
+        }
+    }
+}

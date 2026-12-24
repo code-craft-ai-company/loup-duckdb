@@ -1,0 +1,848 @@
+@mode(host.dual)
+
+# The rows of one column in one row group: its segments, its updates and its statistics.
+# Upstream: src/storage/table/column_data.cpp, src/include/duckdb/storage/table/column_data.hpp.
+# The kinds of columns are in standard_column_data.loup, validity_column_data.loup, row_id_column_data.loup,
+# list_column_data.loup, array_column_data.loup, struct_column_data.loup and geo_column_data.loup; CreateColumn, which
+# names them all, is in column_data_factory.loup, and hands a nested column its children.
+# Not ported here yet: checkpoints (E13.35), what is written to files of a column (PersistentColumnData, E13.24) and
+# VARIANT.
+#
+# A column has no pointer to the one it is a part of: that would be a cycle. It only knows that there is one, for the
+# statistics are with the outermost, and whoever appends hands them down.
+
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE, TABLE_FILTER_TYPE_DYNAMIC_FILTER);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED);
+from common.enums.compression_type import (compressionTypeToString);
+from common.exception import (InternalException, TransactionException);
+from common.types.logical_type import (LogicalType, physicalTypeSize);
+from common.types.selection_vector import (SelectionVector);
+from common.types.vector import (UnifiedVectorFormat, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.compression_config import (compressionFunctionOf);
+from os.memory import (load64);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_state import (TableFilterState);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BlockManager);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.pushdown_extract import (extractedStatistics);
+from storage.statistics.statistics_operations import (mergeStatistics, statisticsToString);
+from storage.storage_index import (StorageIndex);
+from storage.storage_info import (INVALID_BLOCK);
+from storage.table.column_segment import (BlockIdList, BlockIdVisitor, ColumnAppendState, ColumnFetchState,
+    ColumnScanState, ColumnSegment, ColumnSegmentNode, ColumnSegmentTree, CompressionFunction, DataPointer,
+    PrefetchState, SCAN_ENTIRE_VECTOR, SCAN_FLAT_VECTOR, transientSegment, UPDATE_SCAN_TYPE_DISALLOW_UPDATES);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.filter_selection import (filterSelection);
+from storage.table.update_segment import (UpdateSegment);
+from storage.table_storage_info import (ColumnSegmentInfo);
+from transaction.transaction_data import (TransactionData);
+
+## Upstream: ColumnDataType. A checkpoint's own columns are made with all their parts here, so they need no type.
+pub const COLUMN_DATA_TYPE_MAIN_TABLE: int = 0;
+pub const COLUMN_DATA_TYPE_INITIAL_TRANSACTION_LOCAL: int = 1;
+pub const COLUMN_DATA_TYPE_TRANSACTION_LOCAL: int = 2;
+
+# What the way to store that all segments of a column share can do.
+const WAY_IS_KNOWN: int = 1;
+const WAY_FILTERS: int = 2;
+const WAY_SELECTS: int = 4;
+const WAY_HAS_VALIDITY: int = 8;
+
+pub class ColumnData {
+    pub let info: DataTableInfo;
+    ## Which one it is, in the table or in the column that it is a part of.
+    pub let columnIndex: int;
+    pub let valueType: LogicalType;
+    ## COLUMN_DATA_TYPE_...
+    pub var dataType: int;
+    pub var count: int = 0;
+    ## The bytes of all segments in memory.
+    pub var allocationSize: int = 0;
+    pub let segments: ColumnSegmentTree;
+    let updateLock: Lock;
+    var updates: UpdateSegment? = None;
+    let statsLock: Lock;
+    ## None for a part of another column.
+    let stats: BaseStatistics?;
+    ## GetCompressionFunction: COMPRESSION_TYPE_..., or -1 when there are no segments or they differ.
+    pub var compressionType: int = -1;
+    var way: int = 0;
+
+    pub func constructor(info: DataTableInfo, columnIndex: int, valueType: LogicalType, dataType: int,
+        isPart: bool) {
+        this.info = info;
+        this.columnIndex = columnIndex;
+        this.valueType = valueType;
+        this.dataType = dataType;
+        this.segments = ColumnSegmentTree();
+        this.updateLock = Lock();
+        this.statsLock = Lock();
+        this.stats = if (isPart) { None } else { Some(emptyStatistics(valueType)) };
+    }
+
+    pub func blockManager(): BlockManager { return this.info.blockManager; }
+
+    ## SetDataType
+    pub safe func setDataType(dataType: int) { let me = this; me.dataType = dataType; }
+
+    pub safe func setCount(count: int) { let me = this; me.count = count; }
+
+    ## GetMaxEntry
+    pub func maxEntry(): int { return this.count; }
+
+    ## Whether all segments are stored in one way, which has a filter function, and so on.
+    pub func canFilter(): bool { return this.way & WAY_FILTERS != 0; }
+    pub func canSelect(): bool { return this.way & WAY_SELECTS != 0; }
+    ## CompressionValidity::NO_VALIDITY_REQUIRED
+    pub func filtersValidity(): bool { return this.way & WAY_HAS_VALIDITY != 0; }
+
+    # ---- changes
+
+    func currentUpdates(): UpdateSegment? {
+        this.updateLock.acquire();
+        let out = this.updates;
+        this.updateLock.release();
+        return out;
+    }
+
+    ## HasUpdates: not of the parts.
+    pub func hasUpdates(): bool { return not this.currentUpdates().is_none(); }
+
+    pub func hasChangesIn(startRow: int, endRow: int): bool {
+        match (this.currentUpdates()) {
+            Some(updates) => { return updates.hasUpdates(startRow, endRow); }
+            None => { return false; }
+        }
+    }
+
+    ## HasChanges: whether this has something that the file has not. Not of the parts.
+    pub func hasChanges(): bool {
+        for (i in 0..this.segments.length()) {
+            let node = this.segments.at(i)!;
+            let segment = node.segment;
+            if (not segment.isPersistent() or this.hasChangesIn(node.rowStart, node.rowEnd())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## HasAnyChanges: with those of the parts.
+    pub func hasAnyChanges(): bool { return this.hasChanges(); }
+
+    pub func isPersistent(): bool {
+        for (i in 0..this.segments.length()) {
+            let node = this.segments.at(i)!;
+            let segment = node.segment;
+            if (not segment.isPersistent()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    # ---- scan
+
+    ## GetVectorScanType: SCAN_ENTIRE_VECTOR when the next rows may be handed out in any form.
+    pub func vectorScanType(state: ColumnScanState, count: int, result: Vector): int {
+        if (not result.isFlat()) {
+            return SCAN_ENTIRE_VECTOR;
+        }
+        if (this.hasUpdates()) {
+            return SCAN_FLAT_VECTOR;
+        }
+        let node = state.node();
+        return if (node.rowEnd() - state.offsetInColumn < count) { SCAN_FLAT_VECTOR } else { SCAN_ENTIRE_VECTOR };
+    }
+
+    ## InitializePrefetch: what the next `rows` rows need.
+    pub func initializePrefetch(prefetch: PrefetchState, state: ColumnScanState, rows: int) {
+        match (state.current) {
+            Some(first) => {
+                var node = first;
+                if (not state.isInitialized) {
+                    let segment = node.segment;
+                    segment.initializePrefetch(prefetch);
+                }
+                var row = state.offsetInColumn;
+                var remaining = rows;
+                while (remaining > 0) {
+                    let here = node.rowEnd() - row;
+                    let count = if (remaining < here) { remaining } else { here };
+                    remaining = remaining - count;
+                    row = row + count;
+                    if (remaining > 0) {
+                        match (this.segments.after(node)) {
+                            Some(next) => {
+                                let segment = next.segment;
+                                segment.initializePrefetch(prefetch);
+                                node = next;
+                            }
+                            None => { break; }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Puts the state at the start of a segment, or at a row in it.
+    safe func startScan(state: ColumnScanState, node: ColumnSegmentNode?, offset: int, internalIndex: int) {
+        let target = state;
+        target.tree = Some(this.segments);
+        target.moveTo(node, offset, internalIndex);
+        target.isInitialized = false;
+        target.scanState = None;
+        target.lastOffset = 0;
+    }
+
+    pub func initializeScan(state: ColumnScanState) {
+        let first = this.segments.first();
+        this.startScan(state, first, 0, 0);
+    }
+
+    pub func initializeScanWithOffset(state: ColumnScanState, row: int) {
+        if (row > this.count) {
+            throw InternalException("row_idx in InitializeScanWithOffset out of range");
+        }
+        let node = this.segments.ofRow(row);
+        this.startScan(state, Some(node), row, node.rowStart);
+    }
+
+    ## BeginScanVectorInternal
+    safe func beginScan(state: ColumnScanState) {
+        let target = state;
+        target.previousStates = [];
+        let node = target.node();
+        let segment = node.segment;
+        if (not target.isInitialized) {
+            segment.initializeScan(target);
+            target.internalIndex = node.rowStart;
+            target.isInitialized = true;
+        }
+        if (target.internalIndex < target.offsetInColumn) {
+            segment.skip(target);
+        }
+    }
+
+    ## ScanVector, without the updates: how many of the `count` rows there were.
+    pub safe func scanSegments(state: ColumnScanState, result: Vector, count: int, scanType: int,
+        resultOffset: int = 0): int {
+        let target = state;
+        if (scanType == SCAN_FLAT_VECTOR and not result.isFlat()) {
+            throw InternalException("ScanVector called with SCAN_FLAT_VECTOR but result is not a flat vector");
+        }
+        this.beginScan(target);
+        var remaining = count;
+        while (remaining > 0) {
+            let node = target.node();
+            let segment = node.segment;
+            let here = node.rowEnd() - target.offsetInColumn;
+            let rows = if (remaining < here) { remaining } else { here };
+            let at = resultOffset + count - remaining;
+            if (rows > 0) {
+                if (target.fetchesRows) {
+                    let fetchState = ColumnFetchState();
+                    for (i in 0..rows) {
+                        segment.fetchRow(fetchState, target.offsetInColumn + i - node.rowStart, result, at + i);
+                    }
+                } else {
+                    segment.scan(target, rows, result, at, scanType);
+                }
+                target.offsetInColumn = target.offsetInColumn + rows;
+                remaining = remaining - rows;
+            }
+            if (remaining > 0) {
+                match (this.segments.after(node)) {
+                    Some(next) => {
+                        # vectors may point into the block that this one has
+                        match (target.scanState) {
+                            Some(old) => { target.previousStates.push(old); }
+                            None => {}
+                        }
+                        target.current = Some(next);
+                        let nextSegment = next.segment;
+                        nextSegment.initializeScan(target);
+                        target.isSegmentChecked = false;
+                    }
+                    None => { break; }
+                }
+            }
+        }
+        target.internalIndex = target.offsetInColumn;
+        return count - remaining;
+    }
+
+    safe func endScan(state: ColumnScanState, count: int) {
+        let target = state;
+        target.offsetInColumn = target.offsetInColumn + count;
+        target.internalIndex = target.offsetInColumn;
+    }
+
+    ## SelectVector: the rows of `sel` out of the next `target` ones, which are in one segment and have no updates.
+    pub func selectVector(state: ColumnScanState, result: Vector, target: int, sel: SelectionVector, count: int) {
+        this.beginScan(state);
+        let node = state.node();
+        let segment = node.segment;
+        if (node.rowEnd() - state.offsetInColumn < target) {
+            throw InternalException("ColumnData::SelectVector should be able to fetch everything from one segment");
+        }
+        if (state.fetchesRows) {
+            let fetchState = ColumnFetchState();
+            for (i in 0..count) {
+                segment.fetchRow(fetchState, state.offsetInColumn + sel.get(i) - node.rowStart, result, i);
+            }
+        } else {
+            segment.select(state, target, result, sel, count);
+        }
+        this.endScan(state, target);
+    }
+
+    ## FilterVector: how many rows of `sel` are left.
+    pub func filterVector(state: ColumnScanState, result: Vector, target: int, sel: SelectionVector, count: int,
+        filter: TableFilter, filterState: TableFilterState): int {
+        this.beginScan(state);
+        let node = state.node();
+        let segment = node.segment;
+        if (node.rowEnd() - state.offsetInColumn < target) {
+            throw InternalException("ColumnData::Filter should be able to fetch everything from one segment");
+        }
+        let left = segment.filter(state, target, result, sel, count, filter, filterState);
+        this.endScan(state, target);
+        return left;
+    }
+
+    ## ScanVector, with the updates that the transaction sees.
+    pub func scanVector(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        target: int, scanType: int, updateType: int): int {
+        let count = this.scanSegments(state, result, target, scanType);
+        if (scanType != SCAN_ENTIRE_VECTOR) {
+            this.fetchUpdates(transaction, vectorIndex, result, count, updateType);
+        }
+        return count;
+    }
+
+    ## GetVectorCount
+    pub func vectorCount(vectorIndex: int): int {
+        let left = this.count - vectorIndex * STANDARD_VECTOR_SIZE;
+        return if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+    }
+
+    ## Scan of a whole vector.
+    pub func scanNext(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector): int {
+        let count = this.vectorCount(vectorIndex);
+        return this.scan(transaction, vectorIndex, state, result, count);
+    }
+
+    pub func scan(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        count: int): int {
+        let scanType = this.vectorScanType(state, count, result);
+        return this.scanVector(transaction, vectorIndex, state, result, count, scanType, state.updateScanType);
+    }
+
+    ## ScanCommittedRange: `offset` is a row of the row group.
+    pub func scanCommittedRange(rowGroupStart: int, offset: int, count: int, result: Vector) {
+        let state = ColumnScanState();
+        this.initializeScanWithOffset(state, offset);
+        let updates = this.currentUpdates();
+        let scanned = this.scanSegments(state, result, count, SCAN_FLAT_VECTOR);
+        match (updates) {
+            Some(known) => {
+                result.flatten(scanned);
+                known.fetchCommittedRange(offset, count, result);
+            }
+            None => {}
+        }
+    }
+
+    ## ScanCount: only without updates.
+    pub func scanCount(state: ColumnScanState, result: Vector, count: int, resultOffset: int = 0): int {
+        if (count == 0) {
+            return 0;
+        }
+        return this.scanSegments(state, result, count, SCAN_FLAT_VECTOR, resultOffset);
+    }
+
+    ## Filter: reads a vector; the rows of `sel` that pass, and how many there are.
+    pub func filter(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        sel: SelectionVector, count: int, filter: TableFilter, filterState: TableFilterState): int {
+        return this.filterScanned(transaction, vectorIndex, state, result, sel, count, filter, filterState);
+    }
+
+    ## Upstream: what a subclass calls as ColumnData::Filter.
+    pub func filterScanned(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        sel: SelectionVector, count: int, filter: TableFilter, filterState: TableFilterState): int {
+        let scanned = this.scanNext(transaction, vectorIndex, state, result);
+        let data = result.toUnifiedFormat(scanned);
+        return filterSelection(sel, result, data, filter, filterState, scanned, count);
+    }
+
+    ## Select: the rows of `sel` out of the next vector.
+    pub func select(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        sel: SelectionVector, count: int) {
+        this.selectScanned(transaction, vectorIndex, state, result, sel, count);
+    }
+
+    ## Upstream: ColumnData::Select
+    pub func selectScanned(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        sel: SelectionVector, count: int) {
+        this.scanNext(transaction, vectorIndex, state, result);
+        result.slice(sel, count);
+    }
+
+    pub func skip(state: ColumnScanState, count: int) { state.next(count); }
+
+    # ---- statistics
+
+    ## CheckZonemap of the segment that the state is at: FILTER_PROPAGATE_RESULT_...
+    pub func checkSegment(state: ColumnScanState, filter: TableFilter): int {
+        if (state.isSegmentChecked) {
+            return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+        }
+        match (state.current) {
+            Some(node) => {
+                # a dynamic filter may change
+                this.setChecked(state, filter.filterType != TABLE_FILTER_TYPE_DYNAMIC_FILTER);
+                let segment = node.segment;
+                let segmentStats = segment.stats;
+                let result = this.checkLocked(filter, segmentStats);
+                if (result == FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE) {
+                    return result;
+                }
+                match (this.currentUpdates()) {
+                    Some(updates) => {
+                        let updateStats = updates.statistics();
+                        if (filter.checkStatistics(updateStats) != result) {
+                            return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+                        }
+                    }
+                    None => {}
+                }
+                return result;
+            }
+            None => { return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE; }
+        }
+    }
+
+    safe func setChecked(state: ColumnScanState, isChecked: bool) {
+        let target = state;
+        target.isSegmentChecked = isChecked;
+    }
+
+    func checkLocked(filter: TableFilter, stats: BaseStatistics): int {
+        this.statsLock.acquire();
+        try {
+            return filter.checkStatistics(stats);
+        } finally {
+            this.statsLock.release();
+        }
+    }
+
+    func ownStats(caller: string): BaseStatistics {
+        match (this.stats) {
+            Some(stats) => { return stats; }
+            None => { throw InternalException("ColumnData::" + caller + " called on a column without stats"); }
+        }
+    }
+
+    ## CheckZonemap of the whole column.
+    pub func checkZonemap(index: StorageIndex, filter: TableFilter): int {
+        let stats = this.ownStats("CheckZonemap");
+        if (not index.isPushdownExtract()) {
+            return this.checkLocked(filter, stats);
+        }
+        this.statsLock.acquire();
+        try {
+            let child = index.children[0];
+            match (extractedStatistics(stats, child)) {
+                Some(extracted) => { return filter.checkStatistics(extracted); }
+                None => { return FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE; }
+            }
+        } finally {
+            this.statsLock.release();
+        }
+    }
+
+    ## GetStatistics: a copy.
+    pub func statistics(): BaseStatistics {
+        let stats = this.ownStats("GetStatistics");
+        this.statsLock.acquire();
+        let out = stats.copy();
+        this.statsLock.release();
+        return out;
+    }
+
+    ## MergeStatistics
+    pub func mergeIn(other: BaseStatistics) {
+        let stats = this.ownStats("MergeStatistics");
+        this.statsLock.acquire();
+        try {
+            mergeStatistics(stats, other);
+        } finally {
+            this.statsLock.release();
+        }
+    }
+
+    ## MergeIntoStatistics
+    pub func mergeInto(other: BaseStatistics) {
+        let stats = this.ownStats("MergeIntoStatistics");
+        this.statsLock.acquire();
+        try {
+            mergeStatistics(other, stats);
+        } finally {
+            this.statsLock.release();
+        }
+    }
+
+    ## GetUpdateStatistics
+    pub func updateStatistics(): BaseStatistics? { return this.ownUpdateStatistics(); }
+
+    pub func ownUpdateStatistics(): BaseStatistics? {
+        match (this.currentUpdates()) {
+            Some(updates) => {
+                let out = updates.statistics();
+                return Some(out);
+            }
+            None => { return None; }
+        }
+    }
+
+    # ---- append
+
+    ## AppendTransientSegment: `startRow` is where it starts.
+    safe func appendTransientSegment(startRow: int) {
+        let me = this;
+        let blockManager = me.info.blockManager;
+        let blockSize = blockManager.blockSize();
+        let physical = me.valueType.internalType();
+        var size = blockSize;
+        if (me.dataType == COLUMN_DATA_TYPE_INITIAL_TRANSACTION_LOCAL and startRow == 0) {
+            # small inserts need little memory
+            let little = STANDARD_VECTOR_SIZE * physicalTypeSize(physical);
+            size = if (little < blockSize) { little } else { blockSize };
+        }
+        me.allocationSize = me.allocationSize + size;
+        let function = compressionFunctionOf(COMPRESSION_TYPE_COMPRESSION_UNCOMPRESSED, physical);
+        let segment = transientSegment(function, me.valueType, size, blockManager);
+        me.appendSegment(segment);
+    }
+
+    ## AppendSegment, with UpdateCompressionFunction.
+    pub safe func appendSegment(segment: ColumnSegment) {
+        let me = this;
+        let function = segment.function;
+        if (me.way == 0) {
+            if (me.segments.isEmpty()) {
+                me.compressionType = function.compressionType;
+                me.way = wayOf(function);
+            }
+        } else if (me.compressionType != function.compressionType) {
+            me.compressionType = -1;
+            me.way = 0;
+        }
+        me.segments.append(segment);
+    }
+
+    pub func initializeAppend(state: ColumnAppendState) { this.initializeSegmentAppend(state); }
+
+    ## Upstream: ColumnData::InitializeAppend
+    pub func initializeSegmentAppend(state: ColumnAppendState) {
+        if (this.segments.isEmpty()) {
+            this.appendTransientSegment(0);
+        }
+        var node = this.segments.last()!;
+        let last = node.segment;
+        let function = last.function;
+        if (last.isPersistent() or not function.appends()) {
+            this.appendTransientSegment(node.rowEnd());
+            node = this.segments.last()!;
+        }
+        state.setCurrent(node);
+        let segment = node.segment;
+        segment.initializeAppend(state);
+    }
+
+    ## Append at the outermost: what comes in counts for the statistics of the column.
+    pub func appendRows(state: ColumnAppendState, vector: Vector, count: int) {
+        match (this.stats) {
+            Some(stats) => {
+                this.statsLock.acquire();
+                try {
+                    this.append(stats, state, vector, count);
+                } finally {
+                    this.statsLock.release();
+                }
+            }
+            None => {
+                throw InternalException("ColumnData::Append called on a column with a parent or without stats");
+            }
+        }
+    }
+
+    ## Append: `stats` are those of this column.
+    pub func append(stats: BaseStatistics, state: ColumnAppendState, vector: Vector, count: int) {
+        let data = vector.toUnifiedFormat(count);
+        this.appendData(stats, state, data, count);
+    }
+
+    pub func appendData(stats: BaseStatistics, state: ColumnAppendState, data: UnifiedVectorFormat, count: int) {
+        this.appendToSegments(stats, state, data, count);
+    }
+
+    ## Upstream: ColumnData::AppendData
+    pub safe func appendToSegments(stats: BaseStatistics, state: ColumnAppendState, data: UnifiedVectorFormat,
+        count: int) {
+        let me = this;
+        var offset = 0;
+        var remaining = count;
+        while (true) {
+            let node = state.node();
+            let segment = node.segment;
+            let copied = segment.append(state, data, offset, remaining);
+            me.count = me.count + copied;
+            let segmentStats = segment.stats;
+            mergeStatistics(stats, segmentStats);
+            if (copied == remaining) {
+                break;
+            }
+            me.appendTransientSegment(node.rowEnd());
+            let next = me.segments.last()!;
+            state.setCurrent(next);
+            let nextSegment = next.segment;
+            nextSegment.initializeAppend(state);
+            offset = offset + copied;
+            remaining = remaining - copied;
+        }
+    }
+
+    pub func revertAppend(newCount: int) { this.revertSegments(newCount); }
+
+    ## Upstream: ColumnData::RevertAppend
+    pub safe func revertSegments(newCount: int) {
+        let me = this;
+        match (me.segments.last()) {
+            Some(last) => {
+                if (newCount >= last.rowEnd()) {
+                    return;
+                }
+            }
+            None => { return; }
+        }
+        let node = me.segments.ofRow(newCount);
+        if (node.rowStart == newCount) {
+            me.segments.eraseFrom(node.index);
+        } else {
+            me.segments.eraseFrom(node.index + 1);
+            let segment = node.segment;
+            segment.revertAppend(newCount - node.rowStart);
+        }
+        me.count = newCount;
+    }
+
+    # ---- single rows
+
+    ## Fetch: the whole vector that the row is in, as the segments have it. How many rows that are.
+    pub func fetch(state: ColumnScanState, row: int, result: Vector): int {
+        return this.fetchSegments(state, row, result);
+    }
+
+    ## Upstream: ColumnData::Fetch
+    pub func fetchSegments(state: ColumnScanState, row: int, result: Vector): int {
+        if (row > this.count) {
+            throw InternalException("ColumnData::Fetch - row_id out of range");
+        }
+        let start = row / STANDARD_VECTOR_SIZE * STANDARD_VECTOR_SIZE;
+        let node = this.segments.ofRow(start);
+        state.moveTo(Some(node), start, node.rowStart);
+        return this.scanSegments(state, result, STANDARD_VECTOR_SIZE, SCAN_FLAT_VECTOR);
+    }
+
+    ## FetchRow: `row` of the row group becomes row `resultIndex` of the vector.
+    pub func fetchRow(transaction: TransactionData, state: ColumnFetchState, index: StorageIndex, row: int,
+        result: Vector, resultIndex: int) {
+        this.fetchOwnRow(transaction, state, row, result, resultIndex);
+    }
+
+    ## Upstream: ColumnData::FetchRow
+    pub func fetchOwnRow(transaction: TransactionData, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        if (row > this.count) {
+            throw InternalException("ColumnData::FetchRow - row_id out of range");
+        }
+        let node = this.segments.ofRow(row);
+        let segment = node.segment;
+        segment.fetchRow(state, row - node.rowStart, result, resultIndex);
+        this.updateLock.acquire();
+        try {
+            match (this.updates) {
+                Some(updates) => { updates.fetchRow(transaction, row, result, resultIndex); }
+                None => {}
+            }
+        } finally {
+            this.updateLock.release();
+        }
+    }
+
+    # ---- updates
+
+    ## FetchUpdates
+    pub func fetchUpdates(transaction: TransactionData, vectorIndex: int, result: Vector, count: int,
+        updateType: int) {
+        this.updateLock.acquire();
+        try {
+            match (this.updates) {
+                Some(updates) => {
+                    if (updateType == UPDATE_SCAN_TYPE_DISALLOW_UPDATES
+                        and updates.hasUncommittedUpdates(vectorIndex)) {
+                        throw TransactionException("Cannot create index with outstanding updates");
+                    }
+                    result.flatten(count);
+                    updates.fetchUpdates(transaction, vectorIndex, result);
+                }
+                None => {}
+            }
+        } finally {
+            this.updateLock.release();
+        }
+    }
+
+    ## FetchUpdateData: the vector that rows with these ids are in, before all updates. `ids` is their address.
+    pub func fetchUpdateData(state: ColumnScanState, ids: int, base: Vector, rowGroupStart: int): int {
+        let first = load64(ids);
+        if (first < rowGroupStart) {
+            throw InternalException("ColumnData::FetchUpdateData out of range");
+        }
+        let count = this.fetchSegments(state, first - rowGroupStart, base);
+        base.flatten(count);
+        return count;
+    }
+
+    ## UpdateInternal: `base` has the vector before all updates.
+    pub safe func updateRows(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector,
+        ids: int, count: int, base: Vector, rowGroupStart: int) {
+        let me = this;
+        me.updateLock.acquire();
+        try {
+            if (me.updates.is_none()) {
+                let manager = me.info.blockManager.bufferManager;
+                let allocator = manager.bufferAllocator();
+                let made = UpdateSegment(manager, allocator, me.valueType);
+                me.updates = Some(made);
+            }
+            let updates = me.updates!;
+            updates.update(transaction, table, columnIndex, values, ids, count, base, rowGroupStart);
+        } finally {
+            me.updateLock.release();
+        }
+    }
+
+    ## Update: `count` rows of one vector get new values; `ids` is the address of their row ids.
+    pub func update(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector, ids: int,
+        count: int, rowGroupStart: int) {
+        this.updateOwn(transaction, table, columnIndex, values, ids, count, rowGroupStart);
+    }
+
+    ## Upstream: ColumnData::Update
+    pub func updateOwn(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector, ids: int,
+        count: int, rowGroupStart: int) {
+        let base = Vector(this.valueType);
+        let state = ColumnScanState();
+        this.fetchUpdateData(state, ids, base, rowGroupStart);
+        this.updateRows(transaction, table, columnIndex, values, ids, count, base, rowGroupStart);
+    }
+
+    ## UpdateColumn: of a part of a column. The path leads there, `depth` is how much of it is behind.
+    pub func updateColumn(transaction: TransactionData, table: StoredTable, path: list[int], values: Vector, ids: int,
+        count: int, depth: int, rowGroupStart: int) {
+        this.updateOwn(transaction, table, path[0], values, ids, count, rowGroupStart);
+    }
+
+    # ---- the file
+
+    pub func visitBlockIds(visitor: BlockIdVisitor) { this.visitOwnBlockIds(visitor); }
+
+    ## Upstream: ColumnData::VisitBlockIds
+    pub func visitOwnBlockIds(visitor: BlockIdVisitor) {
+        for (i in 0..this.segments.length()) {
+            let node = this.segments.at(i)!;
+            let segment = node.segment;
+            segment.visitBlockIds(visitor);
+        }
+    }
+
+    ## GetDataPointers
+    pub func dataPointers(): list[DataPointer] {
+        var out: list[DataPointer] = [];
+        var row = 0;
+        for (i in 0..this.segments.length()) {
+            let node = this.segments.at(i)!;
+            let segment = node.segment;
+            let pointer = segment.dataPointer(row);
+            out.push(pointer);
+            row = row + segment.count;
+        }
+        return out;
+    }
+
+    ## GetColumnSegmentInfo: pragma_storage_info has a row for each.
+    pub func addSegmentInfo(rowGroupIndex: int, path: list[int], out: SegmentInfoList) {
+        this.addOwnSegmentInfo(rowGroupIndex, path, out);
+    }
+
+    ## Upstream: ColumnData::GetColumnSegmentInfo
+    pub func addOwnSegmentInfo(rowGroupIndex: int, path: list[int], out: SegmentInfoList) {
+        var parts: list[string] = [];
+        for (place in path) {
+            parts.push(place.to_string());
+        }
+        let pathText = "[" + parts.join(", ") + "]";
+        for (i in 0..this.segments.length()) {
+            let node = this.segments.at(i)!;
+            let segment = node.segment;
+            let function = segment.function;
+            let info = ColumnSegmentInfo(rowGroupIndex, path[0], pathText, i);
+            this.statsLock.acquire();
+            let segmentStats = segment.stats;
+            let statsText = statisticsToString(segmentStats);
+            this.statsLock.release();
+            info.setData(this.valueType.toString(), node.rowStart, segment.count,
+                compressionTypeToString(function.compressionType), statsText, this.hasUpdates());
+            if (segment.isPersistent()) {
+                info.setPlace(true, segment.storedBlockId, segment.offset);
+            } else {
+                info.setPlace(false, INVALID_BLOCK, 0);
+            }
+            if (not segment.state.is_none()) {
+                let visitor = BlockIdList();
+                function.visitBlockIds(segment, visitor);
+                info.setAdditionalBlocks(visitor.ids);
+            }
+            out.add(info);
+        }
+    }
+}
+
+pub class SegmentInfoList {
+    pub var items: list[ColumnSegmentInfo] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(info: ColumnSegmentInfo) { let me = this; me.items.push(info); }
+}
+
+func wayOf(function: CompressionFunction): int {
+    var way = WAY_IS_KNOWN;
+    if (function.filters()) {
+        way = way | WAY_FILTERS;
+    }
+    if (function.selects()) {
+        way = way | WAY_SELECTS;
+    }
+    if (not function.needsValidity()) {
+        way = way | WAY_HAS_VALIDITY;
+    }
+    return way;
+}

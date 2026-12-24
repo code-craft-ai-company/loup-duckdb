@@ -1,0 +1,445 @@
+@mode(host.dual)
+
+# The blocks of a database file that hold metadata. Each is cut into 64 metadata blocks, which are chained: the first
+# eight bytes of one say where the next one is.
+# Upstream: src/storage/metadata/metadata_manager.cpp, src/include/duckdb/storage/metadata/metadata_manager.hpp,
+# src/include/duckdb/storage/database_size.hpp. The conversions of pointers are in storage/block_pointer.loup.
+#
+# A BlockManager has its MetadataManager in a field, as upstream; `metadataOf` gives it, and makes it when it is not
+# there. It has handles of blocks, which keep the BlockManager: `BlockManager.release()` cuts that.
+
+from common.enums.memory_tag import (MEMORY_TAG_METADATA);
+from common.exception import (InternalException);
+from common.serializer.memory_stream import (ByteStream, readWord, writeWord);
+from common.unordered_int_map import (UnorderedIntMap);
+from os.memory import (copyMemory, fillMemory);
+from platform.thread import (Lock);
+from storage.block_pointer import (METADATA_BLOCK_COUNT, MetaBlockPointer, metaBlockId, metaBlockIndex);
+from storage.buffer.block_handle import (BlockHandle, BlockManager, BlockMetadata, BufferHandle, BufferManager);
+from storage.storage_info import (INVALID_BLOCK, MAXIMUM_BLOCK);
+
+const ALL_FREE: int = -1;
+
+## MetadataPointer: which part of which block.
+pub struct MetadataPointer {
+    pub blockId: int;
+    pub index: int;
+}
+
+## MetadataHandle: a metadata block that stays in memory.
+pub class MetadataHandle {
+    ## A MetadataPointer; as a field here one leaked natively.
+    pub let blockId: int;
+    pub let index: int;
+    pub let pin: BufferHandle;
+
+    pub func constructor(blockId: int, index: int, pin: BufferHandle) {
+        this.blockId = blockId;
+        this.index = index;
+        this.pin = pin;
+    }
+}
+
+## Pointers to the metadata blocks that a reader or writer went through, in that order.
+pub class MetaBlockPointers {
+    pub var items: list[MetaBlockPointer] = [];
+
+    pub func constructor() {}
+
+    pub modifier func add(pointer: MetaBlockPointer) { this.items.push(pointer); }
+}
+
+## MetadataBlock::BlocksFromInteger: from the highest down.
+pub func metadataBlocksOf(bits: int): list[int] {
+    var out: list[int] = [];
+    var i = METADATA_BLOCK_COUNT - 1;
+    while (i >= 0) {
+        if ((bits & (1 << i)) != 0) {
+            out.push(i);
+        }
+        i = i - 1;
+    }
+    return out;
+}
+
+class MetadataBlock {
+    pub let blockId: int;
+    pub var block: BlockHandle;
+    ## The next one to be used is the last one.
+    pub var freeBlocks: list[int];
+    pub var isDirty: bool;
+
+    pub func constructor(blockId: int, block: BlockHandle, freeBlocks: list[int], isDirty: bool) {
+        this.blockId = blockId;
+        this.block = block;
+        this.freeBlocks = freeBlocks;
+        this.isDirty = isDirty;
+    }
+
+    ## FreeBlocksToInteger
+    pub func freeBits(): int {
+        var bits = 0;
+        for (i in this.freeBlocks) {
+            bits = bits | (1 << i);
+        }
+        return bits;
+    }
+
+    pub modifier func setFreeBlocks(blocks: list[int]) { this.freeBlocks = blocks; }
+    pub modifier func setDirty(isDirty: bool) { this.isDirty = isDirty; }
+
+    pub modifier func replaceBlock(block: BlockHandle, isDirty: bool) {
+        this.block = block;
+        this.isDirty = isDirty;
+    }
+
+    pub modifier func takeFreeBlock(): int {
+        let index = this.freeBlocks[this.freeBlocks.length() - 1];
+        this.freeBlocks.pop();
+        return index;
+    }
+}
+
+## A row of pragma_metadata_info.
+pub class MetadataBlockInfo {
+    pub let blockId: int;
+    pub let freeList: list[int];
+
+    pub func constructor(blockId: int, freeList: list[int]) {
+        this.blockId = blockId;
+        this.freeList = freeList;
+    }
+}
+
+pub class MetadataManager : BlockMetadata {
+    pub let blockManager: BlockManager;
+    pub let bufferManager: BufferManager;
+    let lock: Lock;
+    ## The ids of the blocks in upstream's order, which is that of a hash table, and what they are.
+    let order: UnorderedIntMap;
+    var blocks: dict[int, MetadataBlock] = {};
+    ## Of the last checkpoint: which parts of a block will be free after the next one.
+    var modified: dict[int, int] = {};
+
+    pub func constructor(blockManager: BlockManager) {
+        super();
+        this.blockManager = blockManager;
+        this.bufferManager = blockManager.bufferManager;
+        this.lock = Lock();
+        this.order = UnorderedIntMap();
+    }
+
+    pub override modifier func release() { this.blocks = {}; }
+
+    ## GetMetadataBlockSize
+    pub func metadataBlockSize(): int { return (this.blockManager.blockSize() / METADATA_BLOCK_COUNT) & -8; }
+
+    pub func blockCount(): int { return this.order.count; }
+
+    func pinned(block: BlockHandle): BufferHandle {
+        match (this.bufferManager.pin(block)) {
+            Some(pin) => { return pin; }
+            None => {}
+        }
+        throw InternalException("A metadata block was destroyed");
+    }
+
+    ## Needs the lock.
+    func blockWithRoom(): int {
+        for (id in this.order.keys()) {
+            let block: MetadataBlock = this.blocks[id];
+            if (block.freeBlocks.length() > 0) {
+                return id;
+            }
+        }
+        return INVALID_BLOCK;
+    }
+
+    ## AllocateHandle: a free metadata block.
+    pub safe func allocateHandle(): MetadataHandle {
+        let me = this;
+        me.lock.acquire();
+        var free = me.blockWithRoom();
+        me.lock.release();
+        if (free == INVALID_BLOCK or free > me.blockManager.peekFreeBlockId()) {
+            free = me.allocateNewBlock();
+        }
+        me.lock.acquire();
+        let block: MetadataBlock = me.blocks[free];
+        block.setDirty(true);
+        let old = block.block;
+        me.lock.release();
+        if (old.blockId() < MAXIMUM_BLOCK) {
+            me.convertToTransient(block, old);
+        }
+        me.lock.acquire();
+        let index = block.takeFreeBlock();
+        me.lock.release();
+        return me.pin(MetadataPointer(blockId = free, index = index));
+    }
+
+    ## Pin
+    pub func pin(pointer: MetadataPointer): MetadataHandle {
+        this.lock.acquire();
+        if (not this.blocks.containsKey(pointer.blockId)) {
+            this.lock.release();
+            throw InternalException("Trying to pin block " + pointer.blockId.to_string()
+                + " - but the block did not exist");
+        }
+        let entry: MetadataBlock = this.blocks[pointer.blockId];
+        let block = entry.block;
+        this.lock.release();
+        let pin = this.pinned(block);
+        return MetadataHandle(pointer.blockId, pointer.index, pin);
+    }
+
+    ## ConvertToTransient: a copy of a block of the file, to write to.
+    safe func convertToTransient(entry: MetadataBlock, old: BlockHandle) {
+        let me = this;
+        let target = entry;
+        let oldPin = me.pinned(old);
+        let pin = me.bufferManager.allocateBlock(MEMORY_TAG_METADATA, me.blockManager, false);
+        copyMemory(pin.ptr(), oldPin.ptr(), me.blockManager.blockSize());
+        let manager = me.blockManager;
+        manager.forgetBlock(entry.blockId);
+        let block = pin.blockHandle();
+        me.lock.acquire();
+        target.replaceBlock(block, true);
+        me.lock.release();
+    }
+
+    safe func allocateNewBlock(): int {
+        let me = this;
+        let id = me.blockManager.newBlockIdForCheckpoint();
+        let pin = me.bufferManager.allocateBlock(MEMORY_TAG_METADATA, me.blockManager, false);
+        fillMemory(pin.ptr(), 0, me.blockManager.blockSize());
+        let block = pin.blockHandle();
+        let entry = MetadataBlock(id, block, metadataBlocksOf(ALL_FREE), true);
+        me.lock.acquire();
+        let isNew = me.addBlock(entry);
+        me.lock.release();
+        if (not isNew) {
+            throw InternalException("Block id with id " + id.to_string() + " already exists");
+        }
+        return id;
+    }
+
+    ## AddBlock: whether it was not there. Needs the lock.
+    safe func addBlock(entry: MetadataBlock): bool {
+        let me = this;
+        if (me.blocks.containsKey(entry.blockId)) {
+            return false;
+        }
+        me.blocks[entry.blockId] = entry;
+        me.order.set(entry.blockId, 0);
+        return true;
+    }
+
+    ## AddAndRegisterBlock
+    safe func addAndRegister(blockId: int, freeBlocks: list[int]) {
+        let me = this;
+        if (blockId >= MAXIMUM_BLOCK) {
+            throw InternalException("AddAndRegisterBlock called with a transient block id");
+        }
+        let manager = me.blockManager;
+        let block = manager.registerBlock(blockId);
+        let entry = MetadataBlock(blockId, block, freeBlocks, false);
+        me.lock.acquire();
+        me.addBlock(entry);
+        me.lock.release();
+    }
+
+    ## FromDiskPointer
+    pub func fromDiskPointer(pointer: MetaBlockPointer): MetadataPointer {
+        let id = metaBlockId(pointer);
+        this.lock.acquire();
+        let isThere = this.blocks.containsKey(id);
+        this.lock.release();
+        if (not isThere) {
+            throw InternalException("Failed to load metadata pointer (id " + id.to_string() + ", idx "
+                + metaBlockIndex(pointer).to_string() + ", ptr " + pointer.position.to_string() + ")\n");
+        }
+        return MetadataPointer(blockId = id, index = metaBlockIndex(pointer));
+    }
+
+    ## RegisterDiskPointer: a block that nobody has said anything about yet.
+    pub safe func registerDiskPointer(pointer: MetaBlockPointer): MetadataPointer {
+        let me = this;
+        me.addAndRegister(metaBlockId(pointer), []);
+        return me.fromDiskPointer(pointer);
+    }
+
+    ## Flush: writes all blocks that changed.
+    pub safe func flush() {
+        let me = this;
+        let used = me.metadataBlockSize() * METADATA_BLOCK_COUNT;
+        for (id in me.order.keys()) {
+            let entry: MetadataBlock = me.blocks[id];
+            let block = entry.block;
+            if (not entry.isDirty) {
+                if (block.blockId() >= MAXIMUM_BLOCK) {
+                    throw InternalException("Transient blocks must always be marked as dirty");
+                }
+                continue;
+            }
+            let pin = me.pinned(block);
+            fillMemory(pin.ptr() + used, 0, me.blockManager.blockSize() - used);
+            if (block.blockId() >= MAXIMUM_BLOCK) {
+                # somebody may still be reading the old block, so it stays
+                let manager = me.blockManager;
+                let written = manager.convertToPersistent(id, block, true);
+                me.lock.acquire();
+                entry.replaceBlock(written, false);
+                me.lock.release();
+            } else {
+                let buffer = pin.fileBuffer();
+                me.blockManager.writeBlock(buffer, id);
+                entry.setDirty(false);
+            }
+        }
+    }
+
+    ## Write: the blocks and which parts of them are free, at the end of the free list.
+    pub func write(sink: ByteStream) {
+        writeWord(sink, this.order.count);
+        for (id in this.order.keys()) {
+            let entry: MetadataBlock = this.blocks[id];
+            writeWord(sink, id);
+            writeWord(sink, entry.freeBits());
+        }
+    }
+
+    ## Read
+    pub safe func read(source: ByteStream) {
+        let me = this;
+        let count = readWord(source);
+        for (i in 0..count) {
+            let id = readWord(source);
+            let free = metadataBlocksOf(readWord(source));
+            me.lock.acquire();
+            let isThere = me.blocks.containsKey(id);
+            if (isThere) {
+                let entry: MetadataBlock = me.blocks[id];
+                entry.setFreeBlocks(free);
+            }
+            me.lock.release();
+            if (not isThere) {
+                me.addAndRegister(id, free);
+            }
+        }
+    }
+
+    ## MarkBlocksAsModified: what the last checkpoint wrote and this one did not keep is free now; and all that is in
+    ## use now will be after the next one, unless that says otherwise.
+    pub safe func markBlocksAsModified() {
+        let me = this;
+        me.lock.acquire();
+        for (id in me.modified.keys()) {
+            let entry: MetadataBlock = me.blocks[id];
+            let free = entry.freeBits() | me.modified[id];
+            if (free == ALL_FREE) {
+                me.blocks.remove(id);
+                me.order.remove(id);
+                me.lock.release();
+                me.blockManager.markBlockAsModified(id);
+                me.lock.acquire();
+            } else {
+                entry.setFreeBlocks(metadataBlocksOf(free));
+            }
+        }
+        var modified: dict[int, int] = {};
+        for (id in me.order.keys()) {
+            let entry: MetadataBlock = me.blocks[id];
+            modified[id] = bnot entry.freeBits();
+        }
+        me.modified = modified;
+        me.lock.release();
+    }
+
+    ## ClearModifiedBlocks: these stay in use after the next checkpoint too.
+    pub safe func clearModifiedBlocks(pointers: list[MetaBlockPointer]) {
+        let me = this;
+        me.lock.acquire();
+        for (pointer in pointers) {
+            let id = metaBlockId(pointer);
+            if (not me.modified.containsKey(id)) {
+                me.lock.release();
+                throw InternalException("ClearModifiedBlocks - Block id " + id.to_string()
+                    + " not found in modified_blocks");
+            }
+            me.modified[id] = me.modified[id] & (bnot (1 << metaBlockIndex(pointer)));
+        }
+        me.lock.release();
+    }
+
+    pub func blockIsModified(pointer: MetaBlockPointer): bool {
+        let id = metaBlockId(pointer);
+        this.lock.acquire();
+        let isThere = this.blocks.containsKey(id);
+        let isModified = this.modified.containsKey(id);
+        this.lock.release();
+        if (not isThere) {
+            throw InternalException("BlockIsNotModified - Block id " + id.to_string() + " not found in blocks");
+        }
+        return isModified;
+    }
+
+    pub func blockHasBeenCleared(pointer: MetaBlockPointer): bool {
+        let id = metaBlockId(pointer);
+        this.lock.acquire();
+        let isThere = this.modified.containsKey(id);
+        let bits = if (isThere) { this.modified[id] } else { 0 };
+        this.lock.release();
+        if (not isThere) {
+            throw InternalException("BlockHasBeenCleared - Block id " + id.to_string()
+                + " not found in modified_blocks");
+        }
+        return (bits & (1 << metaBlockIndex(pointer))) == 0;
+    }
+
+    ## GetMetadataInfo: by block id.
+    pub func metadataInfo(): list[MetadataBlockInfo] {
+        this.lock.acquire();
+        let ids = this.order.keys();
+        ids.sort(compareIds);
+        var out: list[MetadataBlockInfo] = [];
+        for (id in ids) {
+            let entry: MetadataBlock = this.blocks[id];
+            let free = entry.freeBlocks;
+            free.sort(compareIds);
+            let info = MetadataBlockInfo(id, free);
+            out.push(info);
+        }
+        this.lock.release();
+        return out;
+    }
+
+    ## GetBlocks
+    pub func blockHandles(): list[BlockHandle] {
+        this.lock.acquire();
+        var out: list[BlockHandle] = [];
+        for (id in this.order.keys()) {
+            let entry: MetadataBlock = this.blocks[id];
+            let block = entry.block;
+            out.push(block);
+        }
+        this.lock.release();
+        return out;
+    }
+}
+
+func compareIds(a: int, b: int): int { return a - b; }
+
+## BlockManager::GetMetadataManager
+pub func metadataOf(manager: BlockManager): MetadataManager {
+    match (manager.metadata) {
+        Some(known) => { return known as MetadataManager; }
+        None => {}
+    }
+    let blocks = manager;
+    let made = MetadataManager(blocks);
+    safe {
+        blocks.setMetadata(made);
+    }
+    return made;
+}

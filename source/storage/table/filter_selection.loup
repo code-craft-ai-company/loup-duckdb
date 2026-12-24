@@ -1,0 +1,302 @@
+@mode(host.dual)
+
+# Runs a table filter over the values of a column that a scan read.
+# Upstream: ColumnSegment::FilterSelection of src/storage/table/column_segment.cpp, ConstantFun::FiltersNullValues of
+# src/storage/compression/numeric_constant.cpp, and the functions of these names of
+# src/planner/filter/optional_filter.cpp, selectivity_optional_filter.cpp and expression_filter.cpp.
+# An OR of an optional filter upstream counts all rows of the vector for that filter; here it is the rows that were
+# left.
+
+from common.engine_enums import (TABLE_FILTER_TYPE_BLOOM_FILTER, TABLE_FILTER_TYPE_CONJUNCTION_AND,
+    TABLE_FILTER_TYPE_CONJUNCTION_OR, TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_EXPRESSION_FILTER,
+    TABLE_FILTER_TYPE_IS_NOT_NULL, TABLE_FILTER_TYPE_IS_NULL, TABLE_FILTER_TYPE_OPTIONAL_FILTER,
+    TABLE_FILTER_TYPE_STRUCT_EXTRACT);
+from common.exception import (InternalException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, physicalTypeSize);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (emptyVector, structChild, UnifiedVectorFormat, Vector, vectorOfValue);
+from common.types.value import (nullValue);
+from common.vector_operations.binary_executor import (selectBytes);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (load8, store32, store8);
+from planner.filter.bloom_filter import (BloomFilterState, BloomTableFilter);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.optional_filter import (OptionalFilter);
+from planner.filter.selectivity_optional_filter import (SelectivityOptionalFilterState);
+from planner.filter.struct_filter import (StructFilter);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_state import (ConjunctionFilterState, TableFilterState);
+from planner.table_filter_states import (ExpressionFilterState);
+from platform.allocator import (allocateBytes, freeBytes);
+
+## TemplatedFilterSelection
+safe func filterByConstant(sel: SelectionVector, vector: Vector, data: UnifiedVectorFormat, filter: ConstantFilter,
+    scanCount: int, count: int): int {
+    let physical = vector.valueType.internalType();
+    let test = comparisonOf(filter.comparison, physical);
+    let constant = vectorOfValue(filter.constant);
+    let size = physicalTypeSize(physical);
+    let words = data.validity.words;
+    let out = selectionWithRoom(count);
+    var kept = 0;
+    if (words == 0 and data.rows == 0 and count == scanCount) {
+        let bytes = allocateBytes(count);
+        test.fill(data.data, size, constant.data, 0, bytes, count);
+        kept = selectBytes(bytes, count, sel.rows, out.rows, 0);
+        freeBytes(bytes, count);
+    } else {
+        for (i in 0..count) {
+            let row = sel.get(i);
+            let at = data.index(row);
+            if (rowIsValid(words, at) and test.test(data.data + at * size, constant.data)) {
+                store32(out.rows + kept * 4, row);
+                kept = kept + 1;
+            }
+        }
+    }
+    let target = sel;
+    target.initializeFrom(out);
+    return kept;
+}
+
+## TemplatedNullSelection
+safe func filterNulls(sel: SelectionVector, data: UnifiedVectorFormat, count: int, wantsNull: bool): int {
+    let words = data.validity.words;
+    if (words == 0) {
+        return if (wantsNull) { 0 } else { count };
+    }
+    let out = selectionWithRoom(count);
+    var kept = 0;
+    for (i in 0..count) {
+        let row = sel.get(i);
+        if (rowIsValid(words, data.index(row)) != wantsNull) {
+            out.set(kept, row);
+            kept = kept + 1;
+        }
+    }
+    let target = sel;
+    target.initializeFrom(out);
+    return kept;
+}
+
+safe func filterByAny(sel: SelectionVector, vector: Vector, data: UnifiedVectorFormat, filter: ConjunctionFilter,
+    state: ConjunctionFilterState, scanCount: int, count: int): int {
+    let out = selectionWithRoom(count);
+    var kept = 0;
+    # which rows are in `out`
+    let seen = allocateBytes(scanCount);
+    for (i in 0..scanCount) {
+        store8(seen + i, 0);
+    }
+    for (c in 0..filter.children.length()) {
+        let child = filter.children[c];
+        let childState = state.children[c];
+        let passed = SelectionVector();
+        passed.initializeFrom(sel);
+        let n = filterSelection(passed, vector, data, child, childState, scanCount, count);
+        for (i in 0..n) {
+            let row = passed.get(i);
+            if (load8(seen + row) == 0) {
+                store8(seen + row, 1);
+                out.set(kept, row);
+                kept = kept + 1;
+            }
+        }
+    }
+    freeBytes(seen, scanCount);
+    let target = sel;
+    target.initializeFrom(out);
+    return kept;
+}
+
+## The rows of an expression filter. It sees no more than a vector at a time.
+safe func filterByExpression(sel: SelectionVector, vector: Vector, state: ExpressionFilterState, scanCount: int,
+    count: int): int {
+    let out = selectionWithRoom(count);
+    let nobody = SelectionVector();
+    var kept = 0;
+    if (scanCount <= STANDARD_VECTOR_SIZE) {
+        let chunk = DataChunk();
+        chunk.data.push(vector);
+        chunk.setCardinality(scanCount);
+        kept = state.executor.selectExpression(chunk, out, nobody, sel, count);
+    } else {
+        let current = selectionWithRoom(count);
+        var done = 0;
+        var offset = 0;
+        while (offset < scanCount) {
+            let left = scanCount - offset;
+            let size = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+            let end = offset + size;
+            var n = 0;
+            while (done < count) {
+                let row = sel.get(done);
+                if (row >= end) {
+                    break;
+                }
+                if (row < offset) {
+                    throw InternalException("sel_index < offset in expression filter");
+                }
+                current.set(n, row - offset);
+                n = n + 1;
+                done = done + 1;
+            }
+            if (n > 0) {
+                let part = emptyVector(vector.valueType);
+                part.sliceRange(vector, offset, end);
+                let chunk = DataChunk();
+                chunk.data.push(part);
+                chunk.setCardinality(size);
+                let passed = SelectionVector();
+                passed.useRows(out.rows + kept * 4);
+                let matches = state.executor.selectExpression(chunk, passed, nobody, current, n);
+                for (i in 0..matches) {
+                    passed.set(i, passed.get(i) + offset);
+                }
+                kept = kept + matches;
+            }
+            offset = end;
+        }
+    }
+    let target = sel;
+    target.initializeFrom(out);
+    return kept;
+}
+
+## FilterSelection: `sel` has the `count` rows that are left of the `scanCount` ones of the vector, and keeps those that
+## pass. Gives how many they are.
+pub safe func filterSelection(sel: SelectionVector, vector: Vector, data: UnifiedVectorFormat, filter: TableFilter,
+    state: TableFilterState, scanCount: int, count: int): int {
+    let kind = filter.filterType;
+    if (kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+        let constant: ConstantFilter = filter as ConstantFilter;
+        return filterByConstant(sel, vector, data, constant, scanCount, count);
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NULL) {
+        return filterNulls(sel, data, count, true);
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NOT_NULL) {
+        return filterNulls(sel, data, count, false);
+    }
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_AND) {
+        let conjunction: ConjunctionFilter = filter as ConjunctionFilter;
+        let states: ConjunctionFilterState = state as ConjunctionFilterState;
+        var left = count;
+        for (i in 0..conjunction.children.length()) {
+            let child = conjunction.children[i];
+            let childState = states.children[i];
+            left = filterSelection(sel, vector, data, child, childState, scanCount, left);
+        }
+        return left;
+    }
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_OR) {
+        let conjunction: ConjunctionFilter = filter as ConjunctionFilter;
+        let states: ConjunctionFilterState = state as ConjunctionFilterState;
+        return filterByAny(sel, vector, data, conjunction, states, scanCount, count);
+    }
+    if (kind == TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+        if (not (state is SelectivityOptionalFilterState)) {
+            return count;
+        }
+        let own: SelectivityOptionalFilterState = state as SelectivityOptionalFilterState;
+        if (not own.isActive) {
+            return count;
+        }
+        let optional: OptionalFilter = filter as OptionalFilter;
+        let kept = filterSelection(sel, vector, data, optional.child, own.child, scanCount, count);
+        own.update(kept, count);
+        return kept;
+    }
+    if (kind == TABLE_FILTER_TYPE_STRUCT_EXTRACT) {
+        let field: StructFilter = filter as StructFilter;
+        let child = structChild(vector, field.childIndex);
+        let format = child.toUnifiedFormat(scanCount);
+        return filterSelection(sel, child, format, field.child, state, scanCount, count);
+    }
+    if (kind == TABLE_FILTER_TYPE_BLOOM_FILTER) {
+        let bloom: BloomTableFilter = filter as BloomTableFilter;
+        let own: BloomFilterState = state as BloomFilterState;
+        return bloom.filterKeys(vector, sel, count, own);
+    }
+    if (kind == TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        let own: ExpressionFilterState = state as ExpressionFilterState;
+        return filterByExpression(sel, vector, own, scanCount, count);
+    }
+    throw InternalException("FIXME: unsupported type for filter selection");
+}
+
+# ---- what a filter does to a column whose values are all NULL, or all not NULL
+
+pub struct NullEffect {
+    ## The filter lets no NULL pass.
+    pub removesNulls: bool;
+    ## It lets nothing but a NULL pass.
+    pub removesValues: bool;
+}
+
+## ExpressionFilter::EvaluateWithConstant for a NULL: whether it passes.
+func passesNull(valueType: LogicalType, state: ExpressionFilterState): bool {
+    let input = DataChunk();
+    let value = nullValue(valueType);
+    let column = vectorOfValue(value);
+    safe {
+        input.data.push(column);
+    }
+    input.setCardinality(1);
+    let sel = selectionWithRoom(1);
+    let everything = SelectionVector();
+    let nobody = SelectionVector();
+    return state.executor.selectExpression(input, sel, nobody, everything, 1) > 0;
+}
+
+## FiltersNullValues
+pub func nullEffect(valueType: LogicalType, filter: TableFilter, state: TableFilterState): NullEffect {
+    let kind = filter.filterType;
+    if (kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON or kind == TABLE_FILTER_TYPE_IS_NOT_NULL) {
+        return NullEffect(removesNulls = true, removesValues = false);
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NULL) {
+        return NullEffect(removesNulls = false, removesValues = true);
+    }
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_AND or kind == TABLE_FILTER_TYPE_CONJUNCTION_OR) {
+        let conjunction: ConjunctionFilter = filter as ConjunctionFilter;
+        let states: ConjunctionFilterState = state as ConjunctionFilterState;
+        let isOr = kind == TABLE_FILTER_TYPE_CONJUNCTION_OR;
+        var removesNulls = isOr;
+        var removesValues = isOr;
+        for (i in 0..conjunction.children.length()) {
+            let child = conjunction.children[i];
+            let childState = states.children[i];
+            let effect = nullEffect(valueType, child, childState);
+            if (isOr) {
+                removesNulls = removesNulls and effect.removesNulls;
+                removesValues = removesValues and effect.removesValues;
+            } else {
+                removesNulls = removesNulls or effect.removesNulls;
+                removesValues = removesValues or effect.removesValues;
+            }
+        }
+        return NullEffect(removesNulls = removesNulls, removesValues = removesValues);
+    }
+    if (kind == TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+        if (not (state is SelectivityOptionalFilterState)) {
+            return NullEffect(removesNulls = false, removesValues = false);
+        }
+        let own: SelectivityOptionalFilterState = state as SelectivityOptionalFilterState;
+        let optional: OptionalFilter = filter as OptionalFilter;
+        return nullEffect(valueType, optional.child, own.child);
+    }
+    if (kind == TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        let own: ExpressionFilterState = state as ExpressionFilterState;
+        return NullEffect(removesNulls = not passesNull(valueType, own), removesValues = false);
+    }
+    if (kind == TABLE_FILTER_TYPE_BLOOM_FILTER) {
+        let bloom: BloomTableFilter = filter as BloomTableFilter;
+        return NullEffect(removesNulls = bloom.filtersNullValues, removesValues = false);
+    }
+    throw InternalException("FIXME: unsupported type for filter selection in validity select");
+}
