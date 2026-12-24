@@ -1,0 +1,412 @@
+@mode(host.dual)
+
+# The write-ahead log of a database file: what committed transactions did since the last checkpoint.
+# Upstream: src/storage/write_ahead_log.cpp and its header, the enum WALType of
+# src/include/duckdb/common/enums/wal_type.hpp and what StorageManager (src/storage/storage_manager.cpp) knows of the
+# size of the log. Reading it back is in wal_replay.loup.
+# Not ported here yet: indexes (E16), encryption (E13.45).
+
+from catalog.catalog_entry import (CatalogEntry, StandardEntry);
+from common.checksum import (checksum);
+from common.engine_enums import (WAL_TYPE_ALTER_INFO, WAL_TYPE_CHECKPOINT, WAL_TYPE_CREATE_MACRO,
+    WAL_TYPE_CREATE_SCHEMA, WAL_TYPE_CREATE_SEQUENCE, WAL_TYPE_CREATE_TABLE, WAL_TYPE_CREATE_TABLE_MACRO,
+    WAL_TYPE_CREATE_TYPE, WAL_TYPE_CREATE_VIEW, WAL_TYPE_DELETE_TUPLE, WAL_TYPE_DROP_INDEX, WAL_TYPE_DROP_MACRO,
+    WAL_TYPE_DROP_SCHEMA, WAL_TYPE_DROP_SEQUENCE, WAL_TYPE_DROP_TABLE, WAL_TYPE_DROP_TABLE_MACRO, WAL_TYPE_DROP_TYPE,
+    WAL_TYPE_DROP_VIEW, WAL_TYPE_INSERT_TUPLE, WAL_TYPE_ROW_GROUP_DATA, WAL_TYPE_SEQUENCE_VALUE, WAL_TYPE_UPDATE_TUPLE,
+    WAL_TYPE_USE_TABLE, WAL_TYPE_WAL_FLUSH, WAL_TYPE_WAL_VERSION, walTypeToChars);
+from common.enum_util import (CATALOG_TYPE_INDEX_ENTRY, CATALOG_TYPE_MACRO_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY,
+    CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_MACRO_ENTRY, CATALOG_TYPE_TYPE_ENTRY, CATALOG_TYPE_VIEW_ENTRY);
+from common.exception import (InternalException, NotImplementedException);
+from common.file_open_flags import (FILE_FLAGS_APPEND, FILE_FLAGS_FILE_CREATE, FILE_FLAGS_MULTI_CLIENT_ACCESS,
+    FILE_FLAGS_WRITE);
+from common.file_system import (FileSystem);
+from common.numeric import (shiftRight);
+from common.serializer.binary_serializer import (BinarySerializer);
+from common.serializer.buffered_file_io import (BufferedFileWriter, openBufferedWriter);
+from common.serializer.memory_stream import (MemoryStream, newMemoryStream, writeWord);
+from common.types.data_chunk import (DataChunk);
+from parser.parsed_data.alter_info import (AlterInfo);
+from platform.thread import (AtomicWord, Lock);
+from storage.block_pointer import (MetaBlockPointer, serializeMetaBlockPointer);
+from storage.serialization.serialize_create_info import (CreateInfoSerializer);
+from storage.serialization.serialize_parse_info import (ParseInfoSerializer);
+from storage.serialization.serialize_persistent_data import (writePersistentCollection);
+from storage.serialization.serialize_vector import (serializeChunk);
+from storage.single_file_block_manager import (SingleFileBlockManager);
+from storage.table.persistent_column_data import (PersistentCollectionData);
+
+const WAL_VERSION_NUMBER: int = 2;
+## Files from this version on have an identifier, which the log has too.
+const LAST_VERSION_WITHOUT_IDENTIFIER: int = 66;
+
+# WALInitState
+pub const WAL_INIT_NO_WAL: int = 0;
+pub const WAL_INIT_UNINITIALIZED: int = 1;
+pub const WAL_INIT_UNINITIALIZED_REQUIRES_TRUNCATE: int = 2;
+pub const WAL_INIT_INITIALIZED: int = 3;
+
+## What the log and its StorageManager both know.
+pub class LogState {
+    ## How long the log is: its end if the last commit was the last thing that went there.
+    pub let size: AtomicWord;
+    ## How many entries were written since the last checkpoint.
+    pub let entries: AtomicWord;
+
+    pub func constructor() {
+        this.size = AtomicWord();
+        this.entries = AtomicWord();
+    }
+}
+
+func bytesOfWord(low: int, high: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..8) {
+        out.push(shiftRight(low, 8 * i) & 255);
+    }
+    for (i in 0..8) {
+        out.push(shiftRight(high, 8 * i) & 255);
+    }
+    return out;
+}
+
+## One entry that is being written. Upstream: WriteAheadLogSerializer and ChecksumWriter.
+class LogEntryWriter {
+    let stream: MemoryStream;
+    pub let serializer: BinarySerializer;
+
+    pub func constructor(kind: int, serializationVersion: int) {
+        let stream = newMemoryStream();
+        this.stream = stream;
+        let serializer = BinarySerializer(stream, serializationVersion);
+        this.serializer = serializer;
+        safe {
+            serializer.begin();
+            serializer.enumProperty(100, "wal_type", kind, walTypeToChars(kind));
+        }
+    }
+
+    pub safe func text(fieldId: int, tag: string, value: string) {
+        this.serializer.stringProperty(fieldId, tag, value);
+    }
+
+    pub safe func number(fieldId: int, tag: string, value: int) {
+        this.serializer.unsignedProperty(fieldId, tag, value);
+    }
+
+    ## The end of the entry, which goes to the file with its size and its checksum.
+    pub safe func finish(target: BufferedFileWriter) {
+        let myTarget = target;
+        this.serializer.end();
+        let size = this.stream.position;
+        let start = this.stream.address;
+        writeWord(target, size);
+        writeWord(target, checksum(start, size));
+        myTarget.writeData(start, size);
+    }
+}
+
+pub class WriteAheadLog {
+    let files: FileSystem;
+    pub let path: string;
+    pub let state: LogState;
+    let blocks: SingleFileBlockManager;
+    let lock: Lock;
+    ## WAL_INIT_...
+    var initState: int;
+    ## The one that the header names; -1: that of the file.
+    let checkpointIteration: int;
+    ## The file is opened with the first entry.
+    var writer: BufferedFileWriter? = None;
+
+    pub func constructor(files: FileSystem, path: string, state: LogState, blocks: SingleFileBlockManager,
+        size: int = 0, initState: int = WAL_INIT_NO_WAL, checkpointIteration: int = -1) {
+        this.files = files;
+        this.path = path;
+        this.state = state;
+        this.blocks = blocks;
+        this.lock = Lock();
+        this.initState = initState;
+        this.checkpointIteration = checkpointIteration;
+        state.size.store(size);
+        state.entries.store(0);
+    }
+
+    pub func isInitialized(): bool { return this.initState == WAL_INIT_INITIALIZED; }
+
+    ## Initialize: opens the file.
+    pub safe func initialize(): BufferedFileWriter {
+        let me = this;
+        me.lock.acquire();
+        try {
+            match (me.writer) {
+                Some(writer) => { return writer; }
+                None => {}
+            }
+            let flags = FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE | FILE_FLAGS_APPEND | FILE_FLAGS_MULTI_CLIENT_ACCESS;
+            let writer = openBufferedWriter(me.files, me.path, flags);
+            me.writer = Some(writer);
+            if (me.initState == WAL_INIT_UNINITIALIZED_REQUIRES_TRUNCATE) {
+                writer.truncate(me.state.size.load());
+            } else {
+                me.state.size.store(writer.getFileSize());
+            }
+            me.initState = WAL_INIT_INITIALIZED;
+            return writer;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## Upstream: the end of the writer.
+    pub safe func close() {
+        let me = this;
+        match (me.writer) {
+            Some(writer) => { writer.close(); }
+            None => {}
+        }
+        me.writer = None;
+    }
+
+    pub func totalWritten(): int {
+        return match (this.writer) {
+            Some(writer) => { writer.getTotalWritten() }
+            None => { 0 }
+        };
+    }
+
+    pub safe func truncate(size: int) {
+        let me = this;
+        if (me.initState == WAL_INIT_NO_WAL) {
+            return;
+        }
+        match (me.writer) {
+            Some(writer) => {
+                writer.truncate(size);
+                me.state.size.store(writer.getFileSize());
+            }
+            None => {
+                me.initState = WAL_INIT_UNINITIALIZED_REQUIRES_TRUNCATE;
+                me.state.size.store(size);
+            }
+        }
+    }
+
+    ## WriteHeader. The header has no checksum, as it has the version of what follows.
+    safe func writeHeader(writer: BufferedFileWriter) {
+        let me = this;
+        if (writer.getFileSize() > 0) {
+            return;
+        }
+        let s = BinarySerializer(writer);
+        s.begin();
+        s.enumProperty(100, "wal_type", WAL_TYPE_WAL_VERSION, walTypeToChars(WAL_TYPE_WAL_VERSION));
+        s.unsignedProperty(101, "version", WAL_VERSION_NUMBER);
+        if (me.blocks.versionNumber() > LAST_VERSION_WITHOUT_IDENTIFIER) {
+            let options = me.blocks.options;
+            let identifier = bytesOfWord(options.identifierLow, options.identifierHigh);
+            s.onPropertyBegin(102, "db_identifier");
+            s.onListBegin(identifier.length());
+            for (byte in identifier) {
+                s.writeUnsigned(byte);
+            }
+            s.onListEnd();
+            s.onPropertyEnd();
+            let given = me.checkpointIteration;
+            let iteration = if (given >= 0) { given } else { me.blocks.iterationCount };
+            s.unsignedProperty(103, "checkpoint_iteration", iteration);
+        }
+        s.end();
+    }
+
+    ## WriteAheadLogSerializer
+    func begin(kind: int): LogEntryWriter {
+        let writer = this.initialize();
+        this.writeHeader(writer);
+        return LogEntryWriter(kind, this.blocks.options.storageVersion);
+    }
+
+    func end(entry: LogEntryWriter) {
+        let writer = this.initialize();
+        entry.finish(writer);
+        this.state.entries.add(1);
+    }
+
+    # ---- the entries
+
+    pub func writeCheckpoint(metaBlock: MetaBlockPointer) {
+        let entry = this.begin(WAL_TYPE_CHECKPOINT);
+        let s = entry.serializer;
+        safe {
+            s.onPropertyBegin(101, "meta_block");
+            s.onObjectBegin();
+            serializeMetaBlockPointer(s, metaBlock);
+            s.onObjectEnd();
+            s.onPropertyEnd();
+        }
+        this.end(entry);
+    }
+
+    ## WriteCreateTable, WriteCreateView, ...
+    pub func writeCreate(created: CatalogEntry) {
+        let kind = created.entryType;
+        if (kind == CATALOG_TYPE_INDEX_ENTRY) {
+            throw NotImplementedException("Indexes are not ported yet: they cannot go to the write-ahead log");
+        }
+        var walType = WAL_TYPE_CREATE_TABLE;
+        var tag = "table";
+        if (kind == CATALOG_TYPE_VIEW_ENTRY) {
+            walType = WAL_TYPE_CREATE_VIEW;
+            tag = "view";
+        } else if (kind == CATALOG_TYPE_SEQUENCE_ENTRY) {
+            walType = WAL_TYPE_CREATE_SEQUENCE;
+            tag = "sequence";
+        } else if (kind == CATALOG_TYPE_TYPE_ENTRY) {
+            walType = WAL_TYPE_CREATE_TYPE;
+            tag = "type";
+        } else if (kind == CATALOG_TYPE_MACRO_ENTRY) {
+            walType = WAL_TYPE_CREATE_MACRO;
+            tag = "macro";
+        } else if (kind == CATALOG_TYPE_TABLE_MACRO_ENTRY) {
+            walType = WAL_TYPE_CREATE_TABLE_MACRO;
+        } else if (kind != CATALOG_TYPE_TABLE_ENTRY) {
+            throw InternalException("Don't know how to create this type!");
+        }
+        let entry = this.begin(walType);
+        let infos = CreateInfoSerializer(entry.serializer);
+        let info = created.getInfo();
+        infos.createInfo(101, tag, info);
+        this.end(entry);
+    }
+
+    ## WriteDropTable, WriteDropView, ...
+    pub func writeDrop(dropped: StandardEntry) {
+        let kind = dropped.entryType;
+        var walType = WAL_TYPE_DROP_TABLE;
+        if (kind == CATALOG_TYPE_VIEW_ENTRY) {
+            walType = WAL_TYPE_DROP_VIEW;
+        } else if (kind == CATALOG_TYPE_SEQUENCE_ENTRY) {
+            walType = WAL_TYPE_DROP_SEQUENCE;
+        } else if (kind == CATALOG_TYPE_TYPE_ENTRY) {
+            walType = WAL_TYPE_DROP_TYPE;
+        } else if (kind == CATALOG_TYPE_MACRO_ENTRY) {
+            walType = WAL_TYPE_DROP_MACRO;
+        } else if (kind == CATALOG_TYPE_TABLE_MACRO_ENTRY) {
+            walType = WAL_TYPE_DROP_TABLE_MACRO;
+        } else if (kind == CATALOG_TYPE_INDEX_ENTRY) {
+            walType = WAL_TYPE_DROP_INDEX;
+        } else if (kind != CATALOG_TYPE_TABLE_ENTRY) {
+            throw InternalException("Don't know how to drop this type!");
+        }
+        let entry = this.begin(walType);
+        entry.text(101, "schema", dropped.schema.name);
+        entry.text(102, "name", dropped.name);
+        this.end(entry);
+    }
+
+    pub func writeCreateSchema(schema: CatalogEntry) {
+        let entry = this.begin(WAL_TYPE_CREATE_SCHEMA);
+        entry.text(101, "schema", schema.name);
+        this.end(entry);
+    }
+
+    pub func writeDropSchema(schema: CatalogEntry) {
+        let entry = this.begin(WAL_TYPE_DROP_SCHEMA);
+        entry.text(101, "schema", schema.name);
+        this.end(entry);
+    }
+
+    pub func writeSequenceValue(sequence: StandardEntry, usageCount: int, counter: int) {
+        let entry = this.begin(WAL_TYPE_SEQUENCE_VALUE);
+        entry.text(101, "schema", sequence.schema.name);
+        entry.text(102, "name", sequence.name);
+        entry.number(103, "usage_count", usageCount);
+        safe {
+            entry.serializer.signedProperty(104, "counter", counter);
+        }
+        this.end(entry);
+    }
+
+    pub func writeAlter(info: AlterInfo) {
+        let entry = this.begin(WAL_TYPE_ALTER_INFO);
+        let infos = ParseInfoSerializer(entry.serializer);
+        infos.parseInfo(101, "info", info);
+        this.end(entry);
+    }
+
+    ## The table that the next changes are of.
+    pub func writeSetTable(schema: string, table: string) {
+        let entry = this.begin(WAL_TYPE_USE_TABLE);
+        entry.text(101, "schema", schema);
+        entry.text(102, "table", table);
+        this.end(entry);
+    }
+
+    safe func writeChunk(entry: LogEntryWriter, fieldId: int, chunk: DataChunk) {
+        let s = entry.serializer;
+        s.onPropertyBegin(fieldId, "chunk");
+        s.onObjectBegin();
+        serializeChunk(s, chunk);
+        s.onObjectEnd();
+        s.onPropertyEnd();
+    }
+
+    pub func writeInsert(chunk: DataChunk) {
+        let entry = this.begin(WAL_TYPE_INSERT_TUPLE);
+        this.writeChunk(entry, 101, chunk);
+        this.end(entry);
+    }
+
+    ## Rows whose blocks are in the file already.
+    pub func writeRowGroupData(data: PersistentCollectionData) {
+        let entry = this.begin(WAL_TYPE_ROW_GROUP_DATA);
+        let s = entry.serializer;
+        safe {
+            s.onPropertyBegin(101, "row_group_data");
+            s.onObjectBegin();
+            writePersistentCollection(s, data);
+            s.onObjectEnd();
+            s.onPropertyEnd();
+        }
+        this.end(entry);
+        for (id in data.blockIds()) {
+            this.blocks.markBlockAsCheckpointed(id);
+        }
+    }
+
+    ## The ids of the rows.
+    pub func writeDelete(chunk: DataChunk) {
+        let entry = this.begin(WAL_TYPE_DELETE_TUPLE);
+        this.writeChunk(entry, 101, chunk);
+        this.end(entry);
+    }
+
+    ## `chunk` has the new values and the ids of the rows, `path` leads to the column.
+    pub func writeUpdate(chunk: DataChunk, path: list[int]) {
+        let entry = this.begin(WAL_TYPE_UPDATE_TUPLE);
+        let s = entry.serializer;
+        safe {
+            s.onPropertyBegin(101, "column_indexes");
+            s.onListBegin(path.length());
+            for (index in path) {
+                s.writeUnsigned(index);
+            }
+            s.onListEnd();
+            s.onPropertyEnd();
+        }
+        this.writeChunk(entry, 102, chunk);
+        this.end(entry);
+    }
+
+    ## Flush: the end of a transaction. All that is in the log is on the disk then.
+    pub safe func flush() {
+        let me = this;
+        if (me.writer.is_none()) {
+            return;
+        }
+        let entry = me.begin(WAL_TYPE_WAL_FLUSH);
+        me.end(entry);
+        let writer = me.writer!;
+        writer.sync();
+        me.state.size.store(writer.getFileSize());
+    }
+}

@@ -1,0 +1,187 @@
+@mode(host.dual)
+
+# Writes what a transaction did to the write-ahead log.
+# Upstream: src/transaction/wal_write_state.cpp, src/include/duckdb/transaction/wal_write_state.hpp. Which kind of
+# entry of the undo buffer it is, is up to the entry (undo_buffer.loup).
+
+from catalog.catalog_entry import (CatalogEntry, StandardEntry);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, CATALOG_TYPE_COLLATION_ENTRY,
+    CATALOG_TYPE_COORDINATE_SYSTEM_ENTRY, CATALOG_TYPE_COPY_FUNCTION_ENTRY, CATALOG_TYPE_DELETED_ENTRY,
+    CATALOG_TYPE_DEPENDENCY_ENTRY, CATALOG_TYPE_INDEX_ENTRY, CATALOG_TYPE_MACRO_ENTRY,
+    CATALOG_TYPE_PRAGMA_FUNCTION_ENTRY, CATALOG_TYPE_PREPARED_STATEMENT, CATALOG_TYPE_RENAMED_ENTRY,
+    CATALOG_TYPE_SCALAR_FUNCTION_ENTRY, CATALOG_TYPE_SCHEMA_ENTRY, CATALOG_TYPE_SECRET_ENTRY,
+    CATALOG_TYPE_SECRET_FUNCTION_ENTRY, CATALOG_TYPE_SECRET_TYPE_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY,
+    CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_FUNCTION_ENTRY, CATALOG_TYPE_TABLE_MACRO_ENTRY,
+    CATALOG_TYPE_TYPE_ENTRY, CATALOG_TYPE_VIEW_ENTRY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_VALIDITY);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (load32, store64, store8);
+from parser.parsed_data.alter_info import (AlterInfo);
+from storage.storage_commit_state import (StorageCommitState);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.table_rows import (TableRows);
+from storage.write_ahead_log import (WriteAheadLog);
+from transaction.delete_info import (AppendInfo, DeleteInfo);
+from transaction.transaction_data import (StorageTransaction);
+from transaction.update_info import (UpdateInfo, UpdateTarget);
+
+## The kinds of entries that a log has CREATE and ALTER of, without schemas.
+func isLogged(kind: int): bool {
+    return kind == CATALOG_TYPE_TABLE_ENTRY or kind == CATALOG_TYPE_VIEW_ENTRY or kind == CATALOG_TYPE_INDEX_ENTRY
+        or kind == CATALOG_TYPE_SEQUENCE_ENTRY or kind == CATALOG_TYPE_TYPE_ENTRY or kind == CATALOG_TYPE_MACRO_ENTRY
+        or kind == CATALOG_TYPE_TABLE_MACRO_ENTRY;
+}
+
+func isSecret(kind: int): bool {
+    return kind == CATALOG_TYPE_SECRET_ENTRY or kind == CATALOG_TYPE_SECRET_TYPE_ENTRY
+        or kind == CATALOG_TYPE_SECRET_FUNCTION_ENTRY;
+}
+
+## The kinds that no file has.
+func isOnlyInMemory(kind: int): bool {
+    return kind == CATALOG_TYPE_PREPARED_STATEMENT or kind == CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY
+        or kind == CATALOG_TYPE_SCALAR_FUNCTION_ENTRY or kind == CATALOG_TYPE_TABLE_FUNCTION_ENTRY
+        or kind == CATALOG_TYPE_COPY_FUNCTION_ENTRY or kind == CATALOG_TYPE_PRAGMA_FUNCTION_ENTRY
+        or kind == CATALOG_TYPE_COLLATION_ENTRY or kind == CATALOG_TYPE_COORDINATE_SYSTEM_ENTRY
+        or kind == CATALOG_TYPE_DEPENDENCY_ENTRY or isSecret(kind);
+}
+
+pub class WalWriteState {
+    let transaction: StorageTransaction;
+    pub let log: WriteAheadLog;
+    let commitState: StorageCommitState;
+    ## The table of the last change that was written.
+    var table: DataTableInfo? = None;
+    var deleted: DataChunk? = None;
+
+    pub func constructor(transaction: StorageTransaction, commitState: StorageCommitState) {
+        this.transaction = transaction;
+        this.log = commitState.log;
+        this.commitState = commitState;
+    }
+
+    safe func switchTable(info: DataTableInfo) {
+        let me = this;
+        match (me.table) {
+            Some(current) => {
+                if (current == info) {
+                    return;
+                }
+            }
+            None => {}
+        }
+        me.log.writeSetTable(info.schemaName(), info.tableName());
+        me.table = Some(info);
+    }
+
+    func writeDropped(old: CatalogEntry) {
+        let kind = old.entryType;
+        if (kind == CATALOG_TYPE_SCHEMA_ENTRY) {
+            this.log.writeDropSchema(old);
+        } else if (isLogged(kind)) {
+            let entry: StandardEntry = old as StandardEntry;
+            this.log.writeDrop(entry);
+        } else if (not (kind == CATALOG_TYPE_RENAMED_ENTRY or kind == CATALOG_TYPE_PREPARED_STATEMENT
+            or kind == CATALOG_TYPE_SCALAR_FUNCTION_ENTRY or kind == CATALOG_TYPE_DEPENDENCY_ENTRY
+            or isSecret(kind))) {
+            throw InternalException("Don't know how to drop this type!");
+        }
+    }
+
+    ## WriteCatalogEntry: `old` is the version before the change.
+    pub func writeCatalogEntry(old: CatalogEntry, alterInfo: AlterInfo?) {
+        let newer = old.getParent()!;
+        if (old.temporary or newer.temporary) {
+            return;
+        }
+        let kind = newer.entryType;
+        if (isLogged(kind)) {
+            if (old.entryType == CATALOG_TYPE_RENAMED_ENTRY or old.entryType == kind) {
+                let change = alterInfo!;
+                this.log.writeAlter(change);
+            } else {
+                this.log.writeCreate(newer);
+            }
+        } else if (kind == CATALOG_TYPE_SCHEMA_ENTRY) {
+            if (old.entryType != CATALOG_TYPE_RENAMED_ENTRY and old.entryType != CATALOG_TYPE_SCHEMA_ENTRY) {
+                this.log.writeCreateSchema(newer);
+            }
+        } else if (kind == CATALOG_TYPE_DELETED_ENTRY) {
+            this.writeDropped(old);
+        } else if (kind != CATALOG_TYPE_RENAMED_ENTRY and not isOnlyInMemory(kind)) {
+            throw InternalException("UndoBuffer - don't know how to write this entry to the WAL");
+        }
+    }
+
+    pub func writeAppend(info: AppendInfo) {
+        let stored: StoredTable = info.table;
+        if (stored.info.isTemporary()) {
+            return;
+        }
+        let table: TableRows = stored as TableRows;
+        table.writeToLog(this.transaction, this.commitState, info.startRow, info.count);
+    }
+
+    pub safe func writeDelete(info: DeleteInfo) {
+        let me = this;
+        let table = info.table.info;
+        if (table.isTemporary()) {
+            return;
+        }
+        me.switchTable(table);
+        if (me.deleted.is_none()) {
+            let made = DataChunk();
+            made.initialize([LogicalType(LOGICAL_TYPE_ID_BIGINT)]);
+            me.deleted = Some(made);
+        }
+        let chunk = me.deleted!;
+        let rows = chunk.data[0].data;
+        for (i in 0..info.count) {
+            store64(rows + i * 8, info.rowId(i));
+        }
+        chunk.setCardinality(info.count);
+        me.log.writeDelete(chunk);
+    }
+
+    pub safe func writeUpdate(table: StoredTable, target: UpdateTarget, info: UpdateInfo) {
+        let me = this;
+        if (table.info.isTemporary()) {
+            return;
+        }
+        me.switchTable(table.info);
+        let isValidity = target.valueType.id == LOGICAL_TYPE_ID_VALIDITY;
+        let valueType = if (isValidity) { LogicalType(LOGICAL_TYPE_ID_BOOLEAN) } else { target.valueType };
+        let chunk = DataChunk();
+        chunk.initialize([valueType, LogicalType(LOGICAL_TYPE_ID_BIGINT)]);
+        let values = chunk.data[0];
+        target.fetchCommitted(info.vectorIndex, values);
+        let ids = chunk.data[1].data;
+        let start = info.rowGroupStart + info.vectorIndex * STANDARD_VECTOR_SIZE;
+        let handle = info.pin();
+        let rows = info.rows(handle);
+        let sel = selectionWithRoom(info.count);
+        for (i in 0..info.count) {
+            let row = load32(rows + i * 4);
+            store64(ids + row * 8, start + row);
+            if (isValidity) {
+                store8(values.data + row, 0);
+            }
+            sel.set(i, row);
+        }
+        chunk.slice(sel, info.count);
+        var path: list[int] = [info.columnIndex];
+        for (part in target.place) {
+            path.push(part);
+        }
+        me.log.writeUpdate(chunk, path);
+    }
+
+    pub func writeSequence(sequence: CatalogEntry, usageCount: int, counter: int) {
+        let entry: StandardEntry = sequence as StandardEntry;
+        this.log.writeSequenceValue(entry, usageCount, counter);
+    }
+}

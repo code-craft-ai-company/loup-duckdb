@@ -2,17 +2,23 @@
 
 # Starts and ends the transactions of a DuckDB database, and gives up versions that nobody sees any more.
 # Upstream: src/transaction/duck_transaction_manager.cpp, src/include/duckdb/transaction/duck_transaction_manager.hpp.
-# Not ported here yet: checkpoints and the write-ahead log (E13.35, E13.41), PushAttach (E24), log lines (E03).
+# Not ported here yet: log lines (E03).
 
 from catalog.catalog_entry import (ClientContextBase, Transaction);
 from catalog.duck_catalog import (AttachedDatabaseBase);
 from common.constants import (MAX_TRANSACTION_ID, TRANSACTION_ID_START);
-from common.error_data import (ErrorData);
-from common.exception import (FatalException, InternalException);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (FatalException, InternalException, InterruptException, TransactionException);
 from platform.thread import (AtomicWord, Lock);
 from storage.buffer.block_handle import (BlockManager);
+from storage.checkpoint.checkpoint_options import (ALWAYS_CHECKPOINT, CheckpointOptions, CONCURRENT_CHECKPOINT,
+    FULL_CHECKPOINT, VACUUM_ONLY);
+from storage.storage_commit_state import (StorageCommitState);
+from storage.storage_lock import (StorageLockKey);
+from storage.storage_manager_base import (StorageManagerBase);
 from transaction.duck_transaction import (DuckTransaction, SharedTransactionState);
 from transaction.transaction_manager import (TransactionManager);
+from transaction.undo_buffer import (UndoBufferProperties);
 
 ## Upstream: DuckCleanupInfo
 class CleanupInfo {
@@ -36,7 +42,8 @@ class CleanupInfo {
 
 pub class DuckTransactionManager : TransactionManager {
     let database: AttachedDatabaseBase;
-    let blockManager: BlockManager?;
+    ## None for the system.
+    let storage: StorageManagerBase?;
     pub let shared_: SharedTransactionState;
     # Two is the first start time. An id is much higher than any of them, or uncommitted rows could be read.
     var nextStart: int = 2;
@@ -57,10 +64,10 @@ pub class DuckTransactionManager : TransactionManager {
     let queueLock: Lock;
     var cleanups: list[CleanupInfo] = [];
 
-    pub func constructor(database: AttachedDatabaseBase, blockManager: BlockManager?) {
+    pub func constructor(database: AttachedDatabaseBase, storage: StorageManagerBase?) {
         super();
         this.database = database;
-        this.blockManager = blockManager;
+        this.storage = storage;
         this.shared_ = SharedTransactionState();
         this.nextId = TRANSACTION_ID_START;
         this.lowestId = AtomicWord(TRANSACTION_ID_START);
@@ -191,10 +198,88 @@ pub class DuckTransactionManager : TransactionManager {
         }
     }
 
+    ## CanCheckpoint: takes the lock for a checkpoint after this commit, if there is to be one.
+    func checkpointKey(transaction: DuckTransaction, properties: UndoBufferProperties): StorageLockKey? {
+        if (transaction.isReadOnly or not transaction.changesMade()) {
+            return None;
+        }
+        match (this.storage) {
+            Some(storage) => {
+                if (not storage.isLoaded or storage.isReadOnly or storage.settings.skipsCheckpointOnCommit
+                    or not storage.isCheckpointDue(properties.estimatedSize)) {
+                    return None;
+                }
+                return transaction.tryCheckpointLock();
+            }
+            None => { return None; }
+        }
+    }
+
+    ## GetCheckpointType: which kind of checkpoint there can be, or -1.
+    func checkpointKind(storage: StorageManagerBase, transaction: DuckTransaction, properties: UndoBufferProperties):
+        int {
+        let hasOthers = this.hasOthers(transaction);
+        if (hasOthers and (properties.hasUpdates or properties.hasDroppedEntries)) {
+            # they may need what was there before this transaction
+            return -1;
+        }
+        if (storage.isInMemory and not storage.compresses()) {
+            return if (hasOthers) { -1 } else { VACUUM_ONLY };
+        }
+        return if (hasOthers) { CONCURRENT_CHECKPOINT } else { FULL_CHECKPOINT };
+    }
+
+    ## BuildAutocheckpointError
+    func autocheckpointError(error: ErrorData): ErrorData {
+        let recovery = if (this.database.isInitial()) { "Reopen the database instance to recover." } else {
+            "Detach and reattach the database to recover."
+        };
+        return ErrorData(error.kind, "Transaction COMMIT succeeded and is durable, but the autocheckpoint failed. "
+            + recovery + " " + error.rawMessage);
+    }
+
+    ## The end of the transaction in memory. With an error it is rolled back.
+    safe func finish(transaction: DuckTransaction, properties: UndoBufferProperties, commitState: StorageCommitState?,
+        error: ErrorData) {
+        let me = this;
+        let commitId = me.nextStart;
+        me.nextStart = commitId + 1;
+        if (not error.hasError) {
+            let blocks: BlockManager? = match (me.storage) {
+                Some(storage) => { Some(storage.blockManager()) }
+                None => { None }
+            };
+            let result = transaction.commit(blocks, commitId, commitState);
+            error.merge(result);
+        }
+        if (error.hasError) {
+            transaction.resetCommitId();
+            let second = transaction.rollback();
+            if (second.hasError) {
+                throw FatalException("Failed to rollback transaction. Cannot continue operation.\nOriginal Error: "
+                    + error.message + "\nRollback Error: " + second.message);
+            }
+        } else {
+            me.lastCommitId.store(commitId);
+            if (transaction.catalogVersion >= TRANSACTION_ID_START) {
+                me.committedVersion = me.committedVersion + 1;
+                transaction.setCatalogVersion(me.committedVersion);
+            }
+        }
+    }
+
+    ## Writing the log can take long, so other transactions may start and end meanwhile; the lock of the log is held
+    ## until the commit is done, and through the checkpoint if the log was not written because of it.
     pub override safe func commitTransaction(context: ClientContextBase, transaction: Transaction): ErrorData {
         let me = this;
         let own: DuckTransaction = transaction as DuckTransaction;
-        var error: ErrorData? = None;
+        let error = noError();
+        var key: StorageLockKey? = None;
+        var kind = -1;
+        var holdsLog = false;
+        var holdsTransactions = true;
+        var skipsLog = false;
+        var isWritten = false;
         me.transactionLock.acquire();
         try {
             if (not me.database.isSystem() and not me.database.isTemporary() and own.changesMade()
@@ -203,31 +288,93 @@ pub class DuckTransactionManager : TransactionManager {
                     + "this should not be possible");
             }
             let properties = own.undoProperties();
-            let commitId = me.nextStart;
-            me.nextStart = commitId + 1;
-            let result = own.commit(me.blockManager, commitId);
-            error = Some(result);
-            if (result.hasError) {
-                own.resetCommitId();
-                let second = own.rollback();
-                if (second.hasError) {
-                    throw FatalException("Failed to rollback transaction. Cannot continue operation.\nOriginal Error: "
-                        + result.message + "\nRollback Error: " + second.message);
+            key = me.checkpointKey(own, properties);
+            var commitState: StorageCommitState? = None;
+            match (me.storage) {
+                Some(storage) => {
+                    skipsLog = not key.is_none() and properties.estimatedSize >= storage.settings.skipLogThreshold;
+                    let isLogged = own.isLogged(storage);
+                    if (isLogged) {
+                        me.transactionLock.release();
+                        holdsTransactions = false;
+                        storage.logLock.acquire();
+                        holdsLog = true;
+                        if (not skipsLog) {
+                            commitState = own.writeToLog(storage, error);
+                            isWritten = true;
+                        }
+                        me.transactionLock.acquire();
+                        holdsTransactions = true;
+                    }
+                    if (not error.hasError and not key.is_none()) {
+                        # no transaction can start from here on
+                        kind = me.checkpointKind(storage, own, properties);
+                        if (isLogged and skipsLog and kind < 0) {
+                            # no checkpoint after all: so it has to go to the log
+                            me.transactionLock.release();
+                            holdsTransactions = false;
+                            commitState = own.writeToLog(storage, error);
+                            isWritten = true;
+                            me.transactionLock.acquire();
+                            holdsTransactions = true;
+                            skipsLog = false;
+                        }
+                    }
+                    if (storage.skipsLog()) {
+                        storage.addLogSize(properties.estimatedSize);
+                    }
                 }
-            } else {
-                me.lastCommitId.store(commitId);
-                if (own.catalogVersion >= TRANSACTION_ID_START) {
-                    me.committedVersion = me.committedVersion + 1;
-                    own.setCatalogVersion(me.committedVersion);
+                None => {}
+            }
+            me.finish(own, properties, commitState, error);
+            if (error.hasError) {
+                kind = -1;
+            }
+            if (kind < 0) {
+                skipsLog = false;
+                match (key) {
+                    Some(held) => { held.release(); }
+                    None => {}
                 }
+                key = None;
             }
             me.remove(own, properties.hasUpdates or properties.hasIndexDeletes or properties.hasCatalogChanges
-                or result.hasError);
-        } finally {
+                or error.hasError);
             me.transactionLock.release();
+            holdsTransactions = false;
+            if (holdsLog and not skipsLog) {
+                me.storage!.logLock.release();
+                holdsLog = false;
+            }
+            me.cleanupTransactions();
+            if (kind >= 0) {
+                let options = CheckpointOptions(kind, ALWAYS_CHECKPOINT, false, MAX_TRANSACTION_ID, holdsLog);
+                try {
+                    let storage = me.storage!;
+                    storage.createCheckpoint(Some(context), options);
+                } catch (Exception as e) {
+                    let thrown = errorOf(e);
+                    if (isWritten) {
+                        let transactions = context.transactions();
+                        transactions.setAutocheckpointError(me.autocheckpointError(thrown));
+                    } else {
+                        error.merge(thrown);
+                    }
+                }
+            }
+        } finally {
+            if (holdsTransactions) {
+                me.transactionLock.release();
+            }
+            if (holdsLog) {
+                me.storage!.logLock.release();
+            }
+            match (key) {
+                Some(held) => { held.release(); }
+                None => {}
+            }
         }
-        me.cleanupTransactions();
-        return error!;
+        return error;
     }
 
     pub override func rollbackTransaction(transaction: Transaction) {
@@ -243,9 +390,71 @@ pub class DuckTransactionManager : TransactionManager {
         }
     }
 
+    ## Checkpoint. A forced one waits until no transaction runs that changes the database.
     pub override func checkpoint(context: ClientContextBase, isForced: bool) {
-        throw InternalException("Checkpoints are not ported yet");
+        this.database.checkValid();
+        match (context.transactions().runningIn(this.database.getName())) {
+            Some(current) => {
+                if (isForced) {
+                    throw TransactionException(
+                        "Cannot FORCE CHECKPOINT: the current transaction has been started for this database");
+                }
+                let own: DuckTransaction = current as DuckTransaction;
+                if (own.changesMade()) {
+                    throw TransactionException(
+                        "Cannot CHECKPOINT: the current transaction has transaction local changes");
+                }
+            }
+            None => {}
+        }
+        let storage = this.storage!;
+        let lock = this.shared_.checkpointLock;
+        var key: StorageLockKey? = None;
+        if (isForced) {
+            # no new transaction starts meanwhile
+            this.startLock.acquire();
+            try {
+                while (key.is_none()) {
+                    if (context.isInterrupted()) {
+                        throw InterruptException();
+                    }
+                    key = lock.tryExclusive();
+                }
+            } finally {
+                this.startLock.release();
+            }
+        } else {
+            key = lock.tryExclusive();
+            if (key.is_none()) {
+                throw TransactionException("Cannot CHECKPOINT: there are other write transactions active. Try using "
+                    + "FORCE CHECKPOINT to wait until all active transactions are finished");
+            }
+        }
+        # who started before the last commit reads old rows
+        let kind = if (this.lastCommit() > this.lowestActiveStart()) { CONCURRENT_CHECKPOINT } else { FULL_CHECKPOINT };
+        try {
+            storage.createCheckpoint(Some(context), CheckpointOptions(kind));
+        } finally {
+            key!.release();
+        }
     }
+
+    ## GetNewCheckpointId: from now on no change after the last commit is cleaned up.
+    pub func newCheckpointId(): int {
+        if (this.checkpointId.load() != MAX_TRANSACTION_ID) {
+            throw InternalException("DuckTransactionManager::GetNewCheckpointId requested a new id but "
+                + "active_checkpoint was already set");
+        }
+        let out = this.lastCommitId.load();
+        this.checkpointId.store(out);
+        return out;
+    }
+
+    ## ResetCheckpointId
+    pub func resetCheckpointId() { this.checkpointId.store(MAX_TRANSACTION_ID); }
+
+    ## TryGetVacuumLock
+    pub func tryVacuumLock(): StorageLockKey? { return this.shared_.vacuumLock.tryExclusive(); }
 
     pub override func catalogVersion(transaction: Transaction): int {
         let own: DuckTransaction = transaction as DuckTransaction;

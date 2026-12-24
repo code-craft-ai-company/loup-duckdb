@@ -36,6 +36,7 @@ from main.attached_database import (ATTACHED_DATABASE_TEMP, AttachedDatabase);
 from main.client_config import (ClientConfig);
 from main.client_context_file_opener import (ClientContextFileOpener, valueOfSetting);
 from main.database import (DatabaseInstance);
+from main.database_manager import (renameDatabase, runAttach, runDetach);
 from main.error_manager import (invalidatedDatabase, invalidatedTransaction);
 from main.extension.extension_entries import (EXTENSION_SETTINGS);
 from main.extension.extension_helper import (addExtensionInstallHint, findExtensionInEntries);
@@ -45,9 +46,14 @@ from main.query_result import (QueryResult);
 from main.setting_info import (SettingInfo);
 from main.settings.access_settings import (checkLock);
 from main.settings.custom_settings import (checkedSetting, resetCustomSetting, setCustomSetting);
+from main.settings.storage_settings import (refreshStorageSettings);
 from optimizer.optimizer import (Optimizer);
 from parallel.executor import (Executor);
 from parallel.task_scheduler import (TaskScheduler);
+from parser.parsed_data.alter_database_info import (RenameDatabaseInfo);
+from parser.parsed_data.alter_info import (AlterInfo);
+from parser.parsed_data.attach_info import (AttachInfo);
+from parser.parsed_data.detach_info import (DetachInfo);
 from parser.parser import (Parser);
 from parser.parser_options import (ParserOptions);
 from parser.peg.matcher import (PegMatcher);
@@ -59,6 +65,8 @@ from planner.planner import (Planner);
 from planner.statement_preprocessor import (needsPreprocessing, preprocessStatements);
 from planner.statement_properties import (StatementProperties);
 from storage.buffer.block_handle import (BufferManager);
+from storage.storage_manager import (IN_MEMORY_PATH, StorageManager, StorageOptions);
+from storage.wal_replay import (ReplayConnection);
 from transaction.transaction_context import (catalogTransactionOf, databaseOf, TransactionContext);
 
 ## Catalog::UnrecognizedConfigurationError
@@ -98,7 +106,7 @@ pub class ClientContext : ClientContextBase {
         this.config = ClientConfig();
         this.connectionId = database.connectionNumbers.add(1);
         database.connections.add(1);
-        this.temporary = AttachedDatabase(TEMP_CATALOG, ATTACHED_DATABASE_TEMP, database.oids, database.buffers);
+        this.temporary = AttachedDatabase(TEMP_CATALOG, ATTACHED_DATABASE_TEMP, database.oids, database.validity);
         this.path = CatalogSearchPath();
         this.files = OpenerFileSystem(database.files, Some(ClientContextFileOpener(database, this.config)));
     }
@@ -106,7 +114,11 @@ pub class ClientContext : ClientContextBase {
     ## What needs the connection itself. Has to be called first.
     pub safe func open() {
         let me = this;
-        me.temporary.open();
+        let database = me.database;
+        let storage = StorageManager(me.temporary, database.validity, database.files, database.buffers, IN_MEMORY_PATH,
+            StorageOptions(), database.storageSettings);
+        me.temporary.open(Some(storage));
+        storage.openInMemory();
         me.temporary.takeOid();
         let made = TransactionContext(me, me.database.transactionNumbers);
         me.transaction = Some(made);
@@ -149,16 +161,24 @@ pub class ClientContext : ClientContextBase {
             Some(found) => { return Some(found); }
             None => {}
         }
-        let found = if (lower(name) == TEMP_CATALOG) {
-            Some(this.temporary)
-        } else {
-            this.database.findDatabase(name)
-        };
-        match (found) {
-            Some(database) => { transaction.useDatabase(database); }
-            None => {}
+        let small = lower(name);
+        if (small == TEMP_CATALOG or small == SYSTEM_CATALOG) {
+            let found = if (small == TEMP_CATALOG) { this.temporary } else { this.database.system };
+            transaction.useDatabase(found);
+            return Some(found);
         }
-        return found;
+        match (this.database.holdDatabase(name)) {
+            Some(found) => {
+                # from here on the transaction holds it
+                try {
+                    transaction.useDatabase(found);
+                } finally {
+                    found.release(true);
+                }
+                return Some(found);
+            }
+            None => { return None; }
+        }
     }
 
     pub override func findCatalog(name: string): Catalog? {
@@ -184,6 +204,28 @@ pub class ClientContext : ClientContextBase {
             out.push(this.temporary.catalog());
         }
         return out;
+    }
+
+    pub override func attachDatabase(info: AttachInfo): void {
+        let connection = InnerConnection(this.database);
+        try {
+            runAttach(this.database, this, info, connection);
+        } finally {
+            connection.close();
+        }
+    }
+
+    pub override func detachDatabase(info: DetachInfo): void { runDetach(this.database, this, info); }
+
+    ## DatabaseManager::Alter
+    pub override func alterDatabase(info: AlterInfo): void {
+        let own: RenameDatabaseInfo = info as RenameDatabaseInfo;
+        renameDatabase(this.database, own.catalog, own.newName, own.ifNotFound);
+    }
+
+    pub override func checkpoint(catalog: Catalog, isForced: bool): void {
+        let manager = databaseOf(catalog).transactionManager();
+        manager.checkpoint(this, isForced);
     }
 
     pub override func catalogTransaction(catalog: Catalog): CatalogTransaction {
@@ -330,6 +372,7 @@ pub class ClientContext : ClientContextBase {
             }
             let settings = if (place == SET_SCOPE_GLOBAL) { this.database.settings } else { this.config.settings };
             settings.set(info.name, input);
+            refreshStorageSettings(this.database);
             return;
         }
         this.checkScope(info, place, name, "set");
@@ -339,6 +382,7 @@ pub class ClientContext : ClientContextBase {
             this.setPath(parseSearchEntries(input.toString()), "SET search_path");
         } else {
             setCustomSetting(this.database, this.config, info, place, input);
+            refreshStorageSettings(this.database);
         }
     }
 
@@ -357,6 +401,7 @@ pub class ClientContext : ClientContextBase {
             }
             let settings = if (place == SET_SCOPE_GLOBAL) { me.database.settings } else { me.config.settings };
             settings.clear(info.name);
+            refreshStorageSettings(me.database);
             return;
         }
         me.checkScope(info, place, name, "reset");
@@ -364,6 +409,7 @@ pub class ClientContext : ClientContextBase {
             me.path = CatalogSearchPath();
         } else {
             resetCustomSetting(me.database, me.config, info, place);
+            refreshStorageSettings(me.database);
         }
     }
 
@@ -400,7 +446,17 @@ pub class ClientContext : ClientContextBase {
 
     pub override func setVariable(name: string, value: Value?): void { this.config.setVariable(name, value); }
 
-    pub override func setFlag(name: string, value: bool): void { this.config.setFlag(name, value); }
+    pub override safe func setFlag(name: string, value: bool): void {
+        # these two are of all databases
+        let storage = this.database.storageSettings;
+        if (name == "force_checkpoint") {
+            storage.forcesCheckpoint = value;
+        } else if (name == "checkpoint_on_shutdown") {
+            storage.checkpointsAtEnd = value;
+        } else {
+            this.config.setFlag(name, value);
+        }
+    }
 
     pub override func immediateTransactionMode(): bool { return this.booleanSetting("immediate_transaction_mode"); }
 
@@ -791,5 +847,55 @@ pub class ClientContext : ClientContextBase {
                     this.clientProperties());
             }
         }
+    }
+}
+
+## The connection that a database opens for itself, to do again what its write-ahead log has.
+pub class InnerConnection : ReplayConnection {
+    let database: DatabaseInstance;
+    var made: ClientContext? = None;
+
+    pub func constructor(database: DatabaseInstance) {
+        super();
+        this.database = database;
+    }
+
+    safe func client(): ClientContext {
+        let me = this;
+        match (me.made) {
+            Some(found) => { return found; }
+            None => {}
+        }
+        let context = ClientContext(me.database);
+        context.open();
+        me.made = Some(context);
+        return context;
+    }
+
+    pub override func context(): ClientContextBase { return this.client(); }
+
+    pub override func begin(database: AttachedDatabase) {
+        let own = this.client().own();
+        own.beginTransaction();
+        let transaction = own.activeTransaction();
+        transaction.modifyDatabase(database, 0);
+    }
+
+    pub override func commit() { this.client().own().commit(); }
+
+    pub override func rollback() {
+        let own = this.client().own();
+        if (own.hasActiveTransaction()) {
+            own.rollback();
+        }
+    }
+
+    pub override safe func close() {
+        let me = this;
+        match (me.made) {
+            Some(found) => { found.close(); }
+            None => {}
+        }
+        me.made = None;
     }
 }

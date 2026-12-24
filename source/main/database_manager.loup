@@ -1,0 +1,444 @@
+@mode(host.dual)
+
+# ATTACH and DETACH: the databases of a running DuckDB come and go.
+# Upstream: src/main/database_manager.cpp, AttachOptions and ExtractDatabaseName of src/main/attached_database.cpp,
+# src/main/database_path_and_type.cpp, src/storage/magic_bytes.cpp, DatabaseInstance::CreateAttachedDatabase of
+# src/main/database.cpp. The list of the databases itself is in database.loup.
+# Not ported here yet: databases of extensions, remote files (E24.30), vacuum_rebuild_indexes (E16), the time that a
+# profile shows (E03).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (ACCESS_MODE_AUTOMATIC, ACCESS_MODE_READ_ONLY, ACCESS_MODE_READ_WRITE,
+    accessModeToChars, RECOVERY_MODE_DEFAULT, recoveryModeFromString);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_UBIGINT, ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT,
+    ON_CREATE_CONFLICT_REPLACE_ON_CONFLICT, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+from common.exception import (BinderException, InterruptException, NotImplementedException, TransactionException);
+from common.file_open_flags import (FILE_FLAGS_NULL_IF_NOT_EXISTS, FILE_FLAGS_READ, FileOpenFlags);
+from common.file_system import (extractBaseName, FileSystem, remoteFileExtension);
+from common.string_util import (ciEquals, lower, splitText);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from function.cast.value_cast import (castValueAs);
+from main.attached_database import (ATTACHED_DATABASE_READ_ONLY, ATTACHED_DATABASE_READ_WRITE, AttachedDatabase,
+    nameIsReserved);
+from main.database import (DatabaseInstance);
+from main.database_file_path_manager import (StoredDatabasePath);
+from os.memory import (fillMemory, load32, load64);
+from parser.named_expressions import (NamedValues);
+from parser.parsed_data.attach_info import (AttachInfo);
+from parser.parsed_data.detach_info import (DetachInfo);
+from parser.qualified_name import (parseQualifiedName, QualifiedName);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.storage_manager import (IN_MEMORY_PATH, NewFileDefaults, StorageManager, StorageOptions);
+from storage.wal_replay import (ReplayConnection);
+from transaction.duck_transaction import (duckTransactionOf);
+from transaction.transaction_data import (StorageTransaction);
+from transaction.transaction_context import (transactionsOf);
+from transaction.undo_buffer import (CommitInfo, UndoBufferProperties, UndoEntry);
+from transaction.wal_write_state import (WalWriteState);
+
+const MAGIC_SIZE: int = 16;
+## "DUCK"
+const DUCK: int = 1262703940;
+## "SQLite format 3" and a zero byte
+const SQLITE_BEGIN: int = 7358993341780611411;
+const SQLITE_END: int = 14390908035101295;
+## What a file may be called that is opened to be read with the statement USE of the same name.
+const DATA_FILE_ENDINGS: list[string] = ["parquet", "csv", "tsv", "json", "jsonl", "ndjson"];
+
+func isTrue(value: Value): bool {
+    let isOn = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+    return isOn.number != 0;
+}
+
+## AttachOptions
+pub class AttachOptions {
+    ## ACCESS_MODE_...
+    pub var accessMode: int;
+    ## RECOVERY_MODE_...
+    pub var recoveryMode: int = RECOVERY_MODE_DEFAULT;
+    ## db_type: "" for DuckDB.
+    pub var databaseType: string = "";
+    ## Those of the storage.
+    pub var others: list[NamedValues] = [];
+    pub var defaultTable: QualifiedName? = None;
+    pub var isHidden: bool = false;
+    ## is_main_database
+    pub var isMain: bool = false;
+
+    pub func constructor(accessMode: int, options: list[NamedValues] = [], isMain: bool = false) {
+        this.accessMode = accessMode;
+        this.isMain = isMain;
+        for (option in options) {
+            let value = option.values[0];
+            let name = option.name;
+            if (name == "readonly" or name == "read_only") {
+                this.accessMode = if (isTrue(value)) { ACCESS_MODE_READ_ONLY } else { ACCESS_MODE_READ_WRITE };
+            } else if (name == "readwrite" or name == "read_write") {
+                this.accessMode = if (isTrue(value)) { ACCESS_MODE_READ_WRITE } else { ACCESS_MODE_READ_ONLY };
+            } else if (name == "recovery_mode") {
+                this.recoveryMode = recoveryModeFromString(value.toString());
+            } else if (name == "type") {
+                this.databaseType = lower(value.toString());
+            } else if (name == "default_table") {
+                this.defaultTable = Some(parseQualifiedName(value.toString()));
+            } else if (name == "hidden") {
+                this.isHidden = isTrue(value);
+            } else if (name == "vacuum_rebuild_indexes") {
+                castValueAs(value, LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+            } else {
+                this.others.push(option);
+            }
+        }
+    }
+
+    pub safe func setAccessMode(mode: int) { let me = this; me.accessMode = mode; }
+    pub safe func setDatabaseType(name: string) { let me = this; me.databaseType = name; }
+}
+
+## ATTACHED_DATABASE of the undo buffer: ATTACH that is rolled back leaves no database.
+class AttachUndo : UndoEntry {
+    let instance: DatabaseInstance;
+    let database: AttachedDatabase;
+
+    pub func constructor(instance: DatabaseInstance, database: AttachedDatabase) {
+        super(16);
+        this.instance = instance;
+        this.database = database;
+    }
+
+    pub override func commit(info: CommitInfo) {}
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {}
+
+    pub override func rollback(transaction: StorageTransaction) {
+        match (this.instance.takeDatabase(this.database.getName())) {
+            Some(taken) => { taken.release(true); }
+            None => {}
+        }
+    }
+
+    pub override func cleanup(lowestActive: int) {}
+    pub override func describe(properties: UndoBufferProperties) {}
+    pub override func writeToLog(state: WalWriteState) {}
+}
+
+# ---- names and kinds of files
+
+## ExtractDatabaseName
+pub func databaseNameOf(path: string): string {
+    if (path == "" or path == IN_MEMORY_PATH) {
+        return "memory";
+    }
+    let parts = splitText(extractBaseName(path), "?");
+    let name = parts[0];
+    return if (nameIsReserved(name)) { name + "_db" } else { name };
+}
+
+func isNameByte(c: int): bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+}
+
+## ExtensionHelper::ExtractExtensionPrefixFromPath: "sqlite" of "sqlite:file.db".
+func extensionPrefix(path: string): string {
+    let parts = splitText(path, ":");
+    let prefix = parts[0];
+    # one letter is a drive
+    if (parts.length() < 2 or prefix.byteLength() < 2 or path.starts_with(prefix + "://")) {
+        return "";
+    }
+    for (i in 0..prefix.byteLength()) {
+        if (not isNameByte(prefix.byteAt(i))) {
+            return "";
+        }
+    }
+    return prefix;
+}
+
+## ReplacementScan::CanReplace
+func isDataFile(path: string): bool {
+    var name = lower(path);
+    if (name.endsWith(".gz")) {
+        name = name.substring(0, name.length() - 3);
+    } else if (name.endsWith(".zst")) {
+        name = name.substring(0, name.length() - 4);
+    }
+    for (ending in DATA_FILE_ENDINGS) {
+        if (name.endsWith("." + ending) or name.contains("." + ending + "?")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## CheckMagicBytes: what kind of database is in the file; "" for DuckDB and for no file.
+safe func kindOfFile(files: FileSystem, path: string): string {
+    if (path == "" or path == IN_MEMORY_PATH) {
+        return "";
+    }
+    let found = files.tryOpenFile(path, FileOpenFlags(FILE_FLAGS_READ | FILE_FLAGS_NULL_IF_NOT_EXISTS), None);
+    if (found.is_none()) {
+        return "";
+    }
+    let handle = found!;
+    var isDuck = false;
+    var isSqlite = false;
+    let buffer = allocateBytes(MAGIC_SIZE);
+    try {
+        fillMemory(buffer, 0, MAGIC_SIZE);
+        handle.read(buffer, MAGIC_SIZE);
+        isDuck = load32(buffer + 8) == DUCK;
+        isSqlite = load64(buffer) == SQLITE_BEGIN and load64(buffer + 8) == SQLITE_END;
+    } finally {
+        freeBytes(buffer, MAGIC_SIZE);
+        handle.close();
+    }
+    if (isSqlite) {
+        return "sqlite";
+    }
+    return if (not isDuck and isDataFile(path)) { "__open_file__" } else { "" };
+}
+
+# ---- ATTACH
+
+func isTracked(path: string, databaseType: string): bool {
+    return (databaseType == "" or databaseType == "duckdb") and path != "" and path != IN_MEMORY_PATH;
+}
+
+## Whether the database that has the name already is what this ATTACH wants.
+func keepsExisting(existing: AttachedDatabase, info: AttachInfo, options: AttachOptions): bool {
+    let isReadOnly = existing.isReadOnly();
+    if ((isReadOnly and options.accessMode == ACCESS_MODE_READ_WRITE)
+        or (not isReadOnly and options.accessMode == ACCESS_MODE_READ_ONLY)) {
+        let mode = if (isReadOnly) { ACCESS_MODE_READ_ONLY } else { ACCESS_MODE_READ_WRITE };
+        throw BinderException("Database \"" + info.name + "\" is already attached in " + accessModeToChars(mode)
+            + " mode, cannot re-attach in " + accessModeToChars(options.accessMode) + " mode");
+    }
+    setDefaultTable(existing, options);
+    if (info.onConflict != ON_CREATE_CONFLICT_REPLACE_ON_CONFLICT) {
+        return true;
+    }
+    # HasConflictingAttachOptions
+    let storage = existing.storageManager();
+    return storage.path == info.path and (options.databaseType == "" or options.databaseType == "duckdb");
+}
+
+func setDefaultTable(database: AttachedDatabase, options: AttachOptions) {
+    match (options.defaultTable) {
+        Some(table) => {
+            if (table.name != "") {
+                let catalog = database.catalog();
+                catalog.setDefaultTable(table.schema, table.name);
+            }
+        }
+        None => {}
+    }
+}
+
+## GetDatabaseType
+func checkKind(files: FileSystem, info: AttachInfo, options: AttachOptions) {
+    if (options.databaseType == "") {
+        options.setDatabaseType(kindOfFile(files, info.path));
+    } else if (options.databaseType == "duckdb") {
+        options.setDatabaseType("");
+    }
+    if (options.databaseType != "") {
+        throw NotImplementedException("Attaching databases of type \"" + options.databaseType
+            + "\" is not ported yet");
+    }
+}
+
+## CreateAttachedDatabase and Initialize
+func openAttached(instance: DatabaseInstance, info: AttachInfo, options: AttachOptions, stored: StoredDatabasePath?,
+    connection: ReplayConnection): AttachedDatabase {
+    let isReadOnly = options.accessMode == ACCESS_MODE_READ_ONLY;
+    let kind = if (isReadOnly) { ATTACHED_DATABASE_READ_ONLY } else { ATTACHED_DATABASE_READ_WRITE };
+    let database = AttachedDatabase(info.name, kind, instance.oids, instance.validity);
+    database.setStoredPath(stored);
+    try {
+        let isInMemory = info.path == "" or info.path == IN_MEMORY_PATH;
+        let storageOptions = StorageOptions(if (isInMemory) { [] } else { options.others }, isReadOnly,
+            options.recoveryMode);
+        let storage = StorageManager(database, instance.validity, instance.files, instance.buffers, info.path,
+            storageOptions, instance.storageSettings);
+        if (options.isHidden) {
+            database.setHidden();
+        }
+        if (options.isMain) {
+            database.setInitial();
+        }
+        database.open(Some(storage));
+        storage.open(connection, NewFileDefaults(instance.newBlockSize, instance.newStorageVersion));
+        setDefaultTable(database, options);
+    } catch (Exception as e) {
+        database.close();
+        throw e;
+    }
+    return database;
+}
+
+## FinalizeAttach
+func finalizeAttach(instance: DatabaseInstance, context: ClientContextBase, info: AttachInfo,
+    database: AttachedDatabase) {
+    let name = database.getName();
+    database.takeOid();
+    instance.setFirstDatabase(name);
+    let transaction = transactionsOf(context).activeTransaction();
+    let replaces = info.onConflict == ON_CREATE_CONFLICT_REPLACE_ON_CONFLICT;
+    # from here on others can find it, and DETACH it
+    database.take();
+    try {
+        if (replaces) {
+            match (instance.takeDatabase(name)) {
+                Some(old) => {
+                    transaction.detachDatabase(old);
+                    old.onDetach();
+                    old.release(true);
+                }
+                None => {}
+            }
+        }
+        if (not instance.addDatabase(database)) {
+            # the one who made it
+            database.release(true);
+            throw BinderException("Failed to attach database: database with name \"" + name + "\" already exists");
+        }
+        transaction.useDatabase(database);
+        let own = duckTransactionOf(context, instance.system.catalog());
+        own.pushAttach(AttachUndo(instance, database));
+    } finally {
+        database.release(true);
+    }
+}
+
+## AttachDatabase. `connection` runs what the write-ahead log of the database has.
+pub func attachDatabase(instance: DatabaseInstance, context: ClientContextBase, info: AttachInfo,
+    options: AttachOptions, connection: ReplayConnection) {
+    let myInfo = info;
+    if (remoteFileExtension(info.path) != "") {
+        throw NotImplementedException("Attaching remote files is not ported yet");
+    }
+    let files = context.fileSystem();
+    let tracked = isTracked(info.path, options.databaseType);
+    if (tracked) {
+        safe {
+            myInfo.path = files.canonicalizePath(myInfo.path, None);
+        }
+    }
+    let ignores = info.onConflict == ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT;
+    if (ignores or info.onConflict == ON_CREATE_CONFLICT_REPLACE_ON_CONFLICT) {
+        match (instance.findDatabase(info.name)) {
+            Some(existing) => {
+                if (keepsExisting(existing, info, options)) {
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+    var stored: StoredDatabasePath? = None;
+    if (tracked) {
+        stored = instance.paths.insert(info.path, info.name, ignores, options.accessMode);
+        while (stored.is_none()) {
+            # another connection attaches it right now, or has done so
+            let transaction = transactionsOf(context).activeTransaction();
+            if (not transaction.referencedDatabase(info.name).is_none()
+                or not instance.findDatabase(info.name).is_none()) {
+                return;
+            }
+            if (context.isInterrupted()) {
+                throw InterruptException();
+            }
+            stored = instance.paths.insert(info.path, info.name, ignores, options.accessMode);
+        }
+    }
+    try {
+        checkKind(files, info, options);
+        if (nameIsReserved(info.name)) {
+            throw BinderException("Attached database name \"" + info.name
+                + "\" cannot be used because it is a reserved name");
+        }
+    } catch (Exception as e) {
+        match (stored) {
+            Some(path) => { path.release(); }
+            None => {}
+        }
+        throw e;
+    }
+    let database = openAttached(instance, info, options, stored, connection);
+    finalizeAttach(instance, context, info, database);
+}
+
+## PhysicalAttach::GetDataInternal
+pub func runAttach(instance: DatabaseInstance, context: ClientContextBase, given: AttachInfo,
+    connection: ReplayConnection) {
+    # a prepared statement may run again
+    let info = given.copy();
+    let mode = if (instance.accessMode == ACCESS_MODE_READ_ONLY) { ACCESS_MODE_READ_ONLY } else {
+        ACCESS_MODE_AUTOMATIC
+    };
+    let options = AttachOptions(mode, info.options);
+    if (options.databaseType == "") {
+        let prefix = extensionPrefix(info.path);
+        if (prefix != "") {
+            safe {
+                info.path = info.path.substring(prefix.length() + 1, info.path.length());
+            }
+            options.setDatabaseType(lower(prefix));
+        }
+    }
+    if (info.name == "") {
+        safe {
+            info.name = databaseNameOf(info.path);
+        }
+    }
+    attachDatabase(instance, context, info, options, connection);
+}
+
+# ---- DETACH and ALTER DATABASE
+
+## PhysicalDetach::GetDataInternal and DetachDatabase
+pub func runDetach(instance: DatabaseInstance, context: ClientContextBase, info: DetachInfo) {
+    let name = info.name;
+    match (instance.findDatabase(name)) {
+        Some(database) => {
+            let transaction = transactionsOf(context).activeTransaction();
+            if (not transaction.tryTransaction(database).is_none()) {
+                throw TransactionException("Cannot detach database \"" + name + "\" because the current transaction "
+                    + "has outstanding work on it - commit or rollback first");
+            }
+        }
+        None => {}
+    }
+    if (ciEquals(context.defaultDatabase(), name)) {
+        throw BinderException("Cannot detach database \"" + name + "\" because it is the default database. Select a "
+            + "different database using `USE` to allow detaching this database");
+    }
+    match (instance.takeDatabase(name)) {
+        Some(database) => {
+            database.onDetach();
+            database.release();
+        }
+        None => {
+            if (info.ifNotFound == ON_ENTRY_NOT_FOUND_THROW_EXCEPTION) {
+                throw BinderException("Failed to detach database with name \"" + name + "\": database not found");
+            }
+        }
+    }
+}
+
+## RenameDatabase
+pub func renameDatabase(instance: DatabaseInstance, oldName: string, newName: string, ifNotFound: int) {
+    if (nameIsReserved(newName)) {
+        throw BinderException("Database name \"" + newName + "\" cannot be used because it is a reserved name");
+    }
+    if (instance.findDatabase(oldName).is_none()) {
+        if (ifNotFound == ON_ENTRY_NOT_FOUND_THROW_EXCEPTION) {
+            throw BinderException("Failed to rename database \"" + oldName + "\": database not found");
+        }
+        return;
+    }
+    if (not instance.renameDatabase(oldName, newName)) {
+        throw BinderException("Failed to rename database \"" + oldName + "\" to \"" + newName
+            + "\": database with new name already exists");
+    }
+}

@@ -3,19 +3,22 @@
 # A database that is open: its threads, its memory, the databases that are attached to it.
 # Upstream: src/main/database.cpp, src/main/database_manager.cpp, src/main/connection_manager.cpp,
 # src/include/duckdb/main/database.hpp, src/include/duckdb/main/database_manager.hpp.
-# Not ported here yet: files (E13), ATTACH and DETACH (E24.4), extensions (E24.30), logging (E03).
+# ATTACH and DETACH are in database_manager.loup, the start with a file or without one in duckdb.loup.
+# Not ported here yet: extensions (E24.30), logging (E03).
 
 from catalog.entry_lookup_info import (EntryLookupInfo);
 from catalog.catalog_entry import (systemCatalogTransaction);
 from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
 from common.constants import (SYSTEM_CATALOG);
+from common.engine_enums import (ACCESS_MODE_AUTOMATIC);
 from common.enum_util import (CATALOG_TYPE_SCHEMA_ENTRY, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
 from common.file_system import (FileSystem);
 from common.local_file_system import (createLocalFileSystem);
 from common.virtual_file_system import (VirtualFileSystem);
 from common.string_util import (ciEquals, lower);
 from function.built_in_functions import (registerBuiltInFunctions);
-from main.attached_database import (ATTACHED_DATABASE_READ_WRITE, ATTACHED_DATABASE_SYSTEM, AttachedDatabase);
+from main.attached_database import (ATTACHED_DATABASE_SYSTEM, AttachedDatabase);
+from main.database_file_path_manager import (DatabaseFilePathManager);
 from main.setting_info import (SettingTable);
 from main.user_settings import (UserSettings);
 from main.valid_checker import (ValidChecker);
@@ -24,10 +27,9 @@ from parser.peg.matcher import (loadPegMatcher, PegMatcher);
 from parser.qualified_name import (DEFAULT_SCHEMA);
 from platform.thread import (AtomicWord, Lock);
 from storage.buffer.buffer_pool import (BufferPool);
+from storage.checkpoint.checkpoint_options import (StorageSettings);
 from storage.standard_buffer_manager import (StandardBufferManager);
-
-## The name of a database without a file.
-const IN_MEMORY_NAME: string = "memory";
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_SERIALIZATION_VERSION);
 
 pub class DatabaseInstance {
     pub let scheduler: TaskScheduler;
@@ -50,6 +52,15 @@ pub class DatabaseInstance {
     pub var disabledOptimizers: list[int] = [];
     ## default_database
     pub var defaultDatabase: string = "";
+    ## path_manager
+    pub let paths: DatabaseFilePathManager;
+    ## What the storage of each database looks up; see settings/storage_settings.loup.
+    pub let storageSettings: StorageSettings;
+    ## config.options.access_mode: ACCESS_MODE_...
+    pub var accessMode: int;
+    ## default_block_size and storage_compatibility_version, for new files.
+    pub var newBlockSize: int;
+    pub var newStorageVersion: int;
     ## next_oid, which begins above the types of Postgres
     pub let oids: AtomicWord;
     ## current_query_number
@@ -72,34 +83,38 @@ pub class DatabaseInstance {
         this.normalThreads = threads;
         this.normalMemory = memoryLimit;
         this.validity = ValidChecker();
+        this.paths = DatabaseFilePathManager();
+        this.storageSettings = StorageSettings();
+        this.accessMode = ACCESS_MODE_AUTOMATIC;
+        this.newBlockSize = DEFAULT_BLOCK_ALLOC_SIZE;
+        this.newStorageVersion = DEFAULT_SERIALIZATION_VERSION;
         this.databasesLock = Lock();
         this.oids = AtomicWord(20000);
         this.queryNumbers = AtomicWord(1);
         this.transactionNumbers = AtomicWord(0);
         this.connectionNumbers = AtomicWord(0);
         this.connections = AtomicWord(0);
-        this.system = AttachedDatabase(SYSTEM_CATALOG, ATTACHED_DATABASE_SYSTEM, this.oids, this.buffers);
+        this.system = AttachedDatabase(SYSTEM_CATALOG, ATTACHED_DATABASE_SYSTEM, this.oids, this.validity);
         this.scheduler.setThreads(threads, 1);
         this.scheduler.relaunchThreads();
     }
 
     pub safe func setDisabledOptimizers(kinds: list[int]) { let me = this; me.disabledOptimizers = kinds; }
 
-    ## Initialize. Has to be called first.
-    pub safe func open() {
+    pub safe func setAccessMode(mode: int) { let me = this; me.accessMode = mode; }
+    pub safe func setNewFiles(blockSize: int) { let me = this; me.newBlockSize = blockSize; }
+    pub safe func setStorageVersion(version: int) { let me = this; me.newStorageVersion = version; }
+
+    ## Initialize, up to the main database: see openDuckDB of duckdb.loup, which calls it.
+    pub safe func openSystem() {
         let me = this;
-        me.system.open();
+        me.system.open(None);
         let catalog = me.system.catalog();
         let lookup = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, DEFAULT_SCHEMA);
         let found = catalog.lookupSchema(systemCatalogTransaction(), lookup, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
         let entry = found!;
         let schema: DuckSchemaEntry = entry as DuckSchemaEntry;
         registerBuiltInFunctions(schema, systemCatalogTransaction());
-        let main = AttachedDatabase(IN_MEMORY_NAME, ATTACHED_DATABASE_READ_WRITE, me.oids, me.buffers);
-        main.open();
-        main.takeOid();
-        me.attached.push(main);
-        me.defaultDatabase = main.getName();
     }
 
     ## Has to be called last, when there is no connection any more.
@@ -108,10 +123,27 @@ pub class DatabaseInstance {
         me.scheduler.close();
         for (i in 0..me.attached.length()) {
             let database = me.attached[i];
-            database.close();
+            database.release(true);
         }
         me.attached = [];
         me.system.close();
+    }
+
+    ## GetDatabase for a transaction: it stays open until it is released, even if another connection detaches it.
+    pub func holdDatabase(name: string): AttachedDatabase? {
+        this.databasesLock.acquire();
+        try {
+            for (i in 0..this.attached.length()) {
+                let database = this.attached[i];
+                if (ciEquals(database.getName(), name)) {
+                    database.take();
+                    return Some(database);
+                }
+            }
+        } finally {
+            this.databasesLock.release();
+        }
+        return None;
     }
 
     ## GetDatabase
@@ -129,6 +161,77 @@ pub class DatabaseInstance {
         }
         this.databasesLock.release();
         return out;
+    }
+
+    # ---- what ATTACH and DETACH do with the list
+
+    ## The first database that there is becomes the default one.
+    pub safe func setFirstDatabase(name: string) {
+        let me = this;
+        if (me.defaultDatabase == "") {
+            me.defaultDatabase = name;
+        }
+    }
+
+    ## Whether the name was free. The list is one more owner of the database then.
+    pub safe func addDatabase(database: AttachedDatabase): bool {
+        let me = this;
+        me.databasesLock.acquire();
+        for (i in 0..me.attached.length()) {
+            if (ciEquals(me.attached[i].getName(), database.getName())) {
+                me.databasesLock.release();
+                return false;
+            }
+        }
+        database.take();
+        me.attached.push(database);
+        me.databasesLock.release();
+        return true;
+    }
+
+    ## DetachInternal: whoever takes the database out of the list owns it then, and has to release it.
+    pub safe func takeDatabase(name: string): AttachedDatabase? {
+        let me = this;
+        var out: AttachedDatabase? = None;
+        var others: list[AttachedDatabase] = [];
+        me.databasesLock.acquire();
+        for (i in 0..me.attached.length()) {
+            let database = me.attached[i];
+            if (ciEquals(database.getName(), name)) {
+                out = Some(database);
+            } else {
+                others.push(database);
+            }
+        }
+        me.attached = others;
+        me.databasesLock.release();
+        return out;
+    }
+
+    ## Whether the new name was free.
+    pub safe func renameDatabase(oldName: string, newName: string): bool {
+        let me = this;
+        var renamed: AttachedDatabase? = None;
+        me.databasesLock.acquire();
+        for (i in 0..me.attached.length()) {
+            let database = me.attached[i];
+            if (ciEquals(database.getName(), newName)) {
+                me.databasesLock.release();
+                return false;
+            }
+            if (ciEquals(database.getName(), oldName)) {
+                renamed = Some(database);
+            }
+        }
+        match (renamed) {
+            Some(database) => { database.setName(newName); }
+            None => {}
+        }
+        if (ciEquals(me.defaultDatabase, oldName)) {
+            me.defaultDatabase = newName;
+        }
+        me.databasesLock.release();
+        return true;
     }
 
     ## GetDatabases, without "system" and at most so many; -1 for all.

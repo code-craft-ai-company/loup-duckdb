@@ -1,0 +1,359 @@
+@mode(host.dual)
+
+# Writes the whole catalog and all tables of a database to its file, and reads them back.
+# Upstream: src/storage/checkpoint_manager.cpp, src/include/duckdb/storage/checkpoint_manager.hpp.
+# Not ported here yet: indexes and foreign keys (E16), and so the order of tables that point at each other; the blocks
+# that debug_verify_blocks counts.
+
+from catalog.catalog_entry import (CatalogEntry, SchemaCatalogEntry, systemCatalogTransaction);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_entry import (createDuckTable);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from catalog.dependency_manager import (committedCatalogTransaction);
+from catalog.duck_catalog import (AttachedDatabaseBase, DuckCatalog);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.engine_enums import (CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_HEADER,
+    CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_HEADER_NON_FATAL, CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_TRUNCATE,
+    CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_WAL_FINISH);
+from common.enum_util import (CATALOG_TYPE_INDEX_ENTRY, CATALOG_TYPE_MACRO_ENTRY, CATALOG_TYPE_SCALAR_FUNCTION_ENTRY,
+    CATALOG_TYPE_SCHEMA_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY, CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_FUNCTION_ENTRY,
+    CATALOG_TYPE_TABLE_MACRO_ENTRY, CATALOG_TYPE_TYPE_ENTRY, CATALOG_TYPE_VIEW_ENTRY, catalogTypeFromString,
+    catalogTypeToChars, ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+from common.exception import (FatalException, InternalException, IOException, NotImplementedException);
+from common.serializer.binary_deserializer import (BinaryDeserializer);
+from common.serializer.binary_serializer import (BinarySerializer);
+from common.types.logical_type import (LogicalType);
+from parser.parsed_data.create_info import (CreateInfo);
+from parser.parsed_data.create_macro_info import (CreateMacroInfo);
+from parser.parsed_data.create_schema_info import (CreateSchemaInfo);
+from parser.parsed_data.create_sequence_info import (CreateSequenceInfo);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_data.create_type_info import (CreateTypeInfo);
+from parser.parsed_data.create_view_info import (CreateViewInfo);
+from planner.binder.statement.bind_create_table import (bindCreateTableCheckpoint);
+from platform.thread import (sleepMicros);
+from storage.block_pointer import (deserializeMetaBlockPointer, MetaBlockPointer);
+from storage.checkpoint.checkpoint_options import (CheckpointOptions);
+from storage.checkpoint.single_file_table_writer import (readTableData, SingleFileTableDataWriter);
+from storage.data_table import (compressionTypesOf, dataTableOf);
+from storage.database_header import (DatabaseHeader);
+from storage.metadata.metadata_manager import (metadataOf);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.metadata.metadata_writer import (MetadataWriter);
+from storage.partial_block_manager import (PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT, PartialBlockManager);
+from storage.serialization.deserialize_create_info import (CreateInfoDeserializer);
+from storage.serialization.serialize_create_info import (CreateInfoSerializer);
+from storage.single_file_block_manager import (SingleFileBlockManager);
+from storage.storage_manager_base import (StorageManagerBase);
+
+## What CatalogType a CreateInfo has under which name, field 100 of an entry.
+func tagOf(kind: int): string {
+    if (kind == CATALOG_TYPE_SCHEMA_ENTRY) {
+        return "schema";
+    }
+    if (kind == CATALOG_TYPE_TYPE_ENTRY) {
+        return "type";
+    }
+    if (kind == CATALOG_TYPE_SEQUENCE_ENTRY) {
+        return "sequence";
+    }
+    if (kind == CATALOG_TYPE_TABLE_ENTRY) {
+        return "table";
+    }
+    if (kind == CATALOG_TYPE_VIEW_ENTRY) {
+        return "view";
+    }
+    if (kind == CATALOG_TYPE_MACRO_ENTRY) {
+        return "macro";
+    }
+    if (kind == CATALOG_TYPE_TABLE_MACRO_ENTRY) {
+        return "table_macro";
+    }
+    return if (kind == CATALOG_TYPE_INDEX_ENTRY) { "index" } else { "" };
+}
+
+## The entries of this kind that are no part of every database.
+func ownEntries(schema: DuckSchemaEntry, scanned: int, kind: int): list[CatalogEntry] {
+    let all = schema.scanCommitted(scanned);
+    var out: list[CatalogEntry] = [];
+    for (i in 0..all.length()) {
+        let entry = all[i];
+        if (not entry.internal and entry.entryType == kind) {
+            out.push(entry);
+        }
+    }
+    return out;
+}
+
+## GetCatalogEntries
+func catalogEntries(schemas: list[SchemaCatalogEntry]): list[CatalogEntry] {
+    let scans = [(CATALOG_TYPE_TYPE_ENTRY, CATALOG_TYPE_TYPE_ENTRY),
+        (CATALOG_TYPE_SEQUENCE_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY),
+        (CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_ENTRY),
+        (CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_VIEW_ENTRY),
+        (CATALOG_TYPE_SCALAR_FUNCTION_ENTRY, CATALOG_TYPE_MACRO_ENTRY),
+        (CATALOG_TYPE_TABLE_FUNCTION_ENTRY, CATALOG_TYPE_TABLE_MACRO_ENTRY),
+        (CATALOG_TYPE_INDEX_ENTRY, CATALOG_TYPE_INDEX_ENTRY)];
+    var out: list[CatalogEntry] = [];
+    for (i in 0..schemas.length()) {
+        let schema: DuckSchemaEntry = schemas[i] as DuckSchemaEntry;
+        out.push(schema);
+        for ((scanned, kind) in scans) {
+            let found = ownEntries(schema, scanned, kind);
+            for (j in 0..found.length()) {
+                let entry = found[j];
+                out.push(entry);
+            }
+        }
+    }
+    return out;
+}
+
+## The tables of a database that has them in memory. Upstream: InMemoryCheckpointer::CreateCheckpoint.
+pub func committedTables(catalog: DuckCatalog): list[TableCatalogEntry] {
+    let schemas = catalog.committedSchemas();
+    var out: list[TableCatalogEntry] = [];
+    for (i in 0..schemas.length()) {
+        let schema: DuckSchemaEntry = schemas[i] as DuckSchemaEntry;
+        let found = ownEntries(schema, CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_ENTRY);
+        for (j in 0..found.length()) {
+            let table: TableCatalogEntry = found[j] as TableCatalogEntry;
+            out.push(table);
+        }
+    }
+    return out;
+}
+
+pub class SingleFileCheckpointWriter {
+    let database: AttachedDatabaseBase;
+    let catalog: DuckCatalog;
+    let storage: StorageManagerBase;
+    let blocks: SingleFileBlockManager;
+    let options: CheckpointOptions;
+    let partialBlocks: PartialBlockManager;
+    ## metadata_writer: of the catalog. table_metadata_writer: where the rows are.
+    let entries: MetadataWriter;
+    let rows: MetadataWriter;
+
+    pub func constructor(database: AttachedDatabaseBase, catalog: DuckCatalog, storage: StorageManagerBase,
+        blocks: SingleFileBlockManager, options: CheckpointOptions) {
+        this.database = database;
+        this.catalog = catalog;
+        this.storage = storage;
+        this.blocks = blocks;
+        this.options = options;
+        this.partialBlocks = PartialBlockManager(blocks, PARTIAL_BLOCK_TYPE_FULL_CHECKPOINT);
+        let metadata = metadataOf(blocks);
+        this.entries = MetadataWriter(metadata);
+        this.rows = MetadataWriter(metadata);
+    }
+
+    safe func writeTable(table: TableCatalogEntry, serializer: BinarySerializer) {
+        let version = this.blocks.options.storageVersion;
+        let writer = SingleFileTableDataWriter(this.database, this.options, this.storage.settings, version,
+            compressionTypesOf(table), this.partialBlocks, metadataOf(this.blocks), this.rows);
+        let storage = dataTableOf(table);
+        let key = storage.info.checkpointLock.exclusive();
+        try {
+            storage.checkpoint(writer, serializer);
+        } finally {
+            key.release();
+        }
+    }
+
+    safe func writeEntry(entry: CatalogEntry, serializer: BinarySerializer) {
+        let mySerializer = serializer;
+        let kind = entry.entryType;
+        let tag = tagOf(kind);
+        mySerializer.enumProperty(99, "catalog_type", kind, catalogTypeToChars(kind));
+        if (tag == "") {
+            throw InternalException("Unrecognized catalog type in CheckpointWriter::WriteEntry");
+        }
+        let infos = CreateInfoSerializer(serializer);
+        infos.createInfo(100, tag, entry.getInfo());
+        if (kind == CATALOG_TYPE_TABLE_ENTRY) {
+            let table: TableCatalogEntry = entry as TableCatalogEntry;
+            this.writeTable(table, serializer);
+        }
+    }
+
+    safe func writeEntries() {
+        let entries = catalogEntries(this.catalog.committedSchemas());
+        let ordered = this.catalog.dependencyManager().reorderEntries(entries, committedCatalogTransaction());
+        let serializer = BinarySerializer(this.entries, this.blocks.options.storageVersion);
+        serializer.begin();
+        serializer.onPropertyBegin(100, "catalog_entries");
+        serializer.onListBegin(ordered.length());
+        for (i in 0..ordered.length()) {
+            let entry = ordered[i];
+            serializer.onObjectBegin();
+            this.writeEntry(entry, serializer);
+            serializer.onObjectEnd();
+        }
+        serializer.onListEnd();
+        serializer.onPropertyEnd();
+        serializer.end();
+    }
+
+    ## CreateCheckpoint, from the root block on. In the order that a program which stops anywhere leaves a file that can
+    ## be read: the log says that there is a checkpoint, the new blocks are written, the header points at them, and only
+    ## then the log goes.
+    pub safe func run() {
+        let entries = this.entries;
+        let rows = this.rows;
+        let settings = this.storage.settings;
+        let abort = settings.checkpointAbort;
+        let root = entries.metaPointer();
+        let hasLog = this.storage.startLog(root, this.options);
+        if (settings.checkpointSleep > 0) {
+            sleepMicros(settings.checkpointSleep * 1000);
+        }
+        this.writeEntries();
+        entries.flush();
+        rows.flush();
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_HEADER) {
+            throw FatalException("Checkpoint aborted before header write because of PRAGMA checkpoint_abort flag");
+        }
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_HEADER_NON_FATAL) {
+            throw IOException(
+                "Checkpoint aborted before header write (non-fatal) because of PRAGMA checkpoint_abort flag");
+        }
+        let header = DatabaseHeader();
+        header.setMetaBlock(root.position);
+        header.setBlocks(0, this.blocks.blockAllocSize);
+        this.blocks.writeHeader(header);
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_TRUNCATE) {
+            throw FatalException("Checkpoint aborted before truncate because of PRAGMA checkpoint_abort flag");
+        }
+        this.blocks.truncateFile();
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_WAL_FINISH) {
+            throw FatalException("Checkpoint aborted before truncate because of PRAGMA checkpoint_abort flag");
+        }
+        if (hasLog) {
+            let lock = this.storage.logLock;
+            if (not this.options.hasLogLock) {
+                lock.acquire();
+            }
+            try {
+                this.storage.finishLog();
+            } finally {
+                if (not this.options.hasLogLock) {
+                    lock.release();
+                }
+            }
+        }
+    }
+}
+
+# ---- reading
+
+## ReadCreateInfo
+func readCreateInfo(d: BinaryDeserializer, kind: int): CreateInfo {
+    let infos = CreateInfoDeserializer(d);
+    let info = infos.createInfo(100, tagOf(kind));
+    if (info.catalogType != kind) {
+        throw IOException("corrupt database file - catalog entry type mismatch for " + tagOf(kind));
+    }
+    return info;
+}
+
+func schemaNamed(catalog: DuckCatalog, name: string): DuckSchemaEntry {
+    let lookup = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, name);
+    let found = catalog.lookupSchema(systemCatalogTransaction(), lookup, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+    let entry = found!;
+    return entry as DuckSchemaEntry;
+}
+
+safe func readListSize(d: BinaryDeserializer, fieldId: int, tag: string): int {
+    let myD = d;
+    if (not myD.onOptionalPropertyBegin(fieldId, tag)) {
+        return 0;
+    }
+    let count = myD.onListBegin();
+    if (count > 0) {
+        throw NotImplementedException("Tables with keys and indexes are not ported yet");
+    }
+    myD.onListEnd();
+    myD.onOptionalPropertyEnd(true);
+    return count;
+}
+
+## ReadTable
+safe func readTable(catalog: DuckCatalog, blocks: SingleFileBlockManager, d: BinaryDeserializer) {
+    let myD = d;
+    let base: CreateTableInfo = readCreateInfo(d, CATALOG_TYPE_TABLE_ENTRY) as CreateTableInfo;
+    let schema = schemaNamed(catalog, base.schema);
+    let info = bindCreateTableCheckpoint(base, schema);
+    myD.onPropertyBegin(101, "table_pointer");
+    myD.onObjectBegin();
+    let pointer = deserializeMetaBlockPointer(d);
+    myD.onObjectEnd();
+    myD.onPropertyEnd();
+    let totalRows = myD.unsignedProperty(102, "total_rows");
+    readListSize(d, 103, "index_pointers");
+    readListSize(d, 104, "index_storage_infos");
+    var types: list[LogicalType] = [];
+    for (i in 0..base.columns.physicalColumnCount()) {
+        let column = base.columns.physicalColumnAt(i);
+        types.push(column.columnType);
+    }
+    info.data = Some(readTableData(metadataOf(blocks), pointer, types, totalRows));
+    createDuckTable(systemCatalogTransaction(), schema, info);
+}
+
+## ReadEntry
+safe func readEntry(catalog: DuckCatalog, blocks: SingleFileBlockManager, d: BinaryDeserializer) {
+    let myD = d;
+    let kind = myD.enumProperty(99, "type", catalogTypeFromString);
+    let transaction = systemCatalogTransaction();
+    if (kind == CATALOG_TYPE_TABLE_ENTRY) {
+        readTable(catalog, blocks, d);
+        return;
+    }
+    if (kind == CATALOG_TYPE_INDEX_ENTRY) {
+        throw NotImplementedException("Tables with keys and indexes are not ported yet");
+    }
+    if (tagOf(kind) == "") {
+        throw IOException("corrupt database file - unrecognized catalog type in checkpoint");
+    }
+    let info = readCreateInfo(d, kind);
+    if (kind == CATALOG_TYPE_SCHEMA_ENTRY) {
+        # "main" is there already
+        let schema: CreateSchemaInfo = info as CreateSchemaInfo;
+        schema.onConflict = ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT;
+        catalog.createSchema(transaction, schema);
+        return;
+    }
+    let schema = schemaNamed(catalog, info.schema);
+    if (kind == CATALOG_TYPE_TYPE_ENTRY) {
+        schema.createType(transaction, info as CreateTypeInfo);
+    } else if (kind == CATALOG_TYPE_SEQUENCE_ENTRY) {
+        schema.createSequence(transaction, info as CreateSequenceInfo);
+    } else if (kind == CATALOG_TYPE_VIEW_ENTRY) {
+        schema.createView(transaction, info as CreateViewInfo);
+    } else {
+        schema.createMacro(transaction, info as CreateMacroInfo);
+    }
+}
+
+## SingleFileCheckpointReader::LoadFromStorage
+pub safe func loadCheckpoint(catalog: DuckCatalog, blocks: SingleFileBlockManager) {
+    let root = blocks.metaBlock();
+    if (root == -1) {
+        # there was no checkpoint yet
+        return;
+    }
+    let reader = MetadataReader(metadataOf(blocks), MetaBlockPointer(position = root, offset = 0));
+    let d = BinaryDeserializer(reader);
+    d.begin();
+    d.onPropertyBegin(100, "catalog_entries");
+    let count = d.onListBegin();
+    for (i in 0..count) {
+        d.onObjectBegin();
+        readEntry(catalog, blocks, d);
+        d.onObjectEnd();
+    }
+    d.onListEnd();
+    d.onPropertyEnd();
+    d.end();
+}

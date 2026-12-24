@@ -2,16 +2,23 @@
 
 # A database of a running DuckDB: its catalog, its transactions and where its rows are.
 # Upstream: src/main/attached_database.cpp, src/include/duckdb/main/attached_database.hpp.
-# Not ported here yet: databases in files, their checkpoint at the end, and AttachOptions (E13.s7, E24); those of
-# extensions (E24); the catalog entry that a database is for duckdb_databases() (E22).
+# Upstream counts who has a shared pointer to a database; here take() and release() count them. AttachOptions are in
+# database_manager.loup.
+# Not ported here yet: those of extensions (E24.30); the catalog entry that a database is for duckdb_databases() (E22).
 
+from catalog.catalog_entry import (Transaction);
 from catalog.duck_catalog import (AttachedDatabaseBase, DuckCatalog);
-from common.constants import (MAX_TRANSACTION_ID, TRANSACTION_ID_START);
-from common.exception import (InternalException);
+from common.constants import (MAX_TRANSACTION_ID, SYSTEM_CATALOG, TEMP_CATALOG, TRANSACTION_ID_START);
+from common.error_data import (errorOf);
+from common.exception import (InternalException, IOException);
+from main.database_file_path_manager import (StoredDatabasePath);
 from main.valid_checker import (ValidChecker);
+from parser.qualified_name import (DEFAULT_SCHEMA);
 from platform.thread import (AtomicWord);
-from storage.buffer.block_handle import (BlockManager, BufferManager, InMemoryBlockManager);
-from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+from storage.buffer.block_handle import (BlockManager);
+from storage.checkpoint.checkpoint_options import (CHECKPOINT_IF_REQUIRED, CheckpointOptions, FULL_CHECKPOINT);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+from storage.storage_manager_base import (StorageManagerBase);
 from transaction.duck_transaction_manager import (DuckTransactionManager);
 from transaction.transaction_manager import (TransactionManager);
 
@@ -21,32 +28,41 @@ pub const ATTACHED_DATABASE_READ_ONLY: int = 1;
 pub const ATTACHED_DATABASE_SYSTEM: int = 2;
 pub const ATTACHED_DATABASE_TEMP: int = 3;
 
+## NameIsReserved
+pub func nameIsReserved(name: string): bool {
+    return name == DEFAULT_SCHEMA or name == TEMP_CATALOG or name == SYSTEM_CATALOG;
+}
+
 pub class AttachedDatabase : AttachedDatabaseBase {
-    let name: string;
+    var name: string;
     ## ATTACHED_DATABASE_...
     pub let kind: int;
     pub let validity: ValidChecker;
+    ## ValidChecker of the DatabaseInstance.
+    let instanceValidity: ValidChecker;
     var oid: int = 0;
     ## Those of all databases, as each entry has another number.
     let oids: AtomicWord;
-    ## The system database has none.
-    let blocks: BlockManager?;
-    ## The three know each other: there until close().
+    ## How many still need it: the one who made it, or later the DatabaseInstance, and each transaction that uses it.
+    let owners: AtomicWord;
+    let closed: AtomicWord;
+    var initial: bool = false;
+    var hidden: bool = false;
+    var storedPath: StoredDatabasePath? = None;
+    ## The three know each other: there until close(). The system database has no storage.
     var catalogParts: DuckCatalog? = None;
     var manager: TransactionManager? = None;
+    var storage: StorageManagerBase? = None;
 
-    pub func constructor(name: string, kind: int, oids: AtomicWord, buffers: BufferManager) {
+    pub func constructor(name: string, kind: int, oids: AtomicWord, instanceValidity: ValidChecker) {
         super();
         this.name = name;
         this.kind = kind;
         this.validity = ValidChecker();
+        this.instanceValidity = instanceValidity;
         this.oids = oids;
-        if (kind == ATTACHED_DATABASE_SYSTEM) {
-            this.blocks = None;
-        } else {
-            let made = InMemoryBlockManager(buffers, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
-            this.blocks = Some(made);
-        }
+        this.owners = AtomicWord(1);
+        this.closed = AtomicWord();
     }
 
     ## Its own number, which it gets when it is attached.
@@ -64,18 +80,79 @@ pub class AttachedDatabase : AttachedDatabaseBase {
         }
     }
 
-    ## Initialize. Has to be called first.
-    pub safe func open() {
+    ## Initialize, without what the storage loads then. Has to be called first.
+    pub safe func open(storage: StorageManagerBase?) {
         let me = this;
+        me.storage = storage;
         let catalog = DuckCatalog(me);
         me.catalogParts = Some(catalog);
-        let manager = DuckTransactionManager(me, me.blocks);
+        let manager = DuckTransactionManager(me, storage);
         me.manager = Some(manager);
         catalog.open();
     }
 
-    ## Close. Has to be called last, when no transaction runs.
-    pub safe func close() {
+    pub safe func setInitial() { let me = this; me.initial = true; }
+
+    pub safe func setHidden() { let me = this; me.hidden = true; }
+
+    pub safe func setStoredPath(path: StoredDatabasePath?) { let me = this; me.storedPath = path; }
+
+    pub safe func setName(name: string) { let me = this; me.name = name; }
+
+    ## One more needs it.
+    pub func take() { this.owners.add(1); }
+
+    ## One less needs it: InvokeCloseIfLastReference. The last one closes the database, with a checkpoint, whose error
+    ## is of interest unless `isSilent`.
+    pub func release(isSilent: bool = false) {
+        if (this.owners.add(-1) == 1) {
+            this.close(isSilent);
+        }
+    }
+
+    ## OnDetach
+    pub func onDetach() {
+        if (this.hidden) {
+            return;
+        }
+        match (this.storedPath) {
+            Some(path) => { path.onDetach(); }
+            None => {}
+        }
+    }
+
+    ## Whether the end needs a checkpoint, after which the write-ahead log is not needed any more.
+    func checkpointsAtEnd(): bool {
+        match (this.storage) {
+            Some(storage) => {
+                return not storage.isInMemory and storage.settings.checkpointsAtEnd
+                    and not this.instanceValidity.isInvalidated() and not this.validity.isInvalidated();
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Close. No transaction may run any more.
+    pub safe func close(isSilent: bool = true) {
+        let me = this;
+        if (me.closed.swap(1) != 0) {
+            return;
+        }
+        try {
+            if (me.checkpointsAtEnd()) {
+                me.storage!.createCheckpoint(None, CheckpointOptions(FULL_CHECKPOINT, CHECKPOINT_IF_REQUIRED, true));
+            }
+        } catch (Exception as e) {
+            if (not isSilent) {
+                errorOf(e).raise("Detached database '" + me.name + "', but CHECKPOINT during DETACH failed. \n");
+            }
+        } finally {
+            me.cleanup();
+        }
+    }
+
+    ## Cleanup
+    safe func cleanup() {
         let me = this;
         match (me.manager) {
             Some(manager) => { manager.close(); }
@@ -87,7 +164,51 @@ pub class AttachedDatabase : AttachedDatabaseBase {
             None => {}
         }
         me.catalogParts = None;
+        match (me.storage) {
+            Some(storage) => { storage.close(); }
+            None => {}
+        }
+        me.storage = None;
+        match (me.storedPath) {
+            Some(path) => { path.release(); }
+            None => {}
+        }
+        me.storedPath = None;
     }
+
+    ## Invalidate
+    pub func invalidate(reason: string) {
+        let isInMemory = match (this.storage) {
+            Some(storage) => { storage.isInMemory }
+            None => { false }
+        };
+        let recovery = if (isInMemory) { "It is an in-memory database, so its data cannot be recovered." } else {
+            "Detach and reattach it before using it again."
+        };
+        this.validity.invalidate("Database \"" + this.name + "\" has been invalidated because checkpointing failed. "
+            + recovery + " Original error: " + reason);
+    }
+
+    pub override func checkValid() {
+        if (this.validity.isInvalidated()) {
+            throw IOException(this.validity.invalidatedMessage());
+        }
+    }
+
+    pub override func isInitial(): bool { return this.initial; }
+
+    pub override func isHidden(): bool { return this.hidden; }
+
+    ## GetStorageManager
+    pub func storageManager(): StorageManagerBase {
+        match (this.storage) {
+            Some(storage) => { return storage; }
+            None => { throw InternalException("Internal system catalog does not have storage"); }
+        }
+    }
+
+    ## HasStorageManager
+    pub func hasStorage(): bool { return not this.storage.is_none(); }
 
     ## GetCatalog
     pub func catalog(): DuckCatalog {
@@ -116,10 +237,15 @@ pub class AttachedDatabase : AttachedDatabaseBase {
     pub override func nextOid(): int { return this.oids.add(1); }
 
     pub override func blockManager(): BlockManager {
-        match (this.blocks) {
-            Some(blocks) => { return blocks; }
-            None => { throw InternalException("Internal system catalog does not have storage"); }
-        }
+        let storage = this.storageManager();
+        return storage.blockManager();
+    }
+
+    pub override func rowGroupSize(): int {
+        return match (this.storage) {
+            Some(storage) => { storage.sizeOfRowGroups() }
+            None => { DEFAULT_ROW_GROUP_SIZE }
+        };
     }
 
     pub override func lowestActiveStart(): int {

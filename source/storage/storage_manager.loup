@@ -1,0 +1,378 @@
+@mode(host.dual)
+
+# Where a database is: its file and write-ahead log, or the memory.
+# Upstream: src/storage/storage_manager.cpp (StorageManager, SingleFileStorageManager, StorageOptions),
+# src/include/duckdb/storage/storage_manager.hpp, storage_options.hpp. What others need of it is in
+# storage_manager_base.loup, what a commit writes in storage_commit_state.loup.
+# Not ported here yet: encryption (E13.45), the times that a profile shows (E03).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (RECOVERY_MODE_DEFAULT);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_UBIGINT);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, CatalogException, FatalException, InternalException,
+    InvalidInputException, IOException, NotImplementedException);
+from common.file_system import (expandPath, FileSystem);
+from common.types.logical_type import (LogicalType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.cast.value_cast import (castValueAs);
+from main.attached_database import (AttachedDatabase);
+from main.valid_checker import (ValidChecker);
+from parser.named_expressions import (NamedValues);
+from storage.block_pointer import (MetaBlockPointer);
+from storage.buffer.block_handle import (BlockManager, BufferManager, InMemoryBlockManager);
+from storage.checkpoint.checkpoint_options import (ALWAYS_CHECKPOINT, CheckpointOptions, CONCURRENT_CHECKPOINT,
+    FULL_CHECKPOINT, StorageSettings);
+from storage.checkpoint.in_memory_checkpoint import (checkpointInMemory);
+from storage.checkpoint_manager import (committedTables, loadCheckpoint, SingleFileCheckpointWriter);
+from storage.single_file_block_manager import (SingleFileBlockManager);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE, DEFAULT_ROW_GROUP_SIZE,
+    LATEST_SERIALIZATION_VERSION);
+from storage.storage_lock import (StorageLockKey);
+from storage.storage_manager_base import (COMPRESS_IN_MEMORY_AUTOMATIC, COMPRESS_IN_MEMORY_COMPRESS,
+    COMPRESS_IN_MEMORY_DO_NOT_COMPRESS, StorageManagerBase);
+from storage.storage_options import (StorageManagerOptions);
+from storage.storage_versions import (serializationVersionOf, verifyBlockAllocSize);
+from storage.wal_replay import (ReplayConnection, replayLog);
+from storage.write_ahead_log import (WAL_INIT_NO_WAL, WriteAheadLog);
+from transaction.duck_transaction_manager import (DuckTransactionManager);
+
+## IN_MEMORY_PATH
+pub const IN_MEMORY_PATH: string = ":memory:";
+## The first version that knows row groups of other sizes, v1.2.0.
+const VERSION_OF_LARGE_ROW_GROUPS: int = 4;
+
+## What ATTACH says about the storage. -1: nothing.
+pub class StorageOptions {
+    pub var blockSize: int = -1;
+    pub var rowGroupSize: int = -1;
+    pub var storageVersion: int = -1;
+    ## COMPRESS_IN_MEMORY_...
+    pub var compressInMemory: int = COMPRESS_IN_MEMORY_AUTOMATIC;
+    ## RECOVERY_MODE_...
+    pub var recoveryMode: int = RECOVERY_MODE_DEFAULT;
+    pub var isReadOnly: bool = false;
+
+    ## Initialize, from the options that are not those of AttachOptions.
+    pub func constructor(options: list[NamedValues] = [], isReadOnly: bool = false,
+        recoveryMode: int = RECOVERY_MODE_DEFAULT) {
+        this.isReadOnly = isReadOnly;
+        this.recoveryMode = recoveryMode;
+        for (option in options) {
+            let value = option.values[0];
+            if (option.name == "block_size") {
+                let size = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+                this.blockSize = size.number;
+            } else if (option.name == "row_group_size") {
+                let size = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+                this.rowGroupSize = size.number;
+            } else if (option.name == "storage_version") {
+                this.storageVersion = serializationVersionOf(value.toString());
+            } else if (option.name == "compress") {
+                let isOn = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+                this.compressInMemory = if (isOn.number != 0) { COMPRESS_IN_MEMORY_COMPRESS } else {
+                    COMPRESS_IN_MEMORY_DO_NOT_COMPRESS
+                };
+            } else if (option.name == "encryption_key" or option.name == "encryption_cipher"
+                or option.name == "debug_encryption_version") {
+                throw NotImplementedException("Encrypted databases are not ported yet");
+            } else {
+                throw BinderException("Unrecognized option for attach \"" + option.name + "\"");
+            }
+        }
+    }
+}
+
+## The defaults for new files, which the settings of the instance have.
+pub class NewFileDefaults {
+    ## default_block_size
+    pub let blockSize: int;
+    ## storage_compatibility_version
+    pub let storageVersion: int;
+
+    pub func constructor(blockSize: int, storageVersion: int) {
+        this.blockSize = blockSize;
+        this.storageVersion = storageVersion;
+    }
+}
+
+func checkRowGroupSize(size: int) {
+    if (size == 0) {
+        throw NotImplementedException("Invalid row group size: 0 - row group size must be bigger than 0");
+    }
+    if (size % STANDARD_VECTOR_SIZE != 0) {
+        throw NotImplementedException("Invalid row group size: " + size.to_string()
+            + " - row group size must be divisible by the vector size (" + STANDARD_VECTOR_SIZE.to_string() + ")");
+    }
+}
+
+## Path::AddSuffixToPath: what is behind a "?" stays at the end.
+func withSuffix(path: string, suffix: string): string {
+    let at = path.index_of("?");
+    if (at < 0) {
+        return path + suffix;
+    }
+    let parts = path.split("?");
+    return parts[0] + suffix + path.replace(parts[0], "");
+}
+
+pub class StorageManager : StorageManagerBase {
+    let database: AttachedDatabase;
+    ## That of the whole instance.
+    let instanceValidity: ValidChecker;
+    let files: FileSystem;
+    let buffers: BufferManager;
+    let options: StorageOptions;
+    var memoryBlocks: BlockManager? = None;
+    var fileBlocks: SingleFileBlockManager? = None;
+    pub var rowGroupSize: int = DEFAULT_ROW_GROUP_SIZE;
+    pub var storageVersion: int = LATEST_SERIALIZATION_VERSION;
+
+    pub func constructor(database: AttachedDatabase, instanceValidity: ValidChecker, files: FileSystem,
+        buffers: BufferManager, path: string, options: StorageOptions, settings: StorageSettings) {
+        let isInMemory = path == "" or path == IN_MEMORY_PATH;
+        super(if (isInMemory) { IN_MEMORY_PATH } else { expandPath(path, None) }, options.isReadOnly, isInMemory,
+            options.recoveryMode, options.compressInMemory, settings);
+        this.database = database;
+        this.instanceValidity = instanceValidity;
+        this.files = files;
+        this.buffers = buffers;
+        this.options = options;
+    }
+
+    # GetWALPath, GetCheckpointWALPath, GetRecoveryWALPath
+    func logPath(): string { return withSuffix(this.path, ".wal"); }
+    func checkpointLogPath(): string { return withSuffix(this.path, ".wal.checkpoint"); }
+    func recoveryLogPath(): string { return withSuffix(this.path, ".wal.recovery"); }
+
+    func newLog(path: string, checkpointIteration: int = -1): WriteAheadLog {
+        return WriteAheadLog(this.files, path, this.logState, this.fileBlocks!, 0, WAL_INIT_NO_WAL,
+            checkpointIteration);
+    }
+
+    ## Of a database in memory: Initialize.
+    pub safe func openInMemory() {
+        let me = this;
+        if (me.isReadOnly) {
+            throw CatalogException("Cannot launch in-memory database in read-only mode!");
+        }
+        let blocks = InMemoryBlockManager(me.buffers, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+        me.memoryBlocks = Some(blocks);
+        me.isLoaded = true;
+    }
+
+    safe func createFile(defaults: NewFileDefaults) {
+        let me = this;
+        let logPath = me.logPath();
+        me.files.tryRemoveFile(logPath);
+        let given = me.options.blockSize;
+        if (given >= 0) {
+            verifyBlockAllocSize(given);
+        }
+        let version = me.options.storageVersion;
+        let options = StorageManagerOptions(if (given >= 0) { given } else { defaults.blockSize },
+            DEFAULT_BLOCK_HEADER_SIZE, if (version >= 0) { version } else { defaults.storageVersion }, false);
+        let blocks = SingleFileBlockManager(me.buffers, me.files, me.path, options);
+        me.fileBlocks = Some(blocks);
+        blocks.createNewDatabase();
+        me.currentLog = Some(me.newLog(logPath));
+    }
+
+    safe func loadFile(connection: ReplayConnection) {
+        let me = this;
+        let options = StorageManagerOptions(-1, DEFAULT_BLOCK_HEADER_SIZE, me.options.storageVersion, me.isReadOnly);
+        let blocks = SingleFileBlockManager(me.buffers, me.files, me.path, options);
+        me.fileBlocks = Some(blocks);
+        blocks.loadExistingDatabase();
+        let given = me.options.blockSize;
+        if (given >= 0 and given != blocks.blockAllocSize) {
+            throw InvalidInputException("block size parameter does not match the file's block size, got "
+                + given.to_string() + ", expected " + blocks.blockAllocSize.to_string());
+        }
+        loadCheckpoint(me.database.catalog(), blocks);
+        me.currentLog = Some(replayLog(me.database, blocks, me.files, me.settings, me.logState, connection,
+            me.logPath(), me.checkpointLogPath(), me.recoveryLogPath()));
+    }
+
+    ## Initialize and LoadDatabase. `connection` runs what the write-ahead log has.
+    pub safe func open(connection: ReplayConnection, defaults: NewFileDefaults) {
+        let me = this;
+        if (me.isInMemory) {
+            me.openInMemory();
+            return;
+        }
+        if (me.compressInMemory != COMPRESS_IN_MEMORY_AUTOMATIC) {
+            throw InvalidInputException("COMPRESS can only be set for in-memory databases");
+        }
+        if (me.options.rowGroupSize >= 0) {
+            checkRowGroupSize(me.options.rowGroupSize);
+            me.rowGroupSize = me.options.rowGroupSize;
+        }
+        if (not me.isReadOnly and not me.files.fileExists(me.path, None)) {
+            me.createFile(defaults);
+        } else {
+            me.loadFile(connection);
+        }
+        me.storageVersion = me.fileBlocks!.options.storageVersion;
+        if (me.rowGroupSize > DEFAULT_ROW_GROUP_SIZE and me.storageVersion < VERSION_OF_LARGE_ROW_GROUPS) {
+            throw InvalidInputException("Unsupported row group size " + me.rowGroupSize.to_string()
+                + " - row group sizes >= 122_880 are only supported with STORAGE_VERSION '1.2.0' or above.\n"
+                + "Explicitly specify a newer storage version when creating the database to enable larger row groups");
+        }
+        me.isLoaded = true;
+    }
+
+    ## Upstream: the destructors. The database does not write any more.
+    pub override safe func close() {
+        let me = this;
+        me.isLoaded = false;
+        match (me.currentLog) {
+            Some(log) => { log.close(); }
+            None => {}
+        }
+        me.currentLog = None;
+        match (me.fileBlocks) {
+            Some(blocks) => { blocks.closeFile(); }
+            None => {}
+        }
+        me.fileBlocks = None;
+        me.memoryBlocks = None;
+    }
+
+    pub override func blockManager(): BlockManager {
+        match (this.fileBlocks) {
+            Some(blocks) => { return blocks; }
+            None => {}
+        }
+        match (this.memoryBlocks) {
+            Some(blocks) => { return blocks; }
+            None => { throw InternalException("The storage of this database is not open"); }
+        }
+    }
+
+    pub override func sizeOfRowGroups(): int { return this.rowGroupSize; }
+
+    pub override func serializationVersion(): int { return this.storageVersion; }
+
+    # ---- checkpoints
+
+    func transactions(): DuckTransactionManager {
+        let manager = this.database.transactionManager();
+        return manager as DuckTransactionManager;
+    }
+
+    func writeCheckpoint(options: CheckpointOptions) {
+        let catalog = this.database.catalog();
+        if (this.isInMemory) {
+            checkpointInMemory(this.database, this.blockManager(), committedTables(catalog), options, this.settings,
+                this.storageVersion);
+            this.logState.size.store(0);
+            return;
+        }
+        if (this.instanceValidity.isInvalidated()) {
+            return;
+        }
+        let writer = SingleFileCheckpointWriter(this.database, catalog, this, this.fileBlocks!, options);
+        try {
+            writer.run();
+        } finally {
+            this.transactions().resetCheckpointId();
+        }
+    }
+
+    ## What a checkpoint that failed does to the database, which may have lost changes that were done.
+    func failed(e: Exception): Exception {
+        let error = errorOf(e);
+        if (this.database.isInitial()) {
+            this.instanceValidity.invalidate(error.rawMessage);
+            return FatalException("Failed to create checkpoint because of error: " + error.rawMessage);
+        }
+        this.database.invalidate(error.rawMessage);
+        return IOException("Checkpoint failed for database \"" + this.database.getName()
+            + "\". The database has been invalidated. Original error: " + error.rawMessage);
+    }
+
+    pub override func createCheckpoint(context: ClientContextBase?, options: CheckpointOptions) {
+        if (this.isReadOnly or not this.isLoaded) {
+            return;
+        }
+        var key: StorageLockKey? = None;
+        if (options.kind != CONCURRENT_CHECKPOINT) {
+            key = this.transactions().tryVacuumLock();
+            if (key.is_none()) {
+                if (options.kind != FULL_CHECKPOINT) {
+                    return;
+                }
+                options.setKind(CONCURRENT_CHECKPOINT);
+            }
+        }
+        try {
+            if (this.logState.size.load() > 0 or this.settings.forcesCheckpoint
+                or options.action == ALWAYS_CHECKPOINT) {
+                var problem: Exception? = None;
+                try {
+                    this.writeCheckpoint(options);
+                } catch (Exception as e) {
+                    problem = Some(this.failed(e));
+                }
+                match (problem) {
+                    Some(e) => { throw e; }
+                    None => {}
+                }
+            }
+        } finally {
+            match (key) {
+                Some(held) => { held.release(); }
+                None => {}
+            }
+        }
+    }
+
+    pub override safe func startLog(metaBlock: MetaBlockPointer, options: CheckpointOptions): bool {
+        let me = this;
+        if (not options.hasLogLock) {
+            me.logLock.acquire();
+        }
+        try {
+            # everything up to the last commit goes to the file, all after it to the next log
+            options.setTransactionId(me.transactions().newCheckpointId());
+            if (me.currentLog.is_none() or me.logState.size.load() == 0) {
+                return false;
+            }
+            let log = me.currentLog!;
+            let path = me.logPath();
+            if (log.path != path) {
+                throw InternalException("Current WAL path \"" + log.path + "\" does not match base WAL path \"" + path
+                    + "\" in WALStartCheckpoint");
+            }
+            log.writeCheckpoint(metaBlock);
+            log.flush();
+            log.close();
+            let next = me.checkpointLogPath();
+            me.files.tryRemoveFile(next);
+            me.currentLog = Some(me.newLog(next, me.fileBlocks!.iterationCount + 1));
+            return true;
+        } finally {
+            if (not options.hasLogLock) {
+                me.logLock.release();
+            }
+        }
+    }
+
+    pub override safe func finishLog() {
+        let me = this;
+        let path = me.logPath();
+        let log = me.currentLog!;
+        if (not log.isInitialized()) {
+            # nobody has written meanwhile
+            me.files.tryRemoveFile(path);
+            me.currentLog = Some(me.newLog(path));
+            return;
+        }
+        log.close();
+        me.files.moveFile(log.path, path, None);
+        let next = me.newLog(path);
+        me.currentLog = Some(next);
+        next.initialize();
+    }
+}

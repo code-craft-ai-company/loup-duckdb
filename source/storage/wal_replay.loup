@@ -1,0 +1,714 @@
+@mode(host.dual)
+
+# Does again what is in the write-ahead log of a database file, when the file is opened.
+# Upstream: src/storage/wal_replay.cpp. A log whose end was not written wholly is no error: the transactions before that
+# count.
+# Not ported here yet: indexes (E16), encryption (E13.45), the count of entries for a profile (E03).
+
+from catalog.catalog import (alterIn, CatalogEntryRetriever, dropEntryIn, getEntryIn);
+from catalog.catalog_entry import (CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_entry import (createDuckTable);
+from catalog.catalog_entry.sequence_catalog_entry import (SequenceCatalogEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from catalog.duck_catalog import (DuckCatalog);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.checksum import (checksum);
+from common.engine_enums import (CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_DELETING_CHECKPOINT_WAL,
+    CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_MOVING_RECOVERY, WAL_TYPE_ALTER_INFO, WAL_TYPE_CHECKPOINT,
+    WAL_TYPE_CREATE_INDEX, WAL_TYPE_CREATE_MACRO, WAL_TYPE_CREATE_SCHEMA, WAL_TYPE_CREATE_SEQUENCE,
+    WAL_TYPE_CREATE_TABLE, WAL_TYPE_CREATE_TABLE_MACRO, WAL_TYPE_CREATE_TYPE, WAL_TYPE_CREATE_VIEW,
+    WAL_TYPE_DELETE_TUPLE, WAL_TYPE_DROP_INDEX, WAL_TYPE_DROP_MACRO, WAL_TYPE_DROP_SCHEMA, WAL_TYPE_DROP_SEQUENCE,
+    WAL_TYPE_DROP_TABLE, WAL_TYPE_DROP_TABLE_MACRO, WAL_TYPE_DROP_TYPE, WAL_TYPE_DROP_VIEW, WAL_TYPE_INSERT_TUPLE,
+    WAL_TYPE_ROW_GROUP_DATA, WAL_TYPE_SEQUENCE_VALUE, WAL_TYPE_UPDATE_TUPLE, WAL_TYPE_USE_TABLE, WAL_TYPE_WAL_FLUSH,
+    WAL_TYPE_WAL_VERSION, walTypeFromString);
+from common.enum_util import (CATALOG_TYPE_MACRO_ENTRY, CATALOG_TYPE_SCHEMA_ENTRY, CATALOG_TYPE_SEQUENCE_ENTRY,
+    CATALOG_TYPE_TABLE_ENTRY, CATALOG_TYPE_TABLE_MACRO_ENTRY, CATALOG_TYPE_TYPE_ENTRY, CATALOG_TYPE_VIEW_ENTRY,
+    ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+from common.error_data import (errorOf);
+from common.exception import (EXCEPTION_SERIALIZATION, FatalException, InternalException, InvalidInputException,
+    IOException, NotImplementedException, SerializationException);
+from common.file_open_flags import (FILE_FLAGS_FILE_CREATE_NEW, FILE_FLAGS_WRITE, FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem);
+from common.numeric import (uint64ToString);
+from common.serializer.binary_deserializer import (BinaryDeserializer);
+from common.serializer.buffered_file_io import (BufferedFileReader, openBufferedReader);
+from common.serializer.memory_stream import (ByteStream, memoryStreamOver, readWord);
+from common.types.data_chunk import (DataChunk);
+from main.attached_database import (AttachedDatabase);
+from os.memory import (load64);
+from parser.parsed_data.alter_info import (AlterInfo);
+from parser.parsed_data.create_info import (CreateInfo);
+from parser.parsed_data.create_macro_info import (CreateMacroInfo);
+from parser.parsed_data.create_schema_info import (CreateSchemaInfo);
+from parser.parsed_data.create_sequence_info import (CreateSequenceInfo);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_data.create_type_info import (CreateTypeInfo);
+from parser.parsed_data.create_view_info import (CreateViewInfo);
+from parser.parsed_data.drop_info import (DropInfo);
+from planner.binder.statement.bind_create_table import (bindCreateTableCheckpoint);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.block_pointer import (deserializeMetaBlockPointer, isMetaBlockPointer, MetaBlockPointer,
+    noMetaBlockPointer);
+from storage.checkpoint.checkpoint_options import (StorageSettings);
+from storage.data_table import (dataTableOf);
+from storage.serialization.deserialize_create_info import (CreateInfoDeserializer);
+from storage.serialization.deserialize_parse_info import (ParseInfoDeserializer);
+from storage.serialization.serialize_persistent_data import (readPersistentCollection);
+from storage.serialization.serialize_vector import (deserializeChunk);
+from storage.single_file_block_manager import (SingleFileBlockManager);
+from storage.table.row_group_collection import (RowGroupCollection);
+from storage.write_ahead_log import (LogState, WAL_INIT_UNINITIALIZED, WAL_INIT_UNINITIALIZED_REQUIRES_TRUNCATE,
+    WriteAheadLog);
+from transaction.duck_transaction import (duckTransactionOf);
+
+const COPY_SIZE: int = 262136;
+
+## The connection that runs what the log has. It is made with the first begin(), as most files have no log.
+pub abstract class ReplayConnection {
+    pub func constructor() {}
+
+    pub abstract func context(): ClientContextBase;
+
+    ## Starts a transaction that changes this database.
+    pub abstract func begin(database: AttachedDatabase);
+
+    pub abstract func commit();
+
+    pub abstract func rollback();
+
+    pub abstract func close();
+}
+
+func versionError(iteration: int, expected: int): Exception {
+    let relation = if (iteration < expected) { "an older" } else { "a newer" };
+    return IOException("This WAL was created for this database file, but the WAL checkpoint iteration does not match "
+        + "the database file. That means the WAL was created for " + relation
+        + " version of this database. File checkpoint iteration: " + expected.to_string()
+        + ", WAL checkpoint iteration: " + iteration.to_string());
+}
+
+## ReplayState and WriteAheadLogDeserializer: one pass through a log. The first one only reads it.
+class LogReader {
+    let database: AttachedDatabase;
+    let catalog: DuckCatalog;
+    let blocks: SingleFileBlockManager;
+    let connection: ReplayConnection;
+    let reader: BufferedFileReader;
+    ## WALReplayState::CHECKPOINT_WAL: the log that began while a checkpoint ran.
+    let isCheckpointLog: bool;
+    let onlyReads: bool;
+    pub var version: int = 1;
+    var table: TableCatalogEntry? = None;
+    ## Where the entry begins that is read now.
+    pub var position: int = -1;
+    pub var checkpointId: MetaBlockPointer;
+    pub var checkpointPosition: int = -1;
+    pub var checkpointEnd: int = -1;
+    pub var expectedCheckpoint: int = -1;
+
+    pub func constructor(database: AttachedDatabase, blocks: SingleFileBlockManager, connection: ReplayConnection,
+        reader: BufferedFileReader, isCheckpointLog: bool, onlyReads: bool) {
+        this.database = database;
+        this.catalog = database.catalog();
+        this.blocks = blocks;
+        this.connection = connection;
+        this.reader = reader;
+        this.isCheckpointLog = isCheckpointLog;
+        this.onlyReads = onlyReads;
+        this.checkpointId = noMetaBlockPointer();
+    }
+
+    pub safe func setCheckpointEnd(end: int) { let me = this; me.checkpointEnd = end; }
+
+    ## Reads the next entry and does what it says. Whether it is the end of a transaction.
+    pub safe func next(): bool {
+        let me = this;
+        let reader = me.reader;
+        me.position = reader.currentOffset();
+        if (me.version == 1) {
+            # old logs have no checksums, and neither has the header of new ones
+            return me.replay(reader);
+        }
+        if (me.version != 2) {
+            throw IOException("Failed to read WAL of version " + me.version.to_string()
+                + " - can only read version 1, 2 and 3 (encrypted)");
+        }
+        let size = readWord(reader);
+        let stored = readWord(reader);
+        let offset = reader.currentOffset();
+        if (size < 0 or size > reader.fileSize - offset) {
+            throw SerializationException("Corrupt WAL file: entry size exceeded remaining data in file at byte "
+                + "position " + offset.to_string() + " (found entry with size " + uint64ToString(size) + " bytes, "
+                + "file size " + reader.fileSize.to_string() + " bytes)");
+        }
+        let buffer = allocateBytes(size);
+        try {
+            reader.readData(buffer, size);
+            let computed = checksum(buffer, size);
+            if (computed != stored) {
+                throw IOException("Corrupt WAL file: entry at byte position " + offset.to_string()
+                    + " computed checksum " + uint64ToString(computed) + " does not match stored checksum "
+                    + uint64ToString(stored));
+            }
+            return me.replay(memoryStreamOver(buffer, size));
+        } finally {
+            freeBytes(buffer, size);
+        }
+    }
+
+    ## ReplayEntry
+    safe func replay(stream: ByteStream): bool {
+        let me = this;
+        let d = BinaryDeserializer(stream);
+        d.begin();
+        let kind = d.enumProperty(100, "wal_type", walTypeFromString);
+        if (kind != WAL_TYPE_WAL_FLUSH) {
+            me.replayEntry(kind, d);
+        }
+        d.end();
+        return kind == WAL_TYPE_WAL_FLUSH;
+    }
+
+    safe func replayEntry(kind: int, d: BinaryDeserializer) {
+        let myD = d;
+        let me = this;
+        if (kind == WAL_TYPE_WAL_VERSION) {
+            me.replayVersion(d);
+        } else if (kind == WAL_TYPE_CREATE_TABLE) {
+            me.create(d, "table");
+        } else if (kind == WAL_TYPE_CREATE_VIEW) {
+            me.create(d, "view");
+        } else if (kind == WAL_TYPE_CREATE_SEQUENCE) {
+            me.create(d, "sequence");
+        } else if (kind == WAL_TYPE_CREATE_MACRO) {
+            me.create(d, "macro");
+        } else if (kind == WAL_TYPE_CREATE_TABLE_MACRO) {
+            me.create(d, "table_macro");
+        } else if (kind == WAL_TYPE_CREATE_TYPE) {
+            me.create(d, "type");
+        } else if (kind == WAL_TYPE_CREATE_SCHEMA) {
+            let info = CreateSchemaInfo();
+            info.schema = myD.stringProperty(101, "schema");
+            if (not me.onlyReads) {
+                me.catalog.createSchema(me.context().catalogTransaction(me.catalog), info);
+            }
+        } else if (kind == WAL_TYPE_DROP_SCHEMA) {
+            let name = myD.stringProperty(101, "schema");
+            me.dropEntry(CATALOG_TYPE_SCHEMA_ENTRY, "", name);
+        } else if (kind == WAL_TYPE_DROP_TABLE) {
+            me.drop(d, CATALOG_TYPE_TABLE_ENTRY);
+        } else if (kind == WAL_TYPE_DROP_VIEW) {
+            me.drop(d, CATALOG_TYPE_VIEW_ENTRY);
+        } else if (kind == WAL_TYPE_DROP_SEQUENCE) {
+            me.drop(d, CATALOG_TYPE_SEQUENCE_ENTRY);
+        } else if (kind == WAL_TYPE_DROP_MACRO) {
+            me.drop(d, CATALOG_TYPE_MACRO_ENTRY);
+        } else if (kind == WAL_TYPE_DROP_TABLE_MACRO) {
+            me.drop(d, CATALOG_TYPE_TABLE_MACRO_ENTRY);
+        } else if (kind == WAL_TYPE_DROP_TYPE) {
+            me.drop(d, CATALOG_TYPE_TYPE_ENTRY);
+        } else if (kind == WAL_TYPE_SEQUENCE_VALUE) {
+            me.replaySequenceValue(d);
+        } else if (kind == WAL_TYPE_ALTER_INFO) {
+            let infos = ParseInfoDeserializer(d);
+            let info: AlterInfo = infos.parseInfo(101, "info") as AlterInfo;
+            if (not me.onlyReads) {
+                alterIn(me.context().catalogTransaction(me.catalog), me.catalog, info);
+            }
+        } else if (kind == WAL_TYPE_USE_TABLE) {
+            let schema = myD.stringProperty(101, "schema");
+            let name = myD.stringProperty(102, "table");
+            if (not me.onlyReads) {
+                me.table = Some(me.entryOf(CATALOG_TYPE_TABLE_ENTRY, schema, name) as TableCatalogEntry);
+            }
+        } else if (kind == WAL_TYPE_INSERT_TUPLE) {
+            me.replayInsert(d);
+        } else if (kind == WAL_TYPE_ROW_GROUP_DATA) {
+            me.replayRowGroups(d);
+        } else if (kind == WAL_TYPE_DELETE_TUPLE) {
+            me.replayDelete(d);
+        } else if (kind == WAL_TYPE_UPDATE_TUPLE) {
+            me.replayUpdate(d);
+        } else if (kind == WAL_TYPE_CHECKPOINT) {
+            if (me.checkpointPosition >= 0) {
+                throw IOException("WAL cannot contain more than one checkpoint marker");
+            }
+            myD.onPropertyBegin(101, "meta_block");
+            myD.onObjectBegin();
+            me.checkpointId = deserializeMetaBlockPointer(d);
+            myD.onObjectEnd();
+            myD.onPropertyEnd();
+            me.checkpointPosition = me.position;
+        } else if (kind == WAL_TYPE_CREATE_INDEX or kind == WAL_TYPE_DROP_INDEX) {
+            throw NotImplementedException("Indexes in the write-ahead log are not ported yet");
+        } else {
+            throw InternalException("Invalid WAL entry type!");
+        }
+    }
+
+    func context(): ClientContextBase { return this.connection.context(); }
+
+    ## ReplayVersion: whether the log is that of the file as it is now.
+    safe func replayVersion(d: BinaryDeserializer) {
+        let myD = d;
+        let me = this;
+        me.version = myD.unsignedProperty(101, "version");
+        var low = 0;
+        var high = 0;
+        let hasIdentifier = myD.onOptionalPropertyBegin(102, "db_identifier");
+        if (hasIdentifier) {
+            let count = myD.onListBegin();
+            for (i in 0..count) {
+                let byte = myD.readUnsigned(8);
+                if (i < 8) {
+                    low = low | (byte << (8 * i));
+                } else if (i < 16) {
+                    high = high | (byte << (8 * (i - 8)));
+                }
+            }
+            myD.onListEnd();
+        }
+        myD.onOptionalPropertyEnd(hasIdentifier);
+        let hasIteration = myD.onOptionalPropertyBegin(103, "checkpoint_iteration");
+        let iteration = if (hasIteration) { myD.readUnsigned(64) } else { -1 };
+        myD.onOptionalPropertyEnd(hasIteration);
+        if (not hasIdentifier or iteration < 0) {
+            return;
+        }
+        let options = me.blocks.options;
+        if (options.identifierLow != low or options.identifierHigh != high) {
+            throw IOException("WAL does not match database file.");
+        }
+        let expected = me.blocks.iterationCount;
+        if (iteration == expected) {
+            return;
+        }
+        if (iteration + 1 == expected) {
+            # the last program stopped after the checkpoint and before the log was removed: there has to be a marker
+            me.expectedCheckpoint = expected;
+            return;
+        }
+        if (me.isCheckpointLog and iteration == expected + 1) {
+            return;
+        }
+        throw versionError(iteration, expected);
+    }
+
+    # ---- the catalog
+
+    func schemaNamed(name: string): DuckSchemaEntry {
+        let lookup = EntryLookupInfo(CATALOG_TYPE_SCHEMA_ENTRY, name);
+        let found = this.catalog.lookupSchema(this.context().catalogTransaction(this.catalog), lookup,
+            ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+        let entry = found!;
+        return entry as DuckSchemaEntry;
+    }
+
+    func entryOf(kind: int, schema: string, name: string): CatalogEntry {
+        let retriever = CatalogEntryRetriever(this.context());
+        let lookup = EntryLookupInfo(kind, name);
+        let found = getEntryIn(retriever, this.catalog, schema, lookup, ON_ENTRY_NOT_FOUND_THROW_EXCEPTION);
+        return found!;
+    }
+
+    ## Types are made with the first pass already, as what comes after them needs them to be read.
+    safe func create(d: BinaryDeserializer, tag: string) {
+        let infos = CreateInfoDeserializer(d);
+        let info: CreateInfo = infos.createInfo(101, tag);
+        let isType = tag == "type";
+        if (this.onlyReads and not isType) {
+            return;
+        }
+        let transaction = this.context().catalogTransaction(this.catalog);
+        let schema = this.schemaNamed(info.schema);
+        if (isType) {
+            info.onConflict = ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT;
+            schema.createType(transaction, info as CreateTypeInfo);
+        } else if (tag == "table") {
+            let bound = bindCreateTableCheckpoint(info as CreateTableInfo, schema);
+            createDuckTable(transaction, schema, bound);
+        } else if (tag == "view") {
+            schema.createView(transaction, info as CreateViewInfo);
+        } else if (tag == "sequence") {
+            schema.createSequence(transaction, info as CreateSequenceInfo);
+        } else {
+            schema.createMacro(transaction, info as CreateMacroInfo);
+        }
+    }
+
+    safe func dropEntry(kind: int, schema: string, name: string) {
+        if (this.onlyReads) {
+            return;
+        }
+        dropEntryIn(this.context(), this.catalog, DropInfo(kind, "", schema, name));
+    }
+
+    safe func drop(d: BinaryDeserializer, kind: int) {
+        let myD = d;
+        let schema = myD.stringProperty(101, "schema");
+        let name = myD.stringProperty(102, "name");
+        this.dropEntry(kind, schema, name);
+    }
+
+    safe func replaySequenceValue(d: BinaryDeserializer) {
+        let myD = d;
+        let schema = myD.stringProperty(101, "schema");
+        let name = myD.stringProperty(102, "name");
+        let usageCount = myD.unsignedProperty(103, "usage_count");
+        let counter = myD.signedProperty(104, "counter");
+        if (this.onlyReads) {
+            return;
+        }
+        let sequence: SequenceCatalogEntry = this.entryOf(CATALOG_TYPE_SEQUENCE_ENTRY, schema, name)
+            as SequenceCatalogEntry;
+        sequence.replayValue(usageCount, counter);
+    }
+
+    # ---- rows
+
+    safe func readChunk(d: BinaryDeserializer, fieldId: int): DataChunk {
+        let myD = d;
+        myD.onPropertyBegin(fieldId, "chunk");
+        myD.onObjectBegin();
+        let chunk = deserializeChunk(d);
+        myD.onObjectEnd();
+        myD.onPropertyEnd();
+        return chunk;
+    }
+
+    func currentTable(): TableCatalogEntry {
+        match (this.table) {
+            Some(table) => { return table; }
+            None => { throw InternalException("Corrupt WAL: insert without table"); }
+        }
+    }
+
+    safe func replayInsert(d: BinaryDeserializer) {
+        let chunk = this.readChunk(d, 101);
+        if (this.onlyReads) {
+            return;
+        }
+        let entry = this.currentTable();
+        let table = dataTableOf(entry);
+        let context = this.context();
+        table.logAppend(duckTransactionOf(context, this.catalog), entry, context, chunk);
+    }
+
+    ## Rows that are in the blocks of the file already. The first pass keeps others from using these blocks.
+    safe func replayRowGroups(d: BinaryDeserializer) {
+        let myD = d;
+        myD.onPropertyBegin(101, "row_group_data");
+        myD.onObjectBegin();
+        let data = readPersistentCollection(d);
+        myD.onObjectEnd();
+        myD.onPropertyEnd();
+        if (this.onlyReads) {
+            for (id in data.blockIds()) {
+                this.blocks.markBlockAsUsed(id);
+            }
+            return;
+        }
+        let table = dataTableOf(this.currentTable());
+        let rows = RowGroupCollection(table.info, table.types, table.totalRows());
+        rows.initializePersistent(data);
+        table.mergeRows(rows, None);
+    }
+
+    safe func replayDelete(d: BinaryDeserializer) {
+        let chunk = this.readChunk(d, 101);
+        if (this.onlyReads) {
+            return;
+        }
+        let entry = this.table;
+        if (entry.is_none()) {
+            throw SerializationException("delete without a table");
+        }
+        let table = dataTableOf(entry!);
+        let ids = chunk.data[0];
+        ids.flatten(chunk.count);
+        let limit = table.totalRows();
+        for (i in 0..chunk.count) {
+            if (load64(ids.data + i * 8) >= limit) {
+                throw SerializationException("invalid row ID delete in WAL");
+            }
+        }
+        table.delete(duckTransactionOf(this.context(), this.catalog), ids, chunk.count);
+    }
+
+    safe func replayUpdate(d: BinaryDeserializer) {
+        let myD = d;
+        var path: list[int] = [];
+        myD.onPropertyBegin(101, "column_indexes");
+        let depth = myD.onListBegin();
+        for (i in 0..depth) {
+            path.push(myD.readUnsigned(64));
+        }
+        myD.onListEnd();
+        myD.onPropertyEnd();
+        let chunk = this.readChunk(d, 102);
+        if (this.onlyReads) {
+            return;
+        }
+        let entry = this.table;
+        if (entry.is_none()) {
+            throw InternalException("Corrupt WAL: update without table");
+        }
+        let table = dataTableOf(entry!);
+        if (path[0] >= table.types.length()) {
+            throw InternalException("Corrupt WAL: column index for update out of bounds");
+        }
+        # the ids are behind the new values
+        let last = chunk.data.length() - 1;
+        let ids = chunk.data[last];
+        let updates = DataChunk();
+        updates.data = chunk.data.slice(0, last);
+        updates.setCardinality(chunk.count);
+        table.updateColumn(duckTransactionOf(this.context(), this.catalog), ids, path, updates);
+    }
+}
+
+## WriteAheadLogReplayer
+class LogReplayer {
+    let database: AttachedDatabase;
+    let blocks: SingleFileBlockManager;
+    let files: FileSystem;
+    let settings: StorageSettings;
+    let state: LogState;
+    let connection: ReplayConnection;
+    let mainPath: string;
+    let checkpointPath: string;
+    let recoveryPath: string;
+
+    pub func constructor(database: AttachedDatabase, blocks: SingleFileBlockManager, files: FileSystem,
+        settings: StorageSettings, state: LogState, connection: ReplayConnection, mainPath: string,
+        checkpointPath: string, recoveryPath: string) {
+        this.database = database;
+        this.blocks = blocks;
+        this.files = files;
+        this.settings = settings;
+        this.state = state;
+        this.connection = connection;
+        this.mainPath = mainPath;
+        this.checkpointPath = checkpointPath;
+        this.recoveryPath = recoveryPath;
+    }
+
+    func emptyLog(path: string): WriteAheadLog { return WriteAheadLog(this.files, path, this.state, this.blocks); }
+
+    pub func replay(): WriteAheadLog {
+        if (not this.files.fileExists(this.mainPath, None)) {
+            return this.emptyLog(this.mainPath);
+        }
+        match (this.replayLog(this.mainPath, false)) {
+            Some(log) => { return log; }
+            None => {}
+        }
+        # all of it is in the file
+        if (not this.database.isReadOnly()) {
+            this.files.tryRemoveFile(this.mainPath);
+        }
+        return this.emptyLog(this.mainPath);
+    }
+
+    ## CopyOverWAL: up to `end`.
+    safe func copyLog(reader: BufferedFileReader, target: FileHandle, end: int) {
+        let myReader = reader;
+        let buffer = allocateBytes(COPY_SIZE);
+        try {
+            while (not reader.finished()) {
+                let rest = end - reader.currentOffset();
+                let count = if (rest < COPY_SIZE) { rest } else { COPY_SIZE };
+                if (count <= 0) {
+                    break;
+                }
+                myReader.readData(buffer, count);
+                target.write(buffer, count);
+            }
+        } finally {
+            freeBytes(buffer, COPY_SIZE);
+        }
+    }
+
+    ## MergeIntoRecoveryWAL: the log up to the checkpoint that was not finished, and then what came while it ran. Closes
+    ## `reader`.
+    safe func mergeLogs(first: LogReader, reader: BufferedFileReader) {
+        let myReader = reader;
+        let me = this;
+        let target = me.files.openFile(me.recoveryPath, FileOpenFlags(FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE_NEW),
+            None);
+        myReader.reset();
+        me.copyLog(reader, target, first.checkpointPosition);
+        let second = openBufferedReader(me.files, me.checkpointPath);
+        if (second.fileSize != 0) {
+            # its header is not needed again
+            let header = LogReader(me.database, me.blocks, me.connection, second, true, true);
+            header.next();
+            if (header.version != first.version) {
+                throw InvalidInputException("Failure while replaying checkpoint WAL file \"" + me.checkpointPath
+                    + "\": checkpoint WAL version is different from main WAL version");
+            }
+            me.copyLog(second, target, second.fileSize);
+        }
+        second.close();
+        target.sync();
+        target.close();
+        reader.close();
+        let abort = me.settings.checkpointAbort;
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_MOVING_RECOVERY) {
+            throw FatalException(
+                "Checkpoint aborted before moving recovery file because of PRAGMA checkpoint_abort flag");
+        }
+        me.files.moveFile(me.recoveryPath, me.mainPath, None);
+        if (abort == CHECKPOINT_ABORT_DEBUG_ABORT_BEFORE_DELETING_CHECKPOINT_WAL) {
+            throw FatalException(
+                "Checkpoint aborted before deleting checkpoint file because of PRAGMA checkpoint_abort flag");
+        }
+        me.files.removeFile(me.checkpointPath, None);
+    }
+
+    ## The error of a pass, unless the log only ends too early.
+    func checkError(e: Exception, path: string, isStrict: bool) {
+        let error = errorOf(e);
+        if (isStrict or error.kind != EXCEPTION_SERIALIZATION) {
+            error.raise("Failure while replaying WAL file \"" + path + "\": ");
+        }
+    }
+
+    ## The first pass, through all of the log. Gives where the last transaction before the marker of a checkpoint ends.
+    safe func scan(first: LogReader, reader: BufferedFileReader, path: string): int {
+        var lastFlush = 0;
+        var markerStart = 0;
+        try {
+            while (true) {
+                let isFlush = first.next();
+                if (first.checkpointPosition >= 0 and first.checkpointEnd < 0) {
+                    first.setCheckpointEnd(reader.currentOffset());
+                    markerStart = lastFlush;
+                }
+                if (isFlush) {
+                    lastFlush = reader.currentOffset();
+                    if (reader.finished()) {
+                        break;
+                    }
+                }
+            }
+        } catch (Exception as e) {
+            this.checkError(e, path, false);
+        }
+        return markerStart;
+    }
+
+    ## ReplayLog. None: the file has all that the log has.
+    safe func replayLog(path: string, isCheckpointLog: bool): WriteAheadLog? {
+        let reader = openBufferedReader(this.files, path);
+        if (reader.finished()) {
+            reader.close();
+            return None;
+        }
+        this.connection.begin(this.database);
+        var isRunning = true;
+        try {
+            let first = LogReader(this.database, this.blocks, this.connection, reader, isCheckpointLog, true);
+            let markerStart = this.scan(first, reader, path);
+            var hasSecond = false;
+            var cutsMarker = false;
+            if (isMetaBlockPointer(first.checkpointId) and first.checkpointEnd >= 0) {
+                # a checkpoint ran when the program stopped
+                if (isCheckpointLog) {
+                    throw InvalidInputException("Failure while replaying checkpoint WAL file \"" + path
+                        + "\": checkpoint WAL cannot contain a checkpoint marker");
+                }
+                if (first.position != first.checkpointEnd) {
+                    throw IOException("WAL checkpoint marker must be at the end of the WAL");
+                }
+                hasSecond = this.files.fileExists(this.checkpointPath, None);
+                let isDone = this.blocks.isRootBlock(first.checkpointId);
+                let isReadOnly = this.database.isReadOnly();
+                if (isDone) {
+                    # only what came meanwhile is still to be done
+                    if (hasSecond) {
+                        this.connection.rollback();
+                        isRunning = false;
+                        reader.close();
+                        if (isReadOnly) {
+                            return this.replayLog(this.checkpointPath, true);
+                        }
+                        this.files.moveFile(this.checkpointPath, path, None);
+                        return this.replayLog(path, true);
+                    }
+                    return None;
+                }
+                if (hasSecond and not isReadOnly) {
+                    this.connection.rollback();
+                    isRunning = false;
+                    this.mergeLogs(first, reader);
+                    return this.replayLog(path, true);
+                }
+                cutsMarker = not hasSecond and not isReadOnly;
+            }
+            if (first.expectedCheckpoint >= 0) {
+                throw versionError(first.expectedCheckpoint - 1, first.expectedCheckpoint);
+            }
+            var used = reader;
+            if (cutsMarker) {
+                reader.close();
+                let target = this.files.openFile(path, FileOpenFlags(FILE_FLAGS_WRITE), None);
+                target.truncate(markerStart);
+                target.sync();
+                target.close();
+                if (markerStart == 0) {
+                    return Some(this.emptyLog(path));
+                }
+                used = openBufferedReader(this.files, path);
+            }
+            used.reset();
+            let second = LogReader(this.database, this.blocks, this.connection, used, isCheckpointLog, false);
+            var goodEnd = 0;
+            var isWhole = false;
+            try {
+                while (true) {
+                    if (second.next()) {
+                        isRunning = false;
+                        this.connection.commit();
+                        goodEnd = used.currentOffset();
+                        if (used.finished()) {
+                            isWhole = true;
+                            break;
+                        }
+                        this.connection.begin(this.database);
+                        isRunning = true;
+                    }
+                }
+            } catch (Exception as e) {
+                if (isRunning) {
+                    isRunning = false;
+                    this.connection.rollback();
+                }
+                this.checkError(e, path, this.settings.abortsOnLogFailure);
+            }
+            used.close();
+            if (isWhole and hasSecond) {
+                # only when nothing may be written: the two logs one after the other
+                return this.replayLog(this.checkpointPath, true);
+            }
+            let next = if (isWhole) { WAL_INIT_UNINITIALIZED } else { WAL_INIT_UNINITIALIZED_REQUIRES_TRUNCATE };
+            return Some(WriteAheadLog(this.files, path, this.state, this.blocks, goodEnd, next));
+        } finally {
+            if (isRunning) {
+                this.connection.rollback();
+            }
+            reader.close();
+        }
+    }
+}
+
+## WriteAheadLog::Replay. The three paths are those of the log, of the one that a checkpoint begins, and of both
+## together.
+pub func replayLog(database: AttachedDatabase, blocks: SingleFileBlockManager, files: FileSystem,
+    settings: StorageSettings, state: LogState, connection: ReplayConnection, mainPath: string,
+    checkpointPath: string, recoveryPath: string): WriteAheadLog {
+    let replayer = LogReplayer(database, blocks, files, settings, state, connection, mainPath, checkpointPath,
+        recoveryPath);
+    return replayer.replay();
+}
