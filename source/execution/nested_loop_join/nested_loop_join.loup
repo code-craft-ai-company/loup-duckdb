@@ -1,0 +1,255 @@
+@mode(host.dual)
+
+# Compares each row of a chunk with each row of another.
+# Upstream: src/execution/nested_loop_join/nested_loop_join_inner.cpp,
+# src/execution/nested_loop_join/nested_loop_join_mark.cpp, src/include/duckdb/execution/nested_loop_join.hpp.
+# Upstream has the loops for every type and operator. Here a BinaryTest compares the values, a whole column at once
+# with one value where the column is in its place.
+
+from common.engine_enums import (PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_NOTEQUAL);
+from common.exception import (InternalException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (constantReference, UnifiedVectorFormat, Vector);
+from common.vector_operations.binary_executor import (BinaryTest, nullBit);
+from common.vector_operations.is_distinct_from import (isNestedType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor.execute_comparison import (selectComparison);
+from execution.operator.join.match_flags import (MatchFlags);
+from os.memory import (load8);
+from planner.joinside import (JoinCondition);
+from platform.allocator import (allocateBytes, freeBytes);
+
+# ---- comparing
+
+## The kernel of a comparison, which does not know NULL.
+func pairKernelFor(comparison: int, physical: int): BinaryTest {
+    if (comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) {
+        return comparisonOf(EXPRESSION_TYPE_COMPARE_NOTEQUAL, physical);
+    }
+    if (comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+        return comparisonOf(EXPRESSION_TYPE_COMPARE_EQUAL, physical);
+    }
+    return comparisonOf(comparison, physical);
+}
+
+## What a NULL gives, as testRows of binary_executor.loup has it.
+func nullsFor(comparison: int): int {
+    return if (comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) { 3 } else if (
+        comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) { 4 } else { 0 };
+}
+
+## Two columns that are compared.
+class ColumnPair {
+    let left: UnifiedVectorFormat;
+    let right: UnifiedVectorFormat;
+    let kernel: BinaryTest;
+    let nulls: int;
+
+    pub func constructor(left: Vector, leftCount: int, right: Vector, rightCount: int, comparison: int) {
+        let physical = left.valueType.internalType();
+        if (isNestedType(physical)) {
+            throw InternalException("Unimplemented type for join!");
+        }
+        this.left = left.toUnifiedFormat(leftCount);
+        this.right = right.toUnifiedFormat(rightCount);
+        this.kernel = pairKernelFor(comparison, physical);
+        this.nulls = nullsFor(comparison);
+    }
+
+    pub func matches(leftRow: int, rightRow: int): bool {
+        let a = this.left.index(leftRow);
+        let b = this.right.index(rightRow);
+        let leftValid = rowIsValid(this.left.validity.words, a);
+        let rightValid = rowIsValid(this.right.validity.words, b);
+        if (leftValid and rightValid) {
+            let size = this.kernel.size;
+            return this.kernel.test(this.left.data + a * size, this.right.data + b * size);
+        }
+        return nullBit(this.nulls, leftValid, rightValid) == 1;
+    }
+
+    ## Whether `fillLeft` works for this right row: the left column is in its place, and nothing is NULL.
+    pub func fillsLeft(rightRow: int): bool {
+        return this.left.rows == 0 and this.left.validity.allValid() and this.right.isValid(rightRow);
+    }
+
+    pub func fillLeft(first: int, end: int, rightRow: int, out: int) {
+        let size = this.kernel.size;
+        this.kernel.fill(this.left.data + first * size, size, this.right.data + this.right.index(rightRow) * size, 0,
+            out, end - first);
+    }
+
+    ## The same for a left row and the first `count` right ones.
+    pub func fillsRight(leftRow: int): bool {
+        return this.right.rows == 0 and this.right.validity.allValid() and this.left.isValid(leftRow);
+    }
+
+    pub func fillRight(leftRow: int, count: int, out: int) {
+        let size = this.kernel.size;
+        this.kernel.fill(this.left.data + this.left.index(leftRow) * size, 0, this.right.data, size, out, count);
+    }
+}
+
+# ---- inner joins
+
+## Where the comparison of two chunks goes on: at this left row, for this right one.
+pub class LoopPosition {
+    pub var left: int = 0;
+    pub var right: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func moveTo(left: int, right: int) {
+        let me = this;
+        me.left = left;
+        me.right = right;
+    }
+}
+
+## InitialNestedLoopJoin: up to a vector full of pairs for which the first condition is true.
+func firstMatches(pair: ColumnPair, leftCount: int, rightCount: int, position: LoopPosition, leftSel: SelectionVector,
+    rightSel: SelectionVector): int {
+    let bytes = allocateBytes(leftCount + 8);
+    var count = 0;
+    var leftRow = position.left;
+    var rightRow = position.right;
+    var isFull = false;
+    while (rightRow < rightCount and not isFull) {
+        let first = leftRow;
+        let filled = pair.fillsLeft(rightRow);
+        if (filled) {
+            pair.fillLeft(first, leftCount, rightRow, bytes);
+        }
+        while (leftRow < leftCount) {
+            if (count == STANDARD_VECTOR_SIZE) {
+                isFull = true;
+                break;
+            }
+            let isMatch: bool = if (filled) { load8(bytes + leftRow - first) != 0 } else {
+                pair.matches(leftRow, rightRow)
+            };
+            if (isMatch) {
+                leftSel.set(count, leftRow);
+                rightSel.set(count, rightRow);
+                count = count + 1;
+            }
+            leftRow = leftRow + 1;
+        }
+        if (not isFull) {
+            leftRow = 0;
+            rightRow = rightRow + 1;
+        }
+    }
+    freeBytes(bytes, leftCount + 8);
+    position.moveTo(leftRow, rightRow);
+    return count;
+}
+
+## RefineNestedLoopJoin: keeps the pairs for which another condition is true too.
+func refineMatches(pair: ColumnPair, leftSel: SelectionVector, rightSel: SelectionVector, found: int): int {
+    var count = 0;
+    for (i in 0..found) {
+        let leftRow = leftSel.get(i);
+        let rightRow = rightSel.get(i);
+        if (pair.matches(leftRow, rightRow)) {
+            leftSel.set(count, leftRow);
+            rightSel.set(count, rightRow);
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+## NestedLoopJoinInner::Perform: the next pairs of rows for which all conditions are true. There may be more as long as
+## position.right is not at the end, also when this gives 0.
+pub func innerMatches(position: LoopPosition, left: DataChunk, right: DataChunk, leftSel: SelectionVector,
+    rightSel: SelectionVector, conditions: list[JoinCondition]): int {
+    if (position.left >= left.count or position.right >= right.count) {
+        return 0;
+    }
+    let first = ColumnPair(left.data[0], left.count, right.data[0], right.count, conditions[0].comparison);
+    var count = firstMatches(first, left.count, right.count, position, leftSel, rightSel);
+    for (i in 1..conditions.length()) {
+        if (count == 0) {
+            return 0;
+        }
+        let pair = ColumnPair(left.data[i], left.count, right.data[i], right.count, conditions[i].comparison);
+        count = refineMatches(pair, leftSel, rightSel, count);
+    }
+    return count;
+}
+
+# ---- semi, anti and mark joins
+
+## TemplatedMarkJoin
+func markMatches(left: Vector, leftCount: int, right: Vector, rightCount: int, comparison: int, found: MatchFlags) {
+    let pair = ColumnPair(left, leftCount, right, rightCount, comparison);
+    let bytes = allocateBytes(rightCount + 8);
+    for (i in 0..leftCount) {
+        if (not found.isSet(i)) {
+            var isMatch = false;
+            if (pair.fillsRight(i)) {
+                pair.fillRight(i, rightCount, bytes);
+                for (k in bytes..bytes + rightCount) {
+                    if (load8(k) != 0) {
+                        isMatch = true;
+                        break;
+                    }
+                }
+            } else {
+                for (k in 0..rightCount) {
+                    if (pair.matches(i, k)) {
+                        isMatch = true;
+                        break;
+                    }
+                }
+            }
+            if (isMatch) {
+                found.set(i);
+            }
+        }
+    }
+    freeBytes(bytes, rightCount + 8);
+}
+
+## MarkJoinNested
+func markNestedMatches(left: Vector, leftCount: int, right: Vector, rightCount: int, comparison: int,
+    found: MatchFlags) {
+    let one = Vector(left.valueType);
+    let none = SelectionVector();
+    for (i in 0..leftCount) {
+        if (not found.isSet(i)) {
+            constantReference(one, left, i, rightCount);
+            if (selectComparison(comparison, one, right, none, rightCount, none, none) > 0) {
+                found.set(i);
+            }
+        }
+    }
+}
+
+## NestedLoopJoinMark::Perform: flags the left rows that have a match on the right.
+pub func putMatches(left: DataChunk, right: ColumnDataCollection, found: MatchFlags, conditions: list[JoinCondition]) {
+    let state = ColumnDataScanState();
+    right.initializeScan(state);
+    let chunk = DataChunk();
+    right.initializeScanChunk(state, chunk);
+    while (right.scan(state, chunk)) {
+        for (i in 0..conditions.length()) {
+            let a = left.data[i];
+            let b = chunk.data[i];
+            let comparison = conditions[i].comparison;
+            if (isNestedType(a.valueType.internalType())) {
+                markNestedMatches(a, left.count, b, chunk.count, comparison, found);
+            } else {
+                markMatches(a, left.count, b, chunk.count, comparison, found);
+            }
+        }
+    }
+}

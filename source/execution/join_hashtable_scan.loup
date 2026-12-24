@@ -1,0 +1,568 @@
+@mode(host.dual)
+
+# Looks up rows in the hash table of a join, and makes the results of each type of join from what it finds.
+# Upstream: JoinHashTable::ScanStructure, Probe, ProbeState, ScanFullOuter and JoinHTScanState in
+# src/execution/join_hashtable.cpp and src/include/duckdb/execution/join_hashtable.hpp.
+# Not ported here yet: the number of matches, which only the log of physical operators has (E03).
+
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_MARK, JOIN_TYPE_OUTER,
+    JOIN_TYPE_RIGHT, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI, JOIN_TYPE_SINGLE);
+from common.enums.join_type import (propagatesBuildSide);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.row.tuple_data_collection import (rowFormatsOf, TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_ALREADY_PINNED, TupleDataChunkState);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.vector import (flatSetNull, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.ht_entry import (rowOfEntry, saltOf);
+from execution.join_hashtable import (CorrelatedCounts, hashColumnType, JoinHashTable, pointerType, SALT_MASK);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (setColumnsNull);
+from execution.operator.join.physical_join import (putMarks, putMatchedRows);
+from os.memory import (copyMemory, load32, load64, load8, store32, store64, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+
+## ProbeState: what a lookup needs while it goes from entry to entry.
+pub class JoinProbeState {
+    pub let hashes: Vector;
+    ## The hashes of the rows that are left, without gaps; later on the place in the table with the salt.
+    pub let dense: Vector;
+    ## The place and the salt of each row that is compared.
+    pub let places: Vector;
+    pub let toCompare: SelectionVector;
+    pub let noMatch: SelectionVector;
+
+    pub func constructor() {
+        this.hashes = Vector(hashColumnType());
+        this.dense = Vector(hashColumnType());
+        this.places = Vector(hashColumnType());
+        this.toCompare = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.noMatch = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+}
+
+## ScanStructure: where the lookup of a chunk is. One chunk can give any number of results.
+pub class JoinScan implements Finalizable {
+    let table: JoinHashTable;
+    let keyState: TupleDataChunkState;
+    ## The row of the table that each row of the chunk is at.
+    pub let pointers: Vector;
+    ## The rows that still have one, and how many these are.
+    pub let sel: SelectionVector;
+    pub var count: int = 0;
+    let matching: SelectionVector;
+    let others: SelectionVector;
+    pub let found: MatchFlags;
+    pub var finished: bool = false;
+    ## Whether there is no chunk at the moment.
+    pub var isNull: bool = true;
+    ## The rows of the table and those of the chunk in the next result.
+    let resultRows: Vector;
+    let resultSel: SelectionVector;
+    ## Matches that did not fit into the last result.
+    let lastMatches: SelectionVector;
+    var lastMatchCount: int = 0;
+    ## An empty row, the end of any list (dead_end).
+    let deadEnd: int;
+    let deadEndSize: int;
+
+    pub func constructor(table: JoinHashTable, keyState: TupleDataChunkState) {
+        this.table = table;
+        this.keyState = keyState;
+        this.pointers = Vector(pointerType());
+        this.sel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.matching = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.others = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.found = MatchFlags(STANDARD_VECTOR_SIZE);
+        this.resultRows = Vector(pointerType());
+        this.resultSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.lastMatches = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.deadEndSize = table.layout.rowWidth;
+        this.deadEnd = allocateBytes(this.deadEndSize);
+        for (i in 0..this.deadEndSize) {
+            store8(this.deadEnd + i, 0);
+        }
+    }
+
+    pub func finalize() { freeBytes(this.deadEnd, this.deadEndSize); }
+
+    ## PointersExhausted
+    pub func isExhausted(): bool { return this.count == 0; }
+
+    pub safe func setDone() {
+        let me = this;
+        me.isNull = true;
+    }
+
+    # ---- lookup
+
+    ## Probe: the first row with the same key for each row of the chunk.
+    pub func probe(keys: DataChunk, state: JoinProbeState, hashes: Vector? = None) {
+        let count = this.start(keys);
+        if (count == 0) {
+            return;
+        }
+        match (hashes) {
+            Some(known) => { this.findRows(keys, state, known); }
+            None => {
+                this.table.hashKeys(keys, this.sel, count, state.hashes);
+                this.findRows(keys, state, state.hashes);
+            }
+        }
+    }
+
+    ## InitializeScanStructure: how many rows can have a match. With fewer than all, `sel` has them.
+    pub safe func start(keys: DataChunk): int {
+        let me = this;
+        me.isNull = false;
+        me.finished = false;
+        if (me.table.joinType != JOIN_TYPE_INNER) {
+            me.found.clear();
+        }
+        rowFormatsOf(me.keyState, keys);
+        me.count = me.table.prepareKeys(keys, me.keyState, me.sel, false);
+        return me.count;
+    }
+
+    ## GetRowPointers, after `start`.
+    pub safe func findRows(keys: DataChunk, state: JoinProbeState, hashes: Vector) {
+        let me = this;
+        let dense = state.dense.data;
+        let count = me.count;
+        let view = hashes.toUnifiedFormat(keys.count);
+        # the first round is about all rows, the others about those whose key was another one
+        var selected = if (count == keys.count) { 0 } else { me.sel.rows };
+        if (view.rows == 0 and selected == 0) {
+            copyMemory(dense, view.data, count * 8);
+        } else {
+            for (i in 0..count) {
+                store64(dense + i * 8, load64(view.data + selectedRow(view.rows, selectedRow(selected, i)) * 8));
+            }
+        }
+        var matches = 0;
+        var remaining = count;
+        while (remaining > 0) {
+            let compared = me.findEntries(state, selected, remaining);
+            if (compared == 0) {
+                break;
+            }
+            let same = me.table.equalityMatcher.matchRows(keys, me.keyState, state.toCompare, compared,
+                me.pointers.data, state.noMatch, 0);
+            # `sel` can have the rows of this round: those that match are never more than those that were read
+            let kept = me.matching.rows;
+            for (i in 0..same) {
+                store32(kept + (matches + i) * 4, load32(state.toCompare.rows + i * 4));
+            }
+            matches = matches + same;
+            remaining = compared - same;
+            selected = state.noMatch.rows;
+            for (i in 0..remaining) {
+                let place = load64(state.places.data + load32(selected + i * 4) * 8);
+                store64(dense + i * 8, (place + 1) & (me.table.mask | SALT_MASK));
+            }
+        }
+        copyMemory(me.sel.rows, me.matching.rows, matches * 4);
+        me.count = matches;
+    }
+
+    ## ProbeForPointers: goes from entry to entry for each row until one is free or has the same salt. The rows of the
+    ## second kind go to state.toCompare; how many there are.
+    func findEntries(state: JoinProbeState, selected: int, count: int): int {
+        let entries = this.table.entries();
+        let mask = this.table.mask;
+        let dense = state.dense.data;
+        let places = state.places.data;
+        let candidates = state.toCompare.rows;
+        let pointers = this.pointers.data;
+        var compared = 0;
+        for (i in 0..count) {
+            let hash = load64(dense + i * 8);
+            let salt = saltOf(hash);
+            var place = hash & mask;
+            var entry = load64(entries + place * 8);
+            while (entry != 0 and saltOf(entry) != salt) {
+                place = (place + 1) & mask;
+                entry = load64(entries + place * 8);
+            }
+            if (entry != 0) {
+                let row = selectedRow(selected, i);
+                store32(candidates + compared * 4, row);
+                store64(pointers + row * 8, rowOfEntry(entry));
+                store64(places + row * 8, place | (entry & SALT_MASK));
+                compared = compared + 1;
+            }
+        }
+        return compared;
+    }
+
+    ## ResolvePredicates: which of the rows meet the conditions that are not equalities, with the rows of the table that
+    ## they are at. The others go to `others`, if it has room.
+    func meetConditions(keys: DataChunk, matching: SelectionVector, others: SelectionVector): int {
+        copyMemory(matching.rows, this.sel.rows, this.count * 4);
+        match (this.table.otherMatcher) {
+            Some(matcher) => {
+                return matcher.matchRows(keys, this.keyState, matching, this.count, this.pointers.data, others, 0);
+            }
+            None => { return this.count; }
+        }
+    }
+
+    ## AdvancePointers: the first `count` rows of `selected` go to the next row of their lists. Only these are left.
+    safe func advance(selected: SelectionVector, count: int) {
+        let me = this;
+        if (not me.table.chainsLongerThanOne) {
+            me.count = 0;
+            return;
+        }
+        let pointers = me.pointers.data;
+        let offset = me.table.pointerOffset;
+        let source = selected.rows;
+        let target = me.sel.rows;
+        var left = 0;
+        for (i in 0..count) {
+            let row = load32(source + i * 4);
+            let next = load64(load64(pointers + row * 8) + offset);
+            store64(pointers + row * 8, next);
+            if (next != 0) {
+                store32(target + left * 4, row);
+                left = left + 1;
+            }
+        }
+        me.count = left;
+    }
+
+    # ---- results
+
+    ## Next: the next result for the chunk; none when it is done.
+    pub func next(keys: DataChunk, left: DataChunk, result: DataChunk) {
+        if (this.finished) {
+            return;
+        }
+        let kind = this.table.joinType;
+        if (kind == JOIN_TYPE_INNER or kind == JOIN_TYPE_RIGHT) {
+            this.nextPairs(keys, left, result);
+        } else if (kind == JOIN_TYPE_SEMI or kind == JOIN_TYPE_ANTI) {
+            this.findMatches(keys);
+            putMatchedRows(left, result, this.found, kind == JOIN_TYPE_SEMI);
+            this.finish();
+        } else if (kind == JOIN_TYPE_MARK) {
+            this.findMatches(keys);
+            match (this.table.correlated) {
+                Some(counts) => { this.putCorrelatedMarks(counts, keys, left, result); }
+                None => { this.markRows(keys, left, result); }
+            }
+            this.finish();
+        } else if (kind == JOIN_TYPE_RIGHT_ANTI or kind == JOIN_TYPE_RIGHT_SEMI) {
+            this.markRight(keys);
+            this.finish();
+        } else if (kind == JOIN_TYPE_OUTER or kind == JOIN_TYPE_LEFT) {
+            this.nextLeft(keys, left, result);
+        } else if (kind == JOIN_TYPE_SINGLE) {
+            this.putSingle(keys, left, result);
+            this.finish();
+            this.checkSingle(keys);
+        } else {
+            throw InternalException("Unhandled join type in JoinHashTable");
+        }
+    }
+
+    safe func finish() {
+        let me = this;
+        me.finished = true;
+    }
+
+    ## ScanInnerJoin: goes on until there are matches, which are in `matching`.
+    func nextMatches(keys: DataChunk): int {
+        let nobody = SelectionVector();
+        while (true) {
+            let count = this.meetConditions(keys, this.matching, nobody);
+            if (count > 0) {
+                for (i in 0..count) {
+                    this.found.set(this.matching.get(i));
+                }
+                return count;
+            }
+            this.advance(this.sel, this.count);
+            if (this.count == 0) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    ## NextInnerJoin
+    safe func nextPairs(keys: DataChunk, left: DataChunk, result: DataChunk) {
+        let me = this;
+        let marksRight = propagatesBuildSide(me.table.joinType);
+        var made = 0;
+        while (me.count > 0) {
+            var count = me.lastMatchCount;
+            if (count == 0) {
+                count = me.nextMatches(keys);
+            } else {
+                copyMemory(me.matching.rows, me.lastMatches.rows, count * 4);
+                me.lastMatchCount = 0;
+            }
+            if (count > 0) {
+                if (made + count > STANDARD_VECTOR_SIZE) {
+                    copyMemory(me.lastMatches.rows, me.matching.rows, count * 4);
+                    me.lastMatchCount = count;
+                    break;
+                }
+                let matching = me.matching.rows;
+                let pointers = me.pointers.data;
+                if (marksRight) {
+                    let place = me.table.tupleSize;
+                    for (i in 0..count) {
+                        store8(load64(pointers + load32(matching + i * 4) * 8) + place, 1);
+                    }
+                }
+                if (not me.table.chainsLongerThanOne) {
+                    result.sliceOf(left, me.matching, count);
+                    me.putRight(me.pointers, me.matching, count, left.columnCount(), result, SelectionVector());
+                    me.advance(me.sel, me.count);
+                    return;
+                }
+                # with lists, the matches of several rounds make one result
+                for (i in 0..count) {
+                    let row = load32(matching + i * 4);
+                    store32(me.resultSel.rows + (made + i) * 4, row);
+                    store64(me.resultRows.data + (made + i) * 8, load64(pointers + row * 8));
+                }
+                made = made + count;
+            }
+            me.advance(me.sel, me.count);
+        }
+        if (made > 0) {
+            let everything = SelectionVector();
+            result.sliceOf(left, me.resultSel, made);
+            me.putRight(me.resultRows, everything, made, left.columnCount(), result, everything);
+        }
+    }
+
+    ## GatherResult, for all columns.
+    func putRight(rows: Vector, selected: SelectionVector, count: int, firstColumn: int, result: DataChunk,
+        target: SelectionVector) {
+        for ((i, column) in this.table.outputColumns.enumerate()) {
+            let out = result.data[firstColumn + i];
+            this.table.dataCollection.gather(rows, selected, count, column, out, target);
+        }
+    }
+
+    ## ScanKeyMatches: which rows have any match.
+    func findMatches(keys: DataChunk) {
+        while (this.count > 0) {
+            let count = this.meetConditions(keys, this.matching, this.others);
+            for (i in 0..count) {
+                this.found.set(this.matching.get(i));
+            }
+            this.advance(this.others, this.count - count);
+        }
+    }
+
+    ## NextRightSemiOrAntiJoin: only marks the rows of the table.
+    func markRight(keys: DataChunk) {
+        let pointers = this.pointers.data;
+        let place = this.table.tupleSize;
+        let offset = this.table.pointerOffset;
+        let nobody = SelectionVector();
+        while (this.count > 0) {
+            let count = this.meetConditions(keys, this.matching, nobody);
+            for (i in 0..count) {
+                let at = pointers + this.matching.get(i) * 8;
+                var row = load64(at);
+                if (this.table.otherMatcher != None) {
+                    store8(row + place, 1);
+                    continue;
+                }
+                # all rows of the list have a match
+                if (load8(row + place) != 0) {
+                    store64(at, this.deadEnd);
+                    continue;
+                }
+                while (true) {
+                    store8(row + place, 1);
+                    let next = load64(row + offset);
+                    if (next == 0) {
+                        break;
+                    }
+                    row = next;
+                }
+                store64(at, row);
+            }
+            this.advance(this.sel, this.count);
+        }
+    }
+
+    ## ConstructMarkJoinResult. A key whose NULLs are equal to each other gives no NULL.
+    func markRows(keys: DataChunk, left: DataChunk, result: DataChunk) {
+        let counted = DataChunk();
+        for ((i, areEqual) in this.table.nullsAreEqual.enumerate()) {
+            if (not areEqual) {
+                let key = keys.data[i];
+                counted.addColumn(key, None);
+            }
+        }
+        counted.setCardinality(keys.count);
+        putMarks(counted, left, result, this.found, this.table.hasNull);
+    }
+
+    ## NextMarkJoin with columns of an outer query: NULL if the key is, or if there is a NULL among the rows of the group
+    ## and no match; false if the group has no rows.
+    func putCorrelatedMarks(counts: CorrelatedCounts, keys: DataChunk, left: DataChunk, result: DataChunk) {
+        counts.guard.acquire();
+        try {
+            counts.referenceGroups(keys);
+            counts.counts.fetchAggregates(counts.groups, counts.result);
+            result.setCardinality(left.count);
+            for (i in 0..left.columnCount()) {
+                result.data[i].reference(left.data[i]);
+            }
+            let view = keys.data[keys.columnCount() - 1].toUnifiedFormat(keys.count);
+            let mark = result.data[result.columnCount() - 1];
+            mark.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+            let all = counts.result.data[0].data;
+            let known = counts.result.data[1].data;
+            for (i in 0..left.count) {
+                let isMatch = this.found.isSet(i);
+                let rows = load64(all + i * 8);
+                store8(mark.data + i, if (isMatch) { 1 } else { 0 });
+                if (rows != 0 and (not view.isValid(i) or (not isMatch and rows > load64(known + i * 8)))) {
+                    flatSetNull(mark, i);
+                }
+            }
+        } finally {
+            counts.guard.release();
+        }
+    }
+
+    ## NextLeftJoin: after all pairs the rows without a match.
+    func nextLeft(keys: DataChunk, left: DataChunk, result: DataChunk) {
+        this.nextPairs(keys, left, result);
+        if (result.count == 0) {
+            putMatchedRows(left, result, this.found, false);
+            if (result.count > 0) {
+                setColumnsNull(result, left.columnCount(), result.columnCount());
+            }
+            this.finish();
+        }
+    }
+
+    ## NextSingleJoin: the first match of each row, or NULLs.
+    func putSingle(keys: DataChunk, left: DataChunk, result: DataChunk) {
+        var count = 0;
+        while (this.count > 0) {
+            let matches = this.meetConditions(keys, this.matching, this.others);
+            for (i in 0..matches) {
+                let row = this.matching.get(i);
+                this.found.set(row);
+                this.resultSel.set(count, row);
+                count = count + 1;
+            }
+            this.advance(this.others, this.count - matches);
+        }
+        for (i in 0..left.columnCount()) {
+            result.data[i].reference(left.data[i]);
+        }
+        for (i in left.columnCount()..result.columnCount()) {
+            let out = result.data[i];
+            for (row in 0..left.count) {
+                if (not this.found.isSet(row)) {
+                    flatSetNull(out, row);
+                }
+            }
+        }
+        this.putRight(this.pointers, this.resultSel, count, left.columnCount(), result, this.resultSel);
+        result.setCardinality(left.count);
+        this.keepSingle(count);
+    }
+
+    safe func keepSingle(count: int) {
+        let me = this;
+        me.lastMatchCount = count;
+    }
+
+    ## With scalar_subquery_error_on_multiple_rows: whether a row has a second match.
+    safe func checkSingle(keys: DataChunk) {
+        let me = this;
+        let count = me.lastMatchCount;
+        me.lastMatchCount = 0;
+        if (count == 0 or not me.table.context.scalarSubqueryErrorOnMultipleRows()) {
+            return;
+        }
+        me.advance(me.resultSel, count);
+        let matches = me.meetConditions(keys, me.matching, SelectionVector());
+        if (matches > 0) {
+            throw InvalidInputException("More than one row returned by a subquery used as an expression - scalar "
+                + "subqueries can only return a single row.\n\nUse \"SET scalar_subquery_error_on_multiple_rows="
+                + "false\" to revert to previous behavior of returning a random row.");
+        }
+        me.count = 0;
+    }
+}
+
+# ---- the rows of the table without a match, or for RIGHT SEMI those with one
+
+## JoinHTScanState
+pub class JoinTableScan {
+    let table: JoinHashTable;
+    let iterator: TupleDataChunkIterator;
+    var offset: int = 0;
+    let addresses: Vector;
+
+    ## `end` is after `first`.
+    pub func constructor(table: JoinHashTable, first: int, end: int) {
+        this.table = table;
+        this.iterator = TupleDataChunkIterator(table.dataCollection, PIN_PROPERTIES_ALREADY_PINNED, false, first, end);
+        this.addresses = Vector(pointerType());
+    }
+
+    ## ScanFullOuter: the next rows; none at the end.
+    pub safe func scan(result: DataChunk) {
+        let me = this;
+        if (me.iterator.done()) {
+            return;
+        }
+        let kind = me.table.joinType;
+        let wanted = if (kind == JOIN_TYPE_RIGHT_SEMI) { 1 } else { 0 };
+        let place = me.table.tupleSize;
+        var found = 0;
+        while (true) {
+            let rows = me.iterator.rowLocations();
+            let count = me.iterator.count();
+            var i = me.offset;
+            while (i < count and found < STANDARD_VECTOR_SIZE) {
+                let row = load64(rows + i * 8);
+                if (load8(row + place) == wanted) {
+                    store64(me.addresses.data + found * 8, row);
+                    found = found + 1;
+                }
+                i = i + 1;
+            }
+            me.offset = i;
+            if (found == STANDARD_VECTOR_SIZE) {
+                break;
+            }
+            me.offset = 0;
+            if (not me.iterator.next()) {
+                break;
+            }
+        }
+        if (found == 0) {
+            return;
+        }
+        result.setCardinality(found);
+        let leftColumns = if (kind == JOIN_TYPE_RIGHT_SEMI or kind == JOIN_TYPE_RIGHT_ANTI) { 0 } else {
+            result.columnCount() - me.table.outputColumns.length()
+        };
+        setColumnsNull(result, 0, leftColumns);
+        let everything = SelectionVector();
+        for ((i, column) in me.table.outputColumns.enumerate()) {
+            let out = result.data[leftColumns + i];
+            me.table.dataCollection.gather(me.addresses, everything, found, column, out, everything);
+        }
+    }
+}

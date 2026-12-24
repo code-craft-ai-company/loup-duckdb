@@ -1,0 +1,499 @@
+@mode(host.dual)
+
+# The rows of a Top-N so far: a heap of sort keys with the greatest on top, and the rows that belong to them.
+# Upstream: TopNEntry, TopNBoundaryValue and TopNHeap of src/execution/operator/order/physical_top_n.cpp.
+#
+# The heap moves its entries as std::push_heap, std::pop_heap and std::sort of libstdc++ do: that decides the order of
+# rows with the same key.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (VECTOR_TYPE_CONSTANT_VECTOR, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM,
+    LOGICAL_TYPE_ID_BLOB, ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.sort.sort_shape import (modifiersOf);
+from common.standard_sort import (ElementOrder, standardOrder);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.string_type import (compareStrings, copyString, isInlined, stringData, StringHeap, stringSize);
+from common.types.vector import (Vector);
+from common.vector_operations.is_distinct_from import (DISTINCT_GREATER, DISTINCT_GREATER_NULLS_FIRST, selectDistinct,
+    selectWithNulls);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from function.scalar.create_sort_key import (createSortKeysOf, decodeSortKey, decodeSortKeyToChunk, OrderModifiers);
+from os.memory import (copyMemory, load64, store64);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.filter.dynamic_filter import (DynamicFilterData);
+from platform.thread import (Lock);
+
+## An entry is a string_t with the sort key, and the number of its row.
+const ENTRY_SIZE: int = 24;
+const ROW: int = 16;
+
+## Up to so many rows, a chunk's rows are copied only when all of it has gone through the heap.
+const SMALL_HEAP: int = 100;
+## Rows of the chunk that is being read have numbers from here on.
+const CHUNK_ROWS: int = 4294967295;
+
+func larger(a: int, b: int): int { return if (a > b) { a } else { b }; }
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+# ---- the boundary
+
+## A sort key that stays the same.
+class KeptKey {
+    let room: AllocatedData;
+
+    pub func constructor(key: int) {
+        let size = stringSize(key);
+        let room = defaultAllocator().newData(ROW + size + 1);
+        copyString(room.address, key);
+        if (not isInlined(key)) {
+            copyMemory(room.address + ROW, stringData(key), size);
+            store64(room.address + 8, room.address + ROW);
+        }
+        this.room = room;
+    }
+
+    pub func address(): int { return this.room.address; }
+}
+
+## TopNBoundaryValue: the greatest key of the smallest full heap of any thread. What is not below it is no answer.
+pub class TopNBoundary {
+    let guard: Lock;
+    var key: KeptKey? = None;
+    let filter: DynamicFilterData?;
+    ## The first column of the boundary, for the filter.
+    let first: Vector;
+    let modifiers: OrderModifiers;
+
+    pub func constructor(orders: list[BoundOrderByNode], filter: DynamicFilterData?) {
+        this.guard = Lock();
+        this.filter = filter;
+        let order = orders[0];
+        this.first = Vector(order.expression.returnType);
+        this.modifiers = OrderModifiers(order.orderType, order.nullOrder);
+    }
+
+    pub func current(): KeptKey? {
+        this.guard.acquire();
+        let out = this.key;
+        this.guard.release();
+        return out;
+    }
+
+    ## UpdateValue
+    pub safe func update(key: int) {
+        let me = this;
+        me.guard.acquire();
+        let isLower = match (me.key) {
+            Some(known) => { compareStrings(key, known.address()) < 0 }
+            None => { true }
+        };
+        if (isLower) {
+            let kept = KeptKey(key);
+            me.key = Some(kept);
+            match (me.filter) {
+                Some(filter) => {
+                    decodeSortKey(kept.address(), me.first, 0, me.modifiers);
+                    let value = me.first.getValue(0);
+                    filter.setValue(value);
+                }
+                None => {}
+            }
+        }
+        me.guard.release();
+    }
+}
+
+# ---- the heap
+
+class EntryOrder : ElementOrder {
+    let entries: int;
+
+    pub func constructor(entries: int) {
+        super();
+        this.entries = entries;
+    }
+
+    pub override func isLess(a: int, b: int): bool {
+        return compareStrings(this.entries + a * ENTRY_SIZE, this.entries + b * ENTRY_SIZE) < 0;
+    }
+}
+
+pub class TopNHeap {
+    let types: list[LogicalType];
+    let orders: list[BoundOrderByNode];
+    let modifiers: list[OrderModifiers];
+    pub let offset: int;
+    ## How many entries it keeps.
+    let size: int;
+    pub var count: int = 0;
+    ## Room for the entries and one more.
+    var entries: AllocatedData;
+    var capacity: int;
+    var keyHeap: StringHeap;
+    var rows: DataChunk;
+    let executor: ExpressionExecutor;
+    let sortChunk: DataChunk;
+    let sortKeys: DataChunk;
+    let matching: SelectionVector;
+    ## The boundary as constant vectors, and which one that is.
+    let boundaryValues: DataChunk;
+    var boundaryKey: KeptKey? = None;
+    let compareChunk: DataChunk;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], orders: list[BoundOrderByNode],
+        limit: int, offset: int) {
+        this.types = types;
+        this.orders = orders;
+        this.modifiers = modifiersOf(orders);
+        this.offset = offset;
+        this.size = limit + offset;
+        var expressions: list[Expression] = [];
+        var sortTypes: list[LogicalType] = [];
+        for (i in 0..orders.length()) {
+            let order = orders[i];
+            let expression = order.expression;
+            expressions.push(expression);
+            sortTypes.push(expression.returnType);
+        }
+        this.executor = executorOf(expressions, Some(context));
+        let allocator = defaultAllocator();
+        # InitialHeapAllocSize
+        let threshold = larger(STANDARD_VECTOR_SIZE * 5, 2 * (limit + offset));
+        let first = smaller(STANDARD_VECTOR_SIZE * 100, threshold) + STANDARD_VECTOR_SIZE;
+        this.capacity = first;
+        this.entries = allocator.newData((first + 1) * ENTRY_SIZE);
+        this.keyHeap = StringHeap(allocator);
+        this.rows = DataChunk();
+        this.rows.initialize(types, first);
+        this.sortChunk = DataChunk();
+        this.sortChunk.initialize(sortTypes);
+        this.sortKeys = DataChunk();
+        let keyTypes: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_BLOB)];
+        this.sortKeys.initialize(keyTypes);
+        this.compareChunk = DataChunk();
+        this.compareChunk.initialize(sortTypes);
+        this.boundaryValues = DataChunk();
+        this.boundaryValues.initialize(sortTypes);
+        this.matching = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    # ---- entries
+
+    func entryAt(index: int): int { return this.entries.address + index * ENTRY_SIZE; }
+
+    func copyEntry(from_: int, to: int) {
+        store64(to, load64(from_));
+        store64(to + 8, load64(from_ + 8));
+        store64(to + ROW, load64(from_ + ROW));
+    }
+
+    ## EntryShouldBeAdded
+    func isWanted(key: int): bool {
+        return this.size != 0 and (this.count < this.size or compareStrings(key, this.entries.address) < 0);
+    }
+
+    safe func makeRoom() {
+        let me = this;
+        if (me.count < me.capacity) {
+            return;
+        }
+        let capacity = me.capacity * 2;
+        let room = defaultAllocator().newData((capacity + 1) * ENTRY_SIZE);
+        copyMemory(room.address, me.entries.address, me.count * ENTRY_SIZE);
+        me.entries = room;
+        me.capacity = capacity;
+    }
+
+    ## __push_heap: `value`, which is not in the heap, goes up from the place `from_`.
+    func siftUp(from_: int, value: int) {
+        var hole = from_;
+        while (hole > 0) {
+            let parent = (hole - 1) / 2;
+            let above = this.entryAt(parent);
+            if (compareStrings(above, value) >= 0) {
+                break;
+            }
+            this.copyEntry(above, this.entryAt(hole));
+            hole = parent;
+        }
+        this.copyEntry(value, this.entryAt(hole));
+    }
+
+    ## pop_heap and pop_back: the greatest entry leaves.
+    safe func dropGreatest() {
+        let me = this;
+        let count = me.count - 1;
+        me.count = count;
+        if (count == 0) {
+            return;
+        }
+        let value = me.entryAt(me.capacity);
+        me.copyEntry(me.entryAt(count), value);
+        # __adjust_heap
+        var hole = 0;
+        var child = 0;
+        while (child < (count - 1) / 2) {
+            child = 2 * (child + 1);
+            if (compareStrings(me.entryAt(child), me.entryAt(child - 1)) < 0) {
+                child = child - 1;
+            }
+            me.copyEntry(me.entryAt(child), me.entryAt(hole));
+            hole = child;
+        }
+        if ((count & 1) == 0 and child == (count - 2) / 2) {
+            child = 2 * (child + 1) - 1;
+            me.copyEntry(me.entryAt(child), me.entryAt(hole));
+            hole = child;
+        }
+        me.siftUp(hole, value);
+    }
+
+    ## AddEntryToHeap. The text of a long key goes to the heap of keys, unless `keepsText`.
+    safe func add(key: int, row: int, keepsText: bool) {
+        let me = this;
+        if (me.count >= me.size) {
+            me.dropGreatest();
+        }
+        me.makeRoom();
+        let value = me.entryAt(me.capacity);
+        if (keepsText) {
+            copyString(value, key);
+        } else {
+            me.keyHeap.addStringT(value, key);
+        }
+        store64(value + ROW, row);
+        me.count = me.count + 1;
+        me.siftUp(me.count - 1, value);
+    }
+
+    # ---- rows
+
+    ## AddSmallHeap
+    func addToSmall(input: DataChunk, keys: int) {
+        var anyAdded = false;
+        for (r in 0..input.count) {
+            let key = keys + r * 16;
+            if (this.isWanted(key)) {
+                this.add(key, CHUNK_ROWS + r, true);
+                anyAdded = true;
+            }
+        }
+        if (not anyAdded) {
+            return;
+        }
+        # the rows that are still there
+        var matches = 0;
+        for (i in 0..this.count) {
+            let entry = this.entryAt(i);
+            let row = load64(entry + ROW);
+            if (row >= CHUNK_ROWS) {
+                if (not isInlined(entry)) {
+                    this.keyHeap.addStringT(entry, entry);
+                }
+                this.matching.set(matches, row - CHUNK_ROWS);
+                store64(entry + ROW, this.rows.count + matches);
+                matches = matches + 1;
+            }
+        }
+        this.rows.appendSelected(input, true, this.matching, matches);
+    }
+
+    ## AddLargeHeap
+    func addToLarge(input: DataChunk, keys: int) {
+        let first = this.rows.count;
+        var matches = 0;
+        for (r in 0..input.count) {
+            let key = keys + r * 16;
+            if (this.isWanted(key)) {
+                this.add(key, first + matches, false);
+                this.matching.set(matches, r);
+                matches = matches + 1;
+            }
+        }
+        if (matches > 0) {
+            this.rows.appendSelected(input, true, this.matching, matches);
+        }
+    }
+
+    ## Sink
+    pub func sink(input: DataChunk, boundary: TopNBoundary) {
+        if (this.size == 0) {
+            return;
+        }
+        this.sortChunk.reset();
+        this.executor.execute(input, this.sortChunk);
+        if (not this.dropBeyond(input, boundary)) {
+            return;
+        }
+        this.sortKeys.reset();
+        let keys = this.sortKeys.data[0];
+        createSortKeysOf(this.sortChunk, this.modifiers, keys);
+        if (this.size <= SMALL_HEAP) {
+            this.addToSmall(input, keys.data);
+        } else {
+            this.addToLarge(input, keys.data);
+        }
+        if (this.count > 0 and this.count >= this.size) {
+            boundary.update(this.entries.address);
+        }
+    }
+
+    ## Combine: `other` is sorted.
+    pub func combine(other: TopNHeap) {
+        var matches = 0;
+        for (i in 0..other.count) {
+            let entry = other.entryAt(i);
+            if (not this.isWanted(entry)) {
+                break;
+            }
+            this.add(entry, this.rows.count + matches, false);
+            this.matching.set(matches, load64(entry + ROW));
+            matches = matches + 1;
+            if (matches >= STANDARD_VECTOR_SIZE) {
+                this.rows.appendSelected(other.rows, true, this.matching, matches);
+                matches = 0;
+            }
+        }
+        if (matches > 0) {
+            this.rows.appendSelected(other.rows, true, this.matching, matches);
+        }
+        this.reduce();
+    }
+
+    ## Reduce: throws away the rows that are not in the heap any more, when there are many of them.
+    pub safe func reduce() {
+        let me = this;
+        if (me.rows.count < larger(STANDARD_VECTOR_SIZE * 5, 2 * me.size)) {
+            return;
+        }
+        let keyHeap = StringHeap(defaultAllocator());
+        let rows = DataChunk();
+        rows.initialize(me.types, me.count);
+        let sel = selectionWithRoom(me.count);
+        for (i in 0..me.count) {
+            let entry = me.entryAt(i);
+            if (not isInlined(entry)) {
+                keyHeap.addStringT(entry, entry);
+            }
+            sel.set(i, load64(entry + ROW));
+            store64(entry + ROW, i);
+        }
+        rows.sliceOf(me.rows, sel, me.count);
+        rows.flatten();
+        me.keyHeap = keyHeap;
+        me.rows = rows;
+    }
+
+    ## Finalize: the entries in their order.
+    pub safe func sort() {
+        let me = this;
+        let order = EntryOrder(me.entries.address);
+        let places = standardOrder(order, me.count);
+        let room = defaultAllocator().newData((me.capacity + 1) * ENTRY_SIZE);
+        for ((i, place) in places.enumerate()) {
+            me.copyEntry(me.entryAt(place), room.address + i * ENTRY_SIZE);
+        }
+        me.entries = room;
+    }
+
+    ## Scan: up to a vector full of rows, from the number `position` of the sorted ones.
+    pub func scan(position: int, chunk: DataChunk) {
+        if (position >= this.count) {
+            return;
+        }
+        let count = smaller(STANDARD_VECTOR_SIZE, this.count - position);
+        let sel = selectionWithRoom(count);
+        for (i in 0..count) {
+            sel.set(i, load64(this.entryAt(position + i) + ROW));
+        }
+        chunk.reset();
+        chunk.sliceOf(this.rows, sel, count);
+    }
+
+    # ---- the boundary
+
+    ## CheckBoundaryValues: leaves out the rows that are not below the boundary; false if none are.
+    safe func dropBeyond(input: DataChunk, boundary: TopNBoundary): bool {
+        let me = this;
+        let now = boundary.current();
+        match (now) {
+            Some(key) => {
+                var isKnown = false;
+                match (me.boundaryKey) {
+                    Some(known) => { isKnown = known == key; }
+                    None => {}
+                }
+                if (not isKnown) {
+                    me.boundaryKey = now;
+                    me.boundaryValues.reset();
+                    decodeSortKeyToChunk(key.address(), me.boundaryValues, 0, me.modifiers);
+                    for (i in 0..me.boundaryValues.columnCount()) {
+                        let v = me.boundaryValues.data[i];
+                        v.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+                    }
+                }
+            }
+            None => { return true; }
+        }
+        me.boundaryValues.setCardinality(me.sortChunk.count);
+        return me.keepBelow(input);
+    }
+
+    func keepBelow(input: DataChunk): bool {
+        let sortChunk = this.sortChunk;
+        let total = sortChunk.count;
+        let kept = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let below = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let others = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let nothing = SelectionVector();
+        var remaining = SelectionVector();
+        var left = total;
+        var found = 0;
+        sortChunk.flatten();
+        for (i in 0..this.orders.length()) {
+            let column = this.compareChunk.data[i];
+            let source = sortChunk.data[i];
+            column.reference(source);
+            if (remaining.isSet()) {
+                column.slice(remaining, left);
+            }
+            let limit = this.boundaryValues.data[i];
+            let order = this.orders[i];
+            let isAscending = order.orderType == ORDER_TYPE_ASCENDING;
+            # NULL is the greatest value if it comes last in ascending order, or first in descending order
+            let isNullGreatest = (order.nullOrder == ORDER_BY_NULL_TYPE_NULLS_LAST) == isAscending;
+            let question = if (isNullGreatest) { DISTINCT_GREATER } else { DISTINCT_GREATER_NULLS_FIRST };
+            let count: int = if (isAscending) {
+                selectDistinct(question, limit, column, remaining, left, below, others)
+            } else {
+                selectDistinct(question, column, limit, remaining, left, below, others)
+            };
+            copyMemory(kept.rows + found * 4, below.rows, count * 4);
+            found = found + count;
+            let undecided = left - count;
+            if (i + 1 == this.orders.length() or undecided == 0) {
+                break;
+            }
+            column.reference(source);
+            column.slice(others, undecided);
+            let equal = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            left = selectWithNulls(EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, column, limit, others, undecided, equal,
+                nothing);
+            remaining = equal;
+        }
+        if (found == 0) {
+            return false;
+        }
+        if (found < total) {
+            sortChunk.slice(kept, found);
+            input.slice(kept, found);
+        }
+        return true;
+    }
+}

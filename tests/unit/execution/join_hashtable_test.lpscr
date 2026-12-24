@@ -1,0 +1,350 @@
+@mode(host.scripted)
+
+# E11.21: the hash table of joins by itself. The keys are numbers, so what has to come out is known without the
+# reference; queries_test.lpscr compares with that, also for the kinds of joins.
+# Upstream: src/execution/join_hashtable.cpp.
+
+from aggregate_tables import (keyText, TableContext);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM,
+    JOIN_TYPE_INNER, JOIN_TYPE_RIGHT, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.radix_partitioning import (partitionCountOf);
+from common.types.column.column_data_consumer import (ColumnDataConsumerScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleDataAppendState);
+from common.types.row.tuple_data_collection import (initializeChunkState);
+from common.types.row.tuple_data_states import (TupleDataChunkState);
+from common.types.value import (integerValue, nullValue, Value, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from debug.assert import (expect, expectEq);
+from execution.join_hashtable import (hashColumnType, JoinHashTable);
+from execution.join_hashtable_scan import (JoinProbeState, JoinScan, JoinTableScan);
+from execution.probe_spill import (LocalProbeSpill, probeAndSpill, ProbeSpill);
+from os.threads import (hasThreads);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.joinside import (JoinCondition);
+
+## Natively enough rows for many vectors.
+func many(few: int, more: int): int { return if (hasThreads()) { more } else { few }; }
+
+func bigint(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_BIGINT); }
+
+## Keys k % keys with a number for each row; every seventh key is NULL when there are NULLs.
+class Side {
+    pub let keyType: LogicalType;
+    pub let keys: int;
+    pub let hasNull: bool;
+
+    pub func constructor(keyType: LogicalType, keys: int, hasNull: bool) {
+        this.keyType = keyType;
+        this.keys = keys;
+        this.hasNull = hasNull;
+    }
+
+    func keyOf(row: int): Value {
+        let key = row % this.keys;
+        if (this.hasNull and key % 7 == 5) {
+            return nullValue(this.keyType);
+        }
+        return if (this.keyType.id == LOGICAL_TYPE_ID_VARCHAR) { varcharValue(keyText(key)) } else {
+            integerValue(this.keyType, key)
+        };
+    }
+
+    ## The rows first..end, at most a vector full, into a chunk of keys and one of numbers.
+    pub func fill(first: int, end: int, keys: DataChunk, numbers: DataChunk): int {
+        keys.reset();
+        numbers.reset();
+        var count = 0;
+        while (first + count < end and count < STANDARD_VECTOR_SIZE) {
+            let key = this.keyOf(first + count);
+            let number = integerValue(bigint(), first + count);
+            keys.setValue(0, count, key);
+            numbers.setValue(0, count, number);
+            count = count + 1;
+        }
+        keys.setCardinality(count);
+        numbers.setCardinality(count);
+        return count;
+    }
+}
+
+func chunkWith(types: list[LogicalType]): DataChunk {
+    let out = DataChunk();
+    out.initialize(types);
+    return out;
+}
+
+func newTable(context: TableContext, keyType: LogicalType, comparison: int, joinType: int): JoinHashTable {
+    let left = BoundReferenceExpression("", keyType, 0);
+    let right = BoundReferenceExpression("", keyType, 0);
+    let condition = JoinCondition(left, right, comparison);
+    return JoinHashTable(context, [condition], [bigint()], joinType, [1]);
+}
+
+## Sinks the rows first..end.
+func fillTable(table: JoinHashTable, side: Side, first: int, end: int) {
+    let state = PartitionedTupleDataAppendState();
+    table.sinkCollection.initializeAppend(state);
+    let keys = chunkWith([side.keyType]);
+    let numbers = chunkWith([bigint()]);
+    var at = first;
+    while (at < end) {
+        at = at + side.fill(at, end, keys, numbers);
+        table.build(state, keys, numbers);
+    }
+    table.sinkCollection.flushAppendState(state);
+}
+
+func finishTable(table: JoinHashTable) {
+    table.allocateEntries();
+    table.clearEntries(0, table.capacity);
+    table.finalizeChunks(0, table.dataCollection.chunkCount(), false);
+    table.setFinalized();
+}
+
+## What a join has found: how many pairs, the sums of both numbers, and pairs whose keys differ.
+class Tally {
+    pub var pairs: int = 0;
+    pub var leftSum: int = 0;
+    pub var rightSum: int = 0;
+    pub var wrong: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func add(result: DataChunk, leftKeys: int, rightKeys: int) {
+        let me = this;
+        for (i in 0..result.count) {
+            let a = result.getValue(0, i).number;
+            let b = result.getValue(1, i).number;
+            me.pairs = me.pairs + 1;
+            me.leftSum = me.leftSum + a;
+            me.rightSum = me.rightSum + b;
+            if (a % leftKeys != b % rightKeys and not (a % leftKeys % 7 == 5 and b % rightKeys % 7 == 5)) {
+                me.wrong = me.wrong + 1;
+            }
+        }
+    }
+}
+
+func newScan(table: JoinHashTable): JoinScan {
+    let state = TupleDataChunkState();
+    initializeChunkState(state, table.conditionTypes, []);
+    return JoinScan(table, state);
+}
+
+## Reads all matches of the rows that the scan has looked up.
+func drain(scan: JoinScan, keys: DataChunk, numbers: DataChunk, tally: Tally, leftKeys: int, rightKeys: int) {
+    let result = chunkWith([bigint(), bigint()]);
+    while (not scan.isNull) {
+        result.reset();
+        scan.next(keys, numbers, result);
+        tally.add(result, leftKeys, rightKeys);
+        if (result.count == 0 and scan.isExhausted()) {
+            scan.setDone();
+        }
+    }
+}
+
+func probeAll(table: JoinHashTable, side: Side, rows: int, rightKeys: int): Tally {
+    let out = Tally();
+    let scan = newScan(table);
+    let state = JoinProbeState();
+    let keys = chunkWith([side.keyType]);
+    let numbers = chunkWith([bigint()]);
+    var at = 0;
+    while (at < rows) {
+        at = at + side.fill(at, rows, keys, numbers);
+        scan.probe(keys, state);
+        drain(scan, keys, numbers, out, side.keys, rightKeys);
+    }
+    return out;
+}
+
+## The same by two loops, over the keys of both sides.
+func wantedTally(leftRows: int, leftKeys: int, rightRows: int, rightKeys: int, hasNull: bool, nullsMatch: bool): Tally {
+    let out = Tally();
+    # for each key of the right side its rows and the sum of their numbers; NULL is -1
+    var counts: dict[int, int] = {};
+    var sums: dict[int, int] = {};
+    for (row in 0..rightRows) {
+        let key = if (hasNull and row % rightKeys % 7 == 5) { -1 } else { row % rightKeys };
+        counts[key] = if (counts.containsKey(key)) { counts[key] + 1 } else { 1 };
+        sums[key] = if (sums.containsKey(key)) { sums[key] + row } else { row };
+    }
+    for (row in 0..leftRows) {
+        let key = if (hasNull and row % leftKeys % 7 == 5) { -1 } else { row % leftKeys };
+        if (counts.containsKey(key) and (key >= 0 or nullsMatch)) {
+            safe {
+                out.pairs = out.pairs + counts[key];
+                out.leftSum = out.leftSum + row * counts[key];
+                out.rightSum = out.rightSum + sums[key];
+            }
+        }
+    }
+    return out;
+}
+
+func checkTally(got: Tally, want: Tally, name: string) {
+    expectEq(got.wrong, 0, name + ": pairs with other keys");
+    expectEq(got.pairs, want.pairs, name + ": pairs");
+    expectEq(got.leftSum, want.leftSum, name + ": left rows");
+    expectEq(got.rightSum, want.rightSum, name + ": right rows");
+}
+
+## Chains of rows with the same key, keys without a match on either side, and NULLs.
+@test
+func test_matches() {
+    let context = TableContext();
+    for (kind in [LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR]) {
+        for (comparison in [EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM]) {
+            let keyType = LogicalType(kind);
+            let nullsMatch = comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM;
+            let table = newTable(context, keyType, comparison, JOIN_TYPE_INNER);
+            let rows = many(60, 9000);
+            let keys = many(23, 4000);
+            let right = Side(keyType, keys, true);
+            fillTable(table, right, 0, rows);
+            table.unpartition();
+            finishTable(table);
+            let leftKeys = keys + many(5, 300);
+            let left = Side(keyType, leftKeys, true);
+            let got = probeAll(table, left, many(50, 7000), keys);
+            let want = wantedTally(many(50, 7000), leftKeys, rows, keys, true, nullsMatch);
+            checkTally(got, want, kind.to_string() + " " + comparison.to_string());
+        }
+    }
+}
+
+## The rows of two threads, and enough different keys that many share an entry of the table.
+@test
+func test_merge() {
+    let context = TableContext();
+    let rows = many(40, 40000);
+    let side = Side(bigint(), rows, false);
+    let table = newTable(context, side.keyType, EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+    let first = newTable(context, side.keyType, EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+    let second = newTable(context, side.keyType, EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+    fillTable(first, side, 0, rows / 3);
+    fillTable(second, side, rows / 3, rows);
+    table.merge(first);
+    table.merge(second);
+    table.unpartition();
+    expectEq(table.count(), rows, "rows");
+    finishTable(table);
+    let got = probeAll(table, side, rows, rows);
+    checkTally(got, wantedTally(rows, rows, rows, rows, false, false), "merged");
+}
+
+## With RIGHT, the rows that nobody has asked for.
+@test
+func test_unmatched() {
+    let context = TableContext();
+    let rows = many(50, 6000);
+    let keys = many(20, 3000);
+    let table = newTable(context, bigint(), EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_RIGHT);
+    fillTable(table, Side(bigint(), keys, false), 0, rows);
+    table.unpartition();
+    finishTable(table);
+    let asked = keys / 2;
+    probeAll(table, Side(bigint(), asked, false), asked, keys);
+    let scan = JoinTableScan(table, 0, table.dataCollection.chunkCount());
+    let result = chunkWith([bigint(), bigint()]);
+    var count = 0;
+    while (true) {
+        result.reset();
+        scan.scan(result);
+        if (result.count == 0) {
+            break;
+        }
+        for (i in 0..result.count) {
+            expect(result.getValue(0, i).isNull, "the left side");
+            expect(result.getValue(1, i).number % keys >= asked, "a row that was found");
+        }
+        count = count + result.count;
+    }
+    var want = 0;
+    for (row in 0..rows) {
+        want = want + if (row % keys >= asked) { 1 } else { 0 };
+    }
+    expectEq(count, want, "rows without a match");
+}
+
+## In partitions of which only some fit: rows of the left side for the others have to wait.
+@test
+func test_partitions() {
+    let context = TableContext();
+    let rows = many(60, 20000);
+    let keys = many(30, 5000);
+    let side = Side(bigint(), keys, true);
+    let whole = newTable(context, bigint(), EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+    let own = newTable(context, bigint(), EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+    fillTable(own, side, 0, rows);
+    let size = own.totalSize([own]);
+    whole.setRepartitionBits(size.largestSize / 2, size.largestSize, size.largestCount);
+    own.repartitionInto(whole);
+    let most = whole.entriesSize(1) + size.total / 8;
+    let got = Tally();
+    let leftRows = many(50, 12000);
+    var rounds = 0;
+    let spill = ProbeSpill(whole, context, [bigint(), bigint(), hashColumnType()]);
+    let local = spill.registerThread();
+    let scan = newScan(whole);
+    let state = JoinProbeState();
+    let keyChunk = chunkWith([bigint()]);
+    let numbers = chunkWith([bigint()]);
+    let spilled = chunkWith([bigint(), bigint(), hashColumnType()]);
+    while (whole.prepareExternalFinalize(most)) {
+        rounds = rounds + 1;
+        finishTable(whole);
+        if (rounds == 1) {
+            var at = 0;
+            while (at < leftRows) {
+                at = at + side.fill(at, leftRows, keyChunk, numbers);
+                let both = DataChunk();
+                both.initializeEmpty([bigint(), bigint()]);
+                both.data[0].reference(keyChunk.data[0]);
+                both.data[1].reference(numbers.data[0]);
+                both.setCardinality(keyChunk.count);
+                probeAndSpill(scan, whole, keyChunk, state, both, local, spilled);
+                numbers.reset();
+                numbers.referenceColumns(both, [1]);
+                drain(scan, keyChunk, numbers, got, keys, keys);
+                numbers.initialize([bigint()]);
+                keyChunk.initialize([bigint()]);
+            }
+            spill.finishThreads();
+        } else {
+            readSpilled(spill, whole, got, keys);
+        }
+        expect(rounds <= partitionCountOf(whole.radixBits), "as many rounds as partitions");
+    }
+    expect(rounds > 1, "more than one round");
+    checkTally(got, wantedTally(leftRows, keys, rows, keys, true, false), "partitions");
+}
+
+func readSpilled(spill: ProbeSpill, table: JoinHashTable, tally: Tally, keys: int) {
+    spill.prepareNextProbe();
+    match (spill.rows()) {
+        Some(rows) => {
+            let scan = newScan(table);
+            let state = JoinProbeState();
+            let place = ColumnDataConsumerScanState();
+            let chunk = chunkWith([bigint(), bigint(), hashColumnType()]);
+            let keyChunk = DataChunk();
+            keyChunk.initializeEmpty([bigint()]);
+            let numbers = DataChunk();
+            numbers.initializeEmpty([bigint()]);
+            while (rows.count() > 0 and rows.assignChunk(place)) {
+                rows.scanChunk(place, chunk);
+                keyChunk.referenceColumns(chunk, [0]);
+                numbers.referenceColumns(chunk, [1]);
+                let hashes = chunk.data[2];
+                scan.probe(keyChunk, state, Some(hashes));
+                drain(scan, keyChunk, numbers, tally, keys, keys);
+                rows.finishChunk(place);
+            }
+        }
+        None => { expect(false, "no rows"); }
+    }
+}

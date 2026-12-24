@@ -1,0 +1,349 @@
+@mode(host.dual)
+
+# Puts the rows of two sides next to one another by their places. The shorter side gets NULLs.
+# Upstream: src/execution/operator/join/physical_positional_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_positional_join.hpp,
+# src/execution/operator/scan/physical_positional_scan.cpp,
+# src/include/duckdb/execution/operator/scan/physical_positional_scan.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_POSITIONAL_JOIN,
+    PHYSICAL_OPERATOR_TYPE_POSITIONAL_SCAN, SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_BLOCKED,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.exception import (NotImplementedException);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState, ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (copyAll);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.join.outer_join_marker import (setColumnsNull);
+from execution.operator.join.physical_join import (buildJoinPipelines, joinSources);
+from execution.physical_operator import (ExecutionContext, MetaPipeline, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState,
+    LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from execution.progress_data import (ProgressData);
+from parallel.interrupt import (InterruptState);
+from platform.thread import (Lock);
+
+## Gives the rows of a side in portions of any size, and NULLs when there are no more.
+abstract class RowFeed {
+    pub let source: DataChunk;
+    ## How many rows of `source` are gone (source_offset).
+    pub var offset: int = 0;
+    pub var exhausted: bool = false;
+
+    pub func constructor(types: list[LogicalType]) {
+        this.source = DataChunk();
+        this.source.initialize(types);
+    }
+
+    ## The next rows into `source`; none when that is all.
+    pub abstract func fetch(): void;
+
+    ## Refill: makes sure that there are rows in `source`, and gives how many.
+    pub safe func refill(): int {
+        let me = this;
+        if (me.offset >= me.source.count) {
+            if (not me.exhausted) {
+                me.fetch();
+            }
+            me.offset = 0;
+        }
+        let available = me.source.count - me.offset;
+        if (available == 0 and not me.exhausted) {
+            me.source.reset();
+            setColumnsNull(me.source, 0, me.source.columnCount());
+            me.exhausted = true;
+        }
+        return available;
+    }
+
+    ## CopyData: `count` rows into the columns from `firstColumn` on.
+    pub safe func take(output: DataChunk, count: int, firstColumn: int) {
+        let me = this;
+        let columns = me.source.columnCount();
+        if (me.offset == 0 and (me.source.count >= count or me.exhausted)) {
+            for (i in 0..columns) {
+                output.data[firstColumn + i].reference(me.source.data[i]);
+            }
+            me.offset = me.offset + count;
+            return;
+        }
+        var done = 0;
+        while (done < count) {
+            let needed = count - done;
+            let available = if (me.exhausted) { needed } else { me.source.count - me.offset };
+            let n = if (needed < available) { needed } else { available };
+            for (i in 0..columns) {
+                copyAll(me.source.data[i], output.data[firstColumn + i], me.offset + n, me.offset, done);
+            }
+            done = done + n;
+            me.offset = me.offset + n;
+            me.refill();
+        }
+    }
+}
+
+# ---- the join
+
+class CollectionFeed : RowFeed {
+    let rows: ColumnDataCollection;
+    let state: ColumnDataScanState;
+    var initialized: bool = false;
+
+    pub func constructor(rows: ColumnDataCollection) {
+        super(rows.types);
+        this.rows = rows;
+        this.state = ColumnDataScanState();
+    }
+
+    pub override safe func fetch(): void {
+        let me = this;
+        if (not me.initialized) {
+            me.initialized = true;
+            me.rows.initializeScan(me.state);
+        }
+        me.rows.scan(me.state, me.source);
+    }
+}
+
+class PositionalJoinState : GlobalSinkState {
+    let guard: Lock;
+    let rows: ColumnDataCollection;
+    let append: ColumnDataAppendState;
+    let feed: CollectionFeed;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType]) {
+        super();
+        this.guard = Lock();
+        this.rows = clientCollection(context, types);
+        this.append = ColumnDataAppendState();
+        this.rows.initializeAppend(this.append);
+        this.feed = CollectionFeed(this.rows);
+    }
+
+    pub func add(chunk: DataChunk) {
+        this.guard.acquire();
+        try {
+            this.rows.appendTo(this.append, chunk);
+        } finally {
+            this.guard.release();
+        }
+    }
+
+    ## Execute: the rows of the left side and as many of the right one.
+    pub func join(input: DataChunk, output: DataChunk) {
+        this.guard.acquire();
+        try {
+            let columns = input.columnCount();
+            for (i in 0..columns) {
+                output.data[i].reference(input.data[i]);
+            }
+            this.feed.refill();
+            this.feed.take(output, input.count, columns);
+            output.setCardinality(input.count);
+        } finally {
+            this.guard.release();
+        }
+    }
+
+    ## GetData: what is left on the right side when the left one is at its end.
+    pub func rest(output: DataChunk) {
+        this.guard.acquire();
+        try {
+            this.feed.refill();
+            if (this.feed.exhausted) {
+                output.setCardinality(0);
+            } else {
+                let leftColumns = output.columnCount() - this.feed.source.columnCount();
+                setColumnsNull(output, 0, leftColumns);
+                let available = this.feed.source.count - this.feed.offset;
+                let count = if (available < STANDARD_VECTOR_SIZE) { available } else { STANDARD_VECTOR_SIZE };
+                this.feed.take(output, count, leftColumns);
+                output.setCardinality(count);
+            }
+        } finally {
+            this.guard.release();
+        }
+    }
+}
+
+pub class PhysicalPositionalJoin : PhysicalOperator {
+    pub func constructor(types: list[LogicalType], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_POSITIONAL_JOIN, types, estimatedCardinality);
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let right = this.children[1];
+        return PositionalJoinState(context, right.types);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: PositionalJoinState = input.globalState as PositionalJoinState;
+        all.add(chunk);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let kept = this.sinkState();
+        let all: PositionalJoinState = kept as PositionalJoinState;
+        all.join(input, chunk);
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let kept = this.sinkState();
+        let all: PositionalJoinState = kept as PositionalJoinState;
+        all.rest(chunk);
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        buildJoinPipelines(current, metaPipeline, this);
+    }
+
+    pub override func sources(): list[PhysicalOperator] { return joinSources(this); }
+}
+
+# ---- the scan of several tables at once
+
+## PositionalTableScanner
+class TableFeed : RowFeed {
+    let table: PhysicalOperator;
+    let context: ExecutionContext;
+    let globalState: GlobalSourceState;
+    let localState: LocalSourceState;
+
+    pub func constructor(context: ExecutionContext, table: PhysicalOperator, globalState: GlobalSourceState) {
+        super(table.types);
+        this.table = table;
+        this.context = context;
+        this.globalState = globalState;
+        this.localState = table.makeLocalSourceState(context, globalState);
+    }
+
+    pub override func fetch(): void {
+        this.source.reset();
+        let interrupt = InterruptState();
+        let input = OperatorSourceInput(this.globalState, this.localState, interrupt);
+        var result = SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        while (result == SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT and this.source.count == 0) {
+            result = this.table.getData(this.context, this.source, input);
+            if (result == SOURCE_RESULT_TYPE_BLOCKED) {
+                throw NotImplementedException(
+                    "Unexpected interrupt from table Source in PositionalTableScanner refill");
+            }
+        }
+    }
+}
+
+class PositionalScanState : GlobalSourceState {
+    pub let states: list[GlobalSourceState];
+
+    pub func constructor(states: list[GlobalSourceState]) {
+        super();
+        this.states = states;
+    }
+}
+
+class PositionalScanLocalState : LocalSourceState {
+    pub let feeds: list[TableFeed];
+
+    pub func constructor(feeds: list[TableFeed]) {
+        super();
+        this.feeds = feeds;
+    }
+}
+
+pub class PhysicalPositionalScan : PhysicalOperator {
+    ## child_tables: scans of tables.
+    pub let tables: list[PhysicalOperator];
+
+    pub func constructor(types: list[LogicalType], tables: list[PhysicalOperator], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_POSITIONAL_SCAN, types, estimatedCardinality);
+        this.tables = tables;
+    }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        var states: list[GlobalSourceState] = [];
+        for (i in 0..this.tables.length()) {
+            let state = this.tables[i].makeGlobalSourceState(context);
+            states.push(state);
+        }
+        return PositionalScanState(states);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let all: PositionalScanState = globalState as PositionalScanState;
+        var feeds: list[TableFeed] = [];
+        for (i in 0..this.tables.length()) {
+            let table = this.tables[i];
+            let state = all.states[i];
+            let feed = TableFeed(context, table, state);
+            feeds.push(feed);
+        }
+        return PositionalScanLocalState(feeds);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let local: PositionalScanLocalState = input.localState as PositionalScanLocalState;
+        var count = 0;
+        for (i in 0..local.feeds.length()) {
+            let available = local.feeds[i].refill();
+            if (available > count) {
+                count = available;
+            }
+        }
+        if (count == 0) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        var firstColumn = 0;
+        for (i in 0..local.feeds.length()) {
+            let feed = local.feeds[i];
+            feed.take(chunk, count, firstColumn);
+            firstColumn = firstColumn + feed.source.columnCount();
+        }
+        chunk.setCardinality(count);
+        return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    pub override func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let all: PositionalScanState = globalState as PositionalScanState;
+        let out = ProgressData();
+        for (i in 0..this.tables.length()) {
+            let state = all.states[i];
+            let part = this.tables[i].progress(context, state);
+            out.add(part);
+        }
+        return out;
+    }
+
+    pub override func equals(other: PhysicalOperator): bool {
+        if (other.operatorType != this.operatorType) {
+            return false;
+        }
+        let scan: PhysicalPositionalScan = other as PhysicalPositionalScan;
+        if (scan.tables.length() != this.tables.length()) {
+            return false;
+        }
+        for (i in 0..this.tables.length()) {
+            let table = scan.tables[i];
+            if (not this.tables[i].equals(table)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub override func shownChildren(): list[PhysicalOperator] { return this.tables; }
+}

@@ -1,0 +1,280 @@
+@mode(host.dual)
+
+# A join whose other side needs the distinct values of some columns of this side: the correlated columns of a subquery.
+# Upstream: src/execution/operator/join/physical_delim_join.cpp, physical_left_delim_join.cpp and
+# physical_right_delim_join.cpp, with their headers (docs/design/joins.md).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_COLUMN_DATA_SCAN, PHYSICAL_OPERATOR_TYPE_LEFT_DELIM_JOIN,
+    PHYSICAL_OPERATOR_TYPE_RIGHT_DELIM_JOIN, SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.operator.aggregate.physical_hash_aggregate import (PhysicalHashAggregate);
+from execution.operator.join.physical_join import (buildJoinPipelines);
+from execution.operator.scan.physical_column_data_scan import (PhysicalColumnDataScan);
+from execution.operator.scan.physical_dummy_scan import (PhysicalDummyScan);
+from execution.physical_operator import (ExecutionContext, MetaPipeline, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorSinkInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+
+pub abstract class PhysicalDelimJoin : PhysicalOperator {
+    pub let join: PhysicalOperator;
+    pub let distinct: PhysicalHashAggregate;
+    ## Who reads the distinct values.
+    pub let delimScans: list[PhysicalOperator];
+    pub let delimIndex: int;
+
+    pub func constructor(operatorType: int, types: list[LogicalType], join: PhysicalOperator,
+        distinct: PhysicalHashAggregate, delimScans: list[PhysicalOperator], estimatedCardinality: int,
+        delimIndex: int) {
+        super(operatorType, types, estimatedCardinality);
+        this.join = join;
+        this.distinct = distinct;
+        this.delimScans = delimScans;
+        this.delimIndex = delimIndex;
+    }
+
+    pub override func delimSource(): PhysicalOperator { return this.distinct; }
+
+    ## GetChildren
+    pub override func shownChildren(): list[PhysicalOperator] {
+        var out = this.children;
+        out.push(this.join);
+        out.push(this.distinct);
+        return out;
+    }
+
+    pub override func sources(): list[PhysicalOperator] { return this.join.sources(); }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func paramsToString(): TextMap {
+        let out = this.join.paramsToString();
+        out.put("Delim Index", this.delimIndex.to_string());
+        return out;
+    }
+
+    ## The hash table of the distinct values: it belongs to this sink, but the scans find it at the aggregate.
+    func startDistinct(context: ClientContextBase) {
+        let state = this.distinct.makeGlobalSinkState(context);
+        this.distinct.setSinkState(Some(state));
+        if (this.delimScans.length() > 1) {
+            this.distinct.setMultiScan(state);
+        }
+    }
+
+    func sinkDistinct(context: ExecutionContext, chunk: DataChunk, local: LocalSinkState, interrupt: InterruptState) {
+        let state = this.distinct.sinkState();
+        let input = OperatorSinkInput(state, local, interrupt);
+        this.distinct.sink(context, chunk, input);
+    }
+
+    func combineDistinct(context: ExecutionContext, local: LocalSinkState, interrupt: InterruptState) {
+        let state = this.distinct.sinkState();
+        let input = OperatorSinkInput(state, local, interrupt);
+        this.distinct.combine(context, input);
+    }
+
+    func finalizeDistinct(pipeline: Pipeline, event: Event, context: ClientContextBase, interrupt: InterruptState) {
+        let state = this.distinct.sinkState();
+        this.distinct.finalizeSink(pipeline, event, context, state, interrupt);
+    }
+
+    pub override func prepareFinalize(context: ClientContextBase, state: GlobalSinkState) {
+        let distinct = this.distinct.sinkState();
+        this.distinct.prepareFinalize(context, distinct);
+    }
+
+    ## The pipeline that eliminates the duplicates; the scans of the distinct values depend on it.
+    func buildSink(current: Pipeline, metaPipeline: MetaPipeline) {
+        this.setOperatorState(None);
+        this.setSinkState(None);
+        let build = metaPipeline.createChildMetaPipeline(current, this);
+        let child = this.children[0];
+        build.build(child);
+        let base = build.basePipeline();
+        for (i in 0..this.delimScans.length()) {
+            let scan = this.delimScans[i];
+            metaPipeline.state.putDelimJoin(scan, base);
+        }
+    }
+}
+
+# ---- the left side has the distinct values
+
+class LeftDelimJoinGlobalSink : GlobalSinkState {
+    let rows: ColumnDataCollection;
+
+    pub func constructor(rows: ColumnDataCollection) {
+        super();
+        this.rows = rows;
+    }
+
+    pub func merge(own: ColumnDataCollection) {
+        this.acquire();
+        try {
+            this.rows.combine(own);
+        } finally {
+            this.release();
+        }
+    }
+}
+
+class LeftDelimJoinLocalSink : LocalSinkState {
+    pub let distinct: LocalSinkState;
+    pub let rows: ColumnDataCollection;
+    pub let append: ColumnDataAppendState;
+
+    pub func constructor(distinct: LocalSinkState, rows: ColumnDataCollection) {
+        super();
+        this.distinct = distinct;
+        this.rows = rows;
+        this.append = ColumnDataAppendState();
+        rows.initializeAppend(this.append);
+    }
+}
+
+pub class PhysicalLeftDelimJoin : PhysicalDelimJoin {
+    ## What stands for the left side in the join: the rows that this operator has kept.
+    let cached: PhysicalColumnDataScan;
+
+    pub func constructor(types: list[LogicalType], join: PhysicalOperator, distinct: PhysicalHashAggregate,
+        delimScans: list[PhysicalOperator], estimatedCardinality: int, delimIndex: int) {
+        super(PHYSICAL_OPERATOR_TYPE_LEFT_DELIM_JOIN, types, join, distinct, delimScans, estimatedCardinality,
+            delimIndex);
+        let left = join.children[0];
+        this.addChild(left);
+        this.cached = PhysicalColumnDataScan(left.types, PHYSICAL_OPERATOR_TYPE_COLUMN_DATA_SCAN, estimatedCardinality,
+            None, delimIndex);
+        join.setChild(0, this.cached);
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let left = this.children[0];
+        let rows = clientCollection(context, left.types);
+        this.cached.setCollection(rows);
+        this.startDistinct(context);
+        return LeftDelimJoinGlobalSink(rows);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let left = this.children[0];
+        let distinct = this.distinct.makeLocalSinkState(context);
+        let rows = clientCollection(context.client, left.types);
+        return LeftDelimJoinLocalSink(distinct, rows);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: LeftDelimJoinLocalSink = input.localState as LeftDelimJoinLocalSink;
+        local.rows.appendTo(local.append, chunk);
+        this.sinkDistinct(context, chunk, local.distinct, input.interrupt);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: LeftDelimJoinGlobalSink = input.globalState as LeftDelimJoinGlobalSink;
+        let local: LeftDelimJoinLocalSink = input.localState as LeftDelimJoinLocalSink;
+        all.merge(local.rows);
+        this.combineDistinct(context, local.distinct, input.interrupt);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        this.finalizeDistinct(pipeline, event, context, interrupt);
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    ## The pipelines of the join depend on the one that ends here.
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        this.buildSink(current, metaPipeline);
+        this.join.buildPipelines(current, metaPipeline);
+    }
+}
+
+# ---- the right side has them
+
+class RightDelimJoinLocalSink : LocalSinkState {
+    pub let join: LocalSinkState;
+    pub let distinct: LocalSinkState;
+
+    pub func constructor(join: LocalSinkState, distinct: LocalSinkState) {
+        super();
+        this.join = join;
+        this.distinct = distinct;
+    }
+}
+
+## It does the work of the sink of the join as well.
+pub class PhysicalRightDelimJoin : PhysicalDelimJoin {
+    pub func constructor(types: list[LogicalType], join: PhysicalOperator, distinct: PhysicalHashAggregate,
+        delimScans: list[PhysicalOperator], estimatedCardinality: int, delimIndex: int) {
+        super(PHYSICAL_OPERATOR_TYPE_RIGHT_DELIM_JOIN, types, join, distinct, delimScans, estimatedCardinality,
+            delimIndex);
+        let right = join.children[1];
+        this.addChild(right);
+        # only for its types: nobody reads it
+        let nothing = PhysicalDummyScan(right.types, estimatedCardinality);
+        join.setChild(1, nothing);
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let state = this.join.makeGlobalSinkState(context);
+        this.join.setSinkState(Some(state));
+        this.startDistinct(context);
+        return GlobalSinkState();
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let join = this.join.makeLocalSinkState(context);
+        let distinct = this.distinct.makeLocalSinkState(context);
+        return RightDelimJoinLocalSink(join, distinct);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: RightDelimJoinLocalSink = input.localState as RightDelimJoinLocalSink;
+        let state = this.join.sinkState();
+        let forJoin = OperatorSinkInput(state, local.join, input.interrupt);
+        this.join.sink(context, chunk, forJoin);
+        this.sinkDistinct(context, chunk, local.distinct, input.interrupt);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let local: RightDelimJoinLocalSink = input.localState as RightDelimJoinLocalSink;
+        let state = this.join.sinkState();
+        let forJoin = OperatorSinkInput(state, local.join, input.interrupt);
+        this.join.combine(context, forJoin);
+        this.combineDistinct(context, local.distinct, input.interrupt);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func prepareFinalize(context: ClientContextBase, state: GlobalSinkState) {
+        let own = this.join.sinkState();
+        this.join.prepareFinalize(context, own);
+        let distinct = this.distinct.sinkState();
+        this.distinct.prepareFinalize(context, distinct);
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let own = this.join.sinkState();
+        this.join.finalizeSink(pipeline, event, context, own, interrupt);
+        this.finalizeDistinct(pipeline, event, context, interrupt);
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        this.buildSink(current, metaPipeline);
+        # without the right side of the join, which was built here
+        buildJoinPipelines(current, metaPipeline, this.join, false);
+    }
+}

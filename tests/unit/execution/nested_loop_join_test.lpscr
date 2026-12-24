@@ -1,0 +1,201 @@
+@mode(host.scripted)
+
+# E11.21: the kernels of nested loop joins, for each comparison and type. The values are made of numbers in the same
+# order, so what has to match is known without the reference.
+# Upstream: src/execution/nested_loop_join/{nested_loop_join_inner,nested_loop_join_mark}.cpp.
+
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT,
+    LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_TINYINT,
+    LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_USMALLINT,
+    LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.types.column.column_data_collection import (inMemoryCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.value import (integerValue, nullValue, Value, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from debug.assert import (expect, expectEq);
+from execution.nested_loop_join.nested_loop_join import (innerMatches, LoopPosition, putMatches);
+from execution.operator.join.match_flags import (MatchFlags);
+from function.cast.value_cast import (tryCastValue);
+from os.threads import (hasThreads);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.joinside import (JoinCondition);
+
+const COMPARISONS: list[int] = [EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_NOTEQUAL,
+    EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_DISTINCT_FROM,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM];
+
+const MISSING: int = -1;
+
+## The value for a number of 0..100, in the same order.
+func valueOf(t: LogicalType, n: int): Value {
+    if (n == MISSING) {
+        return nullValue(t);
+    }
+    if (t.id == LOGICAL_TYPE_ID_VARCHAR) {
+        let digits = if (n < 10) { "0" + n.to_string() } else { n.to_string() };
+        return varcharValue(if (n % 2 == 0) { digits } else { digits + " is a text of more than twelve bytes" });
+    }
+    if (t.id == LOGICAL_TYPE_ID_FLOAT or t.id == LOGICAL_TYPE_ID_DOUBLE) {
+        match (tryCastValue(varcharValue(n.to_string() + ".5"), t)) {
+            Some(value) => { return value; }
+            None => { return nullValue(t); }
+        }
+    }
+    return integerValue(t, n);
+}
+
+func holds(comparison: int, a: int, b: int): bool {
+    if (comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM) { return a != b; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) { return a == b; }
+    if (a == MISSING or b == MISSING) { return false; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_EQUAL) { return a == b; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_NOTEQUAL) { return a != b; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_LESSTHAN) { return a < b; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO) { return a <= b; }
+    if (comparison == EXPRESSION_TYPE_COMPARE_GREATERTHAN) { return a > b; }
+    return a >= b;
+}
+
+func numbersOf(count: int, factor: int, hasNull: bool): list[int] {
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(if (hasNull and i % 5 == 3) { MISSING } else { i * factor % 23 });
+    }
+    return out;
+}
+
+func chunkOf(types: list[LogicalType], columns: list[list[int]], reversed: bool): DataChunk {
+    let out = DataChunk();
+    out.initialize(types);
+    let count = columns[0].length();
+    for ((c, column) in columns.enumerate()) {
+        for ((i, n) in column.enumerate()) {
+            let value = valueOf(types[c], n);
+            out.setValue(c, if (reversed) { count - 1 - i } else { i }, value);
+        }
+    }
+    out.setCardinality(count);
+    if (reversed) {
+        # the same rows through a dictionary
+        let sel = selectionWithRoom(count);
+        for (i in 0..count) {
+            sel.set(i, count - 1 - i);
+        }
+        out.slice(sel, count);
+    }
+    return out;
+}
+
+func conditionsOf(types: list[LogicalType], comparisons: list[int]): list[JoinCondition] {
+    var out: list[JoinCondition] = [];
+    for ((i, comparison) in comparisons.enumerate()) {
+        let left = BoundReferenceExpression("", types[i], i);
+        let right = BoundReferenceExpression("", types[i], i);
+        let condition = JoinCondition(left, right, comparison);
+        out.push(condition);
+    }
+    return out;
+}
+
+## The pairs in the order in which the kernels find them: by right row first.
+func wantedPairs(left: list[list[int]], right: list[list[int]], comparisons: list[int]): list[int] {
+    var out: list[int] = [];
+    for (r in 0..right[0].length()) {
+        for (l in 0..left[0].length()) {
+            var isMatch = true;
+            for ((c, comparison) in comparisons.enumerate()) {
+                isMatch = isMatch and holds(comparison, left[c][l], right[c][r]);
+            }
+            if (isMatch) {
+                out.push(l * 1000000 + r);
+            }
+        }
+    }
+    return out;
+}
+
+func foundPairs(left: DataChunk, right: DataChunk, conditions: list[JoinCondition]): list[int] {
+    var out: list[int] = [];
+    let position = LoopPosition();
+    let leftSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    let rightSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    while (position.right < right.count) {
+        let count = innerMatches(position, left, right, leftSel, rightSel, conditions);
+        for (i in 0..count) {
+            out.push(leftSel.get(i) * 1000000 + rightSel.get(i));
+        }
+    }
+    return out;
+}
+
+func check(types: list[LogicalType], left: list[list[int]], right: list[list[int]], comparisons: list[int],
+    reversed: bool, name: string) {
+    let conditions = conditionsOf(types, comparisons);
+    let leftChunk = chunkOf(types, left, reversed);
+    let rightChunk = chunkOf(types, right, reversed);
+    let want = wantedPairs(left, right, comparisons);
+    let got = foundPairs(leftChunk, rightChunk, conditions);
+    expect(got == want, name + ": " + got.length().to_string() + " pairs, not " + want.length().to_string());
+
+    if (comparisons.length() == 1) {
+        let rows = inMemoryCollection(types);
+        rows.append(rightChunk);
+        let flags = MatchFlags(STANDARD_VECTOR_SIZE);
+        flags.clear();
+        putMatches(leftChunk, rows, flags, conditions);
+        var marked: dict[int, bool] = {};
+        for (pair in want) {
+            marked[pair / 1000000] = true;
+        }
+        for (i in 0..leftChunk.count) {
+            expectEq(flags.isSet(i), marked.containsKey(i), name + ": mark of row " + i.to_string());
+        }
+    }
+}
+
+@test
+func test_types() {
+    let few = [LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_VARCHAR];
+    let all = [LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT,
+        LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UINTEGER,
+        LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_DOUBLE,
+        LOGICAL_TYPE_ID_VARCHAR];
+    let kinds = if (hasThreads()) { all } else { few };
+    for (id in kinds) {
+        for (comparison in COMPARISONS) {
+            for (variant in 0..4) {
+                let types: list[LogicalType] = [LogicalType(id)];
+                let hasNull = variant % 2 == 1;
+                check(types, [numbersOf(19, 7, hasNull)], [numbersOf(14, 4, hasNull)], [comparison], variant >= 2,
+                    id.to_string() + " " + comparison.to_string() + " " + variant.to_string());
+            }
+        }
+    }
+}
+
+@test
+func test_several_conditions() {
+    let types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_INTEGER), LogicalType(LOGICAL_TYPE_ID_VARCHAR)];
+    for (first in COMPARISONS) {
+        for (second in COMPARISONS) {
+            check(types, [numbersOf(12, 5, true), numbersOf(12, 3, false)],
+                [numbersOf(9, 2, false), numbersOf(9, 7, true)], [first, second], false,
+                first.to_string() + " and " + second.to_string());
+        }
+    }
+}
+
+## More pairs than a vector has room for.
+@test
+func test_many_pairs() {
+    let count = if (hasThreads()) { 300 } else { 70 };
+    let types: list[LogicalType] = [LogicalType(LOGICAL_TYPE_ID_BIGINT)];
+    check(types, [numbersOf(count, 7, true)], [numbersOf(count, 4, false)], [EXPRESSION_TYPE_COMPARE_NOTEQUAL], false,
+        "many");
+}

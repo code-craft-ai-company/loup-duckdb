@@ -1,0 +1,815 @@
+@mode(host.dual)
+
+# The hash table of a hash join: the rows of the build side, and a table with linear probing whose entries point to a
+# row of each key. The rows with the same key are a list.
+# Upstream: src/execution/join_hashtable.cpp, src/include/duckdb/execution/join_hashtable.hpp.
+# Looking up rows is in join_hashtable_scan.loup, the rows of the probe side that wait on disk in probe_spill.loup.
+#
+# A row has the keys, the payload, for a RIGHT or OUTER join whether something matches it (`tupleSize` is where), and at
+# `pointerOffset` its hash, which becomes the address of the next row of the list when it goes into the table.
+# Not ported here yet: the lines for the log of physical operators (E03).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, emptyData);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM, EXPRESSION_TYPE_COMPARE_EQUAL,
+    EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, JOIN_TYPE_ANTI, JOIN_TYPE_MARK, JOIN_TYPE_SEMI, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_POINTER, LOGICAL_TYPE_ID_UBIGINT);
+from common.enums.join_type import (propagatesBuildSide);
+from common.enums.memory_tag import (MEMORY_TAG_HASH_TABLE);
+from common.exception import (InternalException);
+from common.numeric import (nextPowerOfTwo);
+from common.radix_partitioning import (MAX_RADIX_BITS, partitionCountOf, RadixPartitionedTupleData);
+from common.row_operations.row_matcher import (RowMatcher);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleDataAppendState);
+from common.types.row.tuple_data_allocator import (rowColumnIsValid);
+from common.types.row.tuple_data_collection import (initializeChunkState, rowFormatsOf, TupleDataCollection);
+from common.types.row.tuple_data_iterator import (TupleDataChunkIterator);
+from common.types.row.tuple_data_layout import (TupleDataLayout, tupleDataLayout);
+from common.types.row.tuple_data_scatter_gather import (formatOf, rowFormatOf);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_ALREADY_PINNED, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED,
+    TupleDataChunkState);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (Vector);
+from common.vector_operations.vector_hash import (combineHashSelected, combineHashVector, hashSelected, hashVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.aggregate_hashtable import (GroupedAggregateHashTable);
+from execution.ht_entry import (rowOfEntry, saltOf, tableEntryOf);
+from execution.memory_configuration import (managerOf);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from os.memory import (compareExchange, fillMemory, load32, load64, store32, store64);
+from planner.filter.bloom_filter import (BloomFilter);
+from planner.joinside import (JoinCondition);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BufferManager);
+
+## INITIAL_RADIX_BITS
+pub const JOIN_INITIAL_RADIX_BITS: int = 4;
+## With 2.0, the table is a quarter to a half full; with 1.5, a third to two thirds.
+const DEFAULT_LOAD_FACTOR: float = 2.0;
+pub const EXTERNAL_LOAD_FACTOR: float = 1.5;
+## MINIMUM_CAPACITY. Upstream leaves out the salts in tables of at most 8192 entries, so in none.
+const LEAST_CAPACITY: int = 16384;
+## The upper 16 bits, those of a salt.
+pub const SALT_MASK: int = -281474976710656;
+
+## LogicalType::HASH
+pub func hashColumnType(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_UBIGINT); }
+pub func pointerType(): LogicalType { return LogicalType(LOGICAL_TYPE_ID_POINTER); }
+
+## correlated_mark_join_info: for a MARK join with the columns of an outer query, how many rows and how many without
+## NULL each group of these has.
+pub class CorrelatedCounts {
+    pub let guard: Lock;
+    ## The types of the columns of the outer query, which are the first keys.
+    pub let types: list[LogicalType];
+    pub let counts: GroupedAggregateHashTable;
+    pub let groups: DataChunk;
+    pub let payload: DataChunk;
+    pub let result: DataChunk;
+
+    ## `aggregates` are count_star() and count(key).
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], keyType: LogicalType,
+        aggregates: list[AggregateObject], resultTypes: list[LogicalType]) {
+        this.guard = Lock();
+        this.types = types;
+        this.counts = GroupedAggregateHashTable(context, types, resultTypes, aggregates);
+        this.groups = DataChunk();
+        this.groups.initializeEmpty(types);
+        this.payload = DataChunk();
+        this.payload.initializeEmpty([keyType]);
+        this.result = DataChunk();
+        this.result.initialize(resultTypes);
+    }
+
+    pub func referenceGroups(keys: DataChunk) {
+        this.groups.setCardinality(keys.count);
+        for (i in 0..this.types.length()) {
+            this.groups.data[i].reference(keys.data[i]);
+        }
+    }
+
+    pub func add(keys: DataChunk) {
+        this.guard.acquire();
+        try {
+            this.referenceGroups(keys);
+            this.payload.setCardinality(keys.count);
+            this.payload.data[0].reference(keys.data[this.types.length()]);
+            this.counts.addChunk(this.groups, this.payload, [0, 1]);
+        } finally {
+            this.guard.release();
+        }
+    }
+
+    pub func combine(other: CorrelatedCounts) {
+        this.guard.acquire();
+        try {
+            this.counts.combine(other.counts);
+        } finally {
+            this.guard.release();
+        }
+    }
+}
+
+## InsertState
+class InsertState {
+    pub let remaining: SelectionVector;
+    pub let toCompare: SelectionVector;
+    pub let matching: SelectionVector;
+    pub let noMatch: SelectionVector;
+    ## The rows in the table that new ones are compared with.
+    pub let rows: Vector;
+    ## The keys of the new rows, for the comparison.
+    pub let keys: DataChunk;
+    pub let keyState: TupleDataChunkState;
+
+    pub func constructor(table: JoinHashTable) {
+        this.remaining = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.toCompare = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.matching = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.noMatch = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.rows = Vector(pointerType());
+        this.keys = DataChunk();
+        let all = table.dataCollection;
+        all.initializeChunk(this.keys, table.equalityColumns);
+        this.keyState = TupleDataChunkState();
+        initializeChunkState(this.keyState, table.layout.types, table.equalityColumns);
+    }
+}
+
+pub class JoinHashTable {
+    pub let context: ClientContextBase;
+    pub let manager: BufferManager;
+    pub let conditions: list[JoinCondition];
+    pub let joinType: int;
+    pub let buildTypes: list[LogicalType];
+    ## The columns of a row that the join gives.
+    pub let outputColumns: list[int];
+    pub let conditionTypes: list[LogicalType];
+    ## The first conditions are those with = or IS NOT DISTINCT FROM; these are their numbers, from 0 on.
+    pub let equalityColumns: list[int];
+    ## Whether NULLs are equal, for each condition.
+    pub let nullsAreEqual: list[bool];
+    pub let layout: TupleDataLayout;
+    pub let equalityMatcher: RowMatcher;
+    ## For the other conditions, if there are any.
+    pub let otherMatcher: RowMatcher?;
+    pub let tupleSize: int;
+    pub let pointerOffset: int;
+    ## Whether some key has more than one row.
+    pub var chainsLongerThanOne: bool = false;
+    ## Whether the rows that have a key already are left out, because only the key matters.
+    let keepsDuplicates: bool;
+    pub var finalized: bool = false;
+    ## Whether a key was NULL.
+    pub var hasNull: bool = false;
+    pub var loadFactor: float = DEFAULT_LOAD_FACTOR;
+    pub var radixBits: int = JOIN_INITIAL_RADIX_BITS;
+    ## The rows come in here (sink_collection), and go on to the other one before the table is made.
+    pub var sinkCollection: RadixPartitionedTupleData;
+    pub var dataCollection: TupleDataCollection;
+    let dataLock: Lock;
+    var entryData: AllocatedData;
+    ## The number of entries, a power of two, and it less one.
+    pub var capacity: int = 0;
+    pub var mask: int = 0;
+    pub var correlated: CorrelatedCounts? = None;
+    pub let bloomFilter: BloomFilter;
+    var wantsBloomFilter: bool = false;
+    ## Which partitions are in the table now, and which are or were.
+    pub let currentPartitions: ValidityMask;
+    pub let completedPartitions: ValidityMask;
+    ## For a build: the views of the columns come from here.
+    let buildChunk: DataChunk;
+    let buildHashes: Vector;
+    let foundColumn: Vector;
+
+    ## `conditions` have those with an equality first, and there is one at least.
+    pub func constructor(context: ClientContextBase, conditions: list[JoinCondition], buildTypes: list[LogicalType],
+        joinType: int, outputColumns: list[int]) {
+        let manager = managerOf(context);
+        var conditionTypes: list[LogicalType] = [];
+        var equalities: list[int] = [];
+        var equalityColumns: list[int] = [];
+        var others: list[int] = [];
+        var otherColumns: list[int] = [];
+        var nullsAreEqual: list[bool] = [];
+        for (i in 0..conditions.length()) {
+            let keyType = conditions[i].left.returnType;
+            let comparison = conditions[i].comparison;
+            conditionTypes.push(keyType);
+            if (comparison == EXPRESSION_TYPE_COMPARE_EQUAL or comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+                equalities.push(comparison);
+                equalityColumns.push(i);
+            } else {
+                others.push(comparison);
+                otherColumns.push(i);
+            }
+            nullsAreEqual.push(comparison == EXPRESSION_TYPE_COMPARE_DISTINCT_FROM
+                or comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM);
+        }
+        let layout = joinLayout(conditionTypes, buildTypes, propagatesBuildSide(joinType));
+        let columns = layout.columnCount();
+        this.context = context;
+        this.manager = manager;
+        this.conditions = conditions;
+        this.joinType = joinType;
+        this.buildTypes = buildTypes;
+        this.outputColumns = outputColumns;
+        this.conditionTypes = conditionTypes;
+        this.equalityColumns = equalityColumns;
+        this.nullsAreEqual = nullsAreEqual;
+        this.layout = layout;
+        this.equalityMatcher = RowMatcher(layout, equalities);
+        this.otherMatcher = matcherOfOthers(layout, others, otherColumns);
+        this.tupleSize = layout.offsets[conditionTypes.length() + buildTypes.length()];
+        this.pointerOffset = layout.offsets[columns - 1];
+        this.keepsDuplicates = conditions.length() != 1
+            or (joinType != JOIN_TYPE_SEMI and joinType != JOIN_TYPE_ANTI and joinType != JOIN_TYPE_MARK);
+        this.sinkCollection = RadixPartitionedTupleData(manager, layout, MEMORY_TAG_HASH_TABLE,
+            JOIN_INITIAL_RADIX_BITS, columns - 1);
+        this.dataCollection = TupleDataCollection(manager, layout, MEMORY_TAG_HASH_TABLE);
+        this.dataLock = Lock();
+        this.entryData = emptyData();
+        this.bloomFilter = BloomFilter();
+        this.currentPartitions = ValidityMask();
+        this.completedPartitions = ValidityMask();
+        this.buildChunk = DataChunk();
+        this.buildChunk.initializeEmpty(layout.types);
+        this.buildHashes = Vector(hashColumnType());
+        this.foundColumn = Vector(LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+        fillMemory(this.foundColumn.data, 0, STANDARD_VECTOR_SIZE);
+        this.resetPartitions();
+    }
+
+    pub func count(): int { return this.dataCollection.count; }
+
+    pub func sizeInBytes(): int { return this.dataCollection.sizeInBytes(); }
+
+    ## The address of the entries.
+    pub func entries(): int { return this.entryData.address; }
+
+    pub safe func setCorrelated(counts: CorrelatedCounts) {
+        let me = this;
+        me.correlated = Some(counts);
+    }
+
+    pub safe func setLoadFactor(factor: float) {
+        let me = this;
+        me.loadFactor = factor;
+    }
+
+    pub safe func setFinalized() {
+        let me = this;
+        me.finalized = true;
+    }
+
+    ## SetBuildBloomFilter
+    pub safe func buildBloomFilter() {
+        let me = this;
+        me.wantsBloomFilter = true;
+    }
+
+    # ---- the rows of the build side
+
+    ## Hash: of the keys that are compared for equality, at the places of their rows.
+    pub func hashKeys(keys: DataChunk, sel: SelectionVector, count: int, hashes: Vector) {
+        let isAll = count == keys.count;
+        for ((i, column) in this.equalityColumns.enumerate()) {
+            let key = keys.data[column];
+            if (i == 0) {
+                if (isAll) {
+                    hashVector(key, hashes, count);
+                } else {
+                    hashSelected(key, hashes, sel, count);
+                }
+            } else if (isAll) {
+                combineHashVector(hashes, key, count);
+            } else {
+                combineHashSelected(hashes, key, sel, count);
+            }
+        }
+    }
+
+    ## PrepareKeys: how many rows can have a match. With fewer than all, `sel` has them. Rows with a NULL in a key cannot
+    ## unless NULLs are equal, but a RIGHT or OUTER join keeps those of its build side.
+    pub func prepareKeys(keys: DataChunk, state: TupleDataChunkState, sel: SelectionVector, isBuildSide: bool): int {
+        var count = keys.count;
+        if ((isBuildSide and propagatesBuildSide(this.joinType)) or this.correlated != None) {
+            return count;
+        }
+        for (i in 0..keys.columnCount()) {
+            if (this.nullsAreEqual[i]) {
+                continue;
+            }
+            let view = formatOf(state, i).unified;
+            if (view.validity.allValid()) {
+                continue;
+            }
+            let selected = if (count == keys.count) { 0 } else { sel.rows };
+            var kept = 0;
+            for (k in 0..count) {
+                let row = selectedRow(selected, k);
+                if (view.isValid(row)) {
+                    sel.set(kept, row);
+                    kept = kept + 1;
+                }
+            }
+            count = kept;
+        }
+        return count;
+    }
+
+    ## Build: takes the rows of a chunk.
+    pub safe func build(state: PartitionedTupleDataAppendState, keys: DataChunk, payload: DataChunk) {
+        let me = this;
+        if (keys.count == 0) {
+            return;
+        }
+        match (me.correlated) {
+            Some(counts) => { counts.add(keys); }
+            None => {}
+        }
+        let chunk = me.buildChunk;
+        for (i in 0..keys.columnCount()) {
+            chunk.data[i].reference(keys.data[i]);
+        }
+        var column = keys.columnCount();
+        for (i in 0..me.buildTypes.length()) {
+            chunk.data[column].reference(payload.data[i]);
+            column = column + 1;
+        }
+        if (propagatesBuildSide(me.joinType)) {
+            chunk.data[column].reference(me.foundColumn);
+            column = column + 1;
+        }
+        let hashes = me.buildHashes;
+        chunk.data[column].reference(hashes);
+        chunk.setCardinality(keys.count);
+        rowFormatsOf(state.chunkState, chunk);
+
+        let sel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let count = me.prepareKeys(keys, state.chunkState, sel, true);
+        if (count < keys.count) {
+            me.hasNull = true;
+        }
+        if (count == 0) {
+            return;
+        }
+        me.hashKeys(keys, sel, count, hashes);
+        chunk.data[column].reference(hashes);
+        let format = rowFormatOf(hashes, chunk.count);
+        state.chunkState.setFormat(column, format);
+        me.sinkCollection.appendUnified(state, chunk, if (count == keys.count) { 0 } else { sel.rows }, count);
+    }
+
+    ## Merge: the rows of another table become part of this one.
+    pub safe func merge(other: JoinHashTable) {
+        let me = this;
+        me.dataLock.acquire();
+        try {
+            me.dataCollection.combine(other.dataCollection);
+            if (me.joinType == JOIN_TYPE_MARK) {
+                me.hasNull = me.hasNull or other.hasNull;
+                match (me.correlated) {
+                    Some(counts) => {
+                        match (other.correlated) {
+                            Some(theirs) => { counts.combine(theirs); }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+        } finally {
+            me.dataLock.release();
+        }
+        me.sinkCollection.combine(other.sinkCollection);
+    }
+
+    ## Unpartition: all rows are to be in the table.
+    pub safe func unpartition() {
+        let me = this;
+        let all = me.sinkCollection.takeUnpartitioned();
+        me.dataCollection = all;
+    }
+
+    # ---- the entries
+
+    ## PointerTableCapacity
+    pub func capacityFor(count: int): int {
+        let wanted = nextPowerOfTwo(((count as float) * this.loadFactor) as int);
+        return if (wanted > LEAST_CAPACITY) { wanted } else { LEAST_CAPACITY };
+    }
+
+    ## PointerTableSize, in bytes
+    pub func entriesSize(count: int): int { return this.capacityFor(count) * 8; }
+
+    ## AllocatePointerTable
+    pub safe func allocateEntries() {
+        let me = this;
+        me.capacity = me.capacityFor(me.count());
+        if (me.capacity >= 281474976710655) {
+            throw InternalException("Hashtable capacity exceeds 48-bit limit (2^48 - 1)");
+        }
+        if (me.wantsBloomFilter) {
+            me.bloomFilter.initialize(me.manager.bufferAllocator(), me.count());
+        }
+        let known = me.entryData.size / 8;
+        if (me.entryData.isSet() and known >= me.capacity) {
+            me.capacity = known;
+        } else {
+            let data = me.manager.bufferAllocator().newData(me.capacity * 8);
+            me.entryData = data;
+        }
+        me.mask = me.capacity - 1;
+    }
+
+    ## InitializePointerTable
+    pub func clearEntries(first: int, end: int) { fillMemory(this.entries() + first * 8, 0, (end - first) * 8); }
+
+    ## Finalize: puts the rows of the chunks from `first` to before `end` into the table. Several threads may do that, if
+    ## `parallel` is set.
+    pub func finalizeChunks(first: int, end: int, parallel: bool) {
+        let hashes = Vector(hashColumnType());
+        let iterator = TupleDataChunkIterator(this.dataCollection, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED, false, first,
+            end);
+        let state = InsertState(this);
+        while (true) {
+            let rows = iterator.rowLocations();
+            let count = iterator.count();
+            for (i in 0..count) {
+                store64(hashes.data + i * 8, load64(load64(rows + i * 8) + this.pointerOffset));
+            }
+            if (this.bloomFilter.isInitialized()) {
+                this.bloomFilter.insertHashes(hashes, count);
+            }
+            this.insertRows(iterator.chunkState(), hashes.data, count, state, parallel);
+            if (not iterator.next()) {
+                break;
+            }
+        }
+    }
+
+    ## The rows whose keys may be in the table, of a RIGHT or OUTER join, which has rows with NULLs.
+    func withoutNullKeys(rows: int, count: int, sel: SelectionVector): int {
+        if (not propagatesBuildSide(this.joinType)) {
+            for (i in 0..count) {
+                sel.set(i, i);
+            }
+            return count;
+        }
+        var kept = 0;
+        for (i in 0..count) {
+            let row = load64(rows + i * 8);
+            var isValid = true;
+            for ((column, areEqual) in this.nullsAreEqual.enumerate()) {
+                if (not areEqual and not rowColumnIsValid(row, column)) {
+                    isValid = false;
+                }
+            }
+            if (isValid) {
+                sel.set(kept, i);
+                kept = kept + 1;
+            }
+        }
+        return kept;
+    }
+
+    ## InsertHashesLoop. `hashes` are at an address, and become the places in the table.
+    safe func insertRows(rowState: TupleDataChunkState, hashes: int, count: int, state: InsertState, parallel: bool) {
+        let me = this;
+        let rows = rowState.rowLocations.data;
+        let salts = Vector(hashColumnType());
+        for (i in 0..count) {
+            let hash = load64(hashes + i * 8);
+            store64(salts.data + i * 8, saltOf(hash));
+            store64(hashes + i * 8, hash & me.mask);
+        }
+        var remaining = me.withoutNullKeys(rows, count, state.remaining);
+        while (remaining > 0) {
+            let compared = me.insertIntoFree(rows, hashes, salts.data, remaining, state, parallel);
+            var others = 0;
+            if (compared > 0) {
+                let same = me.compareKeys(rowState, compared, state);
+                others = compared - same;
+                if (same > 0) {
+                    me.chainsLongerThanOne = true;
+                    if (me.keepsDuplicates) {
+                        me.insertIntoLists(rows, hashes, salts.data, same, state, parallel);
+                    }
+                }
+                for (i in 0..others) {
+                    let row = state.toCompare.get(state.noMatch.get(i));
+                    let place = hashes + row * 8;
+                    store64(place, (load64(place) + 1) & me.mask);
+                    state.remaining.set(i, row);
+                }
+            }
+            remaining = others;
+        }
+    }
+
+    ## Goes to the next entry for each row that is free, which it takes, or that has the same salt. How many rows are of
+    ## the second kind; these are in state.toCompare, and what they have to be compared with in state.rows.
+    func insertIntoFree(rows: int, places: int, salts: int, count: int, state: InsertState, parallel: bool): int {
+        let entries = this.entries();
+        let mask = this.mask;
+        let remaining = state.remaining.rows;
+        let candidates = state.toCompare.rows;
+        let known = state.rows.data;
+        var compared = 0;
+        for (i in 0..count) {
+            let row = load32(remaining + i * 4);
+            let salt = load64(salts + row * 8);
+            var place = load64(places + row * 8);
+            var entry = load64(entries + place * 8);
+            while (entry != 0 and saltOf(entry) != salt) {
+                place = (place + 1) & mask;
+                entry = load64(entries + place * 8);
+            }
+            store64(places + row * 8, place);
+            if (entry == 0) {
+                let address = load64(rows + row * 8);
+                store64(address + this.pointerOffset, 0);
+                let made = tableEntryOf(salt, address);
+                if (parallel) {
+                    entry = compareExchange(entries + place * 8, 0, made);
+                } else {
+                    store64(entries + place * 8, made);
+                }
+            }
+            if (entry != 0) {
+                store32(candidates + compared * 4, row);
+                store64(known + compared * 8, rowOfEntry(entry));
+                compared = compared + 1;
+            }
+        }
+        return compared;
+    }
+
+    ## PerformKeyComparison: which of the rows in state.toCompare have the key of the row in state.rows. Their places in
+    ## it are in state.matching, those of the others in state.noMatch.
+    func compareKeys(rowState: TupleDataChunkState, count: int, state: InsertState): int {
+        state.keys.reset();
+        state.keys.setCardinality(count);
+        state.keyState.resetCastVectors();
+        let everything = SelectionVector();
+        for ((i, column) in this.equalityColumns.enumerate()) {
+            this.dataCollection.gather(rowState.rowLocations, state.toCompare, count, column, state.keys.data[i],
+                everything, state.keyState.castVectors[i]);
+        }
+        rowFormatsOf(state.keyState, state.keys);
+        for (i in 0..count) {
+            state.matching.set(i, i);
+        }
+        return this.equalityMatcher.matchRows(state.keys, state.keyState, state.matching, count, state.rows.data,
+            state.noMatch, 0);
+    }
+
+    ## The rows with a key that is in the table go to the start of its list.
+    func insertIntoLists(rows: int, places: int, salts: int, count: int, state: InsertState, parallel: bool) {
+        let entries = this.entries();
+        for (i in 0..count) {
+            let row = state.toCompare.get(state.matching.get(i));
+            let place = entries + load64(places + row * 8) * 8;
+            let address = load64(rows + row * 8);
+            let made = tableEntryOf(load64(salts + row * 8), address);
+            var entry = load64(place);
+            while (true) {
+                store64(address + this.pointerOffset, rowOfEntry(entry));
+                if (not parallel) {
+                    store64(place, made);
+                    break;
+                }
+                let found = compareExchange(place, entry, made);
+                if (found == entry) {
+                    break;
+                }
+                entry = found;
+            }
+        }
+    }
+
+    # ---- reading all rows
+
+    ## ScanKeyColumn: all values of a column, for vectors with room for them. How many there are.
+    pub func scanKeyColumn(addresses: Vector, result: Vector, column: int): int {
+        if (this.dataCollection.chunkCount() == 0) {
+            return 0;
+        }
+        let iterator = TupleDataChunkIterator(this.dataCollection, PIN_PROPERTIES_KEEP_EVERYTHING_PINNED, false);
+        var count = 0;
+        while (true) {
+            let rows = iterator.rowLocations();
+            for (i in 0..iterator.count()) {
+                store64(addresses.data + count * 8, load64(rows + i * 8));
+                count = count + 1;
+            }
+            if (not iterator.next()) {
+                break;
+            }
+        }
+        if (count > 0) {
+            let everything = SelectionVector();
+            this.dataCollection.gather(addresses, everything, count, column, result, everything);
+        }
+        return count;
+    }
+
+    # ---- partitions, for a build side that does not fit into the memory
+
+    ## InitializePartitionMasks
+    func resetPartitions() {
+        let partitions = partitionCountOf(this.radixBits);
+        safe {
+            this.currentPartitions.initialize(partitions);
+            this.currentPartitions.setAllInvalid(partitions);
+            this.completedPartitions.initialize(partitions);
+            this.completedPartitions.setAllInvalid(partitions);
+        }
+    }
+
+    ## GetTotalSize: the bytes of a table with all partitions, and those and the rows of the largest one.
+    pub func totalSize(tables: list[JoinHashTable]): PartitionedSize {
+        let partitions = partitionCountOf(this.radixBits);
+        var sizes: list[int] = [];
+        var counts: list[int] = [];
+        for (i in 0..partitions) {
+            sizes.push(0);
+            counts.push(0);
+        }
+        for (i in 0..tables.length()) {
+            let rows = tables[i].sinkCollection;
+            rows.addSizesAndCounts(edits: sizes, edits: counts);
+        }
+        var size = 0;
+        var count = 0;
+        var largest = 0;
+        var largestSize = 0;
+        var largestCount = 0;
+        for (i in 0..partitions) {
+            size = size + sizes[i];
+            count = count + counts[i];
+            let whole = sizes[i] + this.entriesSize(counts[i]);
+            if (whole > largest) {
+                largest = whole;
+                largestSize = sizes[i];
+                largestCount = counts[i];
+            }
+        }
+        return PartitionedSize(if (count == 0) { 0 } else { size + this.entriesSize(count) }, largestSize,
+            largestCount);
+    }
+
+    ## GetRemainingSize: of the partitions that were not in the table yet.
+    pub func remainingSize(): int {
+        var size = 0;
+        var count = 0;
+        for (i in 0..partitionCountOf(this.radixBits)) {
+            if (not this.completedPartitions.rowIsValid(i)) {
+                count = count + this.sinkCollection.partitions[i].count;
+                size = size + this.sinkCollection.partitions[i].sizeInBytes();
+            }
+        }
+        return size + this.entriesSize(count);
+    }
+
+    ## SetRepartitionRadixBits: more partitions, so that the largest one takes about a quarter of `most` bytes.
+    pub safe func setRepartitionBits(most: int, largestSize: int, largestCount: int) {
+        let me = this;
+        let mostAdded = MAX_RADIX_BITS - me.radixBits;
+        var added = 1;
+        while (added < mostAdded) {
+            let factor = partitionCountOf(added) as float;
+            let size = (largestSize as float) / factor;
+            let count = ((largestCount as float) / factor) as int;
+            if (size + (me.entriesSize(count) as float) <= (most as float) / 4.0) {
+                break;
+            }
+            added = added + 1;
+        }
+        me.radixBits = me.radixBits + added;
+        me.sinkCollection = me.partitionsWith(me.radixBits);
+        me.resetPartitions();
+    }
+
+    func partitionsWith(radixBits: int): RadixPartitionedTupleData {
+        return RadixPartitionedTupleData(this.manager, this.layout, MEMORY_TAG_HASH_TABLE, radixBits,
+            this.layout.columnCount() - 1);
+    }
+
+    ## Repartition: the rows of this table go into `all`, which has more partitions.
+    pub safe func repartitionInto(all: JoinHashTable) {
+        let me = this;
+        let fresh = me.partitionsWith(all.radixBits);
+        me.sinkCollection.repartition(fresh);
+        me.sinkCollection = fresh;
+        all.merge(me);
+    }
+
+    ## CurrentPartitionCount
+    pub func currentPartitionCount(): int {
+        return this.currentPartitions.countValid(partitionCountOf(this.radixBits));
+    }
+
+    ## FinishedPartitionCount: those before the current ones.
+    pub func finishedPartitionCount(): int {
+        return this.completedPartitions.countValid(partitionCountOf(this.radixBits)) - this.currentPartitionCount();
+    }
+
+    ## Reset: the rows that are in the table are not needed any more.
+    pub safe func reset() {
+        let me = this;
+        me.dataCollection.reset();
+        me.entryData = emptyData();
+        me.currentPartitions.setAllInvalid(partitionCountOf(me.radixBits));
+        me.finalized = false;
+    }
+
+    ## PrepareExternalFinalize: the next partitions, as many as fit into so many bytes; false when all are done.
+    pub safe func prepareExternalFinalize(most: int): bool {
+        let me = this;
+        if (me.finalized) {
+            me.reset();
+        }
+        let partitions = partitionCountOf(me.radixBits);
+        if (me.completedPartitions.checkAllValid(partitions)) {
+            return false;
+        }
+        var waiting: list[int] = [];
+        var sizes: list[int] = [];
+        var least = 9223372036854775807;
+        for (i in 0..partitions) {
+            let rows = me.sinkCollection.partitions[i];
+            let size = rows.sizeInBytes() + me.entriesSize(rows.count);
+            sizes.push(size);
+            if (not me.completedPartitions.rowIsValid(i)) {
+                waiting.push(i);
+                if (size < least) {
+                    least = size;
+                }
+            }
+        }
+        # from small to large, but small differences do not change the order, which saves reads and writes
+        for (i in 1..waiting.length()) {
+            let partition = waiting[i];
+            var k = i;
+            while (k > 0 and sizes[waiting[k - 1]] / least > sizes[partition] / least) {
+                waiting[k] = waiting[k - 1];
+                k = k - 1;
+            }
+            waiting[k] = partition;
+        }
+        var count = 0;
+        var size = 0;
+        for (partition in waiting) {
+            let rows = me.sinkCollection.partitions[partition];
+            let allRows = count + rows.count;
+            let allSize = size + rows.sizeInBytes();
+            if (count > 0 and allSize + me.entriesSize(allRows) > most) {
+                break;
+            }
+            count = allRows;
+            size = allSize;
+            me.currentPartitions.setValid(partition);
+            me.dataCollection.combine(rows);
+            me.completedPartitions.setValid(partition);
+        }
+        return true;
+    }
+}
+
+pub class PartitionedSize {
+    pub let total: int;
+    pub let largestSize: int;
+    pub let largestCount: int;
+
+    pub func constructor(total: int, largestSize: int, largestCount: int) {
+        this.total = total;
+        this.largestSize = largestSize;
+        this.largestCount = largestCount;
+    }
+}
+
+func joinLayout(keyTypes: list[LogicalType], buildTypes: list[LogicalType], hasFound: bool): TupleDataLayout {
+    var types: list[LogicalType] = keyTypes;
+    for (t in buildTypes) {
+        types.push(t);
+    }
+    if (hasFound) {
+        types.push(LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+    }
+    types.push(hashColumnType());
+    return tupleDataLayout(types);
+}
+
+func matcherOfOthers(layout: TupleDataLayout, comparisons: list[int], columns: list[int]): RowMatcher? {
+    if (comparisons.length() == 0) {
+        return None;
+    }
+    let made = RowMatcher(layout, comparisons, columns);
+    return Some(made);
+}

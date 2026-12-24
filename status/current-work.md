@@ -799,4 +799,15 @@
 - Several worker threads need a runtime that counts references atomically (ask A14, drafted):
   `pipelines_test` and `queries_threads_test` are not in the native suite until then.
 - Open: leaks of the statistics propagator in joins; sessions with settings (E09.29, waits for E24); physical EXPLAIN.
-- Next: E11, joins.
+
+## 2026-12-24: Joins, ORDER BY (E11, E12) (cloud session)
+
+- E11: hash joins (in memory, in parts with the probe side spilled, perfect hash joins, Bloom filters and other filters
+  for the scans of the probe side), nested loop, blockwise, positional, cross product, delim joins, EXCEPT, INTERSECT.
+  `docs/design/joins.md`. `join_queries.tsv`: 344 queries with the rows of the reference in its order, natively the same
+  with and without the optimizer and with every hash table in parts.
+- E12: `source/common/sort/` (sorted runs, their merger, the sort), the operators for ORDER BY and Top-N.
+  `order_queries.tsv` has 280 queries. Not run natively yet.
+- Open in E11: the merge joins (E11.15 to E11.20: range, piecewise merge, IE, ASOF), which need the sort. Conditions
+  without an equality go through the nested loop until then.
+- Next: the sort strategies of windows (E12.5, E12.6), the window operators (E12.10 and later).

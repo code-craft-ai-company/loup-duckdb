@@ -1,0 +1,1299 @@
+@mode(host.dual)
+
+# A join with a hash table of its right side.
+# Upstream: src/execution/operator/join/physical_hash_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_hash_join.hpp (docs/design/joins.md).
+# The hash table is in join_hashtable.loup, the filters for the scans of the left side in join_filter_runtime.loup and
+# hash_join_filters.loup.
+# Not ported here yet: the lines for the log of physical operators (E03).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_HASH_JOIN, SINK_COMBINE_RESULT_TYPE_FINISHED,
+    SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_MARK, JOIN_TYPE_SEMI, LOGICAL_TYPE_ID_BIGINT);
+from common.enums.join_type import (propagatesBuildSide);
+from common.exception import (InternalException);
+from common.radix_partitioning import (partitionCountOf);
+from common.types.column.column_data_consumer import (ColumnDataConsumerScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (isIntegralPhysicalType, LogicalType);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleDataAppendState);
+from common.types.row.tuple_data_collection import (initializeChunkState);
+from common.types.row.tuple_data_layout import (tupleDataLayout);
+from common.types.row.tuple_data_states import (TupleDataChunkState);
+from common.types.value import (maximumValue, minimumValue, sqlNull, Value);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.join_hashtable import (CorrelatedCounts, EXTERNAL_LOAD_FACTOR, hashColumnType, JOIN_INITIAL_RADIX_BITS,
+    JoinHashTable);
+from execution.join_hashtable_scan import (JoinProbeState, JoinScan, JoinTableScan);
+from execution.memory_configuration import (managerOf, memoryConfigurationOf, threadsOf);
+from execution.operator.aggregate.aggregate_filter import (aggregateObjectsOf);
+from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedStates);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.operator.join.hash_join_filters import (HashTableFilters);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownInfo);
+from execution.operator.join.join_filter_runtime import (finishFilterKeys, makeFilterStates, pushJoinFilters,
+    sinkFilterKeys);
+from execution.operator.join.perfect_hash_join_executor import (PerfectHashJoin, PerfectHashJoinState);
+from execution.operator.join.physical_join import (PhysicalComparisonJoin, putWithoutRight);
+from execution.physical_operator import (CachingOperatorState, ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState,
+    LocalSinkState, LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from execution.probe_spill import (LocalProbeSpill, probeAndSpill, ProbeSpill);
+from execution.progress_data import (ProgressData);
+from function.aggregate.distributive.count import (countFunction, countStarFunction);
+from function.function_binder import (FunctionBinder);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.interrupt import (InterruptState);
+from parallel.pipeline_event import (BasePipelineEvent, setTask);
+from parallel.task import (EngineTask);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.joinside import (JoinCondition);
+from platform.thread import (AtomicWord);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf);
+from storage.temporary_memory_manager import (TemporaryMemoryState);
+
+## With fewer rows, one thread fills the table.
+const PARALLEL_CONSTRUCT_THRESHOLD: int = 1048576;
+## Nor do several, if so much of the table is one partition: they would all want the same entry.
+const SKEW_SINGLE_THREADED_THRESHOLD: float = 0.33;
+const MINIMUM_ENTRIES_PER_TASK: int = 131072;
+const CHUNKS_PER_TASK: int = 64;
+
+## Some columns of a chunk, and their types (JoinProjectionColumns).
+class ProjectedColumns {
+    pub var places: list[int] = [];
+    pub var types: list[LogicalType] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(place: int, t: LogicalType) {
+        let me = this;
+        me.places.push(place);
+        me.types.push(t);
+    }
+}
+
+# ---- what the sink keeps
+
+class HashJoinGlobalSink : GlobalSinkState {
+    pub let context: ClientContextBase;
+    pub let threads: int;
+    pub let memory: TemporaryMemoryState;
+    pub let table: JoinHashTable;
+    ## While a perfect hash join is possible.
+    pub var perfect: PerfectHashJoin?;
+    pub let activeLocals: AtomicWord;
+    ## Whether not all partitions fit into the memory.
+    pub var isExternal: bool = false;
+    pub var totalSize: int = 0;
+    pub var largestSize: int = 0;
+    pub var largestCount: int = 0;
+    pub var probeSideRequirement: int = 0;
+    pub var localTables: list[JoinHashTable] = [];
+    ## The columns of the left side and the hash of its keys.
+    pub let probeTypes: list[LogicalType];
+    var spill: ProbeSpill? = None;
+    ## The smallest and largest keys, if anyone wants them.
+    pub let filterStates: GlobalUngroupedStates?;
+    ## The bloom filters that wait for the end of the build.
+    var filters: HashTableFilters? = None;
+
+    pub func constructor(context: ClientContextBase, table: JoinHashTable, perfect: PerfectHashJoin,
+        probeTypes: list[LogicalType], filterStates: GlobalUngroupedStates?) {
+        super();
+        let manager = managerOf(context);
+        let configuration = memoryConfigurationOf(context);
+        this.context = context;
+        this.threads = threadsOf(context);
+        this.memory = manager.temporaryMemory().register(configuration);
+        this.table = table;
+        this.perfect = Some(perfect);
+        this.activeLocals = AtomicWord();
+        this.probeTypes = probeTypes;
+        this.filterStates = filterStates;
+    }
+
+    pub safe func dropPerfect() {
+        let me = this;
+        me.perfect = None;
+    }
+
+    pub safe func setFilters(filters: HashTableFilters) {
+        let me = this;
+        me.filters = Some(filters);
+    }
+
+    pub func pushBloomFilters() {
+        match (this.filters) {
+            Some(filters) => { filters.pushBloomFilters(); }
+            None => {}
+        }
+    }
+
+    pub safe func setExternal(isExternal: bool) {
+        let me = this;
+        me.isExternal = isExternal;
+    }
+
+    pub safe func addLocalTable(table: JoinHashTable) {
+        let me = this;
+        me.localTables.push(table);
+    }
+
+    pub safe func setLocalTables(tables: list[JoinHashTable]) {
+        let me = this;
+        me.localTables = tables;
+    }
+
+    pub func mergeLocalTables() {
+        for (i in 0..this.localTables.length()) {
+            this.table.merge(this.localTables[i]);
+        }
+        this.setLocalTables([]);
+    }
+
+    ## How large the table would be with the rows of all threads.
+    pub safe func measure() {
+        let me = this;
+        let size = me.table.totalSize(me.localTables);
+        me.totalSize = size.total;
+        me.largestSize = size.largestSize;
+        me.largestCount = size.largestCount;
+    }
+
+    pub safe func setProbeSideRequirement(size: int) {
+        let me = this;
+        me.probeSideRequirement = size;
+    }
+
+    ## The bytes of the largest partition with its entries.
+    pub func largestTableSize(): int { return this.largestSize + this.table.entriesSize(this.largestCount); }
+
+    ## What is left of the reservation for the table.
+    pub func sizeForTable(): int { return this.memory.reservation() - this.probeSideRequirement; }
+
+    ## KeysAreSkewed
+    pub func isSkewed(): bool {
+        return (this.largestTableSize() as float) > SKEW_SINGLE_THREADED_THRESHOLD * (this.totalSize as float);
+    }
+
+    ## FinalizeSingleThreaded
+    pub func isFinishedByOne(considersSkew: bool): bool {
+        if (this.threads == 1) {
+            return true;
+        }
+        if (this.context.verifyParallelism()) {
+            return false;
+        }
+        return this.table.count() < PARALLEL_CONSTRUCT_THRESHOLD or (considersSkew and this.isSkewed());
+    }
+
+    ## ScheduleFinalize
+    pub func scheduleFinalize(pipeline: Pipeline, event: Event) {
+        if (this.table.count() == 0) {
+            this.table.setFinalized();
+            return;
+        }
+        this.table.allocateEntries();
+        let clearing = HashJoinTableInitEvent(pipeline, this);
+        event.insertEvent(clearing);
+        let filling = HashJoinFinalizeEvent(pipeline, this);
+        clearing.insertEvent(filling);
+    }
+
+    ## InitializeProbeSpill
+    pub safe func startSpill(): ProbeSpill {
+        let me = this;
+        me.acquire();
+        try {
+            match (me.spill) {
+                Some(known) => { return known; }
+                None => {}
+            }
+            let made = ProbeSpill(me.table, me.context, me.probeTypes);
+            me.spill = Some(made);
+            return made;
+        } finally {
+            me.release();
+        }
+    }
+
+    pub func probeSpill(): ProbeSpill? { return this.spill; }
+}
+
+class HashJoinLocalSink : LocalSinkState {
+    pub let append: PartitionedTupleDataAppendState;
+    pub let executor: ExpressionExecutor;
+    pub let keys: DataChunk;
+    pub let payload: DataChunk;
+    pub let table: JoinHashTable;
+    pub let filterStates: UngroupedStates?;
+
+    pub func constructor(table: JoinHashTable, filterStates: UngroupedStates?) {
+        super();
+        this.append = PartitionedTupleDataAppendState();
+        table.sinkCollection.initializeAppend(this.append);
+        this.executor = sideExecutor(table.conditions, false, table.context);
+        this.keys = DataChunk();
+        this.keys.initialize(table.conditionTypes);
+        this.payload = DataChunk();
+        this.payload.initializeEmpty(table.buildTypes);
+        this.table = table;
+        this.filterStates = filterStates;
+    }
+}
+
+# ---- the end of the build
+
+## HashJoinTableInitEvent
+class HashJoinTableInitEvent : BasePipelineEvent {
+    let sink: HashJoinGlobalSink;
+
+    pub func constructor(pipeline: Pipeline, sink: HashJoinGlobalSink) {
+        super(pipeline);
+        this.sink = sink;
+    }
+
+    pub override func schedule(): void {
+        let entries = this.sink.table.capacity;
+        if (this.sink.isFinishedByOne(false)) {
+            let task = HashJoinTableInitTask(this, this.sink, 0, entries);
+            setTask(this, task);
+            return;
+        }
+        # four times as many tasks as threads, but none too small
+        var perTask = entries / this.sink.threads / 4;
+        if (perTask < MINIMUM_ENTRIES_PER_TASK) {
+            perTask = MINIMUM_ENTRIES_PER_TASK;
+        }
+        var tasks: list[EngineTask] = [];
+        var first = 0;
+        while (first < entries) {
+            let end = if (first + perTask < entries) { first + perTask } else { entries };
+            let task = HashJoinTableInitTask(this, this.sink, first, end);
+            tasks.push(task);
+            first = end;
+        }
+        this.setTasks(tasks);
+    }
+}
+
+class HashJoinTableInitTask : EventTask {
+    let sink: HashJoinGlobalSink;
+    let first: int;
+    let end: int;
+
+    pub func constructor(event: Event, sink: HashJoinGlobalSink, first: int, end: int) {
+        super(event, true);
+        this.sink = sink;
+        this.first = first;
+        this.end = end;
+    }
+
+    pub override func taskType(): string { return "HashJoinTableInitTask"; }
+
+    pub override func executeTask(mode: int): int {
+        this.sink.table.clearEntries(this.first, this.end);
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
+
+## HashJoinFinalizeEvent
+class HashJoinFinalizeEvent : BasePipelineEvent {
+    let sink: HashJoinGlobalSink;
+
+    pub func constructor(pipeline: Pipeline, sink: HashJoinGlobalSink) {
+        super(pipeline);
+        this.sink = sink;
+    }
+
+    pub override func schedule(): void {
+        let chunks = this.sink.table.dataCollection.chunkCount();
+        if (this.sink.isFinishedByOne(true)) {
+            let task = HashJoinFinalizeTask(this, this.sink, 0, chunks, false);
+            setTask(this, task);
+            return;
+        }
+        let perTask = if (this.sink.context.verifyParallelism()) { 1 } else { CHUNKS_PER_TASK };
+        var tasks: list[EngineTask] = [];
+        var first = 0;
+        while (first < chunks) {
+            let end = if (first + perTask < chunks) { first + perTask } else { chunks };
+            let task = HashJoinFinalizeTask(this, this.sink, first, end, true);
+            tasks.push(task);
+            first = end;
+        }
+        this.setTasks(tasks);
+    }
+
+    pub override func finishEvent() {
+        this.sink.table.setFinalized();
+        this.sink.pushBloomFilters();
+    }
+}
+
+class HashJoinFinalizeTask : EventTask {
+    let sink: HashJoinGlobalSink;
+    let first: int;
+    let end: int;
+    let isParallel: bool;
+
+    pub func constructor(event: Event, sink: HashJoinGlobalSink, first: int, end: int, isParallel: bool) {
+        super(event, true);
+        this.sink = sink;
+        this.first = first;
+        this.end = end;
+        this.isParallel = isParallel;
+    }
+
+    pub override func taskType(): string { return "HashJoinFinalizeTask"; }
+
+    pub override func executeTask(mode: int): int {
+        this.sink.table.finalizeChunks(this.first, this.end, this.isParallel);
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
+
+## HashJoinRepartitionEvent: the rows of all threads go into more partitions.
+class HashJoinRepartitionEvent : BasePipelineEvent {
+    let sink: HashJoinGlobalSink;
+    let probeTypes: list[LogicalType];
+
+    pub func constructor(pipeline: Pipeline, sink: HashJoinGlobalSink, probeTypes: list[LogicalType]) {
+        super(pipeline);
+        this.sink = sink;
+        this.probeTypes = probeTypes;
+    }
+
+    pub override func schedule(): void {
+        let tables = this.sink.localTables;
+        let blockSize = this.sink.table.manager.usualBlockSize();
+        var size = 0;
+        var count = 0;
+        for (i in 0..tables.length()) {
+            size = size + tables[i].sinkCollection.sizeInBytes();
+            count = count + tables[i].sinkCollection.count;
+        }
+        let blocks = (size + blockSize - 1) / blockSize;
+        let rowsPerBlock = count / blocks;
+        let blocksPerVector = atLeast(STANDARD_VECTOR_SIZE / rowsPerBlock, 2);
+        # about 8 blocks for each partition and thread, 4 to read and 4 to write
+        let factor = partitionCountOf(this.sink.table.radixBits - JOIN_INITIAL_RADIX_BITS);
+        let threadMemory = 2 * blocksPerVector * factor * blockSize;
+        let threads = atLeast(this.sink.memory.reservation() / threadMemory, 1);
+        var left: list[JoinHashTable] = [];
+        for (i in 0..tables.length()) {
+            let table = tables[i];
+            if (i < threads) {
+                left.push(table);
+            } else {
+                left[i % threads].merge(table);
+            }
+        }
+        this.sink.setLocalTables(left);
+        var tasks: list[EngineTask] = [];
+        for (i in 0..left.length()) {
+            let table = left[i];
+            let task = HashJoinRepartitionTask(this, this.sink, table);
+            tasks.push(task);
+        }
+        this.setTasks(tasks);
+    }
+
+    pub override func finishEvent() {
+        let sink = this.sink;
+        sink.setLocalTables([]);
+        # the smallest partition is what has to fit now
+        sink.measure();
+        let requirement = partitioningSpace(sink.context, this.probeTypes, sink.table.radixBits, sink.threads);
+        sink.setProbeSideRequirement(requirement);
+        sink.memory.setMinimumReservation(sink.largestTableSize() + requirement);
+        sink.memory.updateReservation(memoryConfigurationOf(sink.context));
+        sink.table.prepareExternalFinalize(sink.sizeForTable());
+        sink.scheduleFinalize(this.pipeline, this);
+    }
+}
+
+class HashJoinRepartitionTask : EventTask {
+    let sink: HashJoinGlobalSink;
+    let table: JoinHashTable;
+
+    pub func constructor(event: Event, sink: HashJoinGlobalSink, table: JoinHashTable) {
+        super(event, true);
+        this.sink = sink;
+        this.table = table;
+    }
+
+    pub override func taskType(): string { return "HashJoinRepartitionTask"; }
+
+    pub override func executeTask(mode: int): int {
+        this.table.repartitionInto(this.sink.table);
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
+
+func atLeast(n: int, least: int): int { return if (n < least) { least } else { n }; }
+
+## GetPartitioningSpaceRequirement: what the threads need to write rows of these types into partitions.
+func partitioningSpace(context: ClientContextBase, types: list[LogicalType], radixBits: int, threads: int): int {
+    let manager = managerOf(context);
+    let layout = tupleDataLayout(types);
+    let rowsPerBlock = atLeast(manager.usualBlockSize() / layout.rowWidth, 1);
+    var blocks = (STANDARD_VECTOR_SIZE + rowsPerBlock) / rowsPerBlock + 1;
+    if (not layout.allConstant) {
+        blocks = blocks + 2;
+    }
+    return threads * partitionCountOf(radixBits) * blocks * manager.usualBlockAllocSize();
+}
+
+# ---- the operator
+
+class HashJoinOperatorState : CachingOperatorState {
+    pub let keys: DataChunk;
+    pub let left: DataChunk;
+    pub let executor: ExpressionExecutor;
+    pub let scan: JoinScan;
+    pub let probe: JoinProbeState;
+    pub let perfect: PerfectHashJoinState?;
+    ## For rows that wait for their partition.
+    pub let spill: LocalProbeSpill?;
+    pub let spilled: DataChunk;
+
+    pub func constructor(sink: HashJoinGlobalSink, leftTypes: list[LogicalType], perfect: PerfectHashJoinState?,
+        spill: LocalProbeSpill?) {
+        super();
+        let table = sink.table;
+        let keyState = TupleDataChunkState();
+        initializeChunkState(keyState, table.conditionTypes, []);
+        this.keys = DataChunk();
+        this.keys.initialize(table.conditionTypes);
+        this.left = DataChunk();
+        this.left.initializeEmpty(leftTypes);
+        this.executor = sideExecutor(table.conditions, true, table.context);
+        this.scan = JoinScan(table, keyState);
+        this.probe = JoinProbeState();
+        this.perfect = perfect;
+        this.spill = spill;
+        this.spilled = DataChunk();
+        if (spill != None) {
+            this.spilled.initialize(sink.probeTypes);
+        }
+    }
+}
+
+pub class PhysicalHashJoin : PhysicalComparisonJoin {
+    ## What the join gives of the left side.
+    let left: ProjectedColumns;
+    ## What is stored of the right side besides the keys, and what the join gives of a row of the hash table.
+    let payload: ProjectedColumns;
+    let right: ProjectedColumns;
+    ## The columns of the outer query, for a correlated MARK join.
+    let delimTypes: list[LogicalType];
+    ## The statistics of the first condition's sides.
+    let joinStats: list[BaseStatistics];
+
+    ## Empty projection maps stand for all columns.
+    pub func constructor(types: list[LogicalType], left: PhysicalOperator, right: PhysicalOperator,
+        conditions: list[JoinCondition], joinType: int, leftMap: list[int], rightMap: list[int],
+        delimTypes: list[LogicalType], estimatedCardinality: int, filterPushdown: JoinFilterPushdownInfo?,
+        joinStats: list[BaseStatistics] = []) {
+        super(PHYSICAL_OPERATOR_TYPE_HASH_JOIN, types, conditions, joinType, estimatedCardinality, filterPushdown);
+        this.left = ProjectedColumns();
+        this.payload = ProjectedColumns();
+        this.right = ProjectedColumns();
+        this.delimTypes = delimTypes;
+        this.joinStats = joinStats;
+        this.addChild(left);
+        this.addChild(right);
+        for (place in chosenOf(leftMap, left.types.length())) {
+            this.left.add(place, left.types[place]);
+        }
+        if (joinType != JOIN_TYPE_ANTI and joinType != JOIN_TYPE_SEMI and joinType != JOIN_TYPE_MARK) {
+            this.chooseRight(chosenOf(rightMap, right.types.length()), right.types);
+        }
+    }
+
+    ## A column that is a key is not stored twice.
+    func chooseRight(places: list[int], types: list[LogicalType]) {
+        let keys = this.conditions.length();
+        for (place in places) {
+            var key = -1;
+            for (i in 0..keys) {
+                let side = this.conditions[i].right;
+                if (key < 0 and side instanceof BoundReferenceExpression) {
+                    let reference: BoundReferenceExpression = side as BoundReferenceExpression;
+                    if (reference.index == place) {
+                        key = i;
+                    }
+                }
+            }
+            if (key < 0) {
+                key = keys + this.payload.places.length();
+                this.payload.add(place, types[place]);
+            }
+            this.right.add(key, types[place]);
+        }
+    }
+
+    ## InitializeHashTable
+    func makeTable(context: ClientContextBase): JoinHashTable {
+        let table = JoinHashTable(context, this.conditions, this.payload.types, this.joinType, this.right.places);
+        if (this.joinType == JOIN_TYPE_MARK and this.delimTypes.length() > 0
+            and this.delimTypes.length() + 1 == this.conditions.length()) {
+            let counts = this.makeCounts(context);
+            table.setCorrelated(counts);
+        }
+        return table;
+    }
+
+    ## For ANY with columns of the outer query: how many rows and how many without NULL each group has. Without rows the
+    ## result is false even if the comparison is NULL, and with a NULL among them false becomes NULL.
+    func makeCounts(context: ClientContextBase): CorrelatedCounts {
+        let binder = FunctionBinder(context);
+        let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        let starFunction = countStarFunction();
+        let star: Expression = binder.bindAggregateFunction(starFunction, []);
+        let function = countFunction();
+        let argument: Expression = BoundReferenceExpression("", bigint, 0);
+        let count: Expression = binder.bindAggregateFunction(function, [argument]);
+        let aggregates = aggregateObjectsOf([star, count]);
+        let keyType = this.conditions[this.delimTypes.length()].left.returnType;
+        return CorrelatedCounts(context, this.delimTypes, keyType, aggregates, [bigint, bigint]);
+    }
+
+    # ---- sink
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let table = this.makeTable(context);
+        let perfect = PerfectHashJoin(table, this.children[1].types, this.right.types);
+        let isPerfect = this.isPerfectByStatistics(perfect);
+        var filterStates: GlobalUngroupedStates? = None;
+        match (this.filterPushdown) {
+            Some(info) => {
+                # without a scan the keys are only looked at for a perfect hash join, and that is known already
+                if (info.probeInfo.length() > 0 or not isPerfect) {
+                    let made = makeFilterStates(info);
+                    filterStates = Some(made);
+                }
+            }
+            None => {}
+        }
+        var probeTypes = this.children[0].types;
+        probeTypes.push(hashColumnType());
+        let out = HashJoinGlobalSink(context, table, perfect, probeTypes, filterStates);
+        out.setExternal(context.forceExternal());
+        return out;
+    }
+
+    func isPerfectByStatistics(perfect: PerfectHashJoin): bool {
+        if (this.conditions.length() != 1 or this.joinStats.length() < 2) {
+            return false;
+        }
+        let stats = this.joinStats[1];
+        return isIntegralPhysicalType(stats.valueType.internalType()) and hasMinMax(stats)
+            and perfect.canUse(minOf(stats), maxOf(stats));
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        let table = this.makeTable(context.client);
+        var filterStates: UngroupedStates? = None;
+        match (all.filterStates) {
+            Some(states) => {
+                let made = states.makeLocal();
+                filterStates = Some(made);
+            }
+            None => {}
+        }
+        all.activeLocals.add(1);
+        return HashJoinLocalSink(table, filterStates);
+    }
+
+    func sinkKeys(keys: DataChunk, states: UngroupedStates) {
+        match (this.filterPushdown) {
+            Some(info) => { sinkFilterKeys(info, keys, states); }
+            None => {}
+        }
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: HashJoinLocalSink = input.localState as HashJoinLocalSink;
+        local.keys.reset();
+        local.executor.execute(chunk, local.keys);
+        match (local.filterStates) {
+            Some(states) => { this.sinkKeys(local.keys, states); }
+            None => {}
+        }
+        if (this.payload.places.length() == 0) {
+            local.payload.setCardinality(chunk.count);
+        } else {
+            local.payload.referenceColumns(chunk, this.payload.places);
+        }
+        local.table.build(local.append, local.keys, local.payload);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: HashJoinGlobalSink = input.globalState as HashJoinGlobalSink;
+        let local: HashJoinLocalSink = input.localState as HashJoinLocalSink;
+        local.table.sinkCollection.flushAppendState(local.append);
+        all.acquire();
+        try {
+            all.addLocalTable(local.table);
+            if (all.localTables.length() == all.activeLocals.load()) {
+                # nothing until prepareFinalize
+                all.memory.setZero();
+            }
+            match (all.filterStates) {
+                Some(states) => {
+                    match (local.filterStates) {
+                        Some(own) => { states.combine(own, false); }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        } finally {
+            all.release();
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func prepareFinalize(context: ClientContextBase, state: GlobalSinkState) {
+        let all: HashJoinGlobalSink = state as HashJoinGlobalSink;
+        let leftTypes = this.children[0].types;
+        all.measure();
+        let requirement = partitioningSpace(context, leftTypes, all.table.radixBits, all.threads);
+        all.setProbeSideRequirement(requirement);
+        all.memory.setMinimumReservation(all.largestTableSize() + requirement);
+        all.memory.setMaterializationPenalty(tupleDataLayout(leftTypes).rowWidth);
+        all.memory.setRemainingSize(all.totalSize);
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: HashJoinGlobalSink = state as HashJoinGlobalSink;
+        let table = all.table;
+        let configuration = memoryConfigurationOf(context);
+        all.memory.updateReservation(configuration);
+        all.setExternal(all.memory.reservation() < all.totalSize);
+        if (all.isExternal) {
+            # a fuller table may fit after all
+            table.setLoadFactor(EXTERNAL_LOAD_FACTOR);
+            let size = table.totalSize(all.localTables);
+            if (size.total < all.memory.reservation()) {
+                all.memory.setMinimumReservation(size.total);
+                all.memory.setSizeAndReserve(configuration, size.total);
+                all.measure();
+                all.setExternal(false);
+            }
+        }
+        if (all.isExternal) {
+            this.finalizeExternal(pipeline, event, all);
+            return SINK_FINALIZE_TYPE_READY;
+        }
+        all.mergeLocalTables();
+        table.unpartition();
+        this.finalizeInMemory(pipeline, event, all);
+        if (table.count() == 0 and this.isEmptyWithoutRight()) {
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    func finalizeExternal(pipeline: Pipeline, event: Event, all: HashJoinGlobalSink) {
+        let table = all.table;
+        all.dropPerfect();
+        let largest = all.largestTableSize();
+        # more partitions do not help if nearly everything is in one
+        let isVerySkewed = (largest as float) >= 0.8 * (all.totalSize as float);
+        if (not isVerySkewed and largest + all.probeSideRequirement > all.memory.reservation()) {
+            table.setRepartitionBits(all.memory.reservation(), all.largestSize, all.largestCount);
+            let next = HashJoinRepartitionEvent(pipeline, all, this.types);
+            event.insertEvent(next);
+            return;
+        }
+        all.mergeLocalTables();
+        table.prepareExternalFinalize(all.sizeForTable());
+        all.scheduleFinalize(pipeline, event);
+    }
+
+    func finalizeInMemory(pipeline: Pipeline, event: Event, all: HashJoinGlobalSink) {
+        let table = all.table;
+        let extremes = this.finishKeys(all);
+        var low: Value = sqlNull();
+        var high: Value = sqlNull();
+        let keyType = this.conditions[0].right.returnType;
+        match (extremes) {
+            Some(chunk) => {
+                low = chunk.getValue(0, 0);
+                high = chunk.getValue(1, 0);
+            }
+            None => {
+                if (isIntegralPhysicalType(keyType.internalType())) {
+                    low = minimumValue(keyType);
+                    high = maximumValue(keyType);
+                }
+            }
+        }
+        var isPerfect = false;
+        match (all.perfect) {
+            Some(perfect) => { isPerfect = perfect.canUse(low, high) and perfect.build(); }
+            None => {}
+        }
+        match (extremes) {
+            Some(chunk) => { this.pushFilters(all, chunk, isPerfect); }
+            None => {}
+        }
+        if (not isPerfect) {
+            all.dropPerfect();
+            all.scheduleFinalize(pipeline, event);
+        }
+    }
+
+    func finishKeys(all: HashJoinGlobalSink): DataChunk? {
+        match (all.filterStates) {
+            Some(states) => {
+                match (this.filterPushdown) {
+                    Some(info) => {
+                        if (all.table.count() > 0) {
+                            let made = finishFilterKeys(info, states);
+                            return Some(made);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return None;
+    }
+
+    func pushFilters(all: HashJoinGlobalSink, extremes: DataChunk, isPerfect: bool) {
+        match (this.filterPushdown) {
+            Some(info) => {
+                let filters = HashTableFilters(info, all.table, this.children[0].estimatedCardinality, isPerfect);
+                pushJoinFilters(info, this.conditions, extremes, Some(filters));
+                all.setFilters(filters);
+            }
+            None => {}
+        }
+    }
+
+    # ---- operator
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        var perfect: PerfectHashJoinState? = None;
+        match (all.perfect) {
+            Some(join) => {
+                let made = join.makeState();
+                perfect = Some(made);
+            }
+            None => {}
+        }
+        var spill: LocalProbeSpill? = None;
+        if (all.isExternal) {
+            let made = all.startSpill().registerThread();
+            spill = Some(made);
+        }
+        return HashJoinOperatorState(all, this.left.types, perfect, spill);
+    }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: HashJoinOperatorState = state as HashJoinOperatorState;
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        let table = all.table;
+        if (table.count() == 0) {
+            if (this.isEmptyWithoutRight()) {
+                return OPERATOR_RESULT_TYPE_FINISHED;
+            }
+            own.left.referenceColumns(input, this.left.places);
+            putWithoutRight(this.joinType, table.hasNull, own.left, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        match (all.perfect) {
+            Some(join) => {
+                own.left.referenceColumns(input, this.left.places);
+                match (own.perfect) {
+                    Some(probe) => { join.probe(input, own.left, chunk, probe); }
+                    None => {}
+                }
+                return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+            }
+            None => {}
+        }
+        if (own.scan.isNull) {
+            own.keys.reset();
+            own.executor.execute(input, own.keys);
+            match (own.spill) {
+                Some(spill) => {
+                    probeAndSpill(own.scan, table, own.keys, own.probe, input, spill, own.spilled);
+                }
+                None => { own.scan.probe(own.keys, own.probe); }
+            }
+        }
+        own.left.referenceColumns(input, this.left.places);
+        own.scan.next(own.keys, own.left, chunk);
+        if (own.scan.isExhausted() and chunk.count == 0) {
+            own.scan.setDone();
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    # ---- source: the partitions that did not fit, and the rows of the right side without a match
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        return HashJoinGlobalSource(all, this.children[0].estimatedCardinality, this.isEmptyWithoutRight());
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        return HashJoinLocalSource(all, this.left.types, this.left.places);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        let source: HashJoinGlobalSource = input.globalState as HashJoinGlobalSource;
+        let local: HashJoinLocalSource = input.localState as HashJoinLocalSource;
+        if (not all.isExternal and not propagatesBuildSide(this.joinType)) {
+            source.finishEarly();
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        source.start();
+        # a call without rows would be taken for the end, so this goes on until there are some
+        while (source.stageNow() != STAGE_DONE and chunk.count == 0) {
+            if (not local.isFinished() or source.assignTask(local)) {
+                local.run(source, chunk);
+            } else {
+                let result = source.moveOn(input.interrupt);
+                if (result != SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT) {
+                    return result;
+                }
+            }
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let kept = this.sinkState();
+        let all: HashJoinGlobalSink = kept as HashJoinGlobalSink;
+        let source: HashJoinGlobalSource = globalState as HashJoinGlobalSource;
+        if (not all.isExternal) {
+            if (propagatesBuildSide(this.joinType)) {
+                return ProgressData(source.scanDone.load() as float, source.scanCount.load() as float);
+            }
+            return ProgressData(0.0, 1.0);
+        }
+        var done = all.table.finishedPartitionCount() as float;
+        let chunks = source.probeCount.load();
+        if (chunks != 0) {
+            # the part of this round that is done, for each of its partitions
+            let part = (source.probeDone.load() as float) / (chunks as float);
+            done = done + part * (all.table.currentPartitionCount() as float);
+        }
+        return ProgressData(done, partitionCountOf(all.table.radixBits) as float);
+    }
+}
+
+func chosenOf(map: list[int], count: int): list[int] {
+    if (map.length() > 0) {
+        return map;
+    }
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(i);
+    }
+    return out;
+}
+
+# ---- the source
+
+## HashJoinSourceStage
+const STAGE_INIT: int = 0;
+const STAGE_BUILD: int = 1;
+const STAGE_PROBE: int = 2;
+const STAGE_SCAN_TABLE: int = 3;
+const STAGE_DONE: int = 4;
+
+class HashJoinGlobalSource : GlobalSourceState {
+    let sink: HashJoinGlobalSink;
+    let probeRows: int;
+    let isEmptyWithoutRight: bool;
+    let chunksPerThread: int;
+    let stage: AtomicWord;
+    ## The chunks of the table that are to be filled: the next one, all, those that are done, and how many a task has.
+    var buildNext: int = 0;
+    var buildCount: int = 0;
+    var buildDone: int = 0;
+    var buildPerTask: int = 1;
+    pub let probeCount: AtomicWord;
+    pub let probeDone: AtomicWord;
+    var scanNext: int = 0;
+    var scanPerTask: int = 1;
+    pub let scanCount: AtomicWord;
+    pub let scanDone: AtomicWord;
+
+    pub func constructor(sink: HashJoinGlobalSink, probeRows: int, isEmptyWithoutRight: bool) {
+        super();
+        this.sink = sink;
+        this.probeRows = probeRows;
+        this.isEmptyWithoutRight = isEmptyWithoutRight;
+        this.chunksPerThread = if (sink.context.verifyParallelism()) { 1 } else { 120 };
+        this.stage = AtomicWord(STAGE_INIT);
+        this.probeCount = AtomicWord();
+        this.probeDone = AtomicWord();
+        this.scanCount = AtomicWord();
+        this.scanDone = AtomicWord();
+    }
+
+    pub func stageNow(): int { return this.stage.load(); }
+
+    pub override func maxThreads(): int {
+        var count = 0;
+        if (this.sink.probeSpill() != None) {
+            count = this.probeRows;
+        } else if (propagatesBuildSide(this.sink.table.joinType)) {
+            count = this.sink.table.count();
+        } else {
+            return 0;
+        }
+        return count / (STANDARD_VECTOR_SIZE * this.chunksPerThread);
+    }
+
+    ## Nothing is left to do: the table can go.
+    pub func finishEarly() {
+        this.acquire();
+        try {
+            if (this.stage.load() != STAGE_DONE) {
+                this.stage.store(STAGE_DONE);
+                this.sink.table.reset();
+                this.sink.memory.setZero();
+            }
+        } finally {
+            this.release();
+        }
+    }
+
+    ## Initialize
+    pub func start() {
+        if (this.stage.load() != STAGE_INIT) {
+            return;
+        }
+        this.acquire();
+        try {
+            if (this.stage.load() == STAGE_INIT) {
+                match (this.sink.probeSpill()) {
+                    Some(spill) => { spill.finishThreads(); }
+                    None => {}
+                }
+                this.stage.store(STAGE_PROBE);
+                this.prepareNextStage();
+            }
+        } finally {
+            this.release();
+        }
+    }
+
+    ## TryPrepareNextStage, with the lock: whether there is a new one.
+    safe func prepareNextStage(): bool {
+        let me = this;
+        let now = me.stage.load();
+        if (now == STAGE_BUILD and me.buildDone == me.buildCount) {
+            me.sink.table.setFinalized();
+            me.prepareProbe();
+            return true;
+        }
+        if (now == STAGE_PROBE and me.probeDone.load() == me.probeCount.load()) {
+            if (propagatesBuildSide(me.sink.table.joinType)) {
+                me.prepareScan();
+            } else {
+                me.prepareBuild();
+            }
+            return true;
+        }
+        if (now == STAGE_SCAN_TABLE and me.scanDone.load() == me.scanCount.load()) {
+            me.prepareBuild();
+            return true;
+        }
+        return false;
+    }
+
+    ## PrepareBuild: the next partitions.
+    safe func prepareBuild() {
+        let me = this;
+        let sink = me.sink;
+        let table = sink.table;
+        let remaining = table.remainingSize() + sink.probeSideRequirement;
+        sink.memory.setSizeAndReserve(memoryConfigurationOf(sink.context), remaining);
+        if (not sink.isExternal or not table.prepareExternalFinalize(sink.sizeForTable())) {
+            me.stage.store(STAGE_DONE);
+            sink.memory.setZero();
+            return;
+        }
+        let chunks = table.dataCollection.chunkCount();
+        if (table.count() == 0 and me.isEmptyWithoutRight) {
+            me.prepareBuild();
+            return;
+        }
+        me.buildNext = 0;
+        me.buildCount = chunks;
+        me.buildDone = 0;
+        if (sink.context.verifyParallelism()) {
+            me.buildPerTask = 1;
+        } else if (sink.isSkewed() or chunks < CHUNKS_PER_TASK) {
+            me.buildPerTask = atLeast(chunks, 1);
+        } else {
+            me.buildPerTask = CHUNKS_PER_TASK;
+        }
+        table.allocateEntries();
+        table.clearEntries(0, table.capacity);
+        me.stage.store(STAGE_BUILD);
+    }
+
+    func prepareProbe() {
+        var chunks = 0;
+        match (this.sink.probeSpill()) {
+            Some(spill) => {
+                spill.prepareNextProbe();
+                match (spill.rows()) {
+                    Some(rows) => { chunks = if (rows.count() == 0) { 0 } else { rows.chunkCount }; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        this.probeCount.store(chunks);
+        this.probeDone.store(0);
+        this.stage.store(STAGE_PROBE);
+        if (chunks == 0) {
+            this.prepareNextStage();
+        }
+    }
+
+    ## PrepareScanHT
+    safe func prepareScan() {
+        let me = this;
+        let chunks = me.sink.table.dataCollection.chunkCount();
+        me.scanNext = 0;
+        me.scanCount.store(chunks);
+        me.scanDone.store(0);
+        me.scanPerTask = atLeast((chunks + me.sink.threads - 1) / me.sink.threads, 1);
+        me.stage.store(STAGE_SCAN_TABLE);
+    }
+
+    ## AssignTask: gives the thread something to do; false if there is nothing at the moment.
+    pub safe func assignTask(local: HashJoinLocalSource): bool {
+        let me = this;
+        me.acquire();
+        try {
+            let now = me.stage.load();
+            if (now == STAGE_BUILD and me.buildNext != me.buildCount) {
+                let first = me.buildNext;
+                me.buildNext = smaller(first + me.buildPerTask, me.buildCount);
+                local.assignChunks(now, first, me.buildNext);
+                return true;
+            }
+            if (now == STAGE_PROBE) {
+                return me.assignProbe(local);
+            }
+            if (now == STAGE_SCAN_TABLE and me.scanNext != me.scanCount.load()) {
+                let first = me.scanNext;
+                me.scanNext = smaller(first + me.scanPerTask, me.scanCount.load());
+                local.assignChunks(now, first, me.scanNext);
+                return true;
+            }
+            return false;
+        } finally {
+            me.release();
+        }
+    }
+
+    func assignProbe(local: HashJoinLocalSource): bool {
+        match (this.sink.probeSpill()) {
+            Some(spill) => {
+                match (spill.rows()) {
+                    Some(rows) => {
+                        if (rows.assignChunk(local.probeScan)) {
+                            local.assignChunks(STAGE_PROBE, 0, 0);
+                            return true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return false;
+    }
+
+    ## When there was no task: HAVE_MORE_OUTPUT, or BLOCKED if the thread has to wait for the others.
+    pub func moveOn(interrupt: InterruptState): int {
+        this.acquire();
+        try {
+            if (this.prepareNextStage() or this.stage.load() == STAGE_DONE) {
+                this.unblockTasks();
+                return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            return this.blockSource(interrupt);
+        } finally {
+            this.release();
+        }
+    }
+
+    pub safe func finishBuild(chunks: int) {
+        let me = this;
+        me.acquire();
+        me.buildDone = me.buildDone + chunks;
+        me.release();
+    }
+}
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+class HashJoinLocalSource : LocalSourceState {
+    let sink: HashJoinGlobalSink;
+    let places: list[int];
+    ## The stage of its task, and the chunks of the table that this is about.
+    var stage: int = STAGE_INIT;
+    var first: int = 0;
+    var end: int = 0;
+    pub let probeScan: ColumnDataConsumerScanState;
+    let probeChunk: DataChunk;
+    let keys: DataChunk;
+    let left: DataChunk;
+    let executor: ExpressionExecutor;
+    let scan: JoinScan;
+    let probe: JoinProbeState;
+    var emptyProbe: bool = false;
+    var tableScan: JoinTableScan? = None;
+
+    pub func constructor(sink: HashJoinGlobalSink, leftTypes: list[LogicalType], places: list[int]) {
+        super();
+        let table = sink.table;
+        let keyState = TupleDataChunkState();
+        initializeChunkState(keyState, table.conditionTypes, []);
+        this.sink = sink;
+        this.places = places;
+        this.probeScan = ColumnDataConsumerScanState();
+        this.probeChunk = DataChunk();
+        this.probeChunk.initialize(sink.probeTypes);
+        this.keys = DataChunk();
+        this.keys.initialize(table.conditionTypes);
+        this.left = DataChunk();
+        this.left.initializeEmpty(leftTypes);
+        this.executor = sideExecutor(table.conditions, true, table.context);
+        this.scan = JoinScan(table, keyState);
+        this.probe = JoinProbeState();
+    }
+
+    pub safe func assignChunks(stage: int, first: int, end: int) {
+        let me = this;
+        me.stage = stage;
+        me.first = first;
+        me.end = end;
+        me.emptyProbe = false;
+    }
+
+    ## TaskFinished
+    pub func isFinished(): bool {
+        if (this.stage == STAGE_PROBE) {
+            return this.scan.isNull and not this.emptyProbe;
+        }
+        return this.stage != STAGE_SCAN_TABLE or this.tableScan == None;
+    }
+
+    ## ExecuteTask
+    pub safe func run(source: HashJoinGlobalSource, chunk: DataChunk) {
+        let me = this;
+        if (me.stage == STAGE_BUILD) {
+            me.sink.table.finalizeChunks(me.first, me.end, true);
+            source.finishBuild(me.end - me.first);
+        } else if (me.stage == STAGE_PROBE) {
+            match (me.sink.probeSpill()) {
+                Some(spill) => { me.probeSpilled(source, spill, chunk); }
+                None => {}
+            }
+        } else if (me.stage == STAGE_SCAN_TABLE) {
+            me.scanTable(source, chunk);
+        } else {
+            throw InternalException("Unexpected HashJoinSourceStage in ExecuteTask!");
+        }
+    }
+
+    ## ExternalProbe
+    safe func probeSpilled(source: HashJoinGlobalSource, spill: ProbeSpill, chunk: DataChunk) {
+        let me = this;
+        let table = me.sink.table;
+        if (not me.scan.isNull) {
+            me.scan.next(me.keys, me.left, chunk);
+            if (chunk.count != 0 or not me.scan.isExhausted()) {
+                return;
+            }
+        }
+        match (spill.rows()) {
+            Some(rows) => {
+                if (not me.scan.isNull or me.emptyProbe) {
+                    me.scan.setDone();
+                    me.emptyProbe = false;
+                    rows.finishChunk(me.probeScan);
+                    source.probeDone.add(1);
+                    return;
+                }
+                rows.scanChunk(me.probeScan, me.probeChunk);
+            }
+            None => { return; }
+        }
+        me.keys.reset();
+        me.executor.execute(me.probeChunk, me.keys);
+        me.left.referenceColumns(me.probeChunk, me.places);
+        if (table.count() == 0) {
+            putWithoutRight(table.joinType, table.hasNull, me.left, chunk);
+            me.emptyProbe = true;
+            return;
+        }
+        let hashes = me.probeChunk.data[me.probeChunk.columnCount() - 1];
+        me.scan.probe(me.keys, me.probe, Some(hashes));
+        me.scan.next(me.keys, me.left, chunk);
+    }
+
+    ## ExternalScanHT
+    safe func scanTable(source: HashJoinGlobalSource, chunk: DataChunk) {
+        let me = this;
+        if (me.tableScan == None) {
+            let made = JoinTableScan(me.sink.table, me.first, me.end);
+            me.tableScan = Some(made);
+        }
+        match (me.tableScan) {
+            Some(scan) => { scan.scan(chunk); }
+            None => {}
+        }
+        if (chunk.count == 0) {
+            me.tableScan = None;
+            source.scanDone.add(me.end - me.first);
+        }
+    }
+}

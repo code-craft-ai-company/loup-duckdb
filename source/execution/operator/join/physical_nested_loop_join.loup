@@ -1,0 +1,412 @@
+@mode(host.dual)
+
+# A join that compares each row of the left side with each row of the right one, for conditions without an equality.
+# Upstream: src/execution/operator/join/physical_nested_loop_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_nested_loop_join.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_NESTED_LOOP_JOIN, SINK_COMBINE_RESULT_TYPE_FINISHED,
+    SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_MARK, JOIN_TYPE_OUTER,
+    JOIN_TYPE_RIGHT, JOIN_TYPE_SEMI, joinTypeToChars);
+from common.enums.join_type import (isLeftOuterJoin, propagatesBuildSide);
+from common.exception import (InternalException, NotImplementedException);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.vector_operations.is_distinct_from import (isNestedType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (executorOf, ExpressionExecutor);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.nested_loop_join.nested_loop_join import (innerMatches, LoopPosition, putMatches);
+from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedStates);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownInfo);
+from execution.operator.join.join_filter_runtime import (finishFilterKeys, makeFilterStates, pushJoinFilters,
+    sinkFilterKeys);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (OuterJoinMarker);
+from execution.operator.join.physical_blockwise_nl_join import (scanUnmatched, UnmatchedLocalScanState,
+    UnmatchedScanState);
+from execution.operator.join.physical_join import (hasNullValues, PhysicalComparisonJoin, putMarks, putMatchedRows,
+    putWithoutRight);
+from execution.physical_operator import (CachingOperatorState, ExecutionContext, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState,
+    LocalSinkState, LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.expression import (Expression);
+from planner.joinside import (JoinCondition);
+from platform.thread import (AtomicWord, Lock);
+
+class NestedLoopGlobalState : GlobalSinkState {
+    let guard: Lock;
+    ## The rows of the right side, and the right sides of the conditions for them.
+    pub let payload: ColumnDataCollection;
+    pub let keys: ColumnDataCollection;
+    let sawNull: AtomicWord;
+    pub let outer: OuterJoinMarker;
+    ## The smallest and largest keys, where scans get filters.
+    pub let filterStates: GlobalUngroupedStates?;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], keyTypes: list[LogicalType],
+        joinType: int, filterStates: GlobalUngroupedStates?) {
+        super();
+        this.guard = Lock();
+        this.payload = clientCollection(context, types);
+        this.keys = clientCollection(context, keyTypes);
+        this.sawNull = AtomicWord();
+        this.outer = OuterJoinMarker(propagatesBuildSide(joinType));
+        this.filterStates = filterStates;
+    }
+
+    pub func hasNull(): bool { return this.sawNull.load() != 0; }
+    pub func setHasNull() { this.sawNull.store(1); }
+
+    pub func add(chunk: DataChunk, keys: DataChunk) {
+        this.guard.acquire();
+        try {
+            this.payload.append(chunk);
+            this.keys.append(keys);
+        } finally {
+            this.guard.release();
+        }
+    }
+}
+
+class NestedLoopLocalState : LocalSinkState {
+    pub let keys: DataChunk;
+    pub let executor: ExpressionExecutor;
+    pub let filterStates: UngroupedStates?;
+
+    pub func constructor(executor: ExpressionExecutor, keyTypes: list[LogicalType], filterStates: UngroupedStates?) {
+        super();
+        this.executor = executor;
+        this.keys = DataChunk();
+        this.keys.initialize(keyTypes);
+        this.filterStates = filterStates;
+    }
+}
+
+class NestedLoopOperatorState : CachingOperatorState {
+    pub var fetchNextLeft: bool = true;
+    pub var fetchNextRight: bool = false;
+    ## The left sides of the conditions for the chunk of the left side.
+    pub let leftKeys: DataChunk;
+    pub let executor: ExpressionExecutor;
+    pub let keyScan: ColumnDataScanState;
+    pub let payloadScan: ColumnDataScanState;
+    pub let rightKeys: DataChunk;
+    pub let rightRows: DataChunk;
+    pub let position: LoopPosition;
+    pub let outer: OuterJoinMarker;
+    ## For the predicate.
+    pub let predicate: ExpressionExecutor?;
+    pub let passed: SelectionVector;
+    pub let unset: SelectionVector;
+    pub let leftSel: SelectionVector;
+    pub let rightSel: SelectionVector;
+
+    pub func constructor(executor: ExpressionExecutor, keyTypes: list[LogicalType], rightTypes: list[LogicalType],
+        isOuter: bool, predicate: ExpressionExecutor?) {
+        super();
+        this.executor = executor;
+        this.leftKeys = DataChunk();
+        this.leftKeys.initialize(keyTypes);
+        this.rightKeys = DataChunk();
+        this.rightKeys.initialize(keyTypes);
+        this.rightRows = DataChunk();
+        this.rightRows.initialize(rightTypes);
+        this.keyScan = ColumnDataScanState();
+        this.payloadScan = ColumnDataScanState();
+        this.position = LoopPosition();
+        this.outer = OuterJoinMarker(isOuter);
+        this.outer.initialize(STANDARD_VECTOR_SIZE);
+        this.predicate = predicate;
+        this.passed = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.unset = SelectionVector();
+        this.leftSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.rightSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    pub safe func setFetches(left: bool, right: bool) {
+        let me = this;
+        me.fetchNextLeft = left;
+        me.fetchNextRight = right;
+    }
+}
+
+## PhysicalNestedLoopJoin::IsSupported
+pub func supportsNestedLoop(conditions: list[JoinCondition], joinType: int): bool {
+    if (joinType == JOIN_TYPE_MARK) {
+        return true;
+    }
+    for (i in 0..conditions.length()) {
+        if (isNestedType(conditions[i].left.returnType.internalType())) {
+            return false;
+        }
+    }
+    # with one condition the loop of a MARK join works for these too
+    if (joinType == JOIN_TYPE_SEMI or joinType == JOIN_TYPE_ANTI) {
+        return conditions.length() == 1;
+    }
+    return true;
+}
+
+pub class PhysicalNestedLoopJoin : PhysicalComparisonJoin {
+    ## What the ON clause says about a single side.
+    pub let predicate: Expression?;
+
+    pub func constructor(types: list[LogicalType], conditions: list[JoinCondition], joinType: int,
+        estimatedCardinality: int, filterPushdown: JoinFilterPushdownInfo?, predicate: Expression?) {
+        super(PHYSICAL_OPERATOR_TYPE_NESTED_LOOP_JOIN, types, conditions, joinType, estimatedCardinality,
+            filterPushdown);
+        this.predicate = predicate;
+    }
+
+    # ---- sink
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let right = this.children[1];
+        var filterStates: GlobalUngroupedStates? = None;
+        match (this.filterPushdown) {
+            Some(info) => {
+                if (info.probeInfo.length() > 0) {
+                    let made = makeFilterStates(info);
+                    filterStates = Some(made);
+                }
+            }
+            None => {}
+        }
+        return NestedLoopGlobalState(context, right.types, this.conditionTypes(), this.joinType, filterStates);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let kept = this.sinkState();
+        let all: NestedLoopGlobalState = kept as NestedLoopGlobalState;
+        let executor = sideExecutor(this.conditions, false, context.client);
+        var filterStates: UngroupedStates? = None;
+        match (all.filterStates) {
+            Some(states) => {
+                let made = states.makeLocal();
+                filterStates = Some(made);
+            }
+            None => {}
+        }
+        return NestedLoopLocalState(executor, this.conditionTypes(), filterStates);
+    }
+
+    func sinkKeys(keys: DataChunk, states: UngroupedStates) {
+        match (this.filterPushdown) {
+            Some(info) => { sinkFilterKeys(info, keys, states); }
+            None => {}
+        }
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: NestedLoopGlobalState = input.globalState as NestedLoopGlobalState;
+        let local: NestedLoopLocalState = input.localState as NestedLoopLocalState;
+        local.keys.reset();
+        local.executor.execute(chunk, local.keys);
+        match (local.filterStates) {
+            Some(states) => { this.sinkKeys(local.keys, states); }
+            None => {}
+        }
+        if (this.joinType == JOIN_TYPE_MARK and not all.hasNull() and hasNullValues(local.keys)) {
+            all.setHasNull();
+        }
+        all.add(chunk, local.keys);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: NestedLoopGlobalState = input.globalState as NestedLoopGlobalState;
+        let local: NestedLoopLocalState = input.localState as NestedLoopLocalState;
+        match (all.filterStates) {
+            Some(states) => {
+                match (local.filterStates) {
+                    Some(own) => { states.combine(own, false); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    func pushFilters(states: GlobalUngroupedStates) {
+        match (this.filterPushdown) {
+            Some(info) => {
+                let extremes = finishFilterKeys(info, states);
+                pushJoinFilters(info, this.conditions, extremes, None);
+            }
+            None => {}
+        }
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: NestedLoopGlobalState = state as NestedLoopGlobalState;
+        match (all.filterStates) {
+            Some(states) => { this.pushFilters(states); }
+            None => {}
+        }
+        all.outer.initialize(all.payload.count);
+        if (all.payload.count == 0 and this.isEmptyWithoutRight()) {
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- operator
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        let right = this.children[1];
+        let executor = sideExecutor(this.conditions, true, context.client);
+        var predicate: ExpressionExecutor? = None;
+        match (this.predicate) {
+            Some(expression) => {
+                let made = executorOf([expression], Some(context.client));
+                predicate = Some(made);
+            }
+            None => {}
+        }
+        return NestedLoopOperatorState(executor, this.conditionTypes(), right.types,
+            isLeftOuterJoin(this.joinType), predicate);
+    }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: NestedLoopOperatorState = state as NestedLoopOperatorState;
+        let kept = this.sinkState();
+        let all: NestedLoopGlobalState = kept as NestedLoopGlobalState;
+        if (all.payload.count == 0) {
+            if (this.isEmptyWithoutRight()) {
+                return OPERATOR_RESULT_TYPE_FINISHED;
+            }
+            putWithoutRight(this.joinType, all.hasNull(), input, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let kind = this.joinType;
+        if (kind == JOIN_TYPE_SEMI or kind == JOIN_TYPE_ANTI or kind == JOIN_TYPE_MARK) {
+            this.resolveSimple(own, all, input, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (kind != JOIN_TYPE_LEFT and kind != JOIN_TYPE_INNER and kind != JOIN_TYPE_OUTER
+            and kind != JOIN_TYPE_RIGHT) {
+            throw NotImplementedException("Unimplemented type " + joinTypeToChars(kind) + " for nested loop join!");
+        }
+        return this.resolvePairs(own, all, input, chunk);
+    }
+
+    ## ResolveSimpleJoin: at most one row for each left row.
+    func resolveSimple(own: NestedLoopOperatorState, all: NestedLoopGlobalState, input: DataChunk, chunk: DataChunk) {
+        own.leftKeys.reset();
+        own.executor.execute(input, own.leftKeys);
+        let found = MatchFlags(STANDARD_VECTOR_SIZE);
+        putMatches(own.leftKeys, all.keys, found, this.conditions);
+        if (this.joinType == JOIN_TYPE_MARK) {
+            putMarks(own.leftKeys, input, chunk, found, all.hasNull());
+        } else {
+            putMatchedRows(input, chunk, found, this.joinType == JOIN_TYPE_SEMI);
+        }
+    }
+
+    ## ResolveComplexJoin: any number of pairs.
+    func resolvePairs(own: NestedLoopOperatorState, all: NestedLoopGlobalState, input: DataChunk,
+        chunk: DataChunk): int {
+        while (true) {
+            if (own.fetchNextRight) {
+                own.position.moveTo(0, 0);
+                own.setFetches(own.fetchNextLeft, false);
+                if (not all.keys.scan(own.keyScan, own.rightKeys)) {
+                    # all of the right side is done: the left rows without a match, and on to the next chunk
+                    own.setFetches(true, false);
+                    own.outer.putUnmatched(input, chunk);
+                    own.outer.reset();
+                    return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+                }
+                if (not all.payload.scan(own.payloadScan, own.rightRows)
+                    or own.rightRows.count != own.rightKeys.count) {
+                    throw InternalException("Nested loop join: payload and conditions are unaligned!?");
+                }
+            }
+            if (own.fetchNextLeft) {
+                own.leftKeys.reset();
+                own.executor.execute(input, own.leftKeys);
+                own.position.moveTo(0, 0);
+                all.keys.initializeScan(own.keyScan);
+                all.keys.scan(own.keyScan, own.rightKeys);
+                all.payload.initializeScan(own.payloadScan);
+                all.payload.scan(own.payloadScan, own.rightRows);
+                own.setFetches(false, false);
+            }
+            let count = this.nextPairs(own, all, input, chunk);
+            if (own.position.right >= own.rightKeys.count) {
+                own.setFetches(false, true);
+            }
+            if (count > 0) {
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    ## The next pairs of the two chunks that the state has.
+    func nextPairs(own: NestedLoopOperatorState, all: NestedLoopGlobalState, input: DataChunk, chunk: DataChunk): int {
+        let left = own.leftSel;
+        let right = own.rightSel;
+        var count = innerMatches(own.position, own.leftKeys, own.rightKeys, left, right, this.conditions);
+        if (count == 0) {
+            return 0;
+        }
+        # the chunk keeps the rows of its selections, which change with the next pairs
+        let leftRows = copyOfRows(left, count);
+        let rightRows = copyOfRows(right, count);
+        chunk.sliceOf(input, leftRows, count);
+        chunk.sliceOf(own.rightRows, rightRows, count, input.columnCount());
+        match (own.predicate) {
+            Some(executor) => {
+                count = executor.selectExpression(chunk, own.passed, own.unset, own.unset, count);
+                chunk.slice(own.passed, count);
+                left.sliceInPlace(own.passed, count);
+                right.sliceInPlace(own.passed, count);
+            }
+            None => {}
+        }
+        own.outer.setMatches(left, count);
+        all.outer.setMatches(right, count, own.keyScan.currentRowIndex);
+        return count;
+    }
+
+    # ---- source: the rows of the right side without a match
+
+    pub override func isSource(): bool { return propagatesBuildSide(this.joinType); }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: NestedLoopGlobalState = kept as NestedLoopGlobalState;
+        return UnmatchedScanState(all.outer, all.payload);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let all: UnmatchedScanState = globalState as UnmatchedScanState;
+        return UnmatchedLocalScanState(all.scan);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        return scanUnmatched(input, chunk);
+    }
+}
+
+func copyOfRows(sel: SelectionVector, count: int): SelectionVector {
+    let out = selectionWithRoom(count);
+    for (i in 0..count) {
+        out.set(i, sel.get(i));
+    }
+    return out;
+}

@@ -1,0 +1,236 @@
+@mode(host.dual)
+
+# What the joins have in common: their pipelines, and the results that come from which rows have a match.
+# Upstream: src/execution/operator/join/physical_join.cpp, src/include/duckdb/execution/operator/join/physical_join.hpp,
+# src/execution/operator/join/physical_comparison_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_comparison_join.hpp, and the functions of PhysicalJoin in
+# src/execution/operator/join/physical_nested_loop_join.cpp.
+
+from common.engine_enums import (META_PIPELINE_TYPE_JOIN_BUILD, ORDER_PRESERVATION_TYPE_NO_ORDER);
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_MARK, JOIN_TYPE_OUTER,
+    JOIN_TYPE_RIGHT, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI, JOIN_TYPE_SINGLE, joinTypeToChars);
+from common.enums.expression_type import (expressionTypeToOperator);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.vector_operations.null_operations import (hasNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.join.comparison_conditions import (reorderedConditions);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownInfo);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (setColumnsNull);
+from execution.physical_operator import (CachingPhysicalOperator, MetaPipeline, PhysicalOperator, Pipeline,
+    PipelineList, putEstimatedCardinality);
+from os.memory import (fillMemory, store8);
+from planner.joinside import (JoinCondition);
+
+# ---- pipelines
+
+## BuildJoinPipelines. `current` is the pipeline of the left side, the probe side, and `op` one of its operators; the
+## right side gets a meta-pipeline that ends in `op`, unless something else brings its rows (`buildRight`).
+pub func buildJoinPipelines(current: Pipeline, metaPipeline: MetaPipeline, op: PhysicalOperator,
+    buildRight: bool = true) {
+    op.setOperatorState(None);
+    op.setSinkState(None);
+    current.addOperator(op);
+    # for the dependencies of a child pipeline: the last one before the sides are built
+    let so = PipelineList();
+    metaPipeline.collectPipelines(so, false);
+    let last = so.items[so.items.length() - 1];
+    let left = op.children[0];
+    if (buildRight) {
+        let right = op.children[1];
+        let build = metaPipeline.createChildMetaPipeline(current, op, META_PIPELINE_TYPE_JOIN_BUILD);
+        build.build(right);
+        if (right.canSaturateThreads(current.context())) {
+            # the right side has work for all threads: all that is below the left side waits for it, not only the
+            # pipeline of the left side, or the plan would run in breadth
+            let wanted = PipelineList();
+            build.collectPipelines(wanted, false);
+            let lastChild = metaPipeline.lastChild();
+            left.buildPipelines(current, metaPipeline);
+            metaPipeline.addRecursiveDependencies(wanted.items, lastChild);
+        } else {
+            left.buildPipelines(current, metaPipeline);
+        }
+    } else {
+        left.buildPipelines(current, metaPipeline);
+    }
+    if (op.isSource()) {
+        # rows of the right side without a match, or a hash join that did not have enough memory
+        metaPipeline.createChildPipeline(current, op, last);
+    }
+}
+
+## GetSources of a join
+pub func joinSources(op: PhysicalOperator): list[PhysicalOperator] {
+    var out = op.children[0].sources();
+    if (op.isSource()) {
+        out.push(op);
+    }
+    return out;
+}
+
+# ---- results
+
+## HasNullValues
+pub func hasNullValues(chunk: DataChunk): bool {
+    for (i in 0..chunk.columnCount()) {
+        if (hasNull(chunk.data[i], chunk.count)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## ConstructSemiJoinResult, and with `matched` false ConstructAntiJoinResult: the rows with this answer.
+pub func putMatchedRows(left: DataChunk, result: DataChunk, found: MatchFlags, matched: bool) {
+    let sel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    var count = 0;
+    for (i in 0..left.count) {
+        if (found.isSet(i) == matched) {
+            sel.set(count, i);
+            count = count + 1;
+        }
+    }
+    if (count > 0) {
+        result.sliceOf(left, sel, count);
+    } else {
+        result.setCardinality(0);
+    }
+}
+
+func referenceLeft(left: DataChunk, result: DataChunk) {
+    result.setCardinality(left.count);
+    for (i in 0..left.columnCount()) {
+        result.data[i].reference(left.data[i]);
+    }
+}
+
+## ConstructMarkJoinResult: the rows and a BOOLEAN, which is NULL where a key is NULL or, for a row without a match,
+## when there is a NULL on the right side.
+pub func putMarks(keys: DataChunk, left: DataChunk, result: DataChunk, found: MatchFlags, rightHasNull: bool) {
+    referenceLeft(left, result);
+    let mark = result.data[result.columnCount() - 1];
+    mark.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+    let mask = mark.validity;
+    for (column in 0..keys.columnCount()) {
+        let view = keys.data[column].toUnifiedFormat(keys.count);
+        if (not view.validity.allValid()) {
+            for (i in 0..keys.count) {
+                safe {
+                    mask.set(i, view.isValid(i));
+                }
+            }
+        }
+    }
+    for (i in 0..left.count) {
+        let isMatch = found.isSet(i);
+        store8(mark.data + i, if (isMatch) { 1 } else { 0 });
+        if (rightHasNull and not isMatch) {
+            safe {
+                mask.setInvalid(i);
+            }
+        }
+    }
+}
+
+## ConstructEmptyJoinResult: what the rows of the left side give when there are none on the right.
+pub func putWithoutRight(joinType: int, rightHasNull: bool, left: DataChunk, result: DataChunk) {
+    if (joinType == JOIN_TYPE_ANTI) {
+        result.reference(left);
+    } else if (joinType == JOIN_TYPE_MARK) {
+        referenceLeft(left, result);
+        let mark = result.data[result.columnCount() - 1];
+        if (rightHasNull) {
+            # there were rows, but all were NULL
+            safe {
+                mark.validity.setAllInvalid(result.count);
+            }
+        } else {
+            fillMemory(mark.data, 0, result.count);
+        }
+    } else if (joinType == JOIN_TYPE_LEFT or joinType == JOIN_TYPE_OUTER or joinType == JOIN_TYPE_SINGLE) {
+        referenceLeft(left, result);
+        setColumnsNull(result, left.columnCount(), result.columnCount());
+    }
+}
+
+# ---- operators
+
+pub abstract class PhysicalJoin : CachingPhysicalOperator {
+    pub let joinType: int;
+
+    pub func constructor(operatorType: int, types: list[LogicalType], joinType: int, estimatedCardinality: int) {
+        super(operatorType, types, estimatedCardinality);
+        this.joinType = joinType;
+    }
+
+    ## EmptyResultIfRHSIsEmpty
+    pub func isEmptyWithoutRight(): bool {
+        let t = this.joinType;
+        return t == JOIN_TYPE_INNER or t == JOIN_TYPE_RIGHT or t == JOIN_TYPE_SEMI or t == JOIN_TYPE_RIGHT_SEMI
+            or t == JOIN_TYPE_RIGHT_ANTI;
+    }
+
+    pub override func operatorOrder(): int { return ORDER_PRESERVATION_TYPE_NO_ORDER; }
+
+    pub override func sourceOrder(): int { return ORDER_PRESERVATION_TYPE_NO_ORDER; }
+
+    pub override func sinkOrderDependent(): bool { return false; }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func parallelOperator(): bool { return true; }
+
+    pub override func parallelSource(): bool { return true; }
+
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        buildJoinPipelines(current, metaPipeline, this);
+    }
+
+    pub override func sources(): list[PhysicalOperator] { return joinSources(this); }
+}
+
+pub abstract class PhysicalComparisonJoin : PhysicalJoin {
+    ## Those with = or IS NOT DISTINCT FROM come first.
+    pub let conditions: list[JoinCondition];
+    ## What the scans of the left side get to know about the keys.
+    pub let filterPushdown: JoinFilterPushdownInfo?;
+
+    pub func constructor(operatorType: int, types: list[LogicalType], conditions: list[JoinCondition], joinType: int,
+        estimatedCardinality: int, filterPushdown: JoinFilterPushdownInfo?) {
+        super(operatorType, types, joinType, estimatedCardinality);
+        this.conditions = reorderedConditions(conditions);
+        this.filterPushdown = filterPushdown;
+    }
+
+    ## The types of the keys (GetJoinTypes).
+    pub func conditionTypes(): list[LogicalType] {
+        var out: list[LogicalType] = [];
+        for (i in 0..this.conditions.length()) {
+            let t = this.conditions[i].left.returnType;
+            out.push(t);
+        }
+        return out;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Join Type", joinTypeToChars(this.joinType));
+        var texts: list[string] = [];
+        for (i in 0..this.conditions.length()) {
+            let condition = this.conditions[i];
+            let left = condition.left.getName();
+            let right = condition.right.getName();
+            texts.push(left + " " + expressionTypeToOperator(condition.comparison) + " " + right);
+        }
+        out.put("Conditions", texts.join("\n"));
+        putEstimatedCardinality(out, this.estimatedCardinality);
+        return out;
+    }
+}

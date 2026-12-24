@@ -1,0 +1,549 @@
+@mode(host.dual)
+
+# Merges sorted runs in parts of the same size, each by one thread: where a part ends in every run is found by a binary
+# search over all of them (K-way merge path).
+# Upstream: src/common/sort/sorted_run_merger.cpp, src/include/duckdb/common/sorting/sorted_run_merger.hpp.
+#
+# Not here: ParallelDestroyTask, which only frees the runs with more threads.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.sort.sort_shape import (SortShape);
+from common.sort.sorted_run import (RunCopier, runForRows, SortedRun, SortedRunScan);
+from common.sorting.sort_key import (sortKeyLess);
+from common.sorting.sort_rows import (SortRows);
+from common.types.data_chunk import (DataChunk);
+from common.types.row.block_iterator import (PinnedRows, RowPlaces, ScannedRows);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.memory_configuration import (threadsOf);
+from execution.physical_operator_states import (GlobalSourceState, LocalSourceState);
+from execution.progress_data import (ProgressData);
+from lib.pdqsort.pdqsort import (PdqSort);
+from lib.vergesort.vergesort import (vergesort);
+from os.memory import (copyMemory, store64);
+from platform.thread import (AtomicWord, Lock);
+
+## SortedRunMergerTask
+const TASK_COMPUTE_BOUNDARIES: int = 0;
+const TASK_ACQUIRE_BOUNDARIES: int = 1;
+const TASK_MERGE_PARTITION: int = 2;
+const TASK_SCAN_PARTITION: int = 3;
+const TASK_FINISHED: int = 4;
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+## SortedRunMergePartition: which rows of each run are in one part of the result.
+class MergePartition {
+    pub let guard: Lock;
+    pub var begins: list[int] = [];
+    pub var ends: list[int] = [];
+    pub let beginComputed: AtomicWord;
+    pub let scanned: AtomicWord;
+
+    pub func constructor(runs: list[SortedRun], index: int, partitionSize: int) {
+        this.guard = Lock();
+        this.beginComputed = AtomicWord(if (index == 0) { 1 } else { 0 });
+        this.scanned = AtomicWord();
+        let most = (index + 1) * partitionSize;
+        for (i in 0..runs.length()) {
+            let run = runs[i];
+            this.begins.push(0);
+            this.ends.push(smaller(run.count(), most));
+        }
+    }
+
+    pub safe func setBegins(begins: list[int]) {
+        let me = this;
+        me.begins = begins;
+    }
+
+    pub safe func setEnds(ends: list[int]) {
+        let me = this;
+        me.ends = ends;
+    }
+}
+
+pub class SortedRunMerger {
+    pub let context: ClientContextBase;
+    pub let shape: SortShape;
+    pub var runs: list[SortedRun];
+    pub let totalCount: int;
+    pub let partitionSize: int;
+    pub let isExternal: bool;
+    pub let isIndexSort: bool;
+
+    pub func constructor(context: ClientContextBase, shape: SortShape, runs: list[SortedRun], partitionSize: int,
+        isExternal: bool, isIndexSort: bool) {
+        this.context = context;
+        this.shape = shape;
+        this.runs = runs;
+        var total = 0;
+        for (i in 0..runs.length()) {
+            let run = runs[i];
+            total = total + run.count();
+        }
+        this.totalCount = total;
+        this.partitionSize = partitionSize;
+        this.isExternal = isExternal;
+        this.isIndexSort = isIndexSort;
+    }
+
+    pub safe func clearRuns() {
+        let me = this;
+        me.runs = [];
+    }
+
+    ## GetData
+    pub func getData(chunk: DataChunk, source: MergerGlobalSource, local: MergerLocalSource): int {
+        while (chunk.count == 0) {
+            if (local.isFinished() and not source.assignTask(local)) {
+                break;
+            }
+            local.run(source, Some(chunk));
+        }
+        if (chunk.count != 0) {
+            return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        local.clear();
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+
+    ## GetProgress
+    pub func progress(source: MergerGlobalSource): ProgressData {
+        return ProgressData(source.totalScanned.load() as float, this.totalCount as float);
+    }
+
+    ## MaterializeSortedRun: the thread that ends the last part gets SOURCE_RESULT_TYPE_FINISHED.
+    pub func materialize(source: MergerGlobalSource, local: MergerLocalSource): int {
+        var out = SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        while (not local.isFinished() or source.assignTask(local)) {
+            out = local.run(source, None);
+        }
+        local.clear();
+        return out;
+    }
+}
+
+pub class MergerGlobalSource : GlobalSourceState {
+    pub let merger: SortedRunMerger;
+    let threads: int;
+    pub let runCount: int;
+    var nextPartition: int = 0;
+    pub let partitions: list[MergePartition];
+    pub let totalScanned: AtomicWord;
+    let destroyGuard: Lock;
+    var destroyed: int = 0;
+    let madeGuard: Lock;
+    var made: list[SortedRun?] = [];
+
+    pub func constructor(merger: SortedRunMerger) {
+        super();
+        this.merger = merger;
+        this.threads = threadsOf(merger.context);
+        this.runCount = merger.runs.length();
+        var partitions: list[MergePartition] = [];
+        for (i in 0..(merger.totalCount + merger.partitionSize - 1) / merger.partitionSize) {
+            let partition = MergePartition(merger.runs, i, merger.partitionSize);
+            partitions.push(partition);
+        }
+        this.partitions = partitions;
+        this.totalScanned = AtomicWord();
+        this.destroyGuard = Lock();
+        this.madeGuard = Lock();
+    }
+
+    pub override func maxThreads(): int {
+        let count = this.partitions.length();
+        return if (count == 0) { 1 } else { count };
+    }
+
+    ## AssignTask: false if nothing is left to do.
+    pub safe func assignTask(local: MergerLocalSource): bool {
+        let me = this;
+        me.acquire();
+        let next = me.nextPartition;
+        let isAssigned = next < me.partitions.length();
+        if (isAssigned) {
+            me.nextPartition = next + 1;
+        }
+        me.release();
+        if (isAssigned) {
+            local.assign(next);
+        }
+        return isAssigned;
+    }
+
+    ## Where the part `partition` ends in the run `run`.
+    func endIn(partition: int, run: int): int {
+        let found = this.partitions[partition];
+        found.guard.acquire();
+        let out = found.ends[run];
+        found.guard.release();
+        return out;
+    }
+
+    ## DestroyScannedData: a sort that is larger than memory gives back what was read.
+    pub func destroyScannedData() {
+        if (not this.merger.isExternal or not this.destroyGuard.tryAcquire()) {
+            return;
+        }
+        try {
+            this.destroyWithLock();
+        } finally {
+            this.destroyGuard.release();
+        }
+    }
+
+    safe func destroyWithLock() {
+        let me = this;
+        var end = me.destroyed;
+        while (end < me.partitions.length() and me.partitions[end].scanned.load() != 0) {
+            end = end + 1;
+        }
+        # so far behind that no thread uses it any more
+        end = end - me.threads;
+        if (end <= me.destroyed) {
+            return;
+        }
+        let perPartition = (end - me.destroyed) * me.merger.partitionSize / me.partitions.length();
+        let first = me.merger.runs[0];
+        let perBlock = match (first.payload) {
+            Some(rows) => { rows.tuplesPerBlock() }
+            None => { first.keys.tuplesPerBlock() }
+        };
+        if (perPartition / perBlock == 0) {
+            return;
+        }
+        for (i in 0..me.runCount) {
+            let begin = if (me.destroyed == 0) { 0 } else { me.endIn(me.destroyed, i) };
+            let run = me.merger.runs[i];
+            run.destroyRows(begin, me.endIn(end, i));
+        }
+        me.destroyed = end;
+    }
+
+    pub safe func addMade(partition: int, run: SortedRun) {
+        let me = this;
+        me.madeGuard.acquire();
+        while (me.made.length() <= partition) {
+            me.made.push(None);
+        }
+        me.made[partition] = Some(run);
+        me.madeGuard.release();
+    }
+
+    ## GetSortedRun: all that were materialized, as one.
+    pub safe func takeMade(): SortedRun? {
+        let me = this;
+        me.madeGuard.acquire();
+        var out: SortedRun? = None;
+        for (i in 0..me.made.length()) {
+            let part = me.made[i];
+            match (part) {
+                Some(run) => {
+                    match (out) {
+                        Some(target) => { appendRun(target, run); }
+                        None => { out = Some(run); }
+                    }
+                }
+                None => {}
+            }
+        }
+        me.made = [];
+        me.madeGuard.release();
+        return out;
+    }
+}
+
+func appendRun(target: SortedRun, run: SortedRun) {
+    target.keys.combine(run.keys);
+    match (target.payload) {
+        Some(rows) => {
+            match (run.payload) {
+                Some(more) => { rows.combine(more); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+pub class MergerLocalSource : LocalSourceState {
+    let shape: SortShape;
+    var task: int = TASK_FINISHED;
+    ## The part that this thread is at.
+    pub var partition: int = -1;
+    var begins: list[int] = [];
+    var ends: list[int] = [];
+    ## The rows of each run by their numbers.
+    var places: list[RowPlaces] = [];
+    ## The keys of the part, one after another, and how many of them were read.
+    var merged: AllocatedData? = None;
+    var mergedCount: int = 0;
+    var mergedIndex: int = 0;
+    ## The addresses of the keys that are read.
+    let keyPlaces: AllocatedData;
+    let runScan: SortedRunScan;
+
+    pub func constructor(source: MergerGlobalSource) {
+        super();
+        this.shape = source.merger.shape;
+        this.keyPlaces = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 8);
+        this.runScan = SortedRunScan(source.merger.shape);
+        for (i in 0..source.runCount) {
+            let run = source.merger.runs[i];
+            if (source.merger.isExternal) {
+                let rows: RowPlaces = ScannedRows(run.keys, run.payload);
+                this.places.push(rows);
+            } else {
+                let rows: RowPlaces = PinnedRows(run.keys);
+                this.places.push(rows);
+            }
+        }
+    }
+
+    ## Clear
+    pub safe func clear() {
+        let me = this;
+        me.places = [];
+        me.merged = None;
+        me.runScan.clear();
+    }
+
+    pub func isFinished(): bool { return this.task == TASK_FINISHED; }
+
+    pub safe func assign(partition: int) {
+        let me = this;
+        me.partition = partition;
+        me.task = TASK_COMPUTE_BOUNDARIES;
+    }
+
+    ## ExecuteTask: the next step of the part. Rows go to `chunk`; without one the part becomes a sorted run.
+    pub safe func run(source: MergerGlobalSource, chunk: DataChunk?): int {
+        let me = this;
+        if (me.task == TASK_COMPUTE_BOUNDARIES) {
+            me.computeBoundaries(source, me.partition);
+            me.task = TASK_ACQUIRE_BOUNDARIES;
+            return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        if (me.task == TASK_ACQUIRE_BOUNDARIES) {
+            me.acquireBoundaries(source);
+            me.task = TASK_MERGE_PARTITION;
+            return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        if (me.task == TASK_MERGE_PARTITION) {
+            me.mergePartition(source);
+            me.task = TASK_SCAN_PARTITION;
+            return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        match (chunk) {
+            Some(result) => {
+                me.scanPartition(source, result);
+                if (result.count != 0) {
+                    return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+                }
+            }
+            None => { me.materializePartition(source); }
+        }
+        source.destroyScannedData();
+        source.partitions[me.partition].scanned.store(1);
+        let before = source.totalScanned.add(me.mergedCount);
+        me.partition = -1;
+        me.task = TASK_FINISHED;
+        return if (before + me.mergedCount == source.merger.totalCount) { SOURCE_RESULT_TYPE_FINISHED } else {
+            SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT
+        };
+    }
+
+    ## ComputePartitionBoundaries: where the part ends in each run, which is where the next one begins.
+    safe func computeBoundaries(source: MergerGlobalSource, index: int) {
+        let me = this;
+        let current = source.partitions[index];
+        current.guard.acquire();
+        let isBeginKnown = current.beginComputed.load() != 0;
+        me.begins = current.begins;
+        me.ends = current.ends;
+        current.guard.release();
+        if (not isBeginKnown) {
+            # what is known of a part before it makes the search shorter
+            var previous = index - 1;
+            while (previous > 0) {
+                let before = source.partitions[previous];
+                if (before.beginComputed.load() != 0) {
+                    before.guard.acquire();
+                    me.begins = before.begins;
+                    before.guard.release();
+                    break;
+                }
+                previous = previous - 1;
+            }
+        }
+        me.searchBoundaries(source, index);
+        if (index != source.partitions.length() - 1) {
+            let after = source.partitions[index + 1];
+            if (after.beginComputed.load() == 0) {
+                after.guard.acquire();
+                if (after.beginComputed.load() == 0) {
+                    after.setBegins(me.begins);
+                    after.beginComputed.store(1);
+                }
+                after.guard.release();
+            }
+        }
+        current.guard.acquire();
+        current.setEnds(me.begins);
+        current.guard.release();
+    }
+
+    ## ComputeBoundaryDelta: how far to look into a run, when `remaining` rows are missing and `k` runs have some.
+    func stepIn(run: int, remaining: int, k: int): int {
+        return smaller((remaining + k - 1) / k, this.ends[run] - this.begins[run]);
+    }
+
+    ## TemplatedComputePartitionBoundaries. The ends are in `begins` after it.
+    safe func searchBoundaries(source: MergerGlobalSource, index: int) {
+        let me = this;
+        let kind = me.shape.keyLayout.sortKeyType;
+        if (index == source.partitions.length() - 1) {
+            for (i in 0..source.runCount) {
+                let run = source.merger.runs[i];
+                me.begins[i] = run.count();
+            }
+            return;
+        }
+        var remaining = (index + 1) * source.merger.partitionSize;
+        var active: list[int] = [];
+        for (i in 0..source.runCount) {
+            let rows = me.places[i];
+            rows.setKeepPinned(false);
+            rows.setPinPayload(false);
+            if (me.begins[i] != me.ends[i]) {
+                active.push(i);
+            }
+            remaining = remaining - me.begins[i];
+        }
+        while (remaining != 0) {
+            let k = active.length();
+            var least = active[0];
+            var step = me.stepIn(least, remaining, k);
+            var key = me.places[least].at(me.begins[least] + step - 1);
+            for (i in 1..k) {
+                let run = active[i];
+                let delta = me.stepIn(run, remaining, k);
+                let other = me.places[run].at(me.begins[run] + delta - 1);
+                if (sortKeyLess(other, key, kind)) {
+                    least = run;
+                    step = delta;
+                    key = other;
+                }
+            }
+            me.begins[least] = me.begins[least] + step;
+            if (me.begins[least] == me.ends[least]) {
+                var others: list[int] = [];
+                for (run in active) {
+                    if (run != least) {
+                        others.push(run);
+                    }
+                }
+                active = others;
+            }
+            remaining = remaining - step;
+        }
+    }
+
+    ## AcquirePartitionBoundaries
+    safe func acquireBoundaries(source: MergerGlobalSource) {
+        let me = this;
+        let current = source.partitions[me.partition];
+        if (current.beginComputed.load() == 0) {
+            # no thread has got there yet, so this one does it
+            me.computeBoundaries(source, me.partition - 1);
+        }
+        current.guard.acquire();
+        me.begins = current.begins;
+        me.ends = current.ends;
+        current.guard.release();
+    }
+
+    ## TemplatedMergePartition: copies the keys and sorts them. That is as fast as merging, because the sort finds the
+    ## runs in them.
+    safe func mergePartition(source: MergerGlobalSource) {
+        let me = this;
+        let width = me.shape.keyLayout.rowWidth;
+        if (me.merged == None) {
+            let room = defaultAllocator().newData(source.merger.partitionSize * width);
+            me.merged = Some(room);
+        }
+        let base = me.mergedAddress();
+        var count = 0;
+        var active = 0;
+        for (i in 0..source.runCount) {
+            let rows = me.places[i];
+            rows.setKeepPinned(true);
+            rows.setPinPayload(true);
+            if (me.begins[i] == me.ends[i]) {
+                continue;
+            }
+            active = active + 1;
+            for (row in me.begins[i]..me.ends[i]) {
+                copyMemory(base + count * width, rows.at(row), width);
+                count = count + 1;
+            }
+        }
+        me.mergedCount = count;
+        me.mergedIndex = 0;
+        if (active == 1 or source.merger.isIndexSort) {
+            return;
+        }
+        let rows = SortRows(me.shape.keyLayout.sortKeyType, width, base, 0, 1);
+        let fallback = PdqSort(rows);
+        vergesort(rows, 0, count, fallback);
+    }
+
+    func mergedAddress(): int {
+        match (this.merged) {
+            Some(room) => { return room.address; }
+            None => { return 0; }
+        }
+    }
+
+    ## TemplatedScanPartition
+    safe func scanPartition(source: MergerGlobalSource, chunk: DataChunk) {
+        let me = this;
+        let count = smaller(me.mergedCount - me.mergedIndex, STANDARD_VECTOR_SIZE);
+        let width = me.shape.keyLayout.rowWidth;
+        let first = me.mergedAddress() + me.mergedIndex * width;
+        let places = me.keyPlaces.address;
+        for (i in 0..count) {
+            store64(places + i * 8, first + i * width);
+        }
+        me.mergedIndex = me.mergedIndex + count;
+        let run = source.merger.runs[0];
+        me.runScan.scan(run, places, count, chunk);
+    }
+
+    ## TemplatedMaterializePartition
+    safe func materializePartition(source: MergerGlobalSource) {
+        let me = this;
+        let first = source.merger.runs[0];
+        let run = runForRows(first);
+        let copier = RunCopier(run, true);
+        let width = me.shape.keyLayout.rowWidth;
+        let base = me.mergedAddress();
+        while (me.mergedIndex < me.mergedCount) {
+            let count = smaller(me.mergedCount - me.mergedIndex, STANDARD_VECTOR_SIZE);
+            for (i in 0..count) {
+                copier.setKey(i, base + (me.mergedIndex + i) * width);
+            }
+            copier.copyRows(count);
+            me.mergedIndex = me.mergedIndex + count;
+        }
+        run.keys.finalizePinState(run.keyState.pinState);
+        match (run.payload) {
+            Some(rows) => { rows.finalizePinState(run.payloadState.pinState); }
+            None => {}
+        }
+        source.addMade(me.partition, run);
+    }
+}

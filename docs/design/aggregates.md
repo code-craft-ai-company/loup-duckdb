@@ -52,7 +52,7 @@ the order of the rows. Changes in this order are changes in results.
 and the states. The table itself has an entry of 8 bytes for each place, 16 bits of the hash and 48 of the address of
 the row (`ht_entry.loup`). When it grows only the entries are made again. The order in which groups come out depends on
 the hashes, on the width of a row and on when the table grew or was left; all of that is upstream's, so results without
-an ORDER BY come in upstream's order. `aggregate_queries_test` compares it.
+an ORDER BY come in upstream's order. `queries_test` compares it.
 
 `RadixPartitionedHashTable` is the global part: each thread fills a table of its own; the rows go into partitions by
 bits of their hash, and each partition is combined by one task. `TemporaryMemoryManager` tells how much memory it may
@@ -97,5 +97,5 @@ with dictionary vectors, NULLs and all types (`tests/harness/aggregate_calls.lou
 the size of a state. A new function gets lines there.
 
 `tests/unit/execution/aggregate_hashtable_test.lpscr` fills hash tables by themselves and counts the states that are
-made and destroyed. `aggregate_queries_test.lpscr` runs whole queries, with and without the optimizer
+made and destroyed. `queries_test.lpscr` runs whole queries, with and without the optimizer
 (`aggregate_queries.tsv`: the answers of the reference).

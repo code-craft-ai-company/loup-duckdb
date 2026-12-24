@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# A hash join whose keys are integers so close together that the key less the smallest one is the place of its row.
+# Upstream: src/execution/operator/join/perfect_hash_join_executor.cpp,
+# src/include/duckdb/execution/operator/join/perfect_hash_join_executor.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, JOIN_TYPE_INNER);
+from common.exception import (InternalException);
+from common.operator.integer_access import (isSignedInteger, loadSigned, loadUnsigned);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (isIntegralPhysicalType, LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_LIST,
+    PHYSICAL_TYPE_STRUCT, physicalTypeSize);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.uuid import (randomUuidText);
+from common.types.validity_mask import (ValidityMask);
+from common.types.value import (Value);
+from common.types.vector import (createReusableDictionary, Vector, VectorChildBuffer);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from common.numeric import (subWrap);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.join_hashtable import (JoinHashTable, pointerType);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.physical_operator_states import (OperatorState);
+from os.memory import (load64);
+
+## MAX_BUILD_SIZE
+const MOST_KEYS: int = 1048576;
+
+pub class PerfectHashJoinState : OperatorState {
+    pub let keys: DataChunk;
+    pub let executor: ExpressionExecutor;
+    pub let buildSel: SelectionVector;
+    pub let probeSel: SelectionVector;
+
+    pub func constructor(table: JoinHashTable) {
+        super();
+        this.keys = DataChunk();
+        this.keys.initialize(table.conditionTypes);
+        this.executor = sideExecutor(table.conditions, true, table.context);
+        this.buildSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.probeSel = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+}
+
+pub class PerfectHashJoin {
+    let table: JoinHashTable;
+    let outputTypes: list[LogicalType];
+    ## Whether the join and the types of the right side allow it.
+    let isPossible: bool;
+    let keySize: int;
+    let isSigned: bool;
+    ## The smallest key: 64 bits, and 64 more for a HUGEINT.
+    var smallest: int = 0;
+    var smallestUpper: int = 0;
+    ## build_range: the largest key less the smallest one.
+    var span: int = 0;
+    ## is_build_small
+    var isSmall: bool = false;
+    ## is_build_dense: every place has a row.
+    var isDense: bool = false;
+    ## The columns of the right side, with the row of each key at its place.
+    var columns: list[VectorChildBuffer] = [];
+    ## Which places have a row (bitmap_build_idx).
+    let taken: ValidityMask;
+
+    pub func constructor(table: JoinHashTable, rightTypes: list[LogicalType], outputTypes: list[LogicalType]) {
+        let physical = table.conditionTypes[0].internalType();
+        var isPossible = table.joinType == JOIN_TYPE_INNER and table.conditions.length() == 1
+            and table.conditions[0].comparison == EXPRESSION_TYPE_COMPARE_EQUAL and isIntegralPhysicalType(physical);
+        for (t in rightTypes) {
+            let right = t.internalType();
+            if (right == PHYSICAL_TYPE_STRUCT or right == PHYSICAL_TYPE_LIST or right == PHYSICAL_TYPE_ARRAY) {
+                isPossible = false;
+            }
+        }
+        this.table = table;
+        this.outputTypes = outputTypes;
+        this.isPossible = isPossible;
+        this.keySize = physicalTypeSize(physical);
+        this.isSigned = isSignedInteger(physical);
+        this.taken = ValidityMask();
+    }
+
+    ## CanDoPerfectHashJoin
+    pub safe func canUse(low: Value, high: Value): bool {
+        let me = this;
+        if (me.isSmall) {
+            return true;
+        }
+        if (not me.isPossible or low.isNull or high.isNull) {
+            return false;
+        }
+        if (me.keySize == 16) {
+            # a UHUGEINT beyond the largest HUGEINT is not looked at
+            if (not isUpperZero(high.number, high.upper, low.number, low.upper)
+                or (not me.isSigned and high.upper < 0)) {
+                return false;
+            }
+        } else if (isBelow(high.number, low.number, me.isSigned)) {
+            # as for an empty table
+            return false;
+        }
+        let span = subWrap(high.number, low.number);
+        if (span < 0 or span > MOST_KEYS) {
+            return false;
+        }
+        me.smallest = low.number;
+        me.smallestUpper = low.upper;
+        me.span = span;
+        # with more rows than places there are duplicates
+        if (me.table.count() > span) {
+            return false;
+        }
+        me.isSmall = true;
+        return true;
+    }
+
+    ## BuildPerfectHashTable: false if a key is there more than once.
+    pub safe func build(): bool {
+        let me = this;
+        let size = me.span + 1;
+        me.columns = [];
+        for (i in 0..me.outputTypes.length()) {
+            let id = randomUuidText();
+            let column = createReusableDictionary(me.outputTypes[i], size, id);
+            me.columns.push(column);
+        }
+        me.taken.initialize(size);
+        me.taken.setAllInvalid(size);
+        return me.fillColumns(size);
+    }
+
+    ## FullScanHashTable
+    safe func fillColumns(size: int): bool {
+        let me = this;
+        let table = me.table;
+        let room = if (table.count() == 0) { 1 } else { table.count() };
+        let addresses = Vector(pointerType(), true, false, room);
+        let keys = Vector(table.conditionTypes[0], true, false, room);
+        let count = table.scanKeyColumn(addresses, keys, 0);
+        let places = selectionWithRoom(count + 1);
+        let rows = selectionWithRoom(count + 1);
+        let view = keys.toUnifiedFormat(count);
+        var kept = 0;
+        for (i in 0..count) {
+            let place = me.placeOf(view.data + selectedRow(view.rows, i) * me.keySize);
+            if (place >= 0) {
+                if (me.taken.rowIsValid(place)) {
+                    return false;
+                }
+                me.taken.setValid(place);
+                places.set(kept, place);
+                rows.set(kept, i);
+                kept = kept + 1;
+            }
+        }
+        if (kept == size and not table.hasNull) {
+            me.isDense = true;
+            me.taken.reset(size);
+        }
+        for ((i, column) in table.outputColumns.enumerate()) {
+            let target = me.columns[i].child;
+            table.dataCollection.gather(addresses, rows, kept, column, target, places);
+            # what has no row is NULL, so that the dictionary makes sense
+            target.validity.combine(me.taken, size);
+        }
+        return true;
+    }
+
+    ## The place of the key at this address, or -1.
+    func placeOf(at: int): int {
+        if (this.keySize == 16) {
+            let low = load64(at);
+            if (not isUpperZero(low, load64(at + 8), this.smallest, this.smallestUpper)) {
+                return -1;
+            }
+            let place = subWrap(low, this.smallest);
+            return if (place >= 0 and place <= this.span) { place } else { -1 };
+        }
+        let key = if (this.isSigned) { loadSigned(at, this.keySize) } else { loadUnsigned(at, this.keySize) };
+        let place = subWrap(key, this.smallest);
+        if (place < 0 or place > this.span or isBelow(key, this.smallest, this.isSigned)) {
+            return -1;
+        }
+        return place;
+    }
+
+    pub func makeState(): PerfectHashJoinState { return PerfectHashJoinState(this.table); }
+
+    ## ProbePerfectHashTable: `left` has the columns of the left side that the join gives.
+    pub func probe(input: DataChunk, left: DataChunk, result: DataChunk, state: PerfectHashJoinState) {
+        state.keys.reset();
+        state.executor.execute(input, state.keys);
+        let view = state.keys.data[0].toUnifiedFormat(state.keys.count);
+        let allValid = view.validity.allValid();
+        var found = 0;
+        for (i in 0..state.keys.count) {
+            if (allValid or view.isValid(i)) {
+                let place = this.placeOf(view.data + selectedRow(view.rows, i) * this.keySize);
+                if (place >= 0 and this.taken.rowIsValid(place)) {
+                    state.buildSel.set(found, place);
+                    state.probeSel.set(found, i);
+                    found = found + 1;
+                }
+            }
+        }
+        if (this.isDense and found == state.keys.count) {
+            result.reference(left);
+        } else {
+            result.sliceOf(left, state.probeSel, found);
+        }
+        for (i in 0..this.columns.length()) {
+            let out = result.data[left.columnCount() + i];
+            let column = this.columns[i];
+            out.useDictionary(column, state.buildSel);
+        }
+    }
+}
+
+const LEAST: int = -9223372036854775807 - 1;
+
+func isBelow(a: int, b: int, isSigned: bool): bool {
+    return if (isSigned) { a < b } else { a ^ LEAST < b ^ LEAST };
+}
+
+## Whether the upper half of the difference of two numbers of 128 bits is zero.
+func isUpperZero(low: int, high: int, otherLow: int, otherHigh: int): bool {
+    let borrowed = if (isBelow(low, otherLow, false)) { 1 } else { 0 };
+    return subWrap(subWrap(high, otherHigh), borrowed) == 0;
+}

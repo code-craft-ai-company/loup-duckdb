@@ -1,0 +1,257 @@
+@mode(host.dual)
+
+# A join with any condition: tests it for each row of the left side with each row of the right one.
+# Upstream: src/execution/operator/join/physical_blockwise_nl_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_blockwise_nl_join.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_BLOCKWISE_NL_JOIN,
+    SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (JOIN_TYPE_ANTI, JOIN_TYPE_RIGHT_ANTI, JOIN_TYPE_RIGHT_SEMI, JOIN_TYPE_SEMI,
+    joinTypeToChars);
+from common.enums.join_type import (isLeftOuterJoin, propagatesBuildSide);
+from common.exception import (NotImplementedException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (executorOf, ExpressionExecutor);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (OuterJoinGlobalScanState, OuterJoinLocalScanState,
+    OuterJoinMarker);
+from execution.operator.join.physical_cross_product import (CrossProductExecutor);
+from execution.operator.join.physical_join import (PhysicalJoin, putMatchedRows, putWithoutRight);
+from execution.physical_operator import (CachingOperatorState, ExecutionContext, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState,
+    LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.expression import (Expression);
+from platform.thread import (Lock);
+
+class BlockwiseGlobalState : GlobalSinkState {
+    let guard: Lock;
+    pub let rows: ColumnDataCollection;
+    pub let outer: OuterJoinMarker;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], joinType: int) {
+        super();
+        this.guard = Lock();
+        this.rows = clientCollection(context, types);
+        this.outer = OuterJoinMarker(propagatesBuildSide(joinType));
+    }
+
+    pub func add(chunk: DataChunk) {
+        this.guard.acquire();
+        try {
+            this.rows.append(chunk);
+        } finally {
+            this.guard.release();
+        }
+    }
+}
+
+class BlockwiseOperatorState : CachingOperatorState {
+    pub let pairs: CrossProductExecutor;
+    pub let outer: OuterJoinMarker;
+    pub let matches: SelectionVector;
+    pub let unset: SelectionVector;
+    pub let executor: ExpressionExecutor;
+    ## The pairs of rows of a SEMI or ANTI join, whose results are only the left rows.
+    pub let intermediate: DataChunk;
+    pub let found: MatchFlags;
+
+    pub func constructor(rows: ColumnDataCollection, executor: ExpressionExecutor, isOuter: bool) {
+        super();
+        this.pairs = CrossProductExecutor(rows);
+        this.outer = OuterJoinMarker(isOuter);
+        this.outer.initialize(STANDARD_VECTOR_SIZE);
+        this.matches = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.unset = SelectionVector();
+        this.executor = executor;
+        this.intermediate = DataChunk();
+        this.found = MatchFlags(STANDARD_VECTOR_SIZE);
+    }
+}
+
+pub class PhysicalBlockwiseNLJoin : PhysicalJoin {
+    ## It refers to the columns of the right side after those of the left one.
+    pub let condition: Expression;
+
+    pub func constructor(types: list[LogicalType], condition: Expression, joinType: int, estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_BLOCKWISE_NL_JOIN, types, joinType, estimatedCardinality);
+        this.condition = condition;
+    }
+
+    func isSemiOrAnti(): bool { return this.joinType == JOIN_TYPE_SEMI or this.joinType == JOIN_TYPE_ANTI; }
+
+    # ---- sink
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let right = this.children[1];
+        return BlockwiseGlobalState(context, right.types, this.joinType);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: BlockwiseGlobalState = input.globalState as BlockwiseGlobalState;
+        all.add(chunk);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: BlockwiseGlobalState = state as BlockwiseGlobalState;
+        all.outer.initialize(all.rows.count);
+        if (all.rows.count == 0 and this.isEmptyWithoutRight()) {
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- operator
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        if (this.joinType == JOIN_TYPE_RIGHT_ANTI or this.joinType == JOIN_TYPE_RIGHT_SEMI) {
+            throw NotImplementedException("physical blockwise RIGHT_SEMI/RIGHT_ANTI join not yet implemented");
+        }
+        let kept = this.sinkState();
+        let all: BlockwiseGlobalState = kept as BlockwiseGlobalState;
+        let condition = this.condition;
+        let executor = executorOf([condition], Some(context.client));
+        let made = BlockwiseOperatorState(all.rows, executor, isLeftOuterJoin(this.joinType));
+        if (this.isSemiOrAnti()) {
+            var types: list[LogicalType] = [];
+            for (side in 0..2) {
+                for (t in this.children[side].types) {
+                    types.push(t);
+                }
+            }
+            made.intermediate.initialize(types);
+        }
+        return made;
+    }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: BlockwiseOperatorState = state as BlockwiseOperatorState;
+        let kept = this.sinkState();
+        let all: BlockwiseGlobalState = kept as BlockwiseGlobalState;
+        if (all.rows.count == 0) {
+            if (this.isEmptyWithoutRight()) {
+                return OPERATOR_RESULT_TYPE_FINISHED;
+            }
+            putWithoutRight(this.joinType, false, input, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (this.isSemiOrAnti()) {
+            return this.runSemi(own, input, chunk);
+        }
+        let result = own.pairs.run(input, chunk);
+        if (result == OPERATOR_RESULT_TYPE_NEED_MORE_INPUT) {
+            # the left rows without a match, before the next ones come
+            own.outer.putUnmatched(input, chunk);
+            own.outer.reset();
+            return result;
+        }
+        let count = own.executor.selectExpression(chunk, own.matches, own.unset, own.unset, chunk.count);
+        if (count == 0) {
+            chunk.reset();
+            return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        if (own.pairs.scansLeft) {
+            own.outer.setMatch(own.pairs.position);
+            all.outer.setMatches(own.matches, count, own.pairs.firstRow());
+        } else {
+            own.outer.setMatches(own.matches, count);
+            all.outer.setMatch(own.pairs.firstRow() + own.pairs.position);
+        }
+        chunk.slice(own.matches, count);
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    ## The results of a SEMI or ANTI join come when all pairs of the chunk are done.
+    func runSemi(own: BlockwiseOperatorState, input: DataChunk, chunk: DataChunk): int {
+        let pairs = own.intermediate;
+        pairs.reset();
+        let result = own.pairs.run(input, pairs);
+        if (result == OPERATOR_RESULT_TYPE_NEED_MORE_INPUT) {
+            putMatchedRows(input, chunk, own.found, this.joinType == JOIN_TYPE_SEMI);
+            own.found.clear();
+            return result;
+        }
+        let count = own.executor.selectExpression(pairs, own.matches, own.unset, own.unset, pairs.count);
+        if (count > 0) {
+            if (own.pairs.scansLeft) {
+                own.found.set(own.pairs.position);
+            } else {
+                for (i in 0..count) {
+                    own.found.set(own.matches.get(i));
+                }
+            }
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Join Type", joinTypeToChars(this.joinType));
+        out.put("Condition", this.condition.getName());
+        return out;
+    }
+
+    # ---- source: the rows of the right side without a match
+
+    pub override func isSource(): bool { return propagatesBuildSide(this.joinType); }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: BlockwiseGlobalState = kept as BlockwiseGlobalState;
+        return UnmatchedScanState(all.outer, all.rows);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let all: UnmatchedScanState = globalState as UnmatchedScanState;
+        return UnmatchedLocalScanState(all.scan);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        return scanUnmatched(input, chunk);
+    }
+}
+
+# ---- also for the nested loop join
+
+pub class UnmatchedScanState : GlobalSourceState {
+    pub let outer: OuterJoinMarker;
+    pub let scan: OuterJoinGlobalScanState;
+
+    pub func constructor(outer: OuterJoinMarker, rows: ColumnDataCollection) {
+        super();
+        this.outer = outer;
+        this.scan = OuterJoinGlobalScanState(rows);
+    }
+
+    pub override func maxThreads(): int { return this.outer.maxThreads(); }
+}
+
+pub class UnmatchedLocalScanState : LocalSourceState {
+    pub let scan: OuterJoinLocalScanState;
+
+    pub func constructor(all: OuterJoinGlobalScanState) {
+        super();
+        this.scan = OuterJoinLocalScanState(all);
+    }
+}
+
+pub func scanUnmatched(input: OperatorSourceInput, chunk: DataChunk): int {
+    let all: UnmatchedScanState = input.globalState as UnmatchedScanState;
+    let local: UnmatchedLocalScanState = input.localState as UnmatchedLocalScanState;
+    all.outer.scan(all.scan, local.scan, chunk);
+    return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+}

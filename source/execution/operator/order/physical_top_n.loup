@@ -1,0 +1,224 @@
+@mode(host.dual)
+
+# ORDER BY with a constant LIMIT.
+# Upstream: src/execution/operator/order/physical_top_n.cpp,
+# src/include/duckdb/execution/operator/order/physical_top_n.hpp. The heap is in top_n_heap.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (ORDER_PRESERVATION_TYPE_FIXED_ORDER, PHYSICAL_OPERATOR_TYPE_TOP_N,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.order.physical_order import (ordersText);
+from execution.operator.order.top_n_heap import (TopNBoundary, TopNHeap);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorPartitionData, OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.filter.dynamic_filter import (DynamicFilterData);
+
+## TUPLES_PER_BATCH
+const BATCH_ROWS: int = 60 * STANDARD_VECTOR_SIZE;
+
+class TopNGlobalSink : GlobalSinkState {
+    pub let heap: TopNHeap;
+    pub let boundary: TopNBoundary;
+
+    pub func constructor(heap: TopNHeap, boundary: TopNBoundary) {
+        super();
+        this.heap = heap;
+        this.boundary = boundary;
+    }
+}
+
+class TopNLocalSink : LocalSinkState {
+    pub let heap: TopNHeap;
+
+    pub func constructor(heap: TopNHeap) {
+        super();
+        this.heap = heap;
+    }
+}
+
+class TopNGlobalSource : GlobalSourceState {
+    let heap: TopNHeap;
+    ## The next row that no thread has, and the number of its batch.
+    var next: int;
+    var batch: int = 0;
+
+    pub func constructor(heap: TopNHeap) {
+        super();
+        this.heap = heap;
+        this.next = heap.offset;
+    }
+
+    pub override func maxThreads(): int {
+        let count = this.heap.count / BATCH_ROWS;
+        return if (count < 1) { 1 } else { count };
+    }
+
+    pub safe func assignBatch(local: TopNLocalSource) {
+        let me = this;
+        me.acquire();
+        local.setBatch(me.next, me.batch);
+        me.next = me.next + BATCH_ROWS;
+        me.batch = me.batch + 1;
+        me.release();
+    }
+}
+
+class TopNLocalSource : LocalSourceState {
+    pub var next: int = -1;
+    pub var end: int = -1;
+    pub var batch: int = -1;
+
+    pub func constructor() { super(); }
+
+    pub safe func setBatch(first: int, batch: int) {
+        let me = this;
+        me.next = first;
+        me.end = first + BATCH_ROWS;
+        me.batch = batch;
+    }
+
+    ## Where the next chunk begins; the one after it is next then.
+    pub safe func takeChunk(): int {
+        let me = this;
+        let out = me.next;
+        me.next = out + STANDARD_VECTOR_SIZE;
+        return out;
+    }
+}
+
+pub class PhysicalTopN : PhysicalOperator {
+    pub let orders: list[BoundOrderByNode];
+    pub let limit: int;
+    pub let offset: int;
+    ## What the scans below leave out by the last row that is in the result so far.
+    pub let dynamicFilter: DynamicFilterData?;
+
+    pub func constructor(types: list[LogicalType], orders: list[BoundOrderByNode], limit: int, offset: int,
+        dynamicFilter: DynamicFilterData?, estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_TOP_N, types, estimatedCardinality);
+        this.orders = orders;
+        this.limit = limit;
+        this.offset = offset;
+        this.dynamicFilter = dynamicFilter;
+    }
+
+    func makeHeap(context: ClientContextBase): TopNHeap {
+        return TopNHeap(context, this.types, this.orders, this.limit, this.offset);
+    }
+
+    # ---- the sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        match (this.dynamicFilter) {
+            Some(filter) => { filter.reset(); }
+            None => {}
+        }
+        let heap = this.makeHeap(context);
+        let boundary = TopNBoundary(this.orders, this.dynamicFilter);
+        return TopNGlobalSink(heap, boundary);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let heap = this.makeHeap(context.client);
+        return TopNLocalSink(heap);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: TopNGlobalSink = input.globalState as TopNGlobalSink;
+        let local: TopNLocalSink = input.localState as TopNLocalSink;
+        local.heap.sink(chunk, all.boundary);
+        local.heap.reduce();
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: TopNGlobalSink = input.globalState as TopNGlobalSink;
+        let local: TopNLocalSink = input.localState as TopNLocalSink;
+        local.heap.sort();
+        all.acquire();
+        try {
+            all.heap.combine(local.heap);
+        } finally {
+            all.release();
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: TopNGlobalSink = state as TopNGlobalSink;
+        all.heap.sort();
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- the source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSource(): bool { return true; }
+
+    pub override func supportsPartitioning(info: OperatorPartitionInfo): bool {
+        return not info.requiresPartitionColumns();
+    }
+
+    pub override func sourceOrder(): int { return ORDER_PRESERVATION_TYPE_FIXED_ORDER; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: TopNGlobalSink = kept as TopNGlobalSink;
+        return TopNGlobalSource(all.heap);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        return TopNLocalSource();
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        if (this.limit == 0) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        let kept = this.sinkState();
+        let all: TopNGlobalSink = kept as TopNGlobalSink;
+        let source: TopNGlobalSource = input.globalState as TopNGlobalSource;
+        let local: TopNLocalSource = input.localState as TopNLocalSource;
+        if (local.next == local.end) {
+            source.assignBatch(local);
+        }
+        all.heap.scan(local.takeChunk(), chunk);
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func partitionData(context: ExecutionContext, chunk: DataChunk, globalState: GlobalSourceState,
+        localState: LocalSourceState, info: OperatorPartitionInfo): OperatorPartitionData {
+        if (info.requiresPartitionColumns()) {
+            throw InternalException("PhysicalOrder::GetPartitionData: partition columns not supported");
+        }
+        let local: TopNLocalSource = localState as TopNLocalSource;
+        return OperatorPartitionData(local.batch);
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Top", this.limit.to_string());
+        if (this.offset > 0) {
+            out.put("Offset", this.offset.to_string());
+        }
+        out.put("Order By", ordersText(this.orders));
+        return out;
+    }
+}

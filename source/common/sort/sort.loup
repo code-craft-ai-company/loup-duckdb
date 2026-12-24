@@ -1,0 +1,475 @@
+@mode(host.dual)
+
+# Sorts rows for ORDER BY, windows and range joins. It has the calls of an operator that is a sink and a source.
+# Upstream: src/common/sort/sort.cpp, src/include/duckdb/common/sorting/sort.hpp. The constructor's work is in
+# sort_shape.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY,
+    SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.exception import (InternalException, InterruptException);
+from common.sort.sort_shape import (SortShape);
+from common.sort.sorted_run import (SortedRun);
+from common.sort.sorted_run_merger import (MergerGlobalSource, MergerLocalSource, SortedRunMerger);
+from common.types.batched_data_collection import (BatchedDataCollection);
+from common.types.column.client_collection import (clientBatches);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from execution.memory_configuration import (managerOf, memoryConfigurationOf, threadsOf);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState);
+from execution.progress_data import (ProgressData);
+from function.scalar.create_sort_key import (createSortKeys);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from platform.thread import (AtomicWord);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+from storage.temporary_memory_manager import (TemporaryMemoryState);
+
+pub class Sort {
+    pub let context: ClientContextBase;
+    pub let shape: SortShape;
+    pub let isIndexSort: bool;
+
+    ## `projections` are the columns of the input that the result has, all for an empty list.
+    pub func constructor(context: ClientContextBase, orders: list[BoundOrderByNode], inputTypes: list[LogicalType],
+        projections: list[int], isIndexSort: bool = false) {
+        this.context = context;
+        this.shape = SortShape(orders, inputTypes, projections);
+        this.isIndexSort = isIndexSort;
+    }
+
+    # ---- the sink
+
+    pub func makeGlobalSink(): SortGlobalSink { return SortGlobalSink(this); }
+
+    pub func makeLocalSink(): SortLocalSink { return SortLocalSink(this); }
+
+    pub func sink(chunk: DataChunk, all: SortGlobalSink, local: SortLocalSink) {
+        let run = local.startRun(all);
+        local.computeKeys(chunk);
+        run.sink(local.key, local.payload);
+        if (local.finishIfLarge(all)) {
+            return;
+        }
+        # the limit may be higher by now
+        all.acquire();
+        all.updateLocal(local);
+        let isLarge = local.isLarge();
+        let isExternal = local.isExternal;
+        if (isLarge and not isExternal) {
+            all.tryIncreaseReservation(run);
+            all.updateLocal(local);
+        }
+        all.release();
+        # if there is still not enough memory, an error comes sooner or later
+        if (isLarge) {
+            local.finishIfLarge(all);
+        }
+    }
+
+    pub func combine(all: SortGlobalSink, local: SortLocalSink) {
+        match (local.run) {
+            Some(run) => {
+                all.setCombined();
+                run.finish(all.isExternal);
+                local.moveRun(all);
+            }
+            None => {}
+        }
+    }
+
+    ## Finalize: SINK_FINALIZE_TYPE_*
+    pub func finishSink(all: SortGlobalSink): int { return all.finish(); }
+
+    ## GetSinkProgress: half of the work is the sorting.
+    pub func sinkProgress(all: SortGlobalSink, source: ProgressData): ProgressData {
+        let sorted = all.sortedTuples.load() as float;
+        let out = ProgressData(source.done / 2.0 + sorted / 2.0, source.total);
+        if (source.invalid) {
+            out.setInvalid();
+        }
+        return out;
+    }
+
+    # ---- the source
+
+    pub func makeGlobalSource(all: SortGlobalSink): SortGlobalSource { return SortGlobalSource(all); }
+
+    pub func makeLocalSource(source: SortGlobalSource): SortLocalSource { return SortLocalSource(source); }
+
+    pub func getData(chunk: DataChunk, source: SortGlobalSource, local: SortLocalSource): int {
+        match (source.rows) {
+            Some(rows) => {
+                match (local.rows) {
+                    Some(mine) => { return source.merger.getData(chunk, rows, mine); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+
+    ## GetPartitionData: the number of the batch that the last rows are from.
+    pub func batchIndex(local: SortLocalSource): int {
+        match (local.rows) {
+            Some(mine) => { return mine.partition; }
+            None => { throw InternalException("A sort without rows has no batches"); }
+        }
+    }
+
+    pub func progress(source: SortGlobalSource): ProgressData {
+        match (source.rows) {
+            Some(rows) => { return source.merger.progress(rows); }
+            None => { return ProgressData(); }
+        }
+    }
+
+    # ---- the whole result
+
+    ## MaterializeColumnData: every thread calls this until it gets SOURCE_RESULT_TYPE_FINISHED.
+    pub func materializeColumnData(source: SortGlobalSource, local: SortLocalSource): int {
+        let chunk = DataChunk();
+        chunk.initialize(this.shape.outputTypes);
+        let rows = clientBatches(this.context, this.shape.outputTypes);
+        while (true) {
+            if (this.context.isInterrupted()) {
+                throw InterruptException();
+            }
+            chunk.reset();
+            this.getData(chunk, source, local);
+            if (chunk.count == 0) {
+                break;
+            }
+            rows.append(chunk, this.batchIndex(local));
+        }
+        source.addColumnData(rows);
+        local.forgetRows();
+        let progress = this.progress(source);
+        if (progress.done == progress.total) {
+            source.destroy();
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    ## GetColumnData
+    pub func columnData(source: SortGlobalSource): ColumnDataCollection { return source.takeColumnData(); }
+
+    ## MaterializeSortedRun
+    pub func materializeSortedRun(source: SortGlobalSource, local: SortLocalSource): int {
+        match (source.rows) {
+            Some(rows) => {
+                match (local.rows) {
+                    Some(mine) => { return source.merger.materialize(rows, mine); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+
+    ## GetSortedRun: None if there are no rows.
+    pub func sortedRun(source: SortGlobalSource): SortedRun? {
+        match (source.rows) {
+            Some(rows) => { return rows.takeMade(); }
+            None => { return None; }
+        }
+    }
+}
+
+# ---- states
+
+pub class SortLocalSink : LocalSinkState {
+    let sort: Sort;
+    ## The run that the rows go to.
+    pub var run: SortedRun? = None;
+    ## How large it may become, and whether the sort is larger than memory, as the global state had it.
+    var maximumRunSize: int = 0;
+    pub var isExternal: bool = false;
+    let executor: ExpressionExecutor;
+    let sortColumns: DataChunk;
+    pub let key: DataChunk;
+    pub let payload: DataChunk;
+
+    pub func constructor(sort: Sort) {
+        super();
+        this.sort = sort;
+        let shape = sort.shape;
+        let expressions = shape.expressions();
+        this.executor = executorOf(expressions, Some(sort.context));
+        this.sortColumns = DataChunk();
+        this.sortColumns.initialize(shape.sortTypes);
+        this.key = DataChunk();
+        let keyTypes: list[LogicalType] = [shape.keyType];
+        this.key.initialize(keyTypes);
+        this.payload = DataChunk();
+        this.payload.initialize(shape.payloadTypes);
+    }
+
+    ## The run, a new one if there is none.
+    pub safe func startRun(all: SortGlobalSink): SortedRun {
+        let me = this;
+        match (me.run) {
+            Some(run) => { return run; }
+            None => {
+                # not isIndexSort: an approximate sort is a problem for the ART
+                let made = SortedRun(me.sort.context, me.sort.shape, false);
+                me.run = Some(made);
+                all.updateLocal(me);
+                return made;
+            }
+        }
+    }
+
+    pub func computeKeys(chunk: DataChunk) {
+        let shape = this.sort.shape;
+        this.key.reset();
+        this.sortColumns.reset();
+        this.executor.execute(chunk, this.sortColumns);
+        let keys = this.key.data[0];
+        createSortKeys(this.sortColumns.data, shape.modifiers, keys, chunk.count);
+        this.key.setCardinality(chunk.count);
+        this.payload.referenceColumns(chunk, shape.inputColumns);
+    }
+
+    pub safe func setLimit(maximumRunSize: int, isExternal: bool) {
+        let me = this;
+        me.maximumRunSize = maximumRunSize;
+        me.isExternal = isExternal;
+    }
+
+    pub func isLarge(): bool {
+        match (this.run) {
+            Some(run) => { return run.sizeInBytes() >= this.maximumRunSize; }
+            None => { return false; }
+        }
+    }
+
+    ## TryFinishSink, without the lock: whether there is nothing more to do for the rows. A run that is as large as it
+    ## may be is sorted if the sort is larger than memory.
+    pub func finishIfLarge(all: SortGlobalSink): bool {
+        if (not this.isLarge()) {
+            return true;
+        }
+        if (not this.isExternal) {
+            return false;
+        }
+        match (this.run) {
+            Some(run) => { run.finish(true); }
+            None => {}
+        }
+        this.moveRun(all);
+        return true;
+    }
+
+    ## AddSortedRun
+    pub safe func moveRun(all: SortGlobalSink) {
+        let me = this;
+        match (me.run) {
+            Some(run) => { all.addRun(run); }
+            None => {}
+        }
+        me.run = None;
+    }
+}
+
+pub class SortGlobalSink : GlobalSinkState {
+    pub let sort: Sort;
+    let threads: int;
+    ## None once the rows were read.
+    var memory: TemporaryMemoryState?;
+    pub var runs: list[SortedRun] = [];
+    pub let sortedTuples: AtomicWord;
+    pub var isExternal: bool;
+    ## Whether a thread is done with its rows; then it is too late to change `isExternal`.
+    var anyCombined: bool = false;
+    pub var totalCount: int = 0;
+    pub var partitionSize: int = 0;
+
+    pub func constructor(sort: Sort) {
+        super();
+        this.sort = sort;
+        let context = sort.context;
+        this.threads = threadsOf(context);
+        let manager = managerOf(context);
+        let configuration = memoryConfigurationOf(context);
+        let memory = manager.temporaryMemory().register(configuration);
+        this.memory = Some(memory);
+        this.sortedTuples = AtomicWord();
+        this.isExternal = context.forceExternal();
+    }
+
+    ## UpdateLocalState
+    pub func updateLocal(local: SortLocalSink) {
+        match (this.memory) {
+            Some(memory) => { local.setLimit(memory.reservation() / this.threads, this.isExternal); }
+            None => {}
+        }
+    }
+
+    ## TryIncreaseReservation, with the lock
+    pub safe func tryIncreaseReservation(run: SortedRun) {
+        let me = this;
+        match (me.memory) {
+            Some(memory) => {
+                if (memory.reservation() < memory.remainingSize()) {
+                    # the last time it was less than what was asked for
+                    if (not me.anyCombined) {
+                        me.isExternal = true;
+                    }
+                    return;
+                }
+                let factor = if (me.sort.isIndexSort) { 4 } else { 1 };
+                let required = me.threads * run.sizeInBytes() * factor;
+                var request = memory.remainingSize() * 2;
+                while (request < required) {
+                    request = request * 2;
+                }
+                let configuration = memoryConfigurationOf(me.sort.context);
+                memory.setSizeAndReserve(configuration, request);
+                if (memory.reservation() < required and not me.anyCombined) {
+                    me.isExternal = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe func addRun(run: SortedRun) {
+        let me = this;
+        me.acquire();
+        me.runs.push(run);
+        me.sortedTuples.add(run.count());
+        me.release();
+    }
+
+    pub safe func setCombined() {
+        let me = this;
+        me.acquire();
+        me.anyCombined = true;
+        me.release();
+    }
+
+    pub safe func finish(): int {
+        let me = this;
+        if (me.runs.length() == 0) {
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        for (i in 0..me.runs.length()) {
+            let run = me.runs[i];
+            me.totalCount = me.totalCount + run.count();
+        }
+        if (me.sort.context.verifyParallelism()) {
+            me.partitionSize = STANDARD_VECTOR_SIZE;
+        } else {
+            me.partitionSize = if (me.totalCount < DEFAULT_ROW_GROUP_SIZE) { me.totalCount } else {
+                DEFAULT_ROW_GROUP_SIZE
+            };
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub safe func takeRuns(): list[SortedRun] {
+        let me = this;
+        let out = me.runs;
+        me.runs = [];
+        return out;
+    }
+
+    pub safe func forgetMemory() {
+        let me = this;
+        me.memory = None;
+    }
+}
+
+pub class SortGlobalSource : GlobalSourceState {
+    pub let sink: SortGlobalSink;
+    pub let merger: SortedRunMerger;
+    ## None if there are none.
+    pub let rows: MergerGlobalSource?;
+    var columnData: BatchedDataCollection? = None;
+
+    pub func constructor(sink: SortGlobalSink) {
+        super();
+        this.sink = sink;
+        let runs = sink.takeRuns();
+        # not isIndexSort: an approximate sort is a problem for the ART
+        let merger = SortedRunMerger(sink.sort.context, sink.sort.shape, runs, sink.partitionSize, sink.isExternal,
+            false);
+        this.merger = merger;
+        if (merger.totalCount == 0) {
+            this.rows = None;
+        } else {
+            let rows = MergerGlobalSource(merger);
+            this.rows = Some(rows);
+        }
+    }
+
+    pub override func maxThreads(): int {
+        match (this.rows) {
+            Some(rows) => { return rows.maxThreads(); }
+            None => { return 1; }
+        }
+    }
+
+    ## Destroy: the sorted runs are not needed any more.
+    pub func destroy() {
+        match (this.rows) {
+            Some(rows) => {
+                rows.acquire();
+                this.merger.clearRuns();
+                this.sink.forgetMemory();
+                rows.release();
+            }
+            None => {}
+        }
+    }
+
+    pub safe func addColumnData(rows: BatchedDataCollection) {
+        let me = this;
+        me.acquire();
+        match (me.columnData) {
+            Some(all) => { all.merge(rows); }
+            None => { me.columnData = Some(rows); }
+        }
+        me.release();
+    }
+
+    pub func takeColumnData(): ColumnDataCollection {
+        this.acquire();
+        try {
+            match (this.columnData) {
+                Some(all) => { return all.fetchCollection(); }
+                None => { throw InternalException("The rows of the sort were not materialized"); }
+            }
+        } finally {
+            this.release();
+        }
+    }
+}
+
+pub class SortLocalSource : LocalSourceState {
+    pub var rows: MergerLocalSource?;
+
+    pub func constructor(source: SortGlobalSource) {
+        super();
+        match (source.rows) {
+            Some(rows) => {
+                rows.acquire();
+                let made = MergerLocalSource(rows);
+                rows.release();
+                this.rows = Some(made);
+            }
+            None => { this.rows = None; }
+        }
+    }
+
+    pub safe func forgetRows() {
+        let me = this;
+        me.rows = None;
+    }
+}

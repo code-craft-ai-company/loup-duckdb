@@ -1,0 +1,370 @@
+@mode(host.dual)
+
+# Rows that are sorted: the keys in the blocks of one collection, what else there is of each row in another one, whose
+# address is in the key.
+# Upstream: src/common/sort/sorted_run.cpp, src/include/duckdb/common/sorting/sorted_run.hpp.
+#
+# Upstream's templates for the type of the key are arguments here (sort_key.loup).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (MEMORY_TAG_ORDER_BY);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT);
+from common.exception import (InterruptException);
+from common.sort.sort_shape import (SortShape);
+from common.sorting.sort_key import (deconstructSortKey, sortKeyDataOffset, sortKeyHasPayload, sortKeyHeapSizeOffset,
+    sortKeyInlineLength, sortKeyIsConstantSize, sortKeyPayloadOffset);
+from common.sorting.sort_rows import (SortRows);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.tuple_data_collection import (TupleDataCollection);
+from common.types.row.tuple_data_layout import (NO_WIDTH);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_ALREADY_PINNED, PIN_PROPERTIES_INVALID,
+    PIN_PROPERTIES_KEEP_EVERYTHING_PINNED, PIN_PROPERTIES_UNPIN_AFTER_DONE, TupleDataAppendState, TupleDataChunkState,
+    TupleDataScanState);
+from common.types.selection_vector import (SelectionVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.memory_configuration import (managerOf);
+from function.scalar.create_sort_key import (decodeSortKeys);
+from lib.ska_sort.ska_sort import (SkaSort);
+from lib.vergesort.vergesort import (vergesort);
+from os.memory import (copyMemory, load64, store64);
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+pub class SortedRun {
+    pub let context: ClientContextBase;
+    pub let shape: SortShape;
+    pub let isIndexSort: bool;
+    pub var keys: TupleDataCollection;
+    ## Only when the keys do not have everything.
+    pub var payload: TupleDataCollection?;
+    pub let keyState: TupleDataAppendState;
+    pub let payloadState: TupleDataAppendState;
+    pub var isFinalized: bool = false;
+
+    pub func constructor(context: ClientContextBase, shape: SortShape, isIndexSort: bool,
+        pins: int = PIN_PROPERTIES_KEEP_EVERYTHING_PINNED) {
+        this.context = context;
+        this.shape = shape;
+        this.isIndexSort = isIndexSort;
+        this.keyState = TupleDataAppendState();
+        this.payloadState = TupleDataAppendState();
+        let manager = managerOf(context);
+        let keys = TupleDataCollection(manager, shape.keyLayout, MEMORY_TAG_ORDER_BY);
+        keys.initializeAppend(this.keyState, pins);
+        this.keys = keys;
+        if (shape.hasPayload()) {
+            let payload = TupleDataCollection(manager, shape.payloadLayout, MEMORY_TAG_ORDER_BY);
+            payload.initializeAppend(this.payloadState, pins);
+            this.payload = Some(payload);
+        } else {
+            this.payload = None;
+        }
+    }
+
+    pub func count(): int { return this.keys.count; }
+
+    pub func sizeInBytes(): int {
+        match (this.payload) {
+            Some(rows) => { return this.keys.sizeInBytes() + rows.sizeInBytes(); }
+            None => { return this.keys.sizeInBytes(); }
+        }
+    }
+
+    ## Sink: the keys that create_sort_key gives for the rows, and the other columns.
+    pub func sink(key: DataChunk, others: DataChunk) {
+        this.keys.appendTo(this.keyState, key);
+        match (this.payload) {
+            Some(rows) => {
+                rows.appendTo(this.payloadState, others);
+                # SetPayloadPointer
+                let place = sortKeyPayloadOffset(this.shape.keyLayout.sortKeyType);
+                let keyRows = this.keyState.chunkState.rowLocations.data;
+                let payloadRows = this.payloadState.chunkState.rowLocations.data;
+                for (i in 0..key.count) {
+                    store64(load64(keyRows + i * 8) + place, load64(payloadRows + i * 8));
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Finalize: sorts the keys. With `external`, the rest is put in that order too, so that it can be unpinned.
+    pub safe func finish(external: bool) {
+        let me = this;
+        me.keys.finalizePinState(me.keyState.pinState);
+        match (me.payload) {
+            Some(rows) => { rows.finalizePinState(me.payloadState.pinState); }
+            None => {}
+        }
+        me.sortKeys();
+        if (external) {
+            let kind = me.shape.keyLayout.sortKeyType;
+            if (not sortKeyIsConstantSize(kind) or sortKeyHasPayload(kind)) {
+                me.reorder(kind);
+            } else {
+                me.keys.unpin();
+            }
+        }
+        me.isFinalized = true;
+    }
+
+    pub safe func setFinalized() {
+        let me = this;
+        me.isFinalized = true;
+    }
+
+    ## TemplatedSort
+    func sortKeys() {
+        let layout = this.shape.keyLayout;
+        let kind = layout.sortKeyType;
+        let places = PlacedBlocks(this.keys);
+        let rows = SortRows(kind, layout.rowWidth, 0, places.address(), this.keys.tuplesPerBlock());
+        let isWhole = sortKeyIsConstantSize(kind) and sortKeyInlineLength(kind) == 8;
+        let requiresNextSort = not this.isIndexSort and not isWhole;
+        let width = if (layout.sortWidth == NO_WIDTH) { 8 } else { smaller(layout.sortWidth, 8) };
+        let interrupted = this.context.interrupted;
+        let fallback = SkaSort(rows, requiresNextSort, width, layout.sortSkippableBytes, interrupted);
+        vergesort(rows, 0, this.keys.count, fallback);
+        if (this.context.isInterrupted()) {
+            throw InterruptException();
+        }
+    }
+
+    ## TemplatedReorder: new collections, with the rows in the order of the keys.
+    safe func reorder(kind: int) {
+        let me = this;
+        let isConstant = sortKeyIsConstantSize(kind);
+        let target = SortedRun(me.context, me.shape, me.isIndexSort, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+        # the keys are needed before the payload, and stay in memory longer with this
+        target.keys.setPartitionIndex(0);
+        let copier = RunCopier(target, not isConstant);
+        let places = PlacedBlocks(me.keys);
+        let blocks = places.address();
+        let divisor = me.keys.tuplesPerBlock();
+        let width = me.shape.keyLayout.rowWidth;
+        let total = me.keys.count;
+        var index = 0;
+        while (index < total) {
+            if (me.context.isInterrupted()) {
+                throw InterruptException();
+            }
+            let next = smaller(total - index, STANDARD_VECTOR_SIZE);
+            for (i in 0..next) {
+                let row = index + i;
+                let block = row / divisor;
+                copier.setKey(i, load64(blocks + block * 8) + (row - block * divisor) * width);
+            }
+            copier.copyRows(next);
+            index = index + next;
+        }
+        me.keys.unpin();
+        if (not isConstant) {
+            target.keys.finalizePinState(target.keyState.pinState);
+            me.keys = target.keys;
+        }
+        match (target.payload) {
+            Some(rows) => {
+                rows.finalizePinState(target.payloadState.pinState);
+                rows.unpin();
+                me.payload = Some(rows);
+            }
+            None => {}
+        }
+    }
+
+    ## DestroyData: the rows between these numbers are not needed any more. Every chunk of a sorted run is full.
+    pub func destroyRows(begin: int, end: int) {
+        let first = begin / STANDARD_VECTOR_SIZE;
+        let last = end / STANDARD_VECTOR_SIZE;
+        if (first == last) {
+            return;
+        }
+        this.keys.destroyChunks(first, last);
+        match (this.payload) {
+            Some(rows) => { rows.destroyChunks(first, last); }
+            None => {}
+        }
+    }
+}
+
+## The addresses of the blocks of a collection that is pinned.
+class PlacedBlocks {
+    let room: AllocatedData;
+
+    pub func constructor(keys: TupleDataCollection) {
+        let blocks = keys.rowBlockPointers();
+        let room = defaultAllocator().newData(blocks.length() * 8 + 8);
+        for ((i, block) in blocks.enumerate()) {
+            store64(room.address + i * 8, block);
+        }
+        this.room = room;
+    }
+
+    pub func address(): int { return this.room.address; }
+}
+
+## CreateRunForMaterialization: an empty run for rows that come in order.
+pub func runForRows(like: SortedRun): SortedRun {
+    let out = SortedRun(like.context, like.shape, like.isIndexSort, PIN_PROPERTIES_UNPIN_AFTER_DONE);
+    out.setFinalized();
+    return out;
+}
+
+## Copies rows to a run by the addresses of their keys (ReorderPayloadData, ReorderKeyData, MaterializePartition). The
+## keys then have the new addresses of the payload; they are copied themselves only with `copiesKeys`.
+pub class RunCopier {
+    let target: SortedRun;
+    let copiesKeys: bool;
+    let keyInput: TupleDataChunkState;
+    let payloadInput: TupleDataChunkState;
+
+    pub func constructor(target: SortedRun, copiesKeys: bool) {
+        this.target = target;
+        this.copiesKeys = copiesKeys;
+        this.keyInput = TupleDataChunkState();
+        this.payloadInput = TupleDataChunkState();
+    }
+
+    pub func setKey(i: int, key: int) { store64(this.keyInput.rowLocations.data + i * 8, key); }
+
+    ## The first `count` keys that were set.
+    pub func copyRows(count: int) {
+        let kind = this.target.shape.keyLayout.sortKeyType;
+        let places = this.keyInput.rowLocations.data;
+        match (this.target.payload) {
+            Some(rows) => { this.copyPayload(rows, places, sortKeyPayloadOffset(kind), count); }
+            None => {}
+        }
+        if (not this.copiesKeys) {
+            return;
+        }
+        if (not sortKeyIsConstantSize(kind)) {
+            let heaps = this.keyInput.heapLocations.data;
+            let sizes = this.keyInput.heapSizes.data;
+            let sizePlace = sortKeyHeapSizeOffset(kind);
+            let dataPlace = sortKeyDataOffset(kind);
+            for (i in 0..count) {
+                let key = load64(places + i * 8);
+                store64(heaps + i * 8, load64(key + dataPlace));
+                store64(sizes + i * 8, load64(key + sizePlace));
+            }
+        }
+        this.copyTo(this.target.keys, this.target.keyState, this.keyInput, count);
+    }
+
+    func copyPayload(rows: TupleDataCollection, places: int, payloadPlace: int, count: int) {
+        let sources = this.payloadInput.rowLocations.data;
+        for (i in 0..count) {
+            store64(sources + i * 8, load64(load64(places + i * 8) + payloadPlace));
+        }
+        if (not rows.layout.allConstant) {
+            rows.findHeaps(this.payloadInput, count);
+        }
+        let state = this.target.payloadState;
+        this.copyTo(rows, state, this.payloadInput, count);
+        let targets = state.chunkState.rowLocations.data;
+        for (i in 0..count) {
+            store64(load64(places + i * 8) + payloadPlace, load64(targets + i * 8));
+        }
+    }
+
+    func copyTo(rows: TupleDataCollection, state: TupleDataAppendState, input: TupleDataChunkState, count: int) {
+        let sizes = state.chunkState.heapSizes;
+        sizes.reference(input.heapSizes);
+        rows.build(state.pinState, state.chunkState, 0, count);
+        rows.copyRows(state.chunkState, input, 0, count);
+    }
+}
+
+## SortedRunScanState: gives the rows of keys that are in memory.
+pub class SortedRunScan {
+    let shape: SortShape;
+    let key: DataChunk;
+    let decoded: DataChunk;
+    let payloadScan: TupleDataScanState;
+    ## Copies of the keys: their words become bytes again.
+    let copies: AllocatedData;
+
+    pub func constructor(shape: SortShape) {
+        this.shape = shape;
+        this.key = DataChunk();
+        let keyTypes: list[LogicalType] = [shape.keyType];
+        this.key.initialize(keyTypes);
+        this.decoded = DataChunk();
+        this.decoded.initialize(shape.sortTypes);
+        this.payloadScan = TupleDataScanState();
+        this.copies = defaultAllocator().newData(STANDARD_VECTOR_SIZE * shape.keyLayout.rowWidth);
+    }
+
+    ## Scan: the rows of `count` keys, whose addresses are in `places`. `run` is any one whose payload has the layout.
+    pub func scan(run: SortedRun, places: int, count: int, chunk: DataChunk) {
+        let shape = this.shape;
+        let kind = shape.keyLayout.sortKeyType;
+        let columns = shape.outputColumns;
+        var next = 0;
+        if (columns.length() > 0 and not columns[0].isPayload) {
+            this.decode(places, count, kind);
+            while (next < columns.length() and not columns[next].isPayload) {
+                let column = columns[next];
+                let target = chunk.data[column.outputColumn];
+                target.reference(this.decoded.data[column.layoutColumn]);
+                next = next + 1;
+            }
+        }
+        if (next < columns.length()) {
+            this.gather(run, places, count, sortKeyPayloadOffset(kind), next, chunk);
+        }
+        chunk.setCardinality(count);
+    }
+
+    func decode(places: int, count: int, kind: int) {
+        let width = this.shape.keyLayout.rowWidth;
+        this.key.reset();
+        let vector = this.key.data[0];
+        let isNumber = this.shape.keyType.id == LOGICAL_TYPE_ID_BIGINT;
+        let copies = this.copies.address;
+        for (i in 0..count) {
+            if (isNumber) {
+                store64(vector.data + i * 8, load64(load64(places + i * 8)));
+            } else {
+                let copied = copies + i * width;
+                copyMemory(copied, load64(places + i * 8), width);
+                deconstructSortKey(copied, kind, vector.data + i * 16);
+            }
+        }
+        this.key.setCardinality(count);
+        this.decoded.reset();
+        decodeSortKeys(vector, count, this.decoded.data, this.shape.modifiers);
+        this.decoded.setCardinality(count);
+    }
+
+    func gather(run: SortedRun, places: int, count: int, payloadPlace: int, first: int, chunk: DataChunk) {
+        match (run.payload) {
+            Some(rows) => {
+                let state = this.payloadScan.chunkState;
+                if (this.payloadScan.pinState.properties == PIN_PROPERTIES_INVALID) {
+                    rows.initializeScan(this.payloadScan, PIN_PROPERTIES_ALREADY_PINNED);
+                }
+                let sources = state.rowLocations.data;
+                for (i in 0..count) {
+                    store64(sources + i * 8, load64(load64(places + i * 8) + payloadPlace));
+                }
+                state.resetCastVectors();
+                let everything = SelectionVector();
+                let columns = this.shape.outputColumns;
+                for (i in first..columns.length()) {
+                    let column = columns[i];
+                    let target = chunk.data[column.outputColumn];
+                    let castVector = state.castVectors[column.layoutColumn];
+                    rows.gather(state.rowLocations, everything, count, column.layoutColumn, target, everything,
+                        castVector);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func clear() { this.payloadScan.pinState.clear(); }
+}
