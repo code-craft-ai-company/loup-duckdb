@@ -1,0 +1,311 @@
+@mode(host.dual)
+
+# struct_insert, struct_update, struct_keys and struct_values.
+# Upstream: extension/core_functions/scalar/struct/{struct_insert,struct_update,struct_keys,struct_values}.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNKNOWN,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, InvalidInputException, ParameterNotResolvedException);
+from common.string_util import (lower);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (isUnnamedStruct, listType, LogicalType, structInfo, structType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.value import (listValue, Value, varcharValue);
+from common.types.vector import (constantIsNull, constantReference, constantSetNull, flatSetNull, structBuffer,
+    Vector);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.scalar.struct.struct_pack import (VariableReturnBindData, VariableReturnBinding);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction, StatisticsInput);
+from planner.expression import (Expression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from storage.statistics.base_statistics import (unknownStatistics);
+
+func isStructArgument(arguments: ArgumentList): bool {
+    return arguments.at(0).returnType.id == LOGICAL_TYPE_ID_STRUCT;
+}
+
+## Where the fields of the result come from: first those of the struct, then those that are new. A number from 0 is a
+## field of the struct, one below 0 the argument `-number`.
+func fieldSources(names: list[string], arguments: list[Expression], replaces: bool): list[int] {
+    var out: list[int] = [];
+    var used: list[int] = [];
+    for ((i, name) in names.enumerate()) {
+        var source = i;
+        if (replaces) {
+            for (k in 1..arguments.length()) {
+                if (source >= 0 and lower(arguments[k].alias) == lower(name)) {
+                    source = -k;
+                    used.push(k);
+                }
+            }
+        }
+        out.push(source);
+    }
+    for (k in 1..arguments.length()) {
+        if (not used.contains(k)) {
+            out.push(-k);
+        }
+    }
+    return out;
+}
+
+## StructInsertBind and StructUpdateBind
+class StructChangeBinding : VariableReturnBinding {
+    let replaces: bool;
+
+    pub func constructor(replaces: bool) {
+        super(if (replaces) { "StructUpdateBind" } else { "StructInsertBind" });
+        this.replaces = replaces;
+    }
+
+    func checkNames(names: list[string], arguments: ArgumentList) {
+        var known: list[string] = [];
+        if (not this.replaces) {
+            for (name in names) {
+                known.push(lower(name));
+            }
+        }
+        for (i in 1..arguments.count()) {
+            let argument = arguments.at(i);
+            let name = argument.alias;
+            if (name == "") {
+                let what = if (this.replaces) { "update" } else { "insert" };
+                throw BinderException("Need named argument for struct " + what + ", e.g., a := b");
+            }
+            if (known.contains(lower(name))) {
+                if (this.replaces) {
+                    throw InvalidInputException("Duplicate named argument provided for " + name);
+                }
+                throw BinderException("Duplicate struct entry name \"" + name + "\"");
+            }
+            known.push(lower(name));
+        }
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let name = if (this.replaces) { "struct_update" } else { "struct_insert" };
+        if (arguments.count() == 0) {
+            throw InvalidInputException("Missing required arguments for " + name + " function.");
+        }
+        if (not isStructArgument(arguments)) {
+            throw InvalidInputException("The first argument to " + name + " must be a STRUCT");
+        }
+        if (arguments.count() < 2) {
+            let what = if (this.replaces) { "update" } else { "insert" };
+            throw InvalidInputException("Can't " + what + " nothing into a STRUCT");
+        }
+        let info = structInfo(arguments.at(0).returnType);
+        this.checkNames(info.childNames, arguments);
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        for (source in fieldSources(info.childNames, arguments.items, this.replaces)) {
+            if (source >= 0) {
+                names.push(info.childNames[source]);
+                types.push(info.childTypes[source]);
+            } else {
+                let argument = arguments.at(-source);
+                names.push(argument.alias);
+                types.push(argument.returnType);
+            }
+        }
+        let whole = structType(names, types);
+        let changed = function;
+        safe {
+            changed.setReturnType(whole);
+        }
+        return VariableReturnBindData(whole);
+    }
+
+    pub override func hasStatistics(): bool { return true; }
+
+    ## StructInsertStats and StructUpdateStats
+    pub override func propagateStatistics(context: ClientContextBase, input: StatisticsInput) {
+        let call: BoundFunctionExpression = input.call as BoundFunctionExpression;
+        let given = input.childStats[0];
+        let info = structInfo(call.children[0].returnType);
+        let out = unknownStatistics(call.returnType);
+        for ((i, source) in fieldSources(info.childNames, call.children, this.replaces).enumerate()) {
+            if (source >= 0) {
+                let field = given.child(source);
+                out.setChild(i, Some(field.copy()));
+            } else {
+                let field = input.childStats[-source];
+                out.setChild(i, Some(field.copy()));
+            }
+        }
+        input.setResult(out);
+    }
+}
+
+## StructInsertFunction and StructUpdateFunction
+class StructChangeBody : ScalarBody {
+    let replaces: bool;
+
+    pub func constructor(replaces: bool) {
+        super();
+        this.replaces = replaces;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let given = arguments.data[0];
+        let old = structBuffer(given);
+        let fields = structBuffer(result);
+        let info = structInfo(given.valueType);
+        for ((i, source) in fieldSources(info.childNames, call.children, this.replaces).enumerate()) {
+            let target = fields.children[i];
+            if (source >= 0) {
+                target.reference(old.children[source]);
+            } else {
+                target.reference(arguments.data[-source]);
+            }
+        }
+        if (arguments.allConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+func structChangeFunction(replaces: bool): ScalarFunction {
+    let whole = LogicalType(LOGICAL_TYPE_ID_STRUCT);
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let binding = StructChangeBinding(replaces);
+    let out = ScalarFunction("", [], whole, StructChangeBody(replaces), Some(binding), Some(any));
+    safe {
+        out.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return out;
+}
+
+## StructInsertFun
+pub func structInsertFunction(): ScalarFunction { return structChangeFunction(false); }
+
+## StructUpdateFun
+pub func structUpdateFunction(): ScalarFunction { return structChangeFunction(true); }
+
+# ---- struct_keys
+
+## The names as a list in row 0, and a NULL in row 1.
+class StructKeysBindData : FunctionData {
+    pub let whole: LogicalType;
+    pub let keys: Vector;
+
+    pub func constructor(whole: LogicalType) {
+        super();
+        this.whole = whole;
+        let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+        let keys = Vector(listType(text), true, false, 2);
+        var names: list[Value] = [];
+        for (name in structInfo(whole).childNames) {
+            names.push(varcharValue(name));
+        }
+        keys.setValue(0, listValue(text, names));
+        flatSetNull(keys, 1);
+        this.keys = keys;
+    }
+
+    pub override func copy(): FunctionData { return StructKeysBindData(this.whole); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: StructKeysBindData = other as StructKeysBindData;
+        return this.whole.equals(o.whole);
+    }
+}
+
+class StructKeysBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let info: StructKeysBindData = call.bindInfo as StructKeysBindData;
+        let given = arguments.data[0];
+        let count = arguments.count;
+        if (arguments.allConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            if (constantIsNull(given)) {
+                constantSetNull(result);
+            } else {
+                constantReference(result, info.keys, 0, count);
+            }
+            return;
+        }
+        let rows = given.toUnifiedFormat(count);
+        let sel = selectionWithRoom(count);
+        for (i in 0..count) {
+            sel.set(i, if (rows.isValid(i)) { 0 } else { 1 });
+        }
+        result.reference(info.keys);
+        result.slice(sel, count);
+    }
+}
+
+class StructKeysBinding : ScalarBinding {
+    pub func constructor() { super("StructKeysBind"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let whole = arguments.at(0).returnType;
+        if (whole.id != LOGICAL_TYPE_ID_STRUCT) {
+            throw InvalidInputException("struct_keys() expects a STRUCT argument");
+        }
+        if (isUnnamedStruct(whole)) {
+            throw InvalidInputException("struct_keys() cannot be applied to an unnamed STRUCT");
+        }
+        return StructKeysBindData(whole);
+    }
+}
+
+## StructKeysFun
+pub func structKeysFunction(): ScalarFunction {
+    let names = listType(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    return ScalarFunction("", [any], names, StructKeysBody(), Some(StructKeysBinding()));
+}
+
+# ---- struct_values
+
+class StructValuesBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    ## A struct without names is the same underneath.
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        result.reinterpret(arguments.data[0]);
+    }
+}
+
+class StructValuesBinding : ScalarBinding {
+    pub func constructor() { super("StructValuesBind"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let whole = arguments.at(0).returnType;
+        if (whole.id == LOGICAL_TYPE_ID_UNKNOWN) {
+            throw ParameterNotResolvedException();
+        }
+        let info = structInfo(whole);
+        var names: list[string] = [];
+        for (name in info.childNames) {
+            names.push("");
+        }
+        let changed = function;
+        safe {
+            changed.setArgument(0, whole);
+            changed.setReturnType(structType(names, info.childTypes));
+        }
+        return NoFunctionData();
+    }
+}
+
+## StructValuesFun
+pub func structValuesFunction(): ScalarFunction {
+    let whole = LogicalType(LOGICAL_TYPE_ID_STRUCT);
+    return ScalarFunction("", [whole], whole, StructValuesBody(), Some(StructValuesBinding()));
+}

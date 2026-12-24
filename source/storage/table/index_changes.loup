@@ -1,0 +1,367 @@
+@mode(host.dual)
+
+# What happens to the indexes of a table when rows come and go.
+# Upstream: DataTable::AppendToIndexes of src/storage/data_table.cpp, GetIndexRemovalTargets and
+# RowGroupCollection::RemoveFromIndexes of src/storage/table/row_group_collection.cpp,
+# src/include/duckdb/storage/table/index_entry.hpp for the kinds of removals.
+# An index does not change while a checkpoint writes it: then the rows go to its entry's `added` and `removed`.
+
+from common.constants import (MAX_TRANSACTION_ID, TRANSACTION_ID_START);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (DuckDBException, InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (nullValue);
+from common.types.vector import (Vector);
+from execution.index.bound_index import (BoundIndex, DELTA_INDEX_ADDED_DURING_CHECKPOINT,
+    DELTA_INDEX_DELETED_ROWS_IN_USE, DELTA_INDEX_REMOVED_DURING_CHECKPOINT, IndexAppendInfo);
+from execution.index.unbound_index import (BUFFERED_DELETES, BUFFERED_INSERTS, sortedNumbers, UnboundIndex);
+from os.memory import (copyMemory, store64);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID);
+from storage.storage_index import (StorageIndex);
+from storage.table.column_segment import (ColumnFetchState);
+from storage.table.row_group import (CollectionScanState);
+from storage.table.row_group_collection import (RowGroupCollection);
+from storage.table.scan_settings import (ScanSettings);
+from storage.table_index_list import (IndexEntry, TableIndexList);
+from transaction.transaction_data import (TransactionData);
+
+## Upstream: IndexRemovalType. The rows are deleted, and nobody else needs them;
+pub const INDEX_REMOVAL_MAIN_INDEX_ONLY: int = 0;
+## the same taken back;
+pub const INDEX_REMOVAL_REVERT_MAIN_INDEX_ONLY: int = 1;
+## the rows are deleted, but other transactions may see them;
+pub const INDEX_REMOVAL_MAIN_INDEX: int = 2;
+## the same taken back;
+pub const INDEX_REMOVAL_REVERT_MAIN_INDEX: int = 3;
+## nobody sees the deleted rows any more.
+pub const INDEX_REMOVAL_DELETED_ROWS_IN_USE: int = 4;
+
+## A vector with the ids at the address `ids`.
+pub func rowIdVector(ids: int, count: int): Vector {
+    let out = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT), true, false, count);
+    copyMemory(out.data, ids, count * 8);
+    return out;
+}
+
+## Ids from `start` on.
+pub func rowIdsFrom(start: int, count: int): Vector {
+    let out = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT), true, false, count);
+    for (i in 0..count) {
+        store64(out.data + i * 8, start + i);
+    }
+    return out;
+}
+
+## RowGroupCollection::Chunks: the rows of a collection, chunk by chunk.
+pub class CollectionChunks {
+    let state: CollectionScanState;
+    let transaction: TransactionData;
+    ## The same one each time.
+    pub let chunk: DataChunk;
+
+    ## Whether the last column has the ids of the rows.
+    let hasRowIds: bool;
+
+    pub func constructor(rows: RowGroupCollection, transaction: TransactionData, columns: list[int],
+        hasRowIds: bool = false) {
+        var indexes: list[StorageIndex] = [];
+        var types: list[LogicalType] = [];
+        for (column in columns) {
+            let index = StorageIndex(column);
+            indexes.push(index);
+            types.push(rows.types[column]);
+        }
+        this.hasRowIds = hasRowIds;
+        if (hasRowIds) {
+            indexes.push(StorageIndex(COLUMN_IDENTIFIER_ROW_ID));
+            types.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        }
+        this.state = CollectionScanState(ScanSettings(indexes));
+        rows.initializeScan(this.state, None);
+        this.transaction = transaction;
+        this.chunk = DataChunk();
+        safe {
+            this.chunk.initialize(types);
+        }
+    }
+
+    pub func rowIds(): Vector {
+        if (not this.hasRowIds) {
+            throw InternalException("The chunks have no row ids");
+        }
+        return this.chunk.data[this.chunk.columnCount() - 1];
+    }
+
+    pub func next(): bool {
+        this.chunk.reset();
+        return this.state.scan(this.transaction, this.chunk);
+    }
+}
+
+## A chunk with all columns of the table, of which only those in `columns` have values: those of `chunk`.
+pub func tableChunkOf(types: list[LogicalType], columns: list[int], chunk: DataChunk): DataChunk {
+    let out = DataChunk();
+    safe {
+        out.initializeEmpty(types);
+        for (i in 0..columns.length()) {
+            let target = out.data[columns[i]];
+            let source = chunk.data[i];
+            target.reference(source);
+        }
+        out.setCardinality(chunk.count);
+    }
+    return out;
+}
+
+# ---- rows that come
+
+## The changes of a checkpoint that is at work and has not got to this index's table.
+func isDuringCheckpoint(entry: IndexEntry, checkpoint: int): bool {
+    return checkpoint != MAX_TRANSACTION_ID and entry.lastCheckpoint != checkpoint;
+}
+
+## The part of AppendToIndexes for one index, whose entry is locked. It throws what is wrong, or gives it back.
+func appendToIndex(entry: IndexEntry, target: BoundIndex, deleted: BoundIndex?, chunk: DataChunk, rowIds: Vector,
+    mode: int): ErrorData {
+    let index = entry.bound();
+    if (target != index and index.isUnique()) {
+        # the key must not be in the index itself either
+        let lookup = IndexAppendInfo();
+        lookup.addDeleteIndex(deleted);
+        lookup.addDeleteIndex(entry.removed);
+        index.verifyAppend(chunk, lookup);
+    }
+    let info = IndexAppendInfo(mode);
+    info.addDeleteIndex(deleted);
+    return target.append(chunk, rowIds, info);
+}
+
+## What an append to the indexes has done.
+class IndexAppend {
+    pub let chunk: DataChunk;
+    pub let rowIds: Vector;
+    ## The indexes with the rows.
+    pub var done: list[BoundIndex] = [];
+
+    pub func constructor(chunk: DataChunk, rowIds: Vector) {
+        this.chunk = chunk;
+        this.rowIds = rowIds;
+    }
+
+    pub safe func add(index: BoundIndex) { let me = this; me.done.push(index); }
+
+    pub func revert() {
+        for (index in this.done) {
+            index.delete(this.chunk, this.rowIds);
+        }
+    }
+}
+
+func appendToEntry(append: IndexAppend, entry: IndexEntry, deleted: TableIndexList?, mode: int,
+    checkpoint: int): ErrorData {
+    if (not entry.index.isBound()) {
+        let unbound: UnboundIndex = entry.index as UnboundIndex;
+        unbound.bufferChunk(append.chunk, append.rowIds, BUFFERED_INSERTS);
+        return noError();
+    }
+    var target = entry.bound();
+    var gone: BoundIndex? = None;
+    if (target.isUnique()) {
+        match (deleted) {
+            Some(own) => { gone = own.find(target.name); }
+            None => {}
+        }
+    }
+    if (isDuringCheckpoint(entry, checkpoint)) {
+        if (entry.added.is_none()) {
+            entry.setAdded(Some(target.createDelta(DELTA_INDEX_ADDED_DURING_CHECKPOINT)));
+        }
+        target = entry.added!;
+    }
+    var error = noError();
+    try {
+        error = appendToIndex(entry, target, gone, append.chunk, append.rowIds, mode);
+    } catch (DuckDBException as e) {
+        error = errorOf(e);
+    }
+    if (not error.hasError) {
+        append.add(target);
+    }
+    return error;
+}
+
+## AppendToIndexes: the rows get the ids from `rowStart` on. After an error, none of the indexes has the rows.
+## `deleted` are the indexes of what the transaction deleted; `checkpoint` is the one that is at work, or
+## MAX_TRANSACTION_ID.
+pub func appendToIndexes(indexes: TableIndexList, deleted: TableIndexList?, chunk: DataChunk, rowStart: int, mode: int,
+    checkpoint: int): ErrorData {
+    let append = IndexAppend(chunk, rowIdsFrom(rowStart, chunk.count));
+    let entries = indexes.entries();
+    for (entry in entries) {
+        entry.lock.acquire();
+        var error = noError();
+        try {
+            error = appendToEntry(append, entry, deleted, mode, checkpoint);
+        } finally {
+            entry.lock.release();
+        }
+        if (error.hasError) {
+            append.revert();
+            return error;
+        }
+    }
+    return noError();
+}
+
+# ---- rows that go
+
+## IndexRemovalTargets
+class RemovalTargets {
+    pub var append: BoundIndex? = None;
+    pub var remove: BoundIndex? = None;
+    ## Where the rows are looked for first, and where they go if they are not there.
+    pub var removeFirst: BoundIndex? = None;
+    pub var appendElse: BoundIndex? = None;
+
+    pub func constructor() {}
+
+    ## GetIndexRemovalTargetsActiveCheckpoint
+    safe func duringCheckpoint(entry: IndexEntry, kind: int) {
+        let me = this;
+        let index = entry.bound();
+        if (entry.removed.is_none()) {
+            entry.setRemoved(Some(index.createDelta(DELTA_INDEX_REMOVED_DURING_CHECKPOINT)));
+        }
+        if (kind == INDEX_REMOVAL_MAIN_INDEX_ONLY or kind == INDEX_REMOVAL_MAIN_INDEX) {
+            me.removeFirst = entry.added;
+            me.appendElse = entry.removed;
+            if (kind == INDEX_REMOVAL_MAIN_INDEX) {
+                me.append = Some(deletedRowsOf(entry));
+            }
+            return;
+        }
+        me.removeFirst = entry.removed;
+        me.appendElse = entry.added;
+        if (kind == INDEX_REMOVAL_REVERT_MAIN_INDEX) {
+            me.remove = entry.deletedRowsInUse;
+        }
+    }
+
+    ## GetIndexRemovalTargets
+    pub safe func set(entry: IndexEntry, kind: int, checkpoint: int) {
+        let me = this;
+        if (kind != INDEX_REMOVAL_DELETED_ROWS_IN_USE and isDuringCheckpoint(entry, checkpoint)) {
+            me.duringCheckpoint(entry, kind);
+            return;
+        }
+        let index = entry.bound();
+        if (kind == INDEX_REMOVAL_MAIN_INDEX_ONLY) {
+            me.remove = Some(index);
+        } else if (kind == INDEX_REMOVAL_REVERT_MAIN_INDEX_ONLY) {
+            me.append = Some(index);
+        } else if (kind == INDEX_REMOVAL_MAIN_INDEX) {
+            me.append = Some(deletedRowsOf(entry));
+            me.remove = Some(index);
+        } else if (kind == INDEX_REMOVAL_REVERT_MAIN_INDEX) {
+            me.append = Some(index);
+            me.remove = entry.deletedRowsInUse;
+        } else {
+            me.remove = entry.deletedRowsInUse;
+        }
+    }
+}
+
+func deletedRowsOf(entry: IndexEntry): BoundIndex {
+    if (entry.deletedRowsInUse.is_none()) {
+        entry.setDeletedRowsInUse(Some(entry.bound().createDelta(DELTA_INDEX_DELETED_ROWS_IN_USE)));
+    }
+    return entry.deletedRowsInUse!;
+}
+
+func appendOrFail(index: BoundIndex, chunk: DataChunk, rowIds: Vector) {
+    let error = index.append(chunk, rowIds, IndexAppendInfo());
+    if (error.hasError) {
+        throw InternalException("Failed to append to " + index.name + ": " + error.message);
+    }
+}
+
+func removeFromIndex(entry: IndexEntry, chunk: DataChunk, rowIds: Vector, kind: int, checkpoint: int) {
+    let targets = RemovalTargets();
+    targets.set(entry, kind, checkpoint);
+    var isRemoved = false;
+    match (targets.removeFirst) {
+        Some(index) => {
+            let count = index.tryDelete(chunk, rowIds, None, None);
+            if (count > 0) {
+                # rows that came during the checkpoint are in row groups of their own
+                if (count != chunk.count) {
+                    throw InternalException(
+                        "RowGroupCollection::RemoveFromIndexes - partially deleted from the initial removal target");
+                }
+                isRemoved = true;
+            }
+        }
+        None => {}
+    }
+    match (targets.appendElse) {
+        Some(index) => {
+            if (not isRemoved) {
+                appendOrFail(index, chunk, rowIds);
+            }
+        }
+        None => {}
+    }
+    match (targets.append) {
+        Some(index) => { appendOrFail(index, chunk, rowIds); }
+        None => {}
+    }
+    match (targets.remove) {
+        Some(index) => { index.delete(chunk, rowIds); }
+        None => {}
+    }
+}
+
+## RemoveFromIndexes: `ids` is the address of the row ids, and `kind` one of INDEX_REMOVAL_...
+pub func removeFromIndexes(rows: RowGroupCollection, indexes: TableIndexList, ids: int, count: int, kind: int,
+    checkpoint: int) {
+    let wanted = indexes.columnIds();
+    let members = wanted.items();
+    let columns = sortedNumbers(members);
+    var storageColumns: list[StorageIndex] = [];
+    var types: list[LogicalType] = [];
+    for (column in columns) {
+        let index = StorageIndex(column);
+        storageColumns.push(index);
+        types.push(rows.types[column]);
+    }
+    let fetched = DataChunk();
+    safe {
+        fetched.initialize(types);
+    }
+    rows.fetch(TransactionData(MAX_TRANSACTION_ID, TRANSACTION_ID_START - 1), fetched, storageColumns, ids, count,
+        ColumnFetchState(), true);
+    let chunk = tableChunkOf(rows.types, columns, fetched);
+    for (i in 0..rows.types.length()) {
+        if (not columns.contains(i)) {
+            let column = chunk.data[i];
+            column.referenceValue(nullValue(rows.types[i]));
+        }
+    }
+    let rowIds = rowIdVector(ids, count);
+    let entries = indexes.entries();
+    for (entry in entries) {
+        if (not entry.index.isBound()) {
+            let unbound: UnboundIndex = entry.index as UnboundIndex;
+            unbound.bufferChunk(chunk, rowIds, BUFFERED_DELETES);
+            continue;
+        }
+        entry.lock.acquire();
+        try {
+            removeFromIndex(entry, chunk, rowIds, kind, checkpoint);
+        } finally {
+            entry.lock.release();
+        }
+    }
+}

@@ -1,0 +1,409 @@
+@mode(host.dual)
+
+# What the quantiles share: the wanted places of a call, the values that a state gathers, and finding the n-th of
+# them.
+# Upstream: extension/core_functions/include/core_functions/aggregate/{quantile_helpers,quantile_state,
+# quantile_sort_tree}.hpp, and QuantileBindData of extension/core_functions/aggregate/holistic/quantile.cpp.
+#
+# A state has the address of its values, how many there are, and for how many there is room (8 bytes each); the values
+# are in the arena. Over a window all frames are answered by a WindowIndexTree. Upstream has skip lists for frames
+# that overlap by much; they find the same rows, but always in ascending order, so the order of the tree depends on
+# which of the two upstream would take.
+
+from common.enum_util import (LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE);
+from common.exception import (BinderException, ConversionException, InternalException, OutOfRangeException);
+from common.numeric import (floatBits, floatOfBits);
+from common.operator.cast_operators import (cannotCast);
+from common.operator.integer_access import (loadSigned, storeInteger);
+from common.operator.interpolate import (interpolateDouble, interpolateHugeint, interpolateInteger, interpolateMicros);
+from common.types.date import (dateToString);
+from common.types.datetime import (DATE_INFINITY, DATE_NINFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NINFINITY);
+from common.types.hugeint import (Hugeint, hugeint, hugeintDivMod, hugeintLess, hugeintMultiplyOverflows, hugeintOf,
+    hugeintToDouble, hugeintToString, magnitude, multiply128, powerOfTen, subtract128);
+from common.types.logical_type import (decimalScale, LogicalType, PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, physicalTypeSize);
+from common.types.timestamp import (datetimeOutOfRange, timestampOf);
+from common.types.value import (integerValue, realValue, Value);
+from common.vector_operations.binary_executor import (BinaryTest);
+from core.math import (abs, ceil, floor);
+from function.aggregate.state_values import (copyValue);
+from function.function import (FunctionData);
+from os.memory import (copyMemory, freeSmall, getSmall, load32, load64, loadDouble, store32, store64, storeDouble);
+from storage.arena_allocator import (ArenaAllocator);
+
+# ---- which quantiles
+
+## QuantileValue: the wanted part of the rows, as given but without its sign.
+pub class QuantileValue {
+    pub let value: Value;
+    pub let real: float;
+
+    pub func constructor(value: Value) {
+        this.value = value;
+        let number = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+        this.real = number.real;
+    }
+
+    func isDecimal(): bool { return this.value.valueType.id == LOGICAL_TYPE_ID_DECIMAL; }
+
+    pub func isLess(other: QuantileValue): bool {
+        if (this.isDecimal() and other.isDecimal()) {
+            return hugeintLess(this.integral(), other.integral());
+        }
+        return this.real < other.real;
+    }
+
+    pub func equals(other: QuantileValue): bool {
+        let v = this.value;
+        let o = other.value;
+        return v.valueType.equals(o.valueType) and v.number == o.number and v.upper == o.upper and v.real == o.real;
+    }
+
+    func integral(): Hugeint {
+        let v = this.value;
+        return hugeint(v.upper, v.number);
+    }
+
+    ## Index: the place of a discrete quantile among n values.
+    pub func placeOf(n: int): int {
+        var floored = 0;
+        if (this.isDecimal()) {
+            let integral = this.integral();
+            let scaling = powerOfTen(decimalScale(this.value.valueType));
+            let scaledQuantile = timesDecimal(n, integral);
+            let scaledCount = timesDecimal(n, scaling);
+            floored = hugeintDivMod(subtract128(scaledCount, scaledQuantile), scaling).quotient.lower;
+        } else {
+            let scaledQuantile = (n as float) * this.real;
+            floored = floor((n as float) - scaledQuantile) as int;
+        }
+        return if (n - floored > 1) { n - floored - 1 } else { 0 };
+    }
+}
+
+## DecimalMultiplyOverflowCheck
+func timesDecimal(n: int, by: Hugeint): Hugeint {
+    let limit = powerOfTen(38);
+    let count = hugeintOf(n);
+    if (not hugeintMultiplyOverflows(count, by)) {
+        let product = multiply128(count, by);
+        if (hugeintLess(magnitude(product), limit)) {
+            return product;
+        }
+    }
+    throw OutOfRangeException("Overflow in multiplication of INT128 (" + n.to_string() + " * "
+        + hugeintToString(by.upper, by.lower)
+        + "). You might want to add an explicit cast to a decimal with a smaller scale.");
+}
+
+## QuantileAbs
+func withoutSign(v: Value): Value {
+    if (v.valueType.id != LOGICAL_TYPE_ID_DECIMAL) {
+        let double_ = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+        let number = v.defaultCastAs(double_);
+        return realValue(double_, abs(number.real));
+    }
+    let size = magnitude(hugeint(v.upper, v.number));
+    return integerValue(v.valueType, size.lower, size.upper);
+}
+
+pub class QuantileBindData : FunctionData {
+    pub let quantiles: list[QuantileValue];
+    ## The quantiles from the least to the greatest.
+    pub let order: list[int];
+    pub let isDescending: bool;
+
+    pub func constructor(quantiles: list[QuantileValue], order: list[int], isDescending: bool) {
+        super();
+        this.quantiles = quantiles;
+        this.order = order;
+        this.isDescending = isDescending;
+    }
+
+    pub override func copy(): FunctionData { return QuantileBindData(this.quantiles, this.order, this.isDescending); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: QuantileBindData = other as QuantileBindData;
+        if (this.isDescending != o.isDescending or this.quantiles.length() != o.quantiles.length()) {
+            return false;
+        }
+        for (i in 0..this.quantiles.length()) {
+            let mine = this.quantiles[i];
+            let its = o.quantiles[i];
+            if (not mine.equals(its) or this.order[i] != o.order[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+pub func quantilesOf(values: list[Value]): QuantileBindData {
+    var quantiles: list[QuantileValue] = [];
+    var order: list[int] = [];
+    var hasPositive = false;
+    var hasNegative = false;
+    for (i in 0..values.length()) {
+        let given = values[i];
+        let number = given.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+        hasPositive = hasPositive or number.real > 0.0;
+        hasNegative = hasNegative or number.real < 0.0;
+        let quantile = QuantileValue(withoutSign(given));
+        quantiles.push(quantile);
+        order.push(i);
+    }
+    if (hasPositive and hasNegative) {
+        throw BinderException("QUANTILE parameters must have consistent signs");
+    }
+    order.sort(func(a: int, b: int): int {
+        let x = quantiles[a];
+        let y = quantiles[b];
+        if (x.isLess(y)) {
+            return -1;
+        }
+        if (y.isLess(x)) {
+            return 1;
+        }
+        return a - b;
+    });
+    return QuantileBindData(quantiles, order, hasNegative);
+}
+
+# ---- places
+
+## QuantileInterpolator: between which two of n sorted values a quantile is, and how far from the first one.
+pub struct QuantilePlace {
+    pub low: int;
+    pub high: int;
+    pub part: float;
+}
+
+pub func quantilePlace(quantile: QuantileValue, n: int, isDiscrete: bool): QuantilePlace {
+    if (isDiscrete) {
+        let place = quantile.placeOf(n);
+        return QuantilePlace(low = place, high = place, part = 0.0);
+    }
+    let real = ((n - 1) as float) * quantile.real;
+    let low = floor(real);
+    return QuantilePlace(low = low as int, high = ceil(real) as int, part = real - low);
+}
+
+# ---- values between others
+
+## A value as it is
+pub const QUANTILE_NUMBERS_SAME: int = 0;
+## Integers whose quantiles are DOUBLEs
+pub const QUANTILE_NUMBERS_TO_DOUBLE: int = 1;
+pub const QUANTILE_NUMBERS_REAL: int = 2;
+pub const QUANTILE_NUMBERS_DECIMAL: int = 3;
+## DATE, whose quantiles are TIMESTAMPs
+pub const QUANTILE_NUMBERS_DATE: int = 4;
+pub const QUANTILE_NUMBERS_MICROS: int = 5;
+
+## QuantileCast from date_t to timestamp_t
+pub func timestampOfDate(days: int): int {
+    if (days == DATE_INFINITY) {
+        return TIMESTAMP_INFINITY;
+    }
+    if (days == DATE_NINFINITY) {
+        return TIMESTAMP_NINFINITY;
+    }
+    if (datetimeOutOfRange(days, 0)) {
+        throw ConversionException(cannotCast(PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, dateToString(days)));
+    }
+    return timestampOf(days, 0);
+}
+
+## The nearest FLOAT.
+pub func toSingle(v: float): float { return floatOfBits(floatBits(v)); }
+
+## QuantileCast and InterpolateOperator for a type of values and one of results.
+pub class QuantileNumbers {
+    pub let kind: int;
+    pub let physical: int;
+    pub let size: int;
+    pub let resultSize: int;
+
+    pub func constructor(kind: int, physical: int) {
+        let size = physicalTypeSize(physical);
+        this.kind = kind;
+        this.physical = physical;
+        this.size = size;
+        this.resultSize = if (kind == QUANTILE_NUMBERS_TO_DOUBLE or kind == QUANTILE_NUMBERS_DATE) { 8 } else { size };
+    }
+
+    pub func real(a: int): float {
+        if (this.physical == PHYSICAL_TYPE_FLOAT) {
+            return floatOfBits(load32(a));
+        }
+        if (this.kind == QUANTILE_NUMBERS_REAL) {
+            return loadDouble(a);
+        }
+        if (this.physical == PHYSICAL_TYPE_INT128) {
+            return hugeintToDouble(hugeint(load64(a + 8), load64(a)));
+        }
+        return loadSigned(a, this.size) as float;
+    }
+
+    ## Writes the one value to `target`.
+    pub func writeOne(a: int, target: int) {
+        if (this.kind == QUANTILE_NUMBERS_TO_DOUBLE) {
+            storeDouble(target, this.real(a));
+        } else if (this.kind == QUANTILE_NUMBERS_DATE) {
+            store64(target, timestampOfDate(loadSigned(a, 4)));
+        } else {
+            copyValue(target, a, this.size);
+        }
+    }
+
+    ## Writes what is between the values at `a` and `b`.
+    pub func writeBetween(a: int, part: float, b: int, target: int) {
+        let kind = this.kind;
+        if (kind == QUANTILE_NUMBERS_TO_DOUBLE) {
+            storeDouble(target, interpolateDouble(this.real(a), part, this.real(b)));
+        } else if (kind == QUANTILE_NUMBERS_REAL) {
+            let low = this.real(a);
+            let high = this.real(b);
+            if (this.size == 8) {
+                storeDouble(target, interpolateDouble(low, part, high));
+            } else {
+                store32(target, floatBits(low + toSingle(toSingle(high - low) * part)));
+            }
+        } else if (kind == QUANTILE_NUMBERS_DECIMAL) {
+            if (this.size == 16) {
+                let v = interpolateHugeint(hugeint(load64(a + 8), load64(a)), part, hugeint(load64(b + 8), load64(b)));
+                store64(target, v.lower);
+                store64(target + 8, v.upper);
+            } else {
+                let v = interpolateInteger(loadSigned(a, this.size), part, loadSigned(b, this.size));
+                storeInteger(target, this.size, v);
+            }
+        } else if (kind == QUANTILE_NUMBERS_DATE) {
+            let low = timestampOfDate(loadSigned(a, 4));
+            store64(target, interpolateMicros(low, part, timestampOfDate(loadSigned(b, 4))));
+        } else if (kind == QUANTILE_NUMBERS_MICROS) {
+            store64(target, interpolateMicros(load64(a), part, load64(b)));
+        } else {
+            throw InternalException("There is nothing between two values of a discrete quantile");
+        }
+    }
+}
+
+# ---- the values of a state
+
+## sizeof(QuantileState): a vector and two pointers for windows.
+pub const QUANTILE_STATE_SIZE: int = 40;
+const COUNT: int = 8;
+const ROOM: int = 16;
+
+pub func initializeQuantileState(state: int) {
+    store64(state, 0);
+    store64(state + COUNT, 0);
+    store64(state + ROOM, 0);
+}
+
+pub func quantileValues(state: int): int { return load64(state); }
+pub func quantileCount(state: int): int { return load64(state + COUNT); }
+
+## Room for `more` values at the end of a state; returns where they go.
+pub func growQuantileState(state: int, more: int, width: int, arena: ArenaAllocator): int {
+    let count = load64(state + COUNT);
+    let room = load64(state + ROOM);
+    if (count + more > room) {
+        var newRoom = if (room == 0) { 1 } else { room * 2 };
+        while (newRoom < count + more) {
+            newRoom = newRoom * 2;
+        }
+        let memory = arena;
+        var place = 0;
+        safe {
+            place = memory.allocateAligned(newRoom * width);
+        }
+        if (count > 0) {
+            copyMemory(place, load64(state), count * width);
+        }
+        store64(state, place);
+        store64(state + ROOM, newRoom);
+    }
+    store64(state + COUNT, count + more);
+    return load64(state) + count * width;
+}
+
+# ---- the n-th value
+
+## QuantileCompare: which of the values at two addresses comes first.
+pub class QuantileOrder {
+    let test: BinaryTest;
+    let isDescending: bool;
+
+    pub func constructor(test: BinaryTest, isDescending: bool) {
+        this.test = test;
+        this.isDescending = isDescending;
+    }
+
+    pub func isLess(a: int, b: int): bool {
+        return if (this.isDescending) { this.test.test(b, a) } else { this.test.test(a, b) };
+    }
+}
+
+func swapValues(a: int, b: int, room: int, size: int) {
+    if (a != b) {
+        copyValue(room, a, size);
+        copyValue(a, b, size);
+        copyValue(b, room, size);
+    }
+}
+
+## std::nth_element of the values from `begin` to `end`: afterwards none before `nth` comes after it, and none after
+## it before it.
+pub func selectNthValue(values: int, size: int, begin: int, nth: int, end: int, order: QuantileOrder) {
+    var low = begin;
+    var high = end - 1;
+    if (nth >= end or low >= high) {
+        return;
+    }
+    # one value to swap with, and the pivot
+    let room = getSmall(32);
+    let pivot = room + 16;
+    while (low < high) {
+        let middle = values + (low + (high - low) / 2) * size;
+        let first = values + low * size;
+        let last = values + high * size;
+        if (order.isLess(middle, first)) {
+            swapValues(middle, first, room, size);
+        }
+        if (order.isLess(last, first)) {
+            swapValues(last, first, room, size);
+        }
+        if (order.isLess(last, middle)) {
+            swapValues(last, middle, room, size);
+        }
+        copyValue(pivot, middle, size);
+        var i = low;
+        var j = high;
+        while (i <= j) {
+            while (order.isLess(values + i * size, pivot)) {
+                i = i + 1;
+            }
+            while (order.isLess(pivot, values + j * size)) {
+                j = j - 1;
+            }
+            if (i <= j) {
+                swapValues(values + i * size, values + j * size, room, size);
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if (nth <= j) {
+            high = j;
+        } else if (nth >= i) {
+            low = i;
+        } else {
+            break;
+        }
+    }
+    freeSmall(room, 32);
+}

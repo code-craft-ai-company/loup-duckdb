@@ -1,0 +1,425 @@
+@mode(host.dual)
+
+# MERGE INTO, and INSERT with ON CONFLICT, which the binder makes a MERGE INTO of.
+# Upstream: src/execution/operator/persistent/physical_merge_into.cpp,
+# src/include/duckdb/execution/operator/persistent/physical_merge_into.hpp.
+# The operators of the actions never block here, so a chunk is done with in one call.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_MERGE_INTO, SINK_COMBINE_RESULT_TYPE_FINISHED,
+    SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED,
+    SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, MERGE_ACTION_CONDITION_WHEN_MATCHED,
+    MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_SOURCE, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET,
+    MERGE_ACTION_TYPE_MERGE_DELETE, MERGE_ACTION_TYPE_MERGE_ERROR, MERGE_ACTION_TYPE_MERGE_INSERT,
+    MERGE_ACTION_TYPE_MERGE_UPDATE);
+from common.exception import (ConstraintException, InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom, SelectionVector);
+from common.types.value import (integerValue, varcharValue);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorSinkInput, OperatorSourceInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from parser.statement.merge_into_statement import (actionConditionToString);
+from planner.expression import (Expression);
+from platform.thread import (AtomicWord);
+
+## MergeIntoOperator
+pub class MergeOperator {
+    ## MERGE_ACTION_CONDITION_...
+    pub let kind: int;
+    ## MERGE_ACTION_TYPE_...
+    pub let actionType: int;
+    pub let condition: Expression?;
+    ## Changes the table; None for the actions that do nothing or are an error.
+    pub let change: PhysicalOperator?;
+    ## What the operator gets, or the message of an error.
+    pub let expressions: list[Expression];
+
+    pub func constructor(kind: int, actionType: int, condition: Expression?, change: PhysicalOperator?,
+        expressions: list[Expression]) {
+        this.kind = kind;
+        this.actionType = actionType;
+        this.condition = condition;
+        this.change = change;
+        this.expressions = expressions;
+    }
+
+    func label(): string {
+        if (this.actionType == MERGE_ACTION_TYPE_MERGE_UPDATE) {
+            return "UPDATE";
+        }
+        if (this.actionType == MERGE_ACTION_TYPE_MERGE_INSERT) {
+            return "INSERT";
+        }
+        if (this.actionType == MERGE_ACTION_TYPE_MERGE_DELETE) {
+            return "DELETE";
+        }
+        throw InternalException("Unsupported merge action for RETURNING");
+    }
+}
+
+## MergeLocalExecutionState: of one action.
+class ActionState {
+    pub let change: LocalSinkState?;
+    pub let condition: ExpressionExecutor?;
+    pub let expressions: ExpressionExecutor?;
+    pub let rows: DataChunk;
+
+    pub func constructor(context: ExecutionContext, action: MergeOperator) {
+        this.change = match (action.change) {
+            Some(op) => { Some(op.makeLocalSinkState(context)) }
+            None => { None }
+        };
+        this.condition = match (action.condition) {
+            Some(condition) => { Some(executorOf([condition], Some(context.client))) }
+            None => { None }
+        };
+        this.rows = DataChunk();
+        if (action.expressions.length() == 0) {
+            this.expressions = None;
+            return;
+        }
+        this.expressions = Some(executorOf(action.expressions, Some(context.client)));
+        var types: list[LogicalType] = [];
+        for (expression in action.expressions) {
+            types.push(expression.returnType);
+        }
+        this.rows.initialize(types);
+    }
+}
+
+class MergeLocalState : LocalSinkState {
+    pub var actions: list[ActionState] = [];
+    pub var count: int = 0;
+
+    pub func constructor(context: ExecutionContext, actions: list[MergeOperator]) {
+        super();
+        for (action in actions) {
+            let state = ActionState(context, action);
+            this.actions.push(state);
+        }
+    }
+
+    pub safe func addCount(count: int) { let me = this; me.count = me.count + count; }
+}
+
+class MergeGlobalState : GlobalSinkState {
+    pub var changes: list[GlobalSinkState?] = [];
+    pub let count: AtomicWord;
+
+    ## The operators look at their states themselves.
+    pub func constructor(context: ClientContextBase, actions: list[MergeOperator]) {
+        super();
+        this.count = AtomicWord(0);
+        for (action in actions) {
+            match (action.change) {
+                Some(op) => {
+                    let state = op.makeGlobalSinkState(context);
+                    op.setSinkState(Some(state));
+                    this.changes.push(Some(state));
+                }
+                None => { this.changes.push(None); }
+            }
+        }
+    }
+}
+
+class MergeGlobalSource : GlobalSourceState {
+    pub var changes: list[GlobalSourceState?] = [];
+
+    pub func constructor(context: ClientContextBase, actions: list[MergeOperator]) {
+        super();
+        for (action in actions) {
+            match (action.change) {
+                Some(op) => {
+                    let state = op.makeGlobalSourceState(context);
+                    this.changes.push(Some(state));
+                }
+                None => { this.changes.push(None); }
+            }
+        }
+    }
+}
+
+class MergeLocalSource : LocalSourceState {
+    pub var changes: list[LocalSourceState?] = [];
+    ## The columns without the name of the action.
+    pub let rows: DataChunk;
+    ## The action whose rows come now.
+    pub var at: int = 0;
+
+    pub func constructor(context: ExecutionContext, op: PhysicalMergeInto, all: MergeGlobalSource) {
+        super();
+        this.rows = DataChunk();
+        if (not op.returnsRows) {
+            return;
+        }
+        for (i in 0..op.actions.length()) {
+            match (op.actions[i].change) {
+                Some(change) => {
+                    let state = change.makeLocalSourceState(context, all.changes[i]!);
+                    this.changes.push(Some(state));
+                }
+                None => { this.changes.push(None); }
+            }
+        }
+        this.rows.initialize(op.types.slice(0, op.types.length() - 1));
+    }
+
+    pub safe func advance() { let me = this; me.at = me.at + 1; }
+}
+
+## Which rows of a chunk are left for the actions that come.
+class RowsLeft {
+    pub var sel: SelectionVector? = None;
+    pub var count: int;
+
+    pub func constructor(count: int) { this.count = count; }
+
+    pub safe func set(sel: SelectionVector, count: int) {
+        let me = this;
+        me.sel = Some(sel);
+        me.count = count;
+    }
+}
+
+func rowsOfChunk(chunk: DataChunk, sel: SelectionVector, count: int): DataChunk {
+    let out = DataChunk();
+    out.initializeEmpty(chunk.getTypes());
+    out.sliceOf(chunk, sel, count);
+    return out;
+}
+
+pub class PhysicalMergeInto : PhysicalOperator {
+    ## By their kinds.
+    pub let actions: list[MergeOperator];
+    pub let rowIdIndex: int;
+    ## The column that says whether a row has a source, or -1.
+    pub let sourceMarker: int;
+    let isParallel: bool;
+    pub let returnsRows: bool;
+
+    pub func constructor(types: list[LogicalType], actions: list[MergeOperator], rowIdIndex: int, sourceMarker: int,
+        isParallel: bool, returnsRows: bool) {
+        super(PHYSICAL_OPERATOR_TYPE_MERGE_INTO, types, 1);
+        this.actions = actions;
+        this.rowIdIndex = rowIdIndex;
+        this.sourceMarker = sourceMarker;
+        this.isParallel = isParallel;
+        this.returnsRows = returnsRows;
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSink(): bool { return this.isParallel; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return MergeGlobalState(context, this.actions);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return MergeLocalState(context, this.actions);
+    }
+
+    ## ComputeActionInput: the rows for an action, or None.
+    func rowsFor(action: MergeOperator, state: ActionState, chunk: DataChunk, left: RowsLeft): DataChunk? {
+        if (left.count == 0) {
+            return None;
+        }
+        var rows = chunk;
+        match (state.condition) {
+            Some(executor) => {
+                let passed = selectionWithRoom(left.count);
+                let rest = selectionWithRoom(left.count);
+                let sel: SelectionVector = match (left.sel) { Some(own) => own, None => SelectionVector() };
+                let found = executor.selectExpression(chunk, passed, rest, sel, left.count);
+                if (found == 0) {
+                    return None;
+                }
+                rows = rowsOfChunk(chunk, passed, found);
+                left.set(rest, left.count - found);
+            }
+            None => {
+                match (left.sel) {
+                    Some(own) => { rows = rowsOfChunk(chunk, own, left.count); }
+                    None => {}
+                }
+            }
+        }
+        match (state.expressions) {
+            Some(executor) => {
+                state.rows.reset();
+                executor.execute(rows, state.rows);
+                state.rows.setCardinality(rows.count);
+                rows = state.rows;
+            }
+            None => {}
+        }
+        return Some(rows);
+    }
+
+    func fail(action: MergeOperator, rows: DataChunk) {
+        var text = actionConditionToString(action.kind);
+        match (action.condition) {
+            Some(condition) => { text = text + " AND " + condition.toString(); }
+            None => {}
+        }
+        if (action.expressions.length() > 0) {
+            let message = rows.data[0].getValue(0);
+            text = text + ": " + message.toString();
+        }
+        throw ConstraintException("Merge error condition " + text);
+    }
+
+    ## The actions of one kind, for the rows of a chunk that they are for.
+    func sinkKind(context: ExecutionContext, kind: int, chunk: DataChunk, input: OperatorSinkInput) {
+        let all: MergeGlobalState = input.globalState as MergeGlobalState;
+        let own: MergeLocalState = input.localState as MergeLocalState;
+        let left = RowsLeft(chunk.count);
+        for (i in 0..this.actions.length()) {
+            let action = this.actions[i];
+            if (action.kind != kind) {
+                continue;
+            }
+            let state = own.actions[i];
+            match (this.rowsFor(action, state, chunk, left)) {
+                Some(rows) => {
+                    match (action.change) {
+                        Some(op) => {
+                            own.addCount(rows.count);
+                            let result = op.sink(context, rows,
+                                OperatorSinkInput(all.changes[i]!, state.change!, input.interrupt));
+                        }
+                        None => {
+                            if (action.actionType == MERGE_ACTION_TYPE_MERGE_ERROR) {
+                                this.fail(action, rows);
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## ComputeMatches, and Sink.
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let count = chunk.count;
+        let matched = selectionWithRoom(count);
+        let withoutTarget = selectionWithRoom(count);
+        let withoutSource = selectionWithRoom(count);
+        var matchedCount = 0;
+        var targetCount = 0;
+        var sourceCount = 0;
+        let ids = chunk.data[this.rowIdIndex].toUnifiedFormat(count);
+        let marker = chunk.data[if (this.sourceMarker < 0) { this.rowIdIndex } else { this.sourceMarker }]
+            .toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (this.sourceMarker >= 0 and not marker.isValid(i)) {
+                withoutSource.set(sourceCount, i);
+                sourceCount = sourceCount + 1;
+            } else if (not ids.isValid(i)) {
+                withoutTarget.set(targetCount, i);
+                targetCount = targetCount + 1;
+            } else {
+                matched.set(matchedCount, i);
+                matchedCount = matchedCount + 1;
+            }
+        }
+        if (matchedCount > 0) {
+            let rows = rowsOfChunk(chunk, matched, matchedCount);
+            this.sinkKind(context, MERGE_ACTION_CONDITION_WHEN_MATCHED, rows, input);
+        }
+        if (targetCount > 0) {
+            this.sinkKind(context, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_TARGET,
+                rowsOfChunk(chunk, withoutTarget, targetCount), input);
+        }
+        if (sourceCount > 0) {
+            this.sinkKind(context, MERGE_ACTION_CONDITION_WHEN_NOT_MATCHED_BY_SOURCE,
+                rowsOfChunk(chunk, withoutSource, sourceCount), input);
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: MergeGlobalState = input.globalState as MergeGlobalState;
+        let own: MergeLocalState = input.localState as MergeLocalState;
+        for (i in 0..this.actions.length()) {
+            match (this.actions[i].change) {
+                Some(op) => {
+                    let result = op.combine(context,
+                        OperatorSinkInput(all.changes[i]!, own.actions[i].change!, input.interrupt));
+                }
+                None => {}
+            }
+        }
+        all.count.add(own.count);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: MergeGlobalState = state as MergeGlobalState;
+        for (i in 0..this.actions.length()) {
+            match (this.actions[i].change) {
+                Some(op) => {
+                    let result = op.finalizeSink(pipeline, event, context, all.changes[i]!, interrupt);
+                }
+                None => {}
+            }
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        return MergeGlobalSource(context, if (this.returnsRows) { this.actions } else { [] });
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        return MergeLocalSource(context, this, globalState as MergeGlobalSource);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        if (not this.returnsRows) {
+            let state = this.sinkState();
+            let all: MergeGlobalState = state as MergeGlobalState;
+            chunk.setCardinality(1);
+            chunk.setValue(0, 0, integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), all.count.load()));
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        let sources: MergeGlobalSource = input.globalState as MergeGlobalSource;
+        let own: MergeLocalSource = input.localState as MergeLocalSource;
+        let count = this.actions.length();
+        while (own.at < count and this.actions[own.at].change.is_none()) {
+            own.advance();
+        }
+        if (own.at >= count) {
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        let action = this.actions[own.at];
+        let rows = own.rows;
+        rows.reset();
+        let result = action.change!.getData(context, rows,
+            OperatorSourceInput(sources.changes[own.at]!, own.changes[own.at]!, input.interrupt));
+        if (rows.count > 0) {
+            for (i in 0..rows.columnCount()) {
+                chunk.data[i].reference(rows.data[i]);
+            }
+            chunk.data[rows.columnCount()].referenceValue(varcharValue(action.label()));
+            chunk.setCardinality(rows.count);
+        }
+        if (result != SOURCE_RESULT_TYPE_FINISHED) {
+            return result;
+        }
+        own.advance();
+        return if (own.at < count) { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT } else { SOURCE_RESULT_TYPE_FINISHED };
+    }
+}

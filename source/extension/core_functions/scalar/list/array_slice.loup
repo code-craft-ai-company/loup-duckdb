@@ -1,0 +1,347 @@
+@mode(host.dual)
+
+# list_slice (array_slice): a part of a list, a text or a blob, of a list also every n-th element.
+# Upstream: extension/core_functions/scalar/list/array_slice.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_UNKNOWN,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (BinderException, InvalidInputException, NotImplementedException);
+from common.numeric import (INT64_MIN);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.string_type import (stringData, stringSize);
+from common.types.value import (listValue);
+from common.types.vector import (constantSetNull, copyAll, flatSetNull, listBuffer, UnifiedVectorFormat, Vector);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar.list.selected_elements import (fillSelected);
+from function.scalar.string.length import (codepointCount);
+from function.scalar.string.substring import (BYTES, CODE_POINTS, storeSubstring);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load64, store64);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addArrayCastToList);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+
+class ListSliceBindData : FunctionData {
+    pub let returnType: LogicalType;
+    ## Whether the part has no such bound: [:3] and [2:-].
+    pub let beginIsEmpty: bool;
+    pub let endIsEmpty: bool;
+
+    pub func constructor(returnType: LogicalType, beginIsEmpty: bool, endIsEmpty: bool) {
+        super();
+        this.returnType = returnType;
+        this.beginIsEmpty = beginIsEmpty;
+        this.endIsEmpty = endIsEmpty;
+    }
+
+    pub override func copy(): FunctionData {
+        return ListSliceBindData(this.returnType, this.beginIsEmpty, this.endIsEmpty);
+    }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ListSliceBindData = other as ListSliceBindData;
+        return this.returnType.equals(o.returnType) and this.beginIsEmpty == o.beginIsEmpty
+            and this.endIsEmpty == o.endIsEmpty;
+    }
+}
+
+## CalculateSliceLength
+func sliceLength(begin: int, end: int, step: int): int {
+    if (step == 0) {
+        throw InvalidInputException("Slice step cannot be zero");
+    }
+    if (step == INT64_MIN) {
+        return 1;
+    }
+    let by = if (step < 0) { -step } else { step };
+    let n = end - begin;
+    if (by == 1) {
+        return n;
+    }
+    if (by >= n) {
+        return 1;
+    }
+    return if (n % by != 0) { n / by + 1 } else { n / by };
+}
+
+## ClampIndex
+func clampIndex(index: int, length: int, isMinimum: bool): int {
+    if (index < 0) {
+        return length + index + (if (isMinimum) { 0 } else { 1 });
+    }
+    return if (index > length) { length } else { index };
+}
+
+## ClampSlice: the first element of the part, from 0, and the one after the last.
+func clampSlice(begin: int, end: int, length: int): tuple[int, int] {
+    let isMinimum = begin == INT64_MIN;
+    var first = begin;
+    if (isMinimum) {
+        first = begin + 1;
+    } else if (begin != 0) {
+        first = begin - 1;
+        if (first == INT64_MIN) {
+            first = first + 1;
+        }
+    }
+    if (first < 0 and -first > length and end < -length) {
+        return (0, 0);
+    }
+    if (first < 0 and -first > length) {
+        first = 0;
+    }
+    let from1 = clampIndex(first, length, isMinimum or (begin != 0 and begin - 1 == INT64_MIN));
+    let to = clampIndex(end, length, false);
+    return (from1, if (to > from1) { to } else { from1 });
+}
+
+## The three arguments after the list or text.
+class SliceBounds {
+    let info: ListSliceBindData;
+    let begin: UnifiedVectorFormat;
+    let end: UnifiedVectorFormat;
+    let step: UnifiedVectorFormat?;
+
+    pub func constructor(info: ListSliceBindData, arguments: DataChunk) {
+        this.info = info;
+        this.begin = arguments.data[1].toUnifiedFormat(arguments.count);
+        this.end = arguments.data[2].toUnifiedFormat(arguments.count);
+        var step: UnifiedVectorFormat? = None;
+        if (arguments.columnCount() == 4) {
+            step = Some(arguments.data[3].toUnifiedFormat(arguments.count));
+        }
+        this.step = step;
+    }
+
+    pub func isValid(row: int): bool {
+        if (not this.begin.isValid(row) or not this.end.isValid(row)) {
+            return false;
+        }
+        match (this.step) {
+            Some(step) => { return step.isValid(row); }
+            None => { return true; }
+        }
+    }
+
+    pub func stepOf(row: int): int {
+        match (this.step) {
+            Some(step) => { return load64(step.data + step.index(row) * 8); }
+            None => { return 1; }
+        }
+    }
+
+    ## Of a value with this many elements or characters.
+    pub func range(row: int, length: int, step: int): tuple[int, int] {
+        let begin = if (this.info.beginIsEmpty) { 0 } else { load64(this.begin.data + this.begin.index(row) * 8) };
+        let end = if (this.info.endIsEmpty) { length } else { load64(this.end.data + this.end.index(row) * 8) };
+        if (step < 0) {
+            return clampSlice(if (this.info.endIsEmpty) { 0 } else { end },
+                if (this.info.beginIsEmpty) { length } else { begin }, length);
+        }
+        return clampSlice(begin, end, length);
+    }
+}
+
+## ExecuteFlatSlice with BlobSliceOperations or StringSliceOperations
+func sliceTexts(texts: Vector, bounds: SliceBounds, result: Vector, count: int, unit: int) {
+    let rows = texts.toUnifiedFormat(count);
+    for (row in 0..count) {
+        if (rows.isValid(row) and bounds.isValid(row)) {
+            let text = rows.data + rows.index(row) * 16;
+            let size = stringSize(text);
+            let length = if (unit == BYTES) { size } else { codepointCount(stringData(text), size) };
+            let (begin, end) = bounds.range(row, length, 1);
+            storeSubstring(result, result.data + row * 16, text, begin + 1, end - begin, unit);
+        } else {
+            flatSetNull(result, row);
+        }
+    }
+}
+
+## ExecuteFlatSlice with ListSliceOperations, without a step. The result has the lists already.
+func sliceLists(bounds: SliceBounds, result: Vector, count: int) {
+    for (row in 0..count) {
+        if (result.validity.rowIsValid(row) and bounds.isValid(row)) {
+            let entry = result.data + row * 16;
+            let (begin, end) = bounds.range(row, load64(entry + 8), 1);
+            store64(entry, load64(entry) + begin);
+            store64(entry + 8, end - begin);
+        } else {
+            flatSetNull(result, row);
+        }
+    }
+}
+
+func sliceListsWithSteps(lists: Vector, bounds: SliceBounds, result: Vector, count: int) {
+    let rows = lists.toUnifiedFormat(count);
+    let source = listBuffer(lists);
+    var room = 0;
+    for (row in 0..count) {
+        if (rows.isValid(row)) {
+            room = room + load64(rows.data + rows.index(row) * 16 + 8);
+        }
+    }
+    let places = selectionWithRoom(room);
+    var filled = 0;
+    for (row in 0..count) {
+        if (rows.isValid(row) and bounds.isValid(row)) {
+            let entry = rows.data + rows.index(row) * 16;
+            let offset = load64(entry);
+            let step = bounds.stepOf(row);
+            let (begin, end) = bounds.range(row, load64(entry + 8), step);
+            let length = if (end == begin) { 0 } else { sliceLength(begin, end, step) };
+            let first = offset + (if (step < 0) { end - 1 } else { begin });
+            for (i in 0..length) {
+                places.set(filled + i, if (i == 0) { first } else { first + i * step });
+            }
+            store64(result.data + row * 16, filled);
+            store64(result.data + row * 16 + 8, length);
+            filled = filled + length;
+        } else {
+            flatSetNull(result, row);
+        }
+    }
+    let holder = listBuffer(result);
+    holder.reserve(filled);
+    fillSelected(holder.child, source.child, places, filled, []);
+    holder.setSize(filled);
+}
+
+## ArraySliceFunction
+class ListSliceBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let id = result.valueType.id;
+        if (id == LOGICAL_TYPE_ID_SQLNULL) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(result);
+            return;
+        }
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let info: ListSliceBindData = call.bindInfo as ListSliceBindData;
+        let bounds = SliceBounds(info, arguments);
+        let count = arguments.count;
+        let source = arguments.data[0];
+        if (id == LOGICAL_TYPE_ID_LIST) {
+            if (arguments.columnCount() == 4) {
+                sliceListsWithSteps(source, bounds, result, count);
+            } else {
+                copyAll(source, result, count, 0, 0);
+                sliceLists(bounds, result, count);
+            }
+        } else if (id == LOGICAL_TYPE_ID_BLOB) {
+            sliceTexts(source, bounds, result, count, BYTES);
+        } else if (id == LOGICAL_TYPE_ID_VARCHAR) {
+            sliceTexts(source, bounds, result, count, CODE_POINTS);
+        } else {
+            throw NotImplementedException("Specifier type not implemented");
+        }
+        result.setVectorType(if (arguments.allConstant()) { VECTOR_TYPE_CONSTANT_VECTOR }
+            else { VECTOR_TYPE_FLAT_VECTOR });
+    }
+}
+
+## CheckIfParamIsEmpty: a missing bound is an empty list.
+func boundIsEmpty(bound: Expression): bool {
+    if (bound.returnType.id != LOGICAL_TYPE_ID_LIST) {
+        return false;
+    }
+    let nothing = BoundConstantExpression(listValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), []));
+    if (not bound.equals(nothing)) {
+        throw BinderException("The upper and lower bounds of the slice must be a BIGINT");
+    }
+    return true;
+}
+
+## ArraySliceBind
+class ListSliceBinding : ScalarBinding {
+    pub func constructor() { super("ArraySliceBind"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let myArguments = arguments;
+        let changed = function;
+        let number = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        let given = arguments.at(0).returnType;
+        let id = given.id;
+        if (id == LOGICAL_TYPE_ID_ARRAY) {
+            let list_ = addArrayCastToList(context.castFunctions(), arguments.at(0));
+            safe {
+                myArguments.set(0, list_);
+            }
+            safe {
+                changed.setReturnType(list_.returnType);
+            }
+        } else if (id == LOGICAL_TYPE_ID_LIST) {
+            safe {
+                changed.setReturnType(given);
+            }
+        } else if (id == LOGICAL_TYPE_ID_BLOB or id == LOGICAL_TYPE_ID_VARCHAR) {
+            if (function.arguments.length() == 4) {
+                throw NotImplementedException("Slice with steps has not been implemented for string types, you can "
+                    + "consider rewriting your query as follows:\n SELECT array_to_string((str_split(string, '')"
+                    + "[begin:end:step], '');");
+            }
+            let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+            safe {
+                if (given.isJson()) {
+                    changed.setArgument(0, text);
+                    changed.setReturnType(text);
+                } else {
+                    changed.setReturnType(given);
+                }
+            }
+        } else if (id == LOGICAL_TYPE_ID_SQLNULL or id == LOGICAL_TYPE_ID_UNKNOWN) {
+            safe {
+                changed.setArgument(0, LogicalType(LOGICAL_TYPE_ID_UNKNOWN));
+                changed.setReturnType(LogicalType(LOGICAL_TYPE_ID_SQLNULL));
+            }
+        } else {
+            throw BinderException("ARRAY_SLICE can only operate on LISTs and VARCHARs");
+        }
+        let beginIsEmpty = boundIsEmpty(arguments.at(1));
+        let endIsEmpty = boundIsEmpty(arguments.at(2));
+        safe {
+            if (not beginIsEmpty) {
+                changed.setArgument(1, number);
+            }
+            if (not endIsEmpty) {
+                changed.setArgument(2, number);
+            }
+        }
+        return ListSliceBindData(changed.returnType, beginIsEmpty, endIsEmpty);
+    }
+}
+
+## ListSliceFun
+pub func listSliceFunctions(): ScalarFunctionSet {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let number = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let out = ScalarFunctionSet("list_slice");
+    for (hasStep in [false, true]) {
+        var types: list[LogicalType] = [any, any, any];
+        if (hasStep) {
+            types.push(number);
+        }
+        let function = ScalarFunction("", types, any, ListSliceBody(), Some(ListSliceBinding()));
+        safe {
+            function.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+            function.setFallible();
+            out.addFunction(function);
+        }
+    }
+    return out;
+}

@@ -1,0 +1,437 @@
+@mode(host.dual)
+
+# What the constraints of a table say to rows that come, change or go.
+# Upstream: the Verify... functions of src/storage/data_table.cpp.
+
+from catalog.catalog import (CatalogEntryRetriever);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, CONSTRAINT_TYPE_CHECK, CONSTRAINT_TYPE_FOREIGN_KEY,
+    CONSTRAINT_TYPE_NOT_NULL, LOGICAL_TYPE_ID_INTEGER);
+from common.error_data import (errorOf);
+from common.exception import (ConstraintException, DuckDBException, InternalException);
+from common.index_map import (IndexSet);
+from common.types.conflict_manager import (CONFLICT_MANAGER_SCAN, CONFLICT_MANAGER_THROW, ConflictInfo, ConflictManager,
+    VERIFY_EXISTENCE_APPEND_FK, VERIFY_EXISTENCE_DELETE_FK);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (Vector);
+from common.vector_operations.null_operations import (hasNull);
+from execution.expression_executor import (executorOf);
+from execution.index.art.art import (ART_TYPE_NAME);
+from execution.index.bound_index import (BoundIndex, IndexAppendInfo);
+from os.memory import (load32);
+from parser.constraint import (ForeignKeyInfo);
+from parser.constraints.check_constraint import (CheckConstraint);
+from parser.constraints.foreign_key_constraint import (ForeignKeyConstraint);
+from parser.constraints.not_null_constraint import (NotNullConstraint);
+from planner.binder import (Binder);
+from planner.constraints.bound_check_constraint import (BoundCheckConstraint);
+from planner.constraints.bound_foreign_key_constraint import (BoundForeignKeyConstraint);
+from planner.constraints.bound_not_null_constraint import (BoundNotNullConstraint);
+from planner.expression import (Expression);
+from planner.expression_binder.check_binder import (CheckBinder);
+from storage.index import (TableIndex);
+from storage.local_storage import (ConstraintState, LocalTableStorage);
+from storage.table_index_list import (IndexEntry, TableIndexList);
+from transaction.duck_transaction import (duckTransactionOf);
+
+func verifyNotNullColumn(table: TableCatalogEntry, values: Vector, count: int, columnName: string) {
+    if (hasNull(values, count)) {
+        throw ConstraintException("NOT NULL constraint failed: " + table.name + "." + columnName);
+    }
+}
+
+func checkFailure(table: TableCatalogEntry, check: CheckConstraint, more: string): ConstraintException {
+    return ConstraintException("CHECK constraint failed on table " + table.name + " with expression "
+        + check.toString() + more);
+}
+
+func verifyCheck(context: ClientContextBase, table: TableCatalogEntry, expression: Expression, chunk: DataChunk,
+    check: CheckConstraint) {
+    let executor = executorOf([expression], Some(context));
+    let result = Vector(LogicalType(LOGICAL_TYPE_ID_INTEGER));
+    var problem: string? = None;
+    try {
+        executor.executeOnly(chunk, result);
+    } catch (DuckDBException as thrown) {
+        let error = errorOf(thrown);
+        problem = Some(error.rawMessage);
+    }
+    match (problem) {
+        Some(message) => { throw checkFailure(table, check, " (Error: " + message + ")"); }
+        None => {}
+    }
+    let format = result.toUnifiedFormat(chunk.count);
+    for (i in 0..chunk.count) {
+        if (format.isValid(i) and load32(format.data + format.index(i) * 4) == 0) {
+            throw checkFailure(table, check, "");
+        }
+    }
+}
+
+## VerifyGeneratedExpressionSuccess: an INSERT fails, and not every SELECT after it.
+func verifyGenerated(context: ClientContextBase, table: TableCatalogEntry, chunk: DataChunk, expression: Expression,
+    index: int) {
+    let column = table.columns.columnAt(index);
+    let executor = executorOf([expression], Some(context));
+    let result = Vector(column.columnType);
+    var problem: string? = None;
+    try {
+        executor.executeOnly(chunk, result);
+    } catch (InternalException as thrown) {
+        throw thrown;
+    } catch (DuckDBException as thrown) {
+        let error = errorOf(thrown);
+        problem = Some(error.rawMessage);
+    }
+    match (problem) {
+        Some(message) => {
+            let written = column.generatedExpression();
+            throw ConstraintException("Incorrect value for generated column \"" + column.name + " "
+                + column.columnType.toString() + " AS (" + written.toString() + ")\" : " + message);
+        }
+        None => {}
+    }
+}
+
+func verifyGeneratedColumns(context: ClientContextBase, table: TableCatalogEntry, chunk: DataChunk) {
+    let binder = Binder(context);
+    try {
+        for (i in 0..table.columns.logicalColumnCount()) {
+            let column = table.columns.columnAt(i);
+            if (not column.isGenerated()) {
+                continue;
+            }
+            let clause = CheckBinder(binder, table.name, table.columns);
+            var bound: Expression? = None;
+            try {
+                clause.setTargetType(column.columnType);
+                let written = column.generatedExpression();
+                let copied = written.copy();
+                bound = Some(clause.bind(copied));
+            } finally {
+                clause.close();
+            }
+            verifyGenerated(context, table, chunk, bound!, i);
+        }
+    } finally {
+        binder.globalState.release();
+    }
+}
+
+# ---- keys
+
+## HasUniqueIndexes
+pub func hasUniqueIndexes(indexes: TableIndexList): bool {
+    let all = indexes.indexes();
+    for (index in all) {
+        if (index.isUnique()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func isUniqueArt(index: TableIndex): bool { return index.isUnique() and index.indexType == ART_TYPE_NAME; }
+
+## The index of what the transaction deleted, for the index of the table with this name.
+func deleteIndexOf(local: LocalTableStorage?, name: string): BoundIndex? {
+    match (local) {
+        Some(storage) => { return storage.deleteIndexes.find(name); }
+        None => { return None; }
+    }
+}
+
+## The part of VerifyUniqueIndexes without a manager.
+func verifyUniqueKeys(entries: list[IndexEntry], local: LocalTableStorage?, chunk: DataChunk) {
+    for (entry in entries) {
+        if (not isUniqueArt(entry.index)) {
+            continue;
+        }
+        let index = entry.bound();
+        entry.lock.acquire();
+        try {
+            let info = IndexAppendInfo();
+            info.addDeleteIndex(deleteIndexOf(local, index.name));
+            info.addDeleteIndex(entry.removed);
+            index.verifyAppend(chunk, info);
+        } finally {
+            entry.lock.release();
+        }
+    }
+}
+
+## VerifyUniqueIndexes
+pub func verifyUniqueIndexes(indexes: TableIndexList, local: LocalTableStorage?, chunk: DataChunk,
+    manager: ConflictManager?) {
+    let entries = indexes.entries();
+    if (manager == None) {
+        verifyUniqueKeys(entries, local, chunk);
+        return;
+    }
+    let conflicts = manager!;
+    let target = conflicts.info!;
+    for (entry in entries) {
+        if (isUniqueArt(entry.index) and target.matches(entry.index)) {
+            let index = entry.bound();
+            conflicts.addIndex(index, match (deleteIndexOf(local, index.name)) {
+                Some(found) => Some(found),
+                None => None
+            });
+        }
+    }
+    conflicts.setMode(CONFLICT_MANAGER_SCAN);
+    for (i in 0..conflicts.indexes.length()) {
+        let index: BoundIndex = conflicts.indexes[i] as BoundIndex;
+        let info = IndexAppendInfo();
+        match (conflicts.deleteIndexes[i]) {
+            Some(deleted) => { info.addDeleteIndex(Some(deleted as BoundIndex)); }
+            None => {}
+        }
+        index.verifyAppend(chunk, info, manager);
+    }
+    # the rows may not clash in the others, but for those that are conflicts already
+    conflicts.setMode(CONFLICT_MANAGER_THROW);
+    for (entry in entries) {
+        if (isUniqueArt(entry.index) and not conflicts.hasIndex(entry.index)) {
+            let index = entry.bound();
+            let info = IndexAppendInfo();
+            info.addDeleteIndex(deleteIndexOf(local, index.name));
+            index.verifyAppend(chunk, info, manager);
+        }
+    }
+}
+
+## LocateErrorIndex, with FirstMissingMatch: rows that are deleted may have no match, and those that come need one.
+func firstBadRow(manager: ConflictManager, isAppend: bool, count: int): int {
+    if (not isAppend) {
+        return manager.conflictRows().get(0);
+    }
+    if (not manager.hasConflicts()) {
+        return 0;
+    }
+    let row = manager.firstRow(count, false);
+    if (row < 0) {
+        throw InternalException("expected a missing match for the index");
+    }
+    return row;
+}
+
+## The first row of a chunk that comes whose key is neither in the table nor among the new rows of the transaction, or
+## -1. As upstream, where only one of the two has matches it is the first one with a match.
+func firstRowWithoutKey(inTable: ConflictManager, added: ConflictManager, count: int): int {
+    if (not inTable.hasConflicts() and not added.hasConflicts()) {
+        return 0;
+    }
+    if (not inTable.hasConflicts()) {
+        return added.firstRow(count, true);
+    }
+    if (not added.hasConflicts()) {
+        return inTable.firstRow(count, true);
+    }
+    for (i in 0..count) {
+        if (not inTable.hasConflict(i) and not added.hasConflict(i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## VerifyForeignKeyConstraint: looks for the keys of the chunk in the other table. Those of rows that come have to be
+## there (VERIFY_EXISTENCE_APPEND_FK), and those of rows that go may not (VERIFY_EXISTENCE_DELETE_FK).
+func verifyForeignKey(context: ClientContextBase, table: TableCatalogEntry, local: LocalTableStorage?,
+    info: ForeignKeyInfo, chunk: DataChunk, kind: int) {
+    let isAppend = kind == VERIFY_EXISTENCE_APPEND_FK;
+    let source: list[int] = if (isAppend) { info.fkKeys } else { info.pkKeys };
+    let target: list[int] = if (isAppend) { info.pkKeys } else { info.fkKeys };
+    let retriever = CatalogEntryRetriever(context);
+    let found = retriever.getEntry(table.catalog.getName(), info.schema,
+        EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, info.table))!;
+    let other: StoredTableEntry = found as StoredTableEntry;
+    let count = chunk.count;
+    if (count <= 0) {
+        return;
+    }
+    let keys = DataChunk();
+    safe {
+        keys.initializeEmpty(other.getTypes());
+        for (i in 0..source.length()) {
+            let to = keys.data[target[i]];
+            let from_ = chunk.data[source[i]];
+            to.reference(from_);
+        }
+        keys.setCardinality(count);
+    }
+    let everything = ConflictInfo(IndexSet(), false);
+    let inTable = ConflictManager(kind, count, Some(everything));
+    inTable.setMode(CONFLICT_MANAGER_SCAN);
+    let added = ConflictManager(kind, count, Some(everything));
+    added.setMode(CONFLICT_MANAGER_SCAN);
+    let deleted: TableIndexList? = match (local) { Some(storage) => Some(storage.deleteIndexes), None => None };
+    let rows = other.rows();
+    let indexes = rows.info.indexes;
+    indexes.verifyForeignKey(deleted, target, keys, inTable);
+    let storages = duckTransactionOf(context, table.catalog).localStorage;
+    let addedRows = storages.storageOf(rows);
+    var isWrongAdded = false;
+    match (addedRows) {
+        Some(storage) => {
+            storage.appendIndexes.verifyForeignKey(deleted, target, keys, added);
+            isWrongAdded = isKeyError(added, isAppend, count);
+        }
+        None => {}
+    }
+    let isWrong = isKeyError(inTable, isAppend, count);
+    if (not isWrong and not isWrongAdded) {
+        return;
+    }
+    let index = indexes.foreignKeyIndex(target, isAppend)!.bound();
+    if (addedRows == None) {
+        index.throwViolation(kind, firstBadRow(inTable, isAppend, count), keys);
+        return;
+    }
+    if (isAppend) {
+        if (isWrong and isWrongAdded) {
+            let row = firstRowWithoutKey(inTable, added, count);
+            if (row >= 0) {
+                index.throwViolation(kind, row, keys);
+            }
+        }
+        return;
+    }
+    if (isWrong) {
+        index.throwViolation(kind, firstBadRow(inTable, false, count), keys);
+        return;
+    }
+    let addedIndex = addedRows!.appendIndexes.foreignKeyIndex(target, false)!.bound();
+    addedIndex.throwViolation(kind, firstBadRow(added, false, count), keys);
+}
+
+## IsForeignKeyConstraintError
+func isKeyError(manager: ConflictManager, isAppend: bool, count: int): bool {
+    return if (isAppend) { manager.conflictCount() != count } else { manager.conflictCount() != 0 };
+}
+
+# ---- all of them
+
+## VerifyAppendConstraints. The chunk has all stored columns. `local` are the rows of the transaction for the table, if
+## there are any. With a manager, which ON CONFLICT has, keys that clash with its target are no errors.
+pub func verifyAppendConstraints(state: ConstraintState, context: ClientContextBase, chunk: DataChunk,
+    local: LocalTableStorage?, manager: ConflictManager? = None) {
+    let table = state.table;
+    if (table.hasGeneratedColumns()) {
+        verifyGeneratedColumns(context, table, chunk);
+    }
+    let stored = (table as StoredTableEntry).rows();
+    if (hasUniqueIndexes(stored.info.indexes)) {
+        verifyUniqueIndexes(stored.info.indexes, local, chunk, manager);
+    }
+    for (i in 0..state.constraints.length()) {
+        let written = table.constraints[i];
+        let bound = state.constraints[i];
+        let kind = written.constraintType;
+        if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+            let place: BoundNotNullConstraint = bound as BoundNotNullConstraint;
+            let own: NotNullConstraint = written as NotNullConstraint;
+            let column = table.columns.columnAt(own.index);
+            let values = chunk.data[place.index];
+            verifyNotNullColumn(table, values, chunk.count, column.name);
+        } else if (kind == CONSTRAINT_TYPE_CHECK) {
+            let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+            verifyCheck(context, table, check.expression, chunk, written as CheckConstraint);
+        } else if (kind == CONSTRAINT_TYPE_FOREIGN_KEY) {
+            let key: BoundForeignKeyConstraint = bound as BoundForeignKeyConstraint;
+            if (key.info.isAppendConstraint()) {
+                verifyForeignKey(context, table, local, key.info, chunk, VERIFY_EXISTENCE_APPEND_FK);
+            }
+        }
+    }
+}
+
+## VerifyDeleteConstraints: the chunk has the rows that go, with all stored columns.
+pub func verifyDeleteConstraints(state: ConstraintState, context: ClientContextBase, chunk: DataChunk,
+    local: LocalTableStorage?) {
+    for (bound in state.constraints) {
+        if (bound.constraintType == CONSTRAINT_TYPE_FOREIGN_KEY) {
+            let key: BoundForeignKeyConstraint = bound as BoundForeignKeyConstraint;
+            if (key.info.isDeleteConstraint()) {
+                verifyForeignKey(context, state.table, local, key.info, chunk, VERIFY_EXISTENCE_DELETE_FK);
+            }
+        }
+    }
+}
+
+## TableHasDeleteConstraints
+pub func hasDeleteConstraints(table: TableCatalogEntry): bool {
+    for (constraint in table.constraints) {
+        if (constraint.constraintType == CONSTRAINT_TYPE_FOREIGN_KEY) {
+            let key: ForeignKeyConstraint = constraint as ForeignKeyConstraint;
+            if (key.info.isDeleteConstraint()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+## CreateMockChunk: a chunk with all stored columns, of which only those in `columns` have values. None if the
+## constraint uses none of them.
+func chunkOfUpdate(table: TableCatalogEntry, columns: list[int], wanted: IndexSet, chunk: DataChunk): DataChunk? {
+    var found = 0;
+    for (column in columns) {
+        if (wanted.contains(column)) {
+            found = found + 1;
+        }
+    }
+    if (found == 0) {
+        return None;
+    }
+    if (found != wanted.items().length()) {
+        throw InternalException(
+            "Not all columns required for the CHECK constraint are present in the UPDATED chunk!");
+    }
+    let out = DataChunk();
+    safe {
+        out.initializeEmpty(table.getTypes());
+    }
+    for (i in 0..columns.length()) {
+        let target = out.data[columns[i]];
+        let source = chunk.data[i];
+        target.reference(source);
+    }
+    out.setCardinality(chunk.count);
+    return Some(out);
+}
+
+## VerifyUpdateConstraints: the chunk has the columns `columns`.
+pub func verifyUpdateConstraints(state: ConstraintState, context: ClientContextBase, chunk: DataChunk,
+    columns: list[int]) {
+    let table = state.table;
+    for (i in 0..state.constraints.length()) {
+        let written = table.constraints[i];
+        let bound = state.constraints[i];
+        let kind = bound.constraintType;
+        if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+            let place: BoundNotNullConstraint = bound as BoundNotNullConstraint;
+            let own: NotNullConstraint = written as NotNullConstraint;
+            for (c in 0..columns.length()) {
+                if (columns[c] == place.index) {
+                    let column = table.columns.columnAt(own.index);
+                    let values = chunk.data[c];
+                    verifyNotNullColumn(table, values, chunk.count, column.name);
+                    break;
+                }
+            }
+        } else if (kind == CONSTRAINT_TYPE_CHECK) {
+            let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+            match (chunkOfUpdate(table, columns, check.boundColumns, chunk)) {
+                Some(rows) => { verifyCheck(context, table, check.expression, rows, written as CheckConstraint); }
+                None => {}
+            }
+        }
+    }
+}
+

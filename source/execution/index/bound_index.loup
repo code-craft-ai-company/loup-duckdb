@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# An index that can be used. Its functions take its lock themselves, those named ...Locked have it already.
+# Upstream: src/execution/index/bound_index.cpp and its header. An ART is the only kind, as others come with
+# extensions.
+# Not ported here: Verify, VerifyAllocations and ToString, which only check things in a debug build.
+
+from catalog.duck_catalog import (AttachedDatabaseBase);
+from common.engine_enums import (INDEX_APPEND_MODE_DEFAULT, INDEX_APPEND_MODE_INSERT_DUPLICATES);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, LOGICAL_TYPE_ID_BIGINT);
+from common.error_data import (ErrorData);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.conflict_manager import (ConflictManager, VERIFY_EXISTENCE_APPEND);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (consecutiveRows, SelectionVector);
+from common.types.vector import (Vector);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.index.unbound_index import (BUFFERED_INSERTS, BufferedReplays);
+from parser.named_expressions import (NamedValues);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression_iterator import (changeExpressionClass, ExpressionChange);
+from platform.thread import (Lock);
+from storage.index import (TableIndex);
+from storage.index_storage_info import (IndexStorageInfo);
+
+## Upstream: DeltaIndexType, for indexes with a part of the rows.
+pub const DELTA_INDEX_NONE: int = 0;
+pub const DELTA_INDEX_LOCAL_APPEND: int = 1;
+pub const DELTA_INDEX_LOCAL_DELETE: int = 2;
+pub const DELTA_INDEX_ADDED_DURING_CHECKPOINT: int = 3;
+pub const DELTA_INDEX_REMOVED_DURING_CHECKPOINT: int = 4;
+pub const DELTA_INDEX_DELETED_ROWS_IN_USE: int = 5;
+
+pub class IndexAppendInfo {
+    ## INDEX_APPEND_MODE_...
+    pub let mode: int;
+    ## What was deleted, and is in the index still.
+    pub var deleteIndexes: list[BoundIndex] = [];
+
+    pub func constructor(mode: int = INDEX_APPEND_MODE_DEFAULT) { this.mode = mode; }
+
+    pub safe func addDeleteIndex(index: BoundIndex?) {
+        let me = this;
+        match (index) {
+            Some(found) => { me.deleteIndexes.push(found); }
+            None => {}
+        }
+    }
+}
+
+## BindExpression: a column of the index becomes the place of the column in a chunk with all columns.
+class ColumnPlacer : ExpressionChange {
+    let columnIds: list[int];
+
+    pub func constructor(columnIds: list[int]) {
+        super();
+        this.columnIds = columnIds;
+    }
+
+    pub override modifier func apply(expression: Expression): Expression {
+        let column = expression as BoundColumnRefExpression;
+        return BoundReferenceExpression("", column.returnType, this.columnIds[column.binding.columnIndex]);
+    }
+}
+
+pub abstract class BoundIndex : TableIndex {
+    pub var types: list[LogicalType] = [];
+    ## unbound_expressions: what the index is over, with columns that are numbered by columnIds.
+    pub var expressions: list[Expression] = [];
+    pub var deltaType: int = DELTA_INDEX_NONE;
+    let executor: ExpressionExecutor;
+    pub let lock: Lock;
+
+    pub func constructor(name: string, indexType: string, constraintType: int, columnIds: list[int],
+        expressions: list[Expression], database: AttachedDatabaseBase) {
+        super(name, indexType, constraintType, columnIds, database);
+        this.lock = Lock();
+        this.executor = ExpressionExecutor();
+        for (e in expressions) {
+            this.types.push(e.returnType);
+            let own = e.copy();
+            this.expressions.push(own);
+            let change = ColumnPlacer(columnIds);
+            let bound = changeExpressionClass(e.copy(), EXPRESSION_CLASS_BOUND_COLUMN_REF, change);
+            this.executor.addExpression(bound);
+        }
+    }
+
+    pub override func isBound(): bool { return true; }
+
+    pub safe func setDeltaType(kind: int) { let me = this; me.deltaType = kind; }
+
+    ## ExecuteExpressions: the columns of the index for a chunk with all columns of the table.
+    pub func execute(input: DataChunk): DataChunk {
+        let result = DataChunk();
+        safe {
+            result.initialize(this.types);
+            this.executor.execute(input, result);
+        }
+        return result;
+    }
+
+    ## Adds the rows. The error is that of a key that is there already, and then none of them are added.
+    pub abstract func append(chunk: DataChunk, rowIds: Vector, info: IndexAppendInfo): ErrorData;
+
+    ## Insert: the same with the columns of the index already.
+    pub abstract func insert(keys: DataChunk, rowIds: Vector, info: IndexAppendInfo): ErrorData;
+
+    ## Throws when rows with these keys would not be allowed, unless the manager writes them down.
+    pub abstract func verifyConstraint(chunk: DataChunk, info: IndexAppendInfo, manager: ConflictManager);
+
+    ## VerifyAppend
+    pub func verifyAppend(chunk: DataChunk, info: IndexAppendInfo, manager: ConflictManager? = None) {
+        match (manager) {
+            Some(given) => { this.verifyConstraint(chunk, info, given); }
+            None => {
+                let own = ConflictManager(VERIFY_EXISTENCE_APPEND, chunk.count);
+                this.verifyConstraint(chunk, info, own);
+            }
+        }
+    }
+
+    pub abstract func throwViolation(kind: int, row: int, input: DataChunk);
+
+    ## How many of the rows were there. They go to `deleted`, the others to `notDeleted`.
+    pub abstract func tryDelete(chunk: DataChunk, rowIds: Vector, deleted: SelectionVector?,
+        notDeleted: SelectionVector?): int;
+
+    pub func delete(chunk: DataChunk, rowIds: Vector) {
+        let count = this.tryDelete(chunk, rowIds, None, None);
+        if (count != chunk.count) {
+            throw InvalidInputException("Failed to delete all rows from index. Only deleted " + count.to_string()
+                + " out of " + chunk.count.to_string() + " rows.\nChunk: " + chunk.toString());
+        }
+    }
+
+    ## MergeIndexes: takes all of the other index; false when a key is in both and may not be.
+    pub abstract func mergeIndex(other: BoundIndex): bool;
+
+    ## RemovalMerge and InsertMerge: takes out what is in the other index, or adds it.
+    pub abstract func removeAll(other: BoundIndex);
+
+    pub abstract func insertAll(other: BoundIndex, mode: int): ErrorData;
+
+    pub abstract func vacuum();
+
+    pub abstract func inMemorySize(): int;
+
+    ## CreateDeltaIndex: an empty index with the same columns.
+    pub abstract func createDelta(kind: int): BoundIndex;
+
+    ## IndexIsUpdated
+    pub func hasColumnOf(columnIds: list[int]): bool {
+        for (id in columnIds) {
+            if (this.columnIdSet.contains(id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub abstract func serializeToDisk(options: list[NamedValues]): IndexStorageInfo;
+
+    pub abstract func serializeToLog(options: list[NamedValues]): IndexStorageInfo;
+
+    ## ApplyBufferedReplays: what the write-ahead log did with the index before it was bound. `columns` are those of the
+    ## buffers.
+    pub func applyReplays(tableTypes: list[LogicalType], replays: BufferedReplays, columns: list[int]) {
+        var chunks: list[DataChunk] = [];
+        # where each kind of buffer is: the number of the chunk, and the row it begins with
+        var nextChunk: list[int] = [0, 0];
+        var chunkStart: list[int] = [0, 0];
+        for (i in 0..2) {
+            let chunk = DataChunk();
+            chunks.push(chunk);
+        }
+        for (range in replays.ranges) {
+            let kind = range.kind;
+            let buffer = replays.bufferOf(kind)!;
+            var row = range.start;
+            while (row < range.end) {
+                var chunk = chunks[kind];
+                if (nextChunk[kind] == 0 or row >= chunkStart[kind] + chunk.count) {
+                    if (nextChunk[kind] >= buffer.chunkCount()) {
+                        throw InternalException("Buffered index data exhausted during replay");
+                    }
+                    if (nextChunk[kind] > 0) {
+                        chunkStart[kind] = chunkStart[kind] + chunk.count;
+                    }
+                    chunk = DataChunk();
+                    safe {
+                        chunk.initialize(buffer.types);
+                        buffer.fetchChunk(nextChunk[kind], chunk);
+                    }
+                    chunks[kind] = chunk;
+                    nextChunk[kind] = nextChunk[kind] + 1;
+                }
+                let offset = row - chunkStart[kind];
+                let available = chunk.count - offset;
+                let left = range.end - row;
+                let count = if (available < left) { available } else { left };
+                let rows = consecutiveRows(offset, count);
+                let table = DataChunk();
+                let rowIds = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT), false);
+                safe {
+                    table.initializeEmpty(tableTypes);
+                    for (k in 0..columns.length()) {
+                        let column = table.data[columns[k]];
+                        column.reference(chunk.data[k]);
+                        column.slice(rows, count);
+                    }
+                    table.setCardinality(count);
+                    rowIds.reference(chunk.data[columns.length()]);
+                    rowIds.slice(rows, count);
+                }
+                if (kind == BUFFERED_INSERTS) {
+                    let error = this.append(table, rowIds, IndexAppendInfo(INDEX_APPEND_MODE_INSERT_DUPLICATES));
+                    if (error.hasError) {
+                        throw InternalException("error while applying buffered appends: " + error.message);
+                    }
+                } else {
+                    this.delete(table, rowIds);
+                }
+                row = row + count;
+            }
+        }
+    }
+}

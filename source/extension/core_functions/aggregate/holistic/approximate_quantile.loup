@@ -1,0 +1,391 @@
+@mode(host.dual)
+
+# approx_quantile, for one quantile or a list of them.
+# Upstream: extension/core_functions/aggregate/holistic/approximate_quantile.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DATE,
+    LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_HUGEINT,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_TIME,
+    LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT);
+from common.exception import (BinderException, ParameterNotResolvedException);
+from common.numeric import (floatBits, floatOfBits, INT64_MAX, INT64_MIN);
+from common.operator.integer_access import (loadSigned, storeInteger);
+from common.operator.numeric_cast import (NumericCast);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.datetime import (TIME_TZ_MAX_OFFSET, timeTz, timeTzMicros, timeTzOffset, timeTzSortKey);
+from common.types.double_text import (isInfinite, isNan);
+from common.types.hugeint import (hugeint, hugeintToDouble);
+from common.types.logical_type import (listType, LogicalType, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, physicalTypeSize);
+from common.types.value import (Value);
+from common.types.vector import (listBuffer, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from execution.expression_executor import (evaluateScalar);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (KernelFunctions, StateFunctions);
+from function.cast.default_casts import (CastParameters);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (AggregateFunctionSet);
+from lib.tdigest.t_digest import (addToDigest, compressDigest, digestQuantile, freeDigest, mergeDigest, newDigest);
+from os.memory import (load32, load64, loadDouble, store32, store64, storeDouble);
+
+## ApproximateQuantileBindData: the quantiles, which are FLOATs.
+class ApproxQuantileData : FunctionData {
+    pub let quantiles: list[float];
+
+    pub func constructor(quantiles: list[float]) {
+        super();
+        this.quantiles = quantiles;
+    }
+
+    pub override func copy(): FunctionData { return ApproxQuantileData(this.quantiles); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ApproxQuantileData = other as ApproxQuantileData;
+        if (this.quantiles.length() != o.quantiles.length()) {
+            return false;
+        }
+        for (i in 0..this.quantiles.length()) {
+            if (this.quantiles[i] != o.quantiles[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+# ---- states: the digest, or 0, and how many values it has
+
+const COUNT: int = 8;
+const STATE_SIZE: int = 16;
+const COMPRESSION: float = 100.0;
+
+class ApproxQuantileKernel : AggregateKernel {
+    let data: ApproxQuantileData;
+    let physical: int;
+    let isTimeTz: bool;
+    let isList: bool;
+    let caster: NumericCast;
+
+    pub func constructor(data: ApproxQuantileData, physical: int, isTimeTz: bool, isList: bool) {
+        super(STATE_SIZE, physicalTypeSize(physical));
+        this.data = data;
+        this.physical = physical;
+        this.isTimeTz = isTimeTz;
+        this.isList = isList;
+        this.caster = NumericCast(PHYSICAL_TYPE_DOUBLE, physical, CastParameters());
+    }
+
+    pub override func initialize(state: int) {
+        store64(state, 0);
+        store64(state + COUNT, 0);
+    }
+
+    ## ApproxQuantileCoding::Encode
+    func encoded(a: int): float {
+        if (this.isTimeTz) {
+            return timeTzSortKey(load64(a)) as float;
+        }
+        if (this.physical == PHYSICAL_TYPE_DOUBLE) {
+            return loadDouble(a);
+        }
+        if (this.physical == PHYSICAL_TYPE_FLOAT) {
+            return floatOfBits(load32(a));
+        }
+        if (this.physical == PHYSICAL_TYPE_INT128) {
+            return hugeintToDouble(hugeint(load64(a + 8), load64(a)));
+        }
+        return loadSigned(a, this.inputSize) as float;
+    }
+
+    ## ApproxQuantileCoding::Decode: a number that the type does not have becomes its least or greatest one.
+    func decode(v: float, target: int) {
+        if (this.isTimeTz) {
+            let key = v as int;
+            let offset = timeTzOffset(key);
+            store64(target, timeTz(timeTzMicros(key) - (TIME_TZ_MAX_OFFSET - offset) * 1000000, offset));
+        } else if (this.physical == PHYSICAL_TYPE_DOUBLE) {
+            storeDouble(target, v);
+        } else if (this.physical == PHYSICAL_TYPE_FLOAT) {
+            store32(target, floatBits(v));
+        } else if (not this.caster.castReal(v, target)) {
+            this.storeLimit(v < 0.0, target);
+        }
+    }
+
+    func storeLimit(isLeast: bool, target: int) {
+        let word = if (isLeast) { INT64_MIN } else { INT64_MAX };
+        if (this.physical == PHYSICAL_TYPE_INT128) {
+            store64(target, if (isLeast) { 0 } else { -1 });
+            store64(target + 8, word);
+        } else {
+            storeInteger(target, this.inputSize, word >> (64 - this.inputSize * 8));
+        }
+    }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        let v = this.encoded(input);
+        if (isNan(v) or isInfinite(v)) {
+            return;
+        }
+        if (load64(state) == 0) {
+            store64(state, newDigest(COMPRESSION));
+        }
+        let digest = load64(state);
+        for (_ in 0..count) {
+            addToDigest(digest, v);
+        }
+        store64(state + COUNT, load64(state + COUNT) + count);
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        let count = load64(source + COUNT);
+        if (count == 0) {
+            return;
+        }
+        if (load64(target) == 0) {
+            store64(target, newDigest(COMPRESSION));
+        }
+        mergeDigest(load64(target), load64(source));
+        store64(target + COUNT, load64(target + COUNT) + count);
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load64(state + COUNT) == 0) {
+            return false;
+        }
+        let digest = load64(state);
+        compressDigest(digest);
+        let quantiles = this.data.quantiles;
+        let size = this.inputSize;
+        if (not this.isList) {
+            this.decode(digestQuantile(digest, quantiles[0]), result.data + row * size);
+            return true;
+        }
+        let count = quantiles.length();
+        let elements = listBuffer(result);
+        let first = elements.size;
+        elements.reserve(first + count);
+        for (i in 0..count) {
+            this.decode(digestQuantile(digest, quantiles[i]), elements.child.data + (first + i) * size);
+        }
+        store64(result.data + row * 16, first);
+        store64(result.data + row * 16 + 8, count);
+        elements.setSize(first + count);
+        return true;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func destroyState(state: int, data: AggregateInput) {
+        if (load64(state) != 0) {
+            freeDigest(load64(state));
+            store64(state, 0);
+        }
+    }
+}
+
+class ApproxQuantileBody : AggregateBody {
+    let physical: int;
+    let isTimeTz: bool;
+    let isList: bool;
+
+    pub func constructor(t: LogicalType, isList: bool) {
+        let physical = t.internalType();
+        let isTimeTz = t.id == LOGICAL_TYPE_ID_TIME_TZ;
+        super("ApproxQuantile " + (if (isTimeTz) { "tz " } else { "" }) + (if (isList) { "list " } else { "" })
+            + physical.to_string(), STATE_SIZE);
+        this.physical = physical;
+        this.isTimeTz = isTimeTz;
+        this.isList = isList;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let data: ApproxQuantileData = bindInfo as ApproxQuantileData;
+        let kernel = ApproxQuantileKernel(data, this.physical, this.isTimeTz, this.isList);
+        return KernelFunctions(kernel);
+    }
+}
+
+# ---- binding
+
+func approxQuantileValue(value: Value): float {
+    if (value.isNull) {
+        throw BinderException("APPROXIMATE QUANTILE parameter cannot be NULL");
+    }
+    let quantile = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_FLOAT));
+    if (quantile.real < 0.0 or quantile.real > 1.0) {
+        throw BinderException("APPROXIMATE QUANTILE can only take parameters in range [0, 1]");
+    }
+    return quantile.real;
+}
+
+func bindQuantiles(context: ClientContextBase, function: AggregateFunction,
+    arguments: ArgumentList): ApproxQuantileData {
+    let given = arguments.at(1);
+    if (given.hasParameter()) {
+        throw ParameterNotResolvedException();
+    }
+    if (not given.isFoldable()) {
+        throw BinderException("APPROXIMATE QUANTILE can only take constant quantile parameters");
+    }
+    let value = evaluateScalar(given, Some(context));
+    if (value.isNull) {
+        throw BinderException("APPROXIMATE QUANTILE parameter list cannot be NULL");
+    }
+    var quantiles: list[float] = [];
+    let id = value.valueType.id;
+    if (id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_ARRAY) {
+        for (i in 0..value.children.length()) {
+            let element = value.children[i];
+            quantiles.push(approxQuantileValue(element));
+        }
+    } else {
+        quantiles.push(approxQuantileValue(value));
+    }
+    let changed = function;
+    let rest = arguments;
+    safe {
+        changed.eraseArgument(rest, arguments.count() - 1);
+    }
+    return ApproxQuantileData(quantiles);
+}
+
+## ApproxQuantileDecimalFunction and ApproxQuantileDecimalListFunction. Without a list the call is one for the integers
+## that a DECIMAL is kept in, to which its values are cast.
+func functionOfDecimal(t: LogicalType, isList: bool): AggregateFunction {
+    if (isList) {
+        return approxQuantileOf(t, true);
+    }
+    let physical = t.internalType();
+    var id = LOGICAL_TYPE_ID_HUGEINT;
+    if (physical == PHYSICAL_TYPE_INT16) {
+        id = LOGICAL_TYPE_ID_SMALLINT;
+    } else if (physical == PHYSICAL_TYPE_INT32) {
+        id = LOGICAL_TYPE_ID_INTEGER;
+    } else if (physical == PHYSICAL_TYPE_INT64) {
+        id = LOGICAL_TYPE_ID_BIGINT;
+    }
+    return approxQuantileOf(LogicalType(id), false);
+}
+
+func approxQuantileOf(t: LogicalType, isList: bool): AggregateFunction {
+    return AggregateFunction("approx_quantile", [t], if (isList) { listType(t) } else { t },
+        ApproxQuantileBody(t, isList), Some(ApproxQuantileBinding("")));
+}
+
+const BIND_DECIMAL: string = "BindApproxQuantileDecimal";
+const BIND_DECIMAL_LIST: string = "BindApproxQuantileDecimalList";
+
+class ApproxQuantileBinding : AggregateBinding {
+    pub func constructor(key: string) { super(key); }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let data = bindQuantiles(context, function, arguments);
+        if (this.key == BIND_DECIMAL or this.key == BIND_DECIMAL_LIST) {
+            let argument = arguments.at(0);
+            becomeNamed(function, functionOfDecimal(argument.returnType, this.key == BIND_DECIMAL_LIST));
+        }
+        return data;
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: AggregateFunction) {
+        let data: ApproxQuantileData = bindData as ApproxQuantileData;
+        let s = serializer;
+        safe {
+            s.onPropertyBegin(100, "quantiles");
+            s.onListBegin(data.quantiles.length());
+            for (quantile in data.quantiles) {
+                s.writeFloat(quantile);
+            }
+            s.onListEnd();
+            s.onPropertyEnd();
+        }
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: AggregateFunction,
+        returnType: LogicalType): FunctionData {
+        let data = readApproxQuantiles(deserializer);
+        if (this.key == BIND_DECIMAL or this.key == BIND_DECIMAL_LIST) {
+            let t = function.arguments[0];
+            becomeNamed(function, functionOfDecimal(t, returnType.id == LOGICAL_TYPE_ID_LIST));
+        }
+        return data;
+    }
+}
+
+func becomeNamed(function: AggregateFunction, chosen: AggregateFunction) {
+    let changed = function;
+    safe {
+        changed.become(chosen);
+        changed.setName("approx_quantile");
+    }
+}
+
+safe func readApproxQuantiles(deserializer: Deserializer): ApproxQuantileData {
+    let d = deserializer;
+    var quantiles: list[float] = [];
+    d.onPropertyBegin(100, "quantiles");
+    for (_ in 0..d.onListBegin()) {
+        quantiles.push(d.readFloat());
+    }
+    d.onListEnd();
+    d.onPropertyEnd();
+    return ApproxQuantileData(quantiles);
+}
+
+# ---- the functions
+
+func addTo(set: AggregateFunctionSet, function: AggregateFunction) {
+    let out = set;
+    safe {
+        out.addFunction(function);
+    }
+}
+
+func addDecimal(set: AggregateFunctionSet, isList: bool) {
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    let float_ = LogicalType(LOGICAL_TYPE_ID_FLOAT);
+    let quantile: LogicalType = if (isList) { listType(float_) } else { float_ };
+    let target: LogicalType = if (isList) { listType(decimal) } else { decimal };
+    let binding = ApproxQuantileBinding(if (isList) { BIND_DECIMAL_LIST } else { BIND_DECIMAL });
+    addTo(set, AggregateFunction("", [decimal, quantile], target, UnboundAggregateBody(), Some(binding)));
+}
+
+func addType(set: AggregateFunctionSet, id: int, isList: bool) {
+    let t = LogicalType(id);
+    let float_ = LogicalType(LOGICAL_TYPE_ID_FLOAT);
+    let quantile: LogicalType = if (isList) { listType(float_) } else { float_ };
+    # until the quantile is bound it is an argument
+    addTo(set, AggregateFunction("", [t, quantile], if (isList) { listType(t) } else { t },
+        ApproxQuantileBody(t, isList), Some(ApproxQuantileBinding("BindApproxQuantile"))));
+}
+
+pub func approxQuantileFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("approx_quantile");
+    let ids = [LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_HUGEINT,
+        LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_TZ,
+        LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ];
+    let listIds = [LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT,
+        LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_DATE,
+        LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ];
+    addDecimal(out, false);
+    for (id in ids) {
+        addType(out, id, false);
+    }
+    addDecimal(out, true);
+    for (id in listIds) {
+        addType(out, id, true);
+    }
+    return out;
+}

@@ -1,0 +1,278 @@
+@mode(host.dual)
+
+# mad, the median of how far the values are from their median.
+# Upstream: extension/core_functions/aggregate/holistic/mad.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (defaultAllocator);
+from common.engine_enums import (AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_LESSTHAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_TIME,
+    LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ);
+from common.exception import (NotImplementedException, OutOfRangeException);
+from common.numeric import (floatBits, INT64_MIN, subWrap);
+from common.operator.comparison_operators import (comparisonOf);
+from common.operator.integer_access import (loadSigned, storeInteger);
+from common.operator.interpolate import (interpolateInterval);
+from common.types.hugeint import (hugeint, magnitude, subtract128);
+from common.types.interval import (Interval, intervalFromMicros);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_INT64);
+from common.types.vector import (flatSetNull, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, SubFrames);
+from core.math import (abs);
+from extension.core_functions.aggregate.holistic.quantile import (halfQuantile, includedRows, isIncluded,
+    QuantileFunctions, QuantileKernel, QuantileReader);
+from extension.core_functions.aggregate.holistic.quantile_state import (QUANTILE_NUMBERS_DATE, QUANTILE_NUMBERS_DECIMAL,
+    QUANTILE_NUMBERS_MICROS, QUANTILE_NUMBERS_REAL, QUANTILE_STATE_SIZE, QuantileBindData, quantileCount,
+    QuantileNumbers, QuantileOrder, QuantilePlace, quantilePlace, quantileValues, selectNthValue, timestampOfDate,
+    toSingle);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (StateFunctions, WindowLocal, WindowPartitionInput, WindowShared);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (AggregateFunctionSet);
+from os.memory import (load64, store32, store64, storeDouble);
+
+const VALUES_NUMBERS: int = 0;
+
+func absoluteDifference(a: int, b: int): int {
+    let v = subWrap(a, b);
+    if (v == INT64_MIN) {
+        throw OutOfRangeException("Overflow on abs(" + v.to_string() + ")");
+    }
+    return if (v < 0) { 0 - v } else { v };
+}
+
+func storeInterval(a: int, v: Interval) {
+    store32(a, v.months);
+    store32(a + 4, v.days);
+    store64(a + 8, v.micros);
+}
+
+## MadAccessor: how far values are from the median. For dates and times that is microseconds, of which the answer makes
+## an INTERVAL.
+class MadKernel : QuantileKernel {
+    let isTime: bool;
+    let distances: QuantileNumbers;
+
+    pub func constructor(data: QuantileBindData, numbers: QuantileNumbers) {
+        super(data, numbers, VALUES_NUMBERS, false, false);
+        this.isTime = numbers.kind == QUANTILE_NUMBERS_DATE or numbers.kind == QUANTILE_NUMBERS_MICROS;
+        this.distances = if (this.isTime) { QuantileNumbers(QUANTILE_NUMBERS_MICROS, PHYSICAL_TYPE_INT64) }
+            else { numbers };
+    }
+
+    pub func distanceSize(): int { return this.distances.size; }
+
+    pub func writeDistance(value: int, median: int, target: int) {
+        let numbers = this.numbers;
+        if (numbers.kind == QUANTILE_NUMBERS_DATE) {
+            store64(target, absoluteDifference(timestampOfDate(loadSigned(value, 4)), load64(median)));
+        } else if (numbers.kind == QUANTILE_NUMBERS_MICROS) {
+            store64(target, absoluteDifference(load64(value), load64(median)));
+        } else if (numbers.kind == QUANTILE_NUMBERS_REAL) {
+            let v = abs(numbers.real(value) - numbers.real(median));
+            if (numbers.size == 8) {
+                storeDouble(target, v);
+            } else {
+                store32(target, floatBits(toSingle(v)));
+            }
+        } else if (numbers.size == 16) {
+            let v = magnitude(subtract128(hugeint(load64(value + 8), load64(value)),
+                hugeint(load64(median + 8), load64(median))));
+            store64(target, v.lower);
+            store64(target + 8, v.upper);
+        } else {
+            let v = absoluteDifference(loadSigned(value, numbers.size), loadSigned(median, numbers.size));
+            storeInteger(target, numbers.size, v);
+        }
+    }
+
+    ## The median of `count` distances, to a row.
+    pub func writeMedian(distances: int, count: int, result: Vector, row: int) {
+        let size = this.distances.size;
+        let half = this.data.quantiles[0];
+        let place = quantilePlace(half, count, false);
+        this.select(distances, count, place, this.distances);
+        let low = distances + place.low * size;
+        let high = distances + place.high * size;
+        if (not this.isTime) {
+            this.write(low, high, place, result, row);
+            return;
+        }
+        let first = intervalFromMicros(load64(low));
+        let target = result.data + row * 16;
+        if (place.low == place.high) {
+            storeInterval(target, first);
+        } else {
+            storeInterval(target, interpolateInterval(first, place.part, intervalFromMicros(load64(high))));
+        }
+    }
+
+    pub func select(values: int, count: int, place: QuantilePlace, numbers: QuantileNumbers) {
+        let test = comparisonOf(EXPRESSION_TYPE_COMPARE_LESSTHAN, numbers.physical);
+        let order = QuantileOrder(test, false);
+        selectNthValue(values, numbers.size, 0, place.low, count, order);
+        if (place.high != place.low) {
+            selectNthValue(values, numbers.size, place.low, place.high, count, order);
+        }
+    }
+
+    ## The median of the values at two addresses, as DATE has it: a TIMESTAMP.
+    pub func storeMedian(low: int, high: int, place: QuantilePlace, target: int) {
+        if (place.low == place.high) {
+            this.numbers.writeOne(low, target);
+        } else {
+            this.numbers.writeBetween(low, place.part, high, target);
+        }
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        let count = quantileCount(state);
+        if (count == 0) {
+            return false;
+        }
+        let values = quantileValues(state);
+        let size = this.numbers.size;
+        let half = this.data.quantiles[0];
+        let place = quantilePlace(half, count, false);
+        this.select(values, count, place, this.numbers);
+        let width = this.distances.size;
+        let room = defaultAllocator().newData(16 + count * width);
+        let median = room.address;
+        let distances = room.address + 16;
+        this.storeMedian(values + place.low * size, values + place.high * size, place, median);
+        for (i in 0..count) {
+            this.writeDistance(values + i * size, median, distances + i * width);
+        }
+        this.writeMedian(distances, count, result, row);
+        return true;
+    }
+}
+
+class MadFunctions : QuantileFunctions {
+    let mad: MadKernel;
+
+    pub func constructor(kernel: MadKernel) {
+        super(kernel);
+        this.mad = kernel;
+    }
+
+    pub override func window(partition: WindowPartitionInput, shared_: WindowShared, local: WindowLocal,
+        frames: SubFrames, result: Vector, row: int) {
+        let reader: QuantileReader = local as QuantileReader;
+        let count = includedRows(partition, reader.cursor, frames);
+        if (count == 0) {
+            flatSetNull(result, row);
+            return;
+        }
+        let half = this.mad.data.quantiles[0];
+        let place = quantilePlace(half, count, false);
+        this.readPlace(shared_, reader, frames, place);
+        let values = reader.room.address;
+        let width = this.mad.distanceSize();
+        let size = this.mad.inputSize;
+        let room = defaultAllocator().newData(16 + count * width);
+        let median = room.address;
+        this.mad.storeMedian(values, values + 16, place, median);
+        var next = room.address + 16;
+        for (f in 0..frames.count) {
+            for (i in frames.start(f)..frames.end(f)) {
+                if (isIncluded(partition, reader.cursor, i)) {
+                    this.mad.writeDistance(reader.cursor.cell(i, size), median, next);
+                    next = next + width;
+                }
+            }
+        }
+        this.mad.writeMedian(room.address + 16, count, result, row);
+    }
+}
+
+class MadBody : AggregateBody {
+    ## QUANTILE_NUMBERS_...
+    let kind: int;
+    let physical: int;
+
+    pub func constructor(kind: int, physical: int) {
+        super("mad " + kind.to_string() + " " + physical.to_string(), QUANTILE_STATE_SIZE);
+        this.kind = kind;
+        this.physical = physical;
+    }
+
+    pub override func canWindow(): bool { return true; }
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let data: QuantileBindData = bindInfo as QuantileBindData;
+        let numbers = QuantileNumbers(this.kind, this.physical);
+        let kernel = MadKernel(data, numbers);
+        return MadFunctions(kernel);
+    }
+}
+
+## GetMedianAbsoluteDeviationAggregateFunction
+func madOfType(t: LogicalType): AggregateFunction {
+    let id = t.id;
+    var kind = QUANTILE_NUMBERS_MICROS;
+    var target = LogicalType(LOGICAL_TYPE_ID_INTERVAL);
+    if (id == LOGICAL_TYPE_ID_FLOAT or id == LOGICAL_TYPE_ID_DOUBLE) {
+        kind = QUANTILE_NUMBERS_REAL;
+        target = t;
+    } else if (id == LOGICAL_TYPE_ID_DECIMAL) {
+        kind = QUANTILE_NUMBERS_DECIMAL;
+        target = t;
+    } else if (id == LOGICAL_TYPE_ID_DATE) {
+        kind = QUANTILE_NUMBERS_DATE;
+    } else if (id != LOGICAL_TYPE_ID_TIMESTAMP and id != LOGICAL_TYPE_ID_TIMESTAMP_TZ and id != LOGICAL_TYPE_ID_TIME
+        and id != LOGICAL_TYPE_ID_TIME_TZ) {
+        throw NotImplementedException("Unimplemented Median Absolute Deviation aggregate");
+    }
+    let out = AggregateFunction("", [t], target, MadBody(kind, t.internalType()), Some(MadBinding(false)));
+    safe {
+        out.setOrderDependent(AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+        out.setFallible();
+    }
+    return out;
+}
+
+## BindMAD, and BindMedianAbsoluteDeviationDecimal
+class MadBinding : AggregateBinding {
+    let isDecimal: bool;
+
+    pub func constructor(isDecimal: bool) {
+        super(if (isDecimal) { "BindMedianAbsoluteDeviationDecimal" } else { "BindMAD" });
+        this.isDecimal = isDecimal;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        if (this.isDecimal) {
+            let argument = arguments.at(0);
+            let chosen = madOfType(argument.returnType);
+            let changed = function;
+            safe {
+                changed.become(chosen);
+                changed.setName("mad");
+            }
+        }
+        return halfQuantile();
+    }
+}
+
+pub func madFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("mad");
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    let first = AggregateFunction("", [decimal], decimal, UnboundAggregateBody(), Some(MadBinding(true)));
+    safe {
+        out.addFunction(first);
+    }
+    let ids = [LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP,
+        LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TIME_TZ];
+    for (id in ids) {
+        let t = LogicalType(id);
+        let one = madOfType(t);
+        safe {
+            out.addFunction(one);
+        }
+    }
+    return out;
+}

@@ -1,0 +1,235 @@
+@mode(host.dual)
+
+# A buffer of a FixedSizeAllocator: a block of memory with segments of one size. It is read from the file when it is
+# needed first, and written by a checkpoint when it has changed.
+# Upstream: src/execution/index/fixed_size_buffer.cpp and its header. SegmentHandle, which counts who uses a buffer, is
+# not here: nothing gives the memory of a buffer back while it counts. Whoever uses a buffer has the lock of the index.
+
+from common.exception import (InternalException);
+from common.numeric import (subWrap, trailingZeros);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+from storage.block_pointer import (BlockPointer);
+from storage.buffer.block_handle import (BlockHandle, BlockManager, BufferHandle, BufferManager);
+from storage.partial_block_manager import (PartialBlock, PartialBlockManager, PartialBlockState);
+from storage.storage_info import (INVALID_BLOCK);
+
+## A block that takes the buffers of several allocators.
+pub class PartialBlockForIndex : PartialBlock {
+    pub func constructor(state: PartialBlockState, blockManager: BlockManager, blockHandle: BlockHandle) {
+        super(state, blockManager, Some(blockHandle));
+    }
+
+    pub override modifier func flush(freeSpace: int) {
+        this.clearUnused(freeSpace);
+        let old = this.blockHandle!;
+        this.blockHandle = None;
+        let blocks = this.blockManager;
+        let id = this.state.blockId;
+        safe {
+            blocks.convertToPersistent(id, old);
+        }
+    }
+
+    pub override modifier func merge(other: PartialBlock, offset: int, otherSize: int) {
+        throw InternalException("no merge for PartialBlockForIndex");
+    }
+
+    pub override modifier func clear() { this.blockHandle = None; }
+}
+
+func pinned(manager: BufferManager, block: BlockHandle): BufferHandle {
+    match (manager.pin(block)) {
+        Some(pin) => { return pin; }
+        None => {}
+    }
+    throw InternalException("invalid or missing buffer in FixedSizeAllocator");
+}
+
+pub class FixedSizeBuffer {
+    let blockManager: BlockManager;
+    let tag: int;
+    ## How many segments are in use, and how much of the memory is.
+    pub var segmentCount: int;
+    pub var allocationSize: int = 0;
+    ## Whether the memory differs from what is in the file.
+    pub var isDirty: bool = false;
+    ## Whether a vacuum empties it.
+    pub var vacuums: bool = false;
+    ## Where it is in the file.
+    pub var blockId: int;
+    pub var blockOffset: int = 0;
+    var handle: BufferHandle?;
+    var block: BlockHandle?;
+
+    ## A buffer of the file, or a new one when `blockId` is INVALID_BLOCK.
+    pub func constructor(blockManager: BlockManager, tag: int, segmentCount: int = 0, allocationSize: int = 0,
+        blockId: int = INVALID_BLOCK, blockOffset: int = 0) {
+        this.blockManager = blockManager;
+        this.tag = tag;
+        this.segmentCount = segmentCount;
+        this.allocationSize = allocationSize;
+        this.blockId = blockId;
+        this.blockOffset = blockOffset;
+        this.handle = None;
+        this.block = None;
+        if (blockId == INVALID_BLOCK) {
+            let manager = blockManager.bufferManager;
+            let handle = manager.allocateBlock(tag, blockManager, false);
+            # it may get into the file
+            fillMemory(handle.ptr(), 0, blockManager.blockSize());
+            let block = handle.blockHandle();
+            this.handle = Some(handle);
+            this.block = Some(block);
+        } else {
+            safe {
+                let blocks = blockManager;
+                let block = blocks.registerBlock(blockId);
+                this.block = Some(block);
+            }
+        }
+    }
+
+    pub func inMemory(): bool { return this.handle != None; }
+
+    pub func onDisk(): bool { return this.blockId != INVALID_BLOCK; }
+
+    pub func blockPointer(): BlockPointer { return BlockPointer(blockId = this.blockId, offset = this.blockOffset); }
+
+    pub safe func addSegments(count: int) { let me = this; me.segmentCount = me.segmentCount + count; }
+
+    pub safe func markModified() { let me = this; me.isDirty = true; }
+
+    pub safe func setVacuums(vacuums: bool) { let me = this; me.vacuums = vacuums; }
+
+    ## Where its memory is.
+    pub safe func address(): int {
+        let me = this;
+        if (not me.inMemory()) {
+            me.load();
+        }
+        let handle = me.handle!;
+        return handle.ptr();
+    }
+
+    ## LoadFromDisk: a copy, as others may be in the same block.
+    safe func load() {
+        let me = this;
+        let blocks = me.blockManager;
+        let manager = blocks.bufferManager;
+        let old = me.block!;
+        let source = pinned(manager, old);
+        let handle = manager.allocateBlock(me.tag, blocks, false);
+        copyMemory(handle.ptr(), source.ptr() + me.blockOffset, me.allocationSize);
+        let block = handle.blockHandle();
+        me.handle = Some(handle);
+        me.block = Some(block);
+        source.destroy();
+    }
+
+    ## The destructor.
+    pub safe func release() {
+        let me = this;
+        match (me.handle) {
+            Some(handle) => { handle.destroy(); }
+            None => {}
+        }
+        me.handle = None;
+        me.block = None;
+        if (me.onDisk()) {
+            let blocks = me.blockManager;
+            blocks.markBlockAsModified(me.blockId);
+        }
+    }
+
+    ## Serialize: writes it when it has changed. `available` is how many segments it has room for.
+    pub safe func serialize(partialBlocks: PartialBlockManager, available: int, segmentSize: int, bitmaskSize: int) {
+        let me = this;
+        if (not me.inMemory()) {
+            if (not me.onDisk() or me.isDirty) {
+                throw InternalException("invalid or missing buffer in FixedSizeAllocator");
+            }
+            return;
+        }
+        if (not me.isDirty and me.onDisk()) {
+            return;
+        }
+        me.setAllocationSize(available, segmentSize, bitmaskSize);
+        let blocks = me.blockManager;
+        if (me.onDisk()) {
+            blocks.markBlockAsModified(me.blockId);
+        }
+        let partials = partialBlocks;
+        let allocation = partials.allocate(me.allocationSize);
+        me.blockId = allocation.state.blockId;
+        me.blockOffset = allocation.state.offset;
+        let handle = me.handle!;
+        match (allocation.block) {
+            Some(partial) => {
+                let manager = blocks.bufferManager;
+                let block = partial.blockHandle!;
+                let target = pinned(manager, block);
+                copyMemory(target.ptr() + me.blockOffset, handle.ptr(), me.allocationSize);
+                target.destroy();
+            }
+            None => {
+                let block = me.block!;
+                let partial = PartialBlockForIndex(allocation.state, blocks, block);
+                allocation.setBlock(partial);
+            }
+        }
+        # it is read again when it is needed; nobody but the partial block may have the memory now
+        handle.destroy();
+        me.handle = None;
+        me.block = None;
+        partials.register(allocation);
+        let registered = blocks.registerBlock(me.blockId);
+        me.block = Some(registered);
+        me.isDirty = false;
+    }
+
+    ## GetOffset: takes a free segment. The bitmask is at the start of the memory, with a 1 for each free one.
+    pub func takeSegment(wordCount: int): int {
+        let start = this.address();
+        # one after the other as long as nothing was freed
+        let next = this.segmentCount;
+        let word = start + (next >> 6) * 8;
+        let bit = 1 << (next & 63);
+        let entry = load64(word);
+        if ((entry & bit) != 0) {
+            store64(word, entry & (bnot bit));
+            return next;
+        }
+        for (i in 0..wordCount) {
+            let free = load64(start + i * 8);
+            if (free != 0) {
+                store64(start + i * 8, free & subWrap(free, 1));
+                return i * 64 + trailingZeros(free);
+            }
+        }
+        throw InternalException("Invalid bitmask for FixedSizeAllocator");
+    }
+
+    pub func giveSegment(place: int) {
+        let word = this.address() + (place >> 6) * 8;
+        store64(word, load64(word) | (1 << (place & 63)));
+    }
+
+    ## Up to the last segment that is in use.
+    pub safe func setAllocationSize(available: int, segmentSize: int, bitmaskSize: int) {
+        let me = this;
+        if (not me.isDirty) {
+            return;
+        }
+        let start = me.address();
+        var end = available;
+        var i = available - 1;
+        while (i >= 0) {
+            if ((load64(start + (i >> 6) * 8) & (1 << (i & 63))) == 0) {
+                end = i + 1;
+                break;
+            }
+            i = i - 1;
+        }
+        me.allocationSize = end * segmentSize + bitmaskSize;
+    }
+}

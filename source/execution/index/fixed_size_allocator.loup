@@ -1,0 +1,468 @@
+@mode(host.dual)
+
+# Segments of one size in buffers that a checkpoint can write. A segment is known by an index pointer (index_pointer.
+# loup), which stays the same when its buffer goes to the file and comes back.
+# Upstream: src/execution/index/fixed_size_allocator.cpp and its header.
+# Upstream's containers are hash tables, whose order shows in the file and decides which buffer is filled next.
+
+from common.engine_enums import (MEMORY_TAG_ART_INDEX);
+from common.exception import (InternalException, SerializationException);
+from common.constants import (MAX_ROW_ID);
+from common.numeric import (INT64_MAX);
+from common.unordered_int_map import (UnorderedIntMap);
+from execution.index.fixed_size_buffer import (FixedSizeBuffer);
+from execution.index.index_pointer import (indexPointer, pointerBufferId, pointerOffset);
+from os.memory import (copyMemory, getSmall, freeSmall, load32, load64, store64);
+from storage.block_pointer import (BlockPointer, fromBlockPointer);
+from storage.buffer.block_handle import (BlockManager);
+from storage.index_storage_info import (FixedSizeAllocatorInfo, IndexBufferInfo);
+from storage.metadata.metadata_manager import (MetadataManager);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.partial_block_manager import (PartialBlockManager);
+from storage.storage_info import (MAXIMUM_BLOCK);
+
+## A vacuum begins when it gives back that many percent of the memory.
+const VACUUM_THRESHOLD: float = 10.0;
+
+pub class FixedSizeAllocator {
+    pub let blockManager: BlockManager;
+    let tag: int;
+    pub var segmentSize: int;
+    ## bitmask_count and bitmask_offset: the words of the bitmask, and where the segments begin.
+    let wordCount: int;
+    let bitmaskSize: int;
+    ## available_segments_per_buffer
+    let available: int;
+    pub var segmentCount: int = 0;
+    ## From the ids to the places in `buffers`.
+    let places: UnorderedIntMap;
+    ## Those that were removed are None, and their places are in `spare`.
+    var buffers: list[FixedSizeBuffer?] = [];
+    var spare: list[int] = [];
+    let withFreeSpace: UnorderedIntMap;
+    ## buffer_with_free_space: the one that is filled now, or -1.
+    var current: int = -1;
+    let vacuumBuffers: UnorderedIntMap;
+
+    pub func constructor(segmentSize: int, blockManager: BlockManager, tag: int = MEMORY_TAG_ART_INDEX) {
+        this.blockManager = blockManager;
+        this.tag = tag;
+        this.segmentSize = segmentSize;
+        this.places = UnorderedIntMap();
+        this.withFreeSpace = UnorderedIntMap();
+        this.vacuumBuffers = UnorderedIntMap();
+        let size = blockManager.blockSize();
+        if (segmentSize > size - 8) {
+            throw InternalException("The maximum segment size of fixed-size allocators is " + (size - 8).to_string());
+        }
+        var bytes = 0;
+        var words = 0;
+        var available = 0;
+        while (bytes < size) {
+            if (words == 0 or words * 64 % available == 0) {
+                words = words + 1;
+                bytes = bytes + 8;
+            }
+            var more = (size - bytes) / segmentSize;
+            if (more > 64) {
+                more = 64;
+            }
+            if (more == 0) {
+                break;
+            }
+            available = available + more;
+            bytes = bytes + more * segmentSize;
+        }
+        this.wordCount = words;
+        this.available = available;
+        this.bitmaskSize = words * 8;
+    }
+
+    func bufferOf(id: int): FixedSizeBuffer { return this.buffers[this.places.at(id)]!; }
+
+    safe func addBuffer(id: int, buffer: FixedSizeBuffer) {
+        let me = this;
+        var place = me.buffers.length();
+        if (me.spare.length() > 0) {
+            place = me.spare[me.spare.length() - 1];
+            me.spare.pop();
+            me.buffers[place] = Some(buffer);
+        } else {
+            me.buffers.push(Some(buffer));
+        }
+        me.places.set(id, place);
+    }
+
+    ## The buffer goes away.
+    safe func removeBuffer(id: int) {
+        let me = this;
+        let buffer = me.bufferOf(id);
+        let place = me.places.at(id);
+        me.places.remove(id);
+        me.buffers[place] = None;
+        me.spare.push(place);
+        buffer.release();
+    }
+
+    ## New
+    pub safe func newSegment(): int {
+        let me = this;
+        if (me.current < 0) {
+            let id = me.freeBufferId();
+            let added = FixedSizeBuffer(me.blockManager, me.tag);
+            me.addBuffer(id, added);
+            me.withFreeSpace.set(id, 1);
+            me.current = id;
+            # all segments are free
+            let start = added.address();
+            let last = (me.available - 1) >> 6;
+            for (i in 0..last) {
+                store64(start + i * 8, -1);
+            }
+            let bits = me.available & 63;
+            store64(start + last * 8, if (bits == 0) { -1 } else { INT64_MAX >> (63 - bits) });
+        }
+        let id = me.current;
+        let buffer = me.bufferOf(id);
+        let offset = buffer.takeSegment(me.wordCount);
+        me.segmentCount = me.segmentCount + 1;
+        buffer.addSegments(1);
+        if (buffer.segmentCount == me.available) {
+            me.withFreeSpace.remove(id);
+            me.nextBuffer();
+        }
+        return indexPointer(id, offset);
+    }
+
+    ## Free
+    pub safe func freeSegment(pointer: int) {
+        let me = this;
+        let id = pointerBufferId(pointer);
+        let buffer = me.bufferOf(id);
+        buffer.giveSegment(pointerOffset(pointer));
+        me.segmentCount = me.segmentCount - 1;
+        buffer.addSegments(-1);
+        if (buffer.segmentCount != 0) {
+            me.withFreeSpace.set(id, 1);
+            if (me.current < 0) {
+                me.current = id;
+            }
+            return;
+        }
+        # the only one with free space stays, so that not every few rows make a new one
+        if (me.withFreeSpace.count == 1) {
+            return;
+        }
+        me.withFreeSpace.remove(id);
+        me.removeBuffer(id);
+        if (me.current == id) {
+            me.nextBuffer();
+        }
+    }
+
+    ## Get: where the segment is. `changes` when it may be written.
+    pub func address(pointer: int, changes: bool): int {
+        let buffer = this.bufferOf(pointerBufferId(pointer));
+        let start = buffer.address();
+        if (changes) {
+            buffer.markModified();
+        }
+        return start + pointerOffset(pointer) * this.segmentSize + this.bitmaskSize;
+    }
+
+    ## LoadedFromStorage
+    pub func isLoaded(pointer: int): bool {
+        let id = pointerBufferId(pointer);
+        if (not this.places.contains(id)) {
+            return false;
+        }
+        let buffer = this.bufferOf(id);
+        return buffer.inMemory();
+    }
+
+    pub safe func reset() {
+        let me = this;
+        let ids = me.places.keys();
+        for (id in ids) {
+            me.removeBuffer(id);
+        }
+        me.withFreeSpace.clear();
+        me.current = -1;
+        me.segmentCount = 0;
+    }
+
+    ## GetInMemorySize
+    pub func inMemorySize(): int {
+        var size = 0;
+        let ids = this.places.keys();
+        for (id in ids) {
+            let buffer = this.bufferOf(id);
+            if (buffer.inMemory()) {
+                size = size + this.blockManager.blockSize();
+            }
+        }
+        return size;
+    }
+
+    ## GetUpperBoundBufferId: one more than the highest id.
+    pub func upperBoundId(): int {
+        var bound = 0;
+        let ids = this.places.keys();
+        for (id in ids) {
+            if (id >= bound) {
+                bound = id + 1;
+            }
+        }
+        return bound;
+    }
+
+    ## The buffers of the other one, which has none then. Their ids are higher by what upperBoundId() was.
+    pub safe func merge(other: FixedSizeAllocator) {
+        let me = this;
+        let rest = other;
+        let bound = me.upperBoundId();
+        let ids = rest.places.keys();
+        for (id in ids) {
+            let buffer = rest.bufferOf(id);
+            me.addBuffer(id + bound, buffer);
+        }
+        rest.places.clear();
+        rest.buffers = [];
+        rest.spare = [];
+        let free = rest.withFreeSpace.keys();
+        for (id in free) {
+            me.withFreeSpace.set(id + bound, 1);
+        }
+        rest.withFreeSpace.clear();
+        me.nextBuffer();
+        me.segmentCount = me.segmentCount + rest.segmentCount;
+    }
+
+    ## InitializeVacuum: whether a vacuum is worth it. Only buffers in memory take part.
+    pub safe func beginVacuum(): bool {
+        let me = this;
+        if (me.segmentCount == 0) {
+            me.reset();
+            return false;
+        }
+        me.removeEmptyBuffers();
+        # by the number of free segments, and those with the same number in the order they came
+        var ids: list[int] = [];
+        var spaces: list[int] = [];
+        var free = 0;
+        let all = me.places.keys();
+        for (id in all) {
+            let buffer = me.bufferOf(id);
+            buffer.setVacuums(false);
+            if (buffer.inMemory()) {
+                let space = me.available - buffer.segmentCount;
+                free = free + space;
+                ids.push(id);
+                spaces.push(space);
+                var i = ids.length() - 1;
+                while (i > 0 and spaces[i - 1] > space) {
+                    ids[i] = ids[i - 1];
+                    spaces[i] = spaces[i - 1];
+                    i = i - 1;
+                }
+                ids[i] = id;
+                spaces[i] = space;
+            }
+        }
+        if (ids.length() == 0) {
+            return false;
+        }
+        let excess = free / me.available;
+        let size = me.blockManager.blockSize();
+        let share = ((excess * size) as float) / (me.inMemorySize() as float);
+        if (share < VACUUM_THRESHOLD / 100.0) {
+            return false;
+        }
+        for (i in ids.length() - excess..ids.length()) {
+            let id = ids[i];
+            let buffer = me.bufferOf(id);
+            buffer.setVacuums(true);
+            me.withFreeSpace.remove(id);
+        }
+        me.nextBuffer();
+        for (i in ids.length() - excess..ids.length()) {
+            me.vacuumBuffers.set(ids[i], 1);
+        }
+        return true;
+    }
+
+    ## FinalizeVacuum
+    pub safe func endVacuum() {
+        let me = this;
+        let ids = me.vacuumBuffers.keys();
+        for (id in ids) {
+            me.removeBuffer(id);
+        }
+        me.vacuumBuffers.clear();
+    }
+
+    pub func needsVacuum(pointer: int): bool { return this.vacuumBuffers.contains(pointerBufferId(pointer)); }
+
+    ## VacuumPointer: the same segment elsewhere. The old one goes away with its buffer.
+    pub safe func vacuumSegment(old: int): int {
+        let me = this;
+        let pointer = me.newSegment();
+        me.segmentCount = me.segmentCount - 1;
+        let source = me.address(old, false);
+        let target = me.address(pointer, false);
+        copyMemory(target, source, me.segmentSize);
+        return pointer;
+    }
+
+    pub func info(): FixedSizeAllocatorInfo {
+        let out = FixedSizeAllocatorInfo(this.segmentSize);
+        let ids = this.places.keys();
+        for (id in ids) {
+            if (id > MAX_ROW_ID) {
+                throw InternalException("Initializing invalid buffer ID in FixedSizeAllocator::GetInfo");
+            }
+            let buffer = this.bufferOf(id);
+            out.addBuffer(id, buffer.blockPointer(), buffer.segmentCount, buffer.allocationSize);
+        }
+        out.setBuffersWithFreeSpace(this.withFreeSpace.keys());
+        return out;
+    }
+
+    ## SerializeBuffers
+    pub safe func serializeBuffers(partialBlocks: PartialBlockManager) {
+        let me = this;
+        let ids = me.places.keys();
+        for (id in ids) {
+            let buffer = me.bufferOf(id);
+            buffer.serialize(partialBlocks, me.available, me.segmentSize, me.bitmaskSize);
+        }
+    }
+
+    ## InitSerializationToWAL
+    pub func buffersForLog(): list[IndexBufferInfo] {
+        var out: list[IndexBufferInfo] = [];
+        let ids = this.places.keys();
+        for (id in ids) {
+            let buffer = this.bufferOf(id);
+            buffer.setAllocationSize(this.available, this.segmentSize, this.bitmaskSize);
+            let entry = IndexBufferInfo(buffer.address(), buffer.allocationSize);
+            out.push(entry);
+        }
+        return out;
+    }
+
+    safe func addStoredBuffer(id: int, blockId: int, blockOffset: int, segmentCount: int, allocationSize: int) {
+        let me = this;
+        let buffer = FixedSizeBuffer(me.blockManager, me.tag, segmentCount, allocationSize, blockId, blockOffset);
+        me.addBuffer(id, buffer);
+        me.segmentCount = me.segmentCount + segmentCount;
+    }
+
+    ## Init: the buffers that the file has.
+    pub safe func initialize(info: FixedSizeAllocatorInfo) {
+        let me = this;
+        me.segmentSize = info.segmentSize;
+        me.segmentCount = 0;
+        for (i in 0..info.bufferIds.length()) {
+            let id = info.bufferIds[i];
+            if (id < 0 or id > MAX_ROW_ID) {
+                throw InternalException("Initializing invalid buffer ID in FixedSizeAllocator::Init");
+            }
+            if (info.blockIds[i] >= MAXIMUM_BLOCK) {
+                throw SerializationException("invalid block ID in index storage information");
+            }
+            me.addStoredBuffer(id, info.blockIds[i], info.blockOffsets[i], info.segmentCounts[i],
+                info.allocationSizes[i]);
+        }
+        for (id in info.buffersWithFreeSpace) {
+            me.withFreeSpace.set(id, 1);
+        }
+        me.nextBuffer();
+    }
+
+    ## Deserialize, from a file of an old version.
+    pub safe func readOld(manager: MetadataManager, pointer: BlockPointer) {
+        let me = this;
+        let reader = MetadataReader(manager, fromBlockPointer(pointer, manager.metadataBlockSize()));
+        me.segmentSize = readNumber(reader);
+        let count = readNumber(reader);
+        let freeCount = readNumber(reader);
+        me.segmentCount = 0;
+        for (i in 0..count) {
+            let id = readNumber(reader);
+            let block = readBlockPointer(reader);
+            let segments = readNumber(reader);
+            let size = readNumber(reader);
+            me.addStoredBuffer(id, block.blockId, block.offset, segments, size);
+        }
+        for (i in 0..freeCount) {
+            me.withFreeSpace.set(readNumber(reader), 1);
+        }
+    }
+
+    ## GetAvailableBufferId
+    func freeBufferId(): int {
+        var id = this.places.count;
+        while (this.places.contains(id)) {
+            id = id - 1;
+        }
+        return id;
+    }
+
+    pub safe func removeEmptyBuffers() {
+        let me = this;
+        let ids = me.places.keys();
+        for (id in ids) {
+            let buffer = me.bufferOf(id);
+            if (buffer.segmentCount == 0) {
+                me.withFreeSpace.remove(id);
+                me.removeBuffer(id);
+            }
+        }
+        me.nextBuffer();
+    }
+
+    pub func verifyBuffers() {
+        var count = 0;
+        let ids = this.places.keys();
+        for (id in ids) {
+            let buffer = this.bufferOf(id);
+            if (buffer.segmentCount == 0) {
+                count = count + 1;
+            }
+        }
+        if (count > 1) {
+            throw InternalException("expected one, but got " + count.to_string() + " empty buffers in allocator");
+        }
+    }
+
+    ## NextBufferWithFreeSpace
+    safe func nextBuffer() {
+        let me = this;
+        let ids = me.withFreeSpace.keys();
+        me.current = if (ids.length() > 0) { ids[0] } else { -1 };
+    }
+}
+
+pub func readNumber(reader: MetadataReader): int {
+    let source = reader;
+    let cell = getSmall(8);
+    safe {
+        source.readData(cell, 8);
+    }
+    let number = load64(cell);
+    freeSmall(cell, 8);
+    return number;
+}
+
+## A BlockPointer as it is in memory.
+pub func readBlockPointer(reader: MetadataReader): BlockPointer {
+    let source = reader;
+    let cell = getSmall(16);
+    safe {
+        source.readData(cell, 16);
+    }
+    let pointer = BlockPointer(blockId = load64(cell), offset = load32(cell + 8));
+    freeSmall(cell, 16);
+    return pointer;
+}

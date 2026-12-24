@@ -1,0 +1,327 @@
+@mode(host.dual)
+
+# bitstring_agg: a BIT with a 1 for each integer of a range that came.
+# Upstream: extension/core_functions/aggregate/distributive/bitstring_agg.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BIT, LOGICAL_TYPE_ID_HUGEINT,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UTINYINT);
+from common.exception import (BinderException, InvalidInputException, OutOfRangeException);
+from common.operator.integer_access import (isSignedInteger, loadSigned, loadUnsigned);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.bit import (bitBytes, setBit, writeBitsOr, writeZeroBits);
+from common.types.hugeint import (Hugeint, hugeint, hugeintLess, hugeintOf, subtract128);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_UINT128, physicalTypeSize);
+from common.types.value import (integerValue, sqlNull, Value);
+from common.types.vector import (addString, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from execution.expression_executor import (evaluateScalar);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, AggregateStatisticsInput);
+from function.aggregate_state import (KernelFunctions, StateFunctions);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (AggregateFunctionSet);
+from os.memory import (copyMemory, load64, store64);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.serialization.deserialize_parser import (ParserDeserializer);
+from storage.serialization.serialize_parser import (ParserSerializer);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf);
+
+const MAX_BIT_RANGE: int = 1000000000;
+
+## BitstringAggBindData: the range, from the call or from the statistics of the column.
+class BitstringData : FunctionData {
+    pub var minimum: Value;
+    pub var maximum: Value;
+
+    pub func constructor(minimum: Value, maximum: Value) {
+        super();
+        this.minimum = minimum;
+        this.maximum = maximum;
+    }
+
+    pub safe func setRange(minimum: Value, maximum: Value) {
+        let me = this;
+        me.minimum = minimum;
+        me.maximum = maximum;
+    }
+
+    pub override func copy(): FunctionData { return BitstringData(this.minimum, this.maximum); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: BitstringData = other as BitstringData;
+        return sameBound(this.minimum, o.minimum) and sameBound(this.maximum, o.maximum);
+    }
+}
+
+func sameBound(a: Value, b: Value): bool {
+    if (a.isNull or b.isNull) {
+        return a.isNull and b.isNull;
+    }
+    return a.number == b.number and a.upper == b.upper;
+}
+
+# ---- states
+
+# A state: where its bits are (0 for none yet), how many bytes they take, and the range (16 bytes each).
+const SIZE: int = 8;
+const MINIMUM: int = 16;
+const MAXIMUM: int = 32;
+const STATE_SIZE: int = 48;
+
+func storeHugeint(a: int, v: Hugeint) {
+    store64(a, v.lower);
+    store64(a + 8, v.upper);
+}
+
+func hugeintAt(a: int): Hugeint { return hugeint(load64(a + 8), load64(a)); }
+
+class BitstringKernel : AggregateKernel {
+    let range: BitstringData;
+    let inputType: LogicalType;
+    let size: int;
+    let isSigned: bool;
+    let isWideUnsigned: bool;
+
+    pub func constructor(range: BitstringData, inputType: LogicalType) {
+        let physical = inputType.internalType();
+        let size = physicalTypeSize(physical);
+        super(STATE_SIZE, size);
+        this.range = range;
+        this.inputType = inputType;
+        this.size = size;
+        this.isSigned = isSignedInteger(physical);
+        this.isWideUnsigned = physical == PHYSICAL_TYPE_UINT128;
+    }
+
+    pub override func initialize(state: int) { store64(state, 0); }
+
+    func read(a: int): Hugeint {
+        if (this.size == 16) {
+            return hugeintAt(a);
+        }
+        if (this.isSigned) {
+            return hugeintOf(loadSigned(a, this.size));
+        }
+        return hugeint(0, loadUnsigned(a, this.size));
+    }
+
+    func isLess(a: Hugeint, b: Hugeint): bool {
+        if (this.isWideUnsigned and (a.upper < 0) != (b.upper < 0)) {
+            return b.upper < 0;
+        }
+        return hugeintLess(a, b);
+    }
+
+    func text(v: Hugeint): string {
+        let value = integerValue(this.inputType, v.lower, v.upper);
+        return value.toString();
+    }
+
+    func boundOf(given: Value): Hugeint {
+        let value = given.defaultCastAs(this.inputType);
+        return hugeint(value.upper, value.number);
+    }
+
+    ## Room for one bit per integer of the range.
+    func begin(state: int, arena: ArenaAllocator) {
+        let given = this.range;
+        if (given.minimum.isNull or given.maximum.isNull) {
+            throw BinderException("Could not retrieve required statistics. Alternatively, try by providing the "
+                + "statistics explicitly: BITSTRING_AGG(col, min, max) ");
+        }
+        let low = this.boundOf(given.minimum);
+        let high = this.boundOf(given.maximum);
+        if (this.isLess(high, low)) {
+            throw InvalidInputException("Invalid explicit bitstring range: Minimum (" + this.text(low)
+                + ") > maximum (" + this.text(high) + ")");
+        }
+        # without a sign, for the difference of two HUGEINTs may need all 128 bits
+        let span = subtract128(high, low);
+        if (span.upper != 0 or span.lower < 0 or span.lower >= MAX_BIT_RANGE) {
+            throw OutOfRangeException("The range between min and max value (" + this.text(low) + " <-> "
+                + this.text(high) + ") is too large for bitstring aggregation");
+        }
+        let bits = span.lower + 1;
+        let place = this.room(state, bitBytes(bits), arena);
+        writeZeroBits(place, bits);
+        storeHugeint(state + MINIMUM, low);
+        storeHugeint(state + MAXIMUM, high);
+    }
+
+    func room(state: int, size: int, arena: ArenaAllocator): int {
+        let memory = arena;
+        var place = 0;
+        safe {
+            place = memory.allocate(size);
+        }
+        store64(state, place);
+        store64(state + SIZE, size);
+        return place;
+    }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        if (load64(state) == 0) {
+            this.begin(state, data.arena);
+        }
+        let v = this.read(input);
+        let low = hugeintAt(state + MINIMUM);
+        let high = hugeintAt(state + MAXIMUM);
+        if (this.isLess(v, low) or this.isLess(high, v)) {
+            throw OutOfRangeException("Value " + this.text(v) + " is outside of provided min and max range ("
+                + this.text(low) + " <-> " + this.text(high) + ")");
+        }
+        setBit(load64(state), subtract128(v, low).lower, 1);
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        let its = load64(source);
+        if (its == 0) {
+            return;
+        }
+        let size = load64(source + SIZE);
+        if (load64(target) == 0) {
+            let place = this.room(target, size, data.arena);
+            copyMemory(place, its, size);
+            copyMemory(target + MINIMUM, source + MINIMUM, 32);
+            return;
+        }
+        let mine = load64(target);
+        writeBitsOr(its, size, mine, load64(target + SIZE), mine);
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (load64(state) == 0) {
+            return false;
+        }
+        addString(result, result.data + row * 16, load64(state), load64(state + SIZE));
+        return true;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+}
+
+# ---- the functions
+
+class BitstringBody : AggregateBody {
+    let inputType: LogicalType;
+
+    pub func constructor(inputType: LogicalType) {
+        super("BitStringAggOperation " + inputType.internalType().to_string(), STATE_SIZE);
+        this.inputType = inputType;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let data: BitstringData = bindInfo as BitstringData;
+        let kernel = BitstringKernel(data, this.inputType);
+        return KernelFunctions(kernel);
+    }
+}
+
+class BitstringBinding : AggregateBinding {
+    ## Whether the range comes from the statistics.
+    let needsStatistics: bool;
+
+    pub func constructor(needsStatistics: bool) {
+        super("BindBitstringAgg");
+        this.needsStatistics = needsStatistics;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        if (arguments.count() != 3) {
+            return BitstringData(sqlNull(), sqlNull());
+        }
+        let first = arguments.at(1);
+        let last = arguments.at(2);
+        if (not first.isFoldable() or not last.isFoldable()) {
+            throw BinderException("bitstring_agg requires a constant min and max argument");
+        }
+        let low = evaluateScalar(first, Some(context));
+        let high = evaluateScalar(last, Some(context));
+        let changed = function;
+        let rest = arguments;
+        safe {
+            changed.eraseArgument(rest, 2);
+            changed.eraseArgument(rest, 1);
+        }
+        return BitstringData(low, high);
+    }
+
+    pub override func hasStatistics(): bool { return this.needsStatistics; }
+
+    ## BitstringPropagateStats
+    pub override func propagateStatistics(context: ClientContextBase, input: AggregateStatisticsInput) {
+        let stats = input.childStats[0];
+        if (hasMinMax(stats)) {
+            let call: BoundAggregateExpression = input.call as BoundAggregateExpression;
+            let data: BitstringData = call.bindInfo as BitstringData;
+            let low = minOf(stats);
+            let high = maxOf(stats);
+            data.setRange(low, high);
+        }
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: AggregateFunction) {
+        let data: BitstringData = bindData as BitstringData;
+        let s = serializer;
+        let writer = ParserSerializer(serializer);
+        safe {
+            s.onPropertyBegin(100, "min");
+            writer.writeValue(data.minimum);
+            s.onPropertyEnd();
+            s.onPropertyBegin(101, "max");
+            writer.writeValue(data.maximum);
+            s.onPropertyEnd();
+        }
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: AggregateFunction,
+        returnType: LogicalType): FunctionData {
+        return readRange(deserializer);
+    }
+}
+
+safe func readRange(deserializer: Deserializer): BitstringData {
+    let d = deserializer;
+    let reader = ParserDeserializer(deserializer);
+    d.onPropertyBegin(100, "min");
+    let low = reader.readValue();
+    d.onPropertyEnd();
+    d.onPropertyBegin(101, "max");
+    let high = reader.readValue();
+    d.onPropertyEnd();
+    return BitstringData(low, high);
+}
+
+func bitstringOfType(t: LogicalType, arguments: list[LogicalType]): AggregateFunction {
+    let binding = BitstringBinding(arguments.length() == 1);
+    return AggregateFunction("", arguments, LogicalType(LOGICAL_TYPE_ID_BIT), BitstringBody(t), Some(binding));
+}
+
+pub func bitstringAggFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("bitstring_agg");
+    # LogicalType::Integral()
+    let ids = [LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT,
+        LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UINTEGER,
+        LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT];
+    for (id in ids) {
+        let t = LogicalType(id);
+        let one = bitstringOfType(t, [t]);
+        let three = bitstringOfType(t, [t, t, t]);
+        safe {
+            out.addFunction(one);
+            out.addFunction(three);
+        }
+    }
+    return out;
+}

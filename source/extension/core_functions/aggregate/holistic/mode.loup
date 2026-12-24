@@ -1,0 +1,422 @@
+@mode(host.dual)
+
+# mode, the value that comes most often, and entropy.
+# Upstream: extension/core_functions/aggregate/holistic/mode.cpp.
+#
+# A state is a map of extension/core_functions/aggregate/nested/histogram_map.loup and how many values it counted.
+# Of the values that come most often mode takes the one that came first. A window keeps the map from one frame to the
+# next, and counts only the rows that come and go.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_DOUBLE);
+from common.numeric import (addWrap, subWrap, unsignedLess);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128,
+    PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT8, PHYSICAL_TYPE_INTERVAL,
+    PHYSICAL_TYPE_UINT128, PHYSICAL_TYPE_UINT16, PHYSICAL_TYPE_UINT32, PHYSICAL_TYPE_UINT64, PHYSICAL_TYPE_UINT8,
+    PHYSICAL_TYPE_VARCHAR);
+from common.types.string_type import (isInlined, setString, stringData, stringSize);
+from common.types.vector import (flatSetNull, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, FrameVisitor, intersectFrames, SubFrames);
+from core.math import (log2);
+from extension.core_functions.aggregate.nested.histogram_map import (clearHistogram, destroyHistogram,
+    firstHistogramEntry, HISTOGRAM_KEYS_SORT, HISTOGRAM_KEYS_WIDE, histogramCount, histogramEntryOf, histogramFirstRow,
+    histogramKey, HistogramKeys, histogramSize, nextHistogramEntry, setHistogramCount, setHistogramFirstRow);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (StateFunctions, WindowLocal, WindowPartitionInput, WindowShared);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_set import (AggregateFunctionSet);
+from function.window.window_collection import (cursorOf, WindowCursor);
+from os.memory import (copyMemory, load64, store64, storeDouble);
+from storage.arena_allocator import (ArenaAllocator);
+
+const COUNT: int = 8;
+const STATE_SIZE: int = 16;
+const NO_ENTRY: int = 0;
+
+## ModeState::Scan: the entry with the highest count; of several, the one that came first.
+func mostFrequent(state: int): int {
+    var best = firstHistogramEntry(state);
+    var entry = best;
+    while (entry != NO_ENTRY) {
+        let count = histogramCount(entry);
+        let highest = histogramCount(best);
+        if (unsignedLess(highest, count)
+            or (count == highest and histogramFirstRow(entry) < histogramFirstRow(best))) {
+            best = entry;
+        }
+        entry = nextHistogramEntry(entry);
+    }
+    return best;
+}
+
+## BaseModeFunction, with the Finalize of ModeFunction or of EntropyFunction.
+class ModeFunctions : StateFunctions {
+    let keys: HistogramKeys;
+    let isEntropy: bool;
+
+    pub func constructor(keys: HistogramKeys, isEntropy: bool) {
+        super();
+        this.keys = keys;
+        this.isEntropy = isEntropy;
+    }
+
+    pub override func initialize(state: int) {
+        store64(state, 0);
+        store64(state + COUNT, 0);
+    }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let keys = this.keys;
+        let input = keys.prepared(payload[first], count);
+        let values = input.toUnifiedFormat(count);
+        let places = states.toUnifiedFormat(count);
+        let width = keys.width();
+        for (i in 0..count) {
+            if (values.isValid(i)) {
+                let word = keys.read(values.data + values.index(i) * width);
+                let state = load64(places.data + places.index(i) * 8);
+                let entry = histogramEntryOf(state, keys, word, false, data.arena);
+                let seen = load64(state + COUNT);
+                setHistogramCount(entry, histogramCount(entry) + 1);
+                if (seen < histogramFirstRow(entry)) {
+                    setHistogramFirstRow(entry, seen);
+                }
+                store64(state + COUNT, seen + 1);
+            }
+        }
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            this.combineState(load64(source.data + i * 8), load64(target.data + i * 8), data.arena);
+        }
+    }
+
+    func combineState(source: int, target: int, arena: ArenaAllocator) {
+        let keys = this.keys;
+        var entry = firstHistogramEntry(source);
+        while (entry != NO_ENTRY) {
+            let its = histogramEntryOf(target, keys, keys.readKey(histogramKey(entry)), false, arena);
+            setHistogramCount(its, histogramCount(its) + histogramCount(entry));
+            if (histogramFirstRow(entry) < histogramFirstRow(its)) {
+                setHistogramFirstRow(its, histogramFirstRow(entry));
+            }
+            entry = nextHistogramEntry(entry);
+        }
+        store64(target + COUNT, load64(target + COUNT) + load64(source + COUNT));
+    }
+
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        let places = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            let state = load64(places.data + places.index(i) * 8);
+            let row = i + offset;
+            if (this.isEntropy) {
+                storeDouble(result.data + row * 8, entropyOf(state));
+                continue;
+            }
+            let entry = mostFrequent(state);
+            if (entry == NO_ENTRY) {
+                flatSetNull(result, row);
+            } else {
+                this.keys.write(histogramKey(entry), result, row);
+            }
+        }
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func destroyAll(states: Vector, data: AggregateInput, count: int) {
+        let places = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            destroyHistogram(load64(places.data + places.index(i) * 8));
+        }
+    }
+
+    pub override func windowLocal(partition: WindowPartitionInput): WindowLocal {
+        let cursor = cursorOf(partition.collection, partition.columns[0]);
+        return ModeWindow(this.keys, partition, cursor);
+    }
+
+    pub override func window(partition: WindowPartitionInput, shared_: WindowShared, local: WindowLocal,
+        frames: SubFrames, result: Vector, row: int) {
+        let state: ModeWindow = local as ModeWindow;
+        state.moveTo(frames);
+        if (state.isFound()) {
+            this.keys.write(state.modeKey(), result, row);
+        } else {
+            flatSetNull(result, row);
+        }
+    }
+}
+
+## FinalizeEntropy
+func entropyOf(state: int): float {
+    let count = load64(state + COUNT) as float;
+    var out = 0.0;
+    var entry = firstHistogramEntry(state);
+    while (entry != NO_ENTRY) {
+        let its = histogramCount(entry) as float;
+        out = out + (its / count) * log2(count / its);
+        entry = nextHistogramEntry(entry);
+    }
+    return out;
+}
+
+# ---- windows
+
+## ModeState of a window: how often the values of the last frames came, and which came most often.
+class ModeWindow : WindowLocal implements Finalizable {
+    let keys: HistogramKeys;
+    let partition: WindowPartitionInput;
+    let cursor: WindowCursor;
+    ## 8 bytes with the address of the map, and at 8 the key of the mode, whose text is in `text`
+    let memory: AllocatedData;
+    let texts: ArenaAllocator;
+    var text: AllocatedData;
+    var textRoom: int = 0;
+    var previous: SubFrames;
+    ## How many values the map has whose count is not 0
+    var nonzero: int = 0;
+    ## The count of the mode, if there is a mode that is known to be right.
+    var count: int = 0;
+    var isRight: bool = false;
+
+    pub func constructor(keys: HistogramKeys, partition: WindowPartitionInput, cursor: WindowCursor) {
+        super();
+        this.keys = keys;
+        this.partition = partition;
+        this.cursor = cursor;
+        this.memory = defaultAllocator().newData(24);
+        this.texts = ArenaAllocator(defaultAllocator(), 2048);
+        this.text = defaultAllocator().newData(8);
+        this.previous = SubFrames(1);
+        this.previous.set(0, 0, 0);
+        store64(this.memory.address, 0);
+        store64(this.memory.address + 8, 0);
+        store64(this.memory.address + 16, 0);
+    }
+
+    pub modifier func finalize() { destroyHistogram(this.memory.address); }
+
+    pub func isFound(): bool { return this.isRight; }
+    pub func modeKey(): int { return this.memory.address + 8; }
+
+    ## Where the map is
+    func map(): int { return this.memory.address; }
+
+    func word(row: int): int { return this.keys.read(this.cursor.cell(row, this.keys.width())); }
+
+    func isCounted(row: int): bool {
+        return this.partition.filterMask.rowIsValid(row) and not this.cursor.cellIsNull(row);
+    }
+
+    safe func reset() {
+        let me = this;
+        clearHistogram(me.map());
+        me.texts.reset();
+        me.nonzero = 0;
+        me.count = 0;
+        me.isRight = false;
+    }
+
+    ## ModeString::Update: a mode of its own, for the map may lose the entry.
+    safe func setMode(word: int) {
+        let me = this;
+        let key = me.modeKey();
+        if (not me.keys.isString() or isInlined(word)) {
+            me.keys.store(key, word, me.texts);
+            return;
+        }
+        let size = stringSize(word);
+        if (size > me.textRoom) {
+            me.text = defaultAllocator().newData(size * 2);
+            me.textRoom = size * 2;
+        }
+        copyMemory(me.text.address, stringData(word), size);
+        setString(key, me.text.address, size);
+    }
+
+    ## ModeAdd
+    pub safe func addRow(row: int) {
+        if (not this.isCounted(row)) {
+            return;
+        }
+        let me = this;
+        let word = me.word(row);
+        let entry = histogramEntryOf(me.map(), me.keys, word, false, me.texts);
+        let count = addWrap(histogramCount(entry), 1);
+        setHistogramCount(entry, count);
+        if (count == 1) {
+            me.nonzero = me.nonzero + 1;
+            setHistogramFirstRow(entry, row);
+        } else if (row < histogramFirstRow(entry)) {
+            setHistogramFirstRow(entry, row);
+        }
+        if (unsignedLess(me.count, count)) {
+            me.isRight = true;
+            me.count = count;
+            me.setMode(word);
+        }
+    }
+
+    ## ModeRm. A NaN is never found again, so that its count of 0 becomes the greatest number there is.
+    pub safe func removeRow(row: int) {
+        if (not this.isCounted(row)) {
+            return;
+        }
+        let me = this;
+        let word = me.word(row);
+        let entry = histogramEntryOf(me.map(), me.keys, word, false, me.texts);
+        let count = histogramCount(entry);
+        if (count == 1) {
+            me.nonzero = me.nonzero - 1;
+        }
+        setHistogramCount(entry, subWrap(count, 1));
+        if (me.count == count and me.keys.equal(word, me.keys.readKey(me.modeKey()))) {
+            me.isRight = false;
+        }
+    }
+
+    pub safe func moveTo(frames: SubFrames) {
+        let me = this;
+        let before = me.previous;
+        let isApart = before.end(before.count - 1) <= frames.start(0)
+            or frames.end(frames.count - 1) <= before.start(0);
+        if (me.nonzero <= histogramSize(me.map()) / 4 or isApart) {
+            me.reset();
+            for (f in 0..frames.count) {
+                for (row in frames.start(f)..frames.end(f)) {
+                    me.addRow(row);
+                }
+            }
+        } else {
+            let mover = ModeMover(me);
+            intersectFrames(before.address(), before.count, frames.address(), frames.count, mover);
+        }
+        if (not me.isRight) {
+            let entry = mostFrequent(me.map());
+            if (entry != NO_ENTRY) {
+                me.setMode(me.keys.readKey(histogramKey(entry)));
+                me.count = histogramCount(entry);
+                me.isRight = me.count != 0;
+            }
+        }
+        me.keepFrames(frames);
+    }
+
+    safe func keepFrames(frames: SubFrames) {
+        let me = this;
+        if (me.previous.count != frames.count) {
+            me.previous = SubFrames(frames.count);
+        }
+        for (f in 0..frames.count) {
+            me.previous.set(f, frames.start(f), frames.end(f));
+        }
+    }
+}
+
+## UpdateWindowState
+class ModeMover : FrameVisitor {
+    let state: ModeWindow;
+
+    pub func constructor(state: ModeWindow) {
+        super();
+        this.state = state;
+    }
+
+    pub override func left(start: int, end: int) {
+        for (row in start..end) {
+            this.state.removeRow(row);
+        }
+    }
+
+    pub override func right(start: int, end: int) {
+        for (row in start..end) {
+            this.state.addRow(row);
+        }
+    }
+}
+
+# ---- the functions
+
+func isTyped(physical: int, isEntropy: bool): bool {
+    if (physical == PHYSICAL_TYPE_INT16 or physical == PHYSICAL_TYPE_UINT16 or physical == PHYSICAL_TYPE_INT32
+        or physical == PHYSICAL_TYPE_UINT32 or physical == PHYSICAL_TYPE_INT64 or physical == PHYSICAL_TYPE_UINT64
+        or physical == PHYSICAL_TYPE_FLOAT or physical == PHYSICAL_TYPE_DOUBLE or physical == PHYSICAL_TYPE_VARCHAR) {
+        return true;
+    }
+    return not isEntropy and (physical == PHYSICAL_TYPE_INT8 or physical == PHYSICAL_TYPE_UINT8
+        or physical == PHYSICAL_TYPE_INT128 or physical == PHYSICAL_TYPE_UINT128
+        or physical == PHYSICAL_TYPE_INTERVAL);
+}
+
+class ModeBody : AggregateBody {
+    let physical: int;
+    let isEntropy: bool;
+
+    pub func constructor(physical: int, isEntropy: bool) {
+        super((if (isEntropy) { "entropy " } else { "mode " }) + physical.to_string(), STATE_SIZE);
+        this.physical = physical;
+        this.isEntropy = isEntropy;
+    }
+
+    pub override func canWindow(): bool { return not this.isEntropy and isTyped(this.physical, false); }
+    pub override func hasDestructor(): bool { return true; }
+    pub override func hasSimpleUpdate(): bool { return isTyped(this.physical, this.isEntropy); }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let choice = if (isTyped(this.physical, this.isEntropy)) { HISTOGRAM_KEYS_WIDE } else { HISTOGRAM_KEYS_SORT };
+        let keys = HistogramKeys(this.physical, choice);
+        return ModeFunctions(keys, this.isEntropy);
+    }
+}
+
+## BindModeAggregate and BindEntropyAggregate
+class ModeBinding : AggregateBinding {
+    let isEntropy: bool;
+
+    pub func constructor(isEntropy: bool) {
+        super(if (isEntropy) { "BindEntropyAggregate" } else { "BindModeAggregate" });
+        this.isEntropy = isEntropy;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let argument = arguments.at(0);
+        let own = argument.returnType;
+        let name = if (this.isEntropy) { "entropy" } else { "mode" };
+        let target: LogicalType = if (this.isEntropy) { LogicalType(LOGICAL_TYPE_ID_DOUBLE) } else { own };
+        let bound = AggregateFunction(name, [own], target, ModeBody(own.internalType(), this.isEntropy));
+        let changed = function;
+        safe {
+            if (this.isEntropy) {
+                bound.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+            }
+            changed.become(bound);
+            changed.setName(name);
+        }
+        return NoFunctionData();
+    }
+}
+
+func unboundMode(name: string, target: LogicalType, isEntropy: bool): AggregateFunctionSet {
+    let out = AggregateFunctionSet(name);
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let only = AggregateFunction("", [any], target, UnboundAggregateBody(), Some(ModeBinding(isEntropy)));
+    safe {
+        out.addFunction(only);
+    }
+    return out;
+}
+
+pub func modeFunctions(): AggregateFunctionSet {
+    return unboundMode("mode", LogicalType(LOGICAL_TYPE_ID_ANY), false);
+}
+
+pub func entropyFunctions(): AggregateFunctionSet {
+    return unboundMode("entropy", LogicalType(LOGICAL_TYPE_ID_DOUBLE), true);
+}

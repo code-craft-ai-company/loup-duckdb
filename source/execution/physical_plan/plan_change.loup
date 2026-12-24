@@ -1,23 +1,26 @@
 @mode(host.dual)
 
 # The plans of statements that change tables or the catalog.
-# Upstream: src/execution/physical_plan/plan_insert.cpp, plan_delete.cpp, plan_update.cpp, plan_create_table.cpp,
-# plan_create.cpp and plan_simple.cpp there. What decides about the order of rows is in execution/order_preservation.
-# Not ported here yet: PhysicalBatchInsert, for which rows that come in batches are inserted by one thread (E15), MERGE
-# INTO, and what E24 has: LOAD, UPDATE EXTENSIONS.
+# Upstream: src/execution/physical_plan/plan_insert.cpp, plan_merge_into.cpp, plan_delete.cpp, plan_update.cpp,
+# plan_create_table.cpp, plan_create.cpp and plan_simple.cpp there. What decides about the order of rows is in
+# execution/order_preservation. Not ported here yet: PhysicalBatchInsert, for which rows that come in batches are
+# inserted by one thread (E15), and what E24 has: LOAD, UPDATE EXTENSIONS.
 
 from catalog.catalog import (CatalogEntryRetriever, getEntryIn);
+from catalog.catalog_entry import (dependencyOf);
 from catalog.entry_lookup_info import (EntryLookupInfo);
 from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_ALTER, LOGICAL_OPERATOR_TYPE_LOGICAL_ATTACH,
     LOGICAL_OPERATOR_TYPE_LOGICAL_DETACH, LOGICAL_OPERATOR_TYPE_LOGICAL_DROP,
     LOGICAL_OPERATOR_TYPE_LOGICAL_TRANSACTION);
-from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, ON_CONFLICT_ACTION_THROW,
+from common.enum_util import (MERGE_ACTION_TYPE_MERGE_DELETE, MERGE_ACTION_TYPE_MERGE_ERROR,
+    MERGE_ACTION_TYPE_MERGE_INSERT, MERGE_ACTION_TYPE_MERGE_UPDATE, CATALOG_TYPE_TABLE_ENTRY,
     ON_CREATE_CONFLICT_REPLACE_ON_CONFLICT, ON_ENTRY_NOT_FOUND_RETURN_NULL);
 from common.exception import (InternalException, NotImplementedException);
 from common.types.logical_type import (LogicalType);
 from execution.operator.helper.physical_transaction import (PhysicalTransaction);
 from execution.operator.persistent.physical_delete import (PhysicalDelete);
 from execution.operator.persistent.physical_insert import (PhysicalInsert);
+from execution.operator.persistent.physical_merge_into import (MergeOperator, PhysicalMergeInto);
 from execution.operator.persistent.physical_update import (PhysicalUpdate);
 from execution.operator.projection.physical_projection import (PhysicalProjection);
 from execution.operator.schema.physical_attach import (PhysicalAttach, PhysicalDetach);
@@ -37,6 +40,7 @@ from planner.operator.logical_create import (LogicalCreate);
 from planner.operator.logical_create_table import (LogicalCreateTable);
 from planner.operator.logical_delete import (LogicalDelete);
 from planner.operator.logical_insert import (LogicalInsert);
+from planner.operator.logical_merge_into import (BoundMergeIntoAction, LogicalMergeInto);
 from planner.operator.logical_simple import (LogicalSimple);
 from planner.operator.logical_update import (LogicalUpdate);
 
@@ -70,9 +74,6 @@ pub func planPhysicalInsert(generator: PlanGeneratorBase, op: LogicalInsert): Ph
     let context = generator.context;
     let isParallel = not preservesInsertionOrder(context, child) and not op.returnChunk
         and context.taskScheduler().numberOfThreads() > 1;
-    if (op.onConflictInfo.actionType != ON_CONFLICT_ACTION_THROW) {
-        throw NotImplementedException("ON CONFLICT is not ported yet: it needs indexes");
-    }
     if (op.columnIndexMap.length() > 0) {
         let whole = withDefaults(op, child);
         child = whole;
@@ -83,10 +84,75 @@ pub func planPhysicalInsert(generator: PlanGeneratorBase, op: LogicalInsert): Ph
     return made;
 }
 
+## The values for an INSERT of all columns, in the order of the table.
+func mergeInsertValues(op: LogicalMergeInto, action: BoundMergeIntoAction): list[Expression] {
+    if (action.columnIndexMap.length() == 0) {
+        return action.expressions;
+    }
+    var out: list[Expression] = [];
+    for (i in 0..op.table.columns.physicalColumnCount()) {
+        let place = action.columnIndexMap[i];
+        let value = if (place < 0) { op.boundDefaults[i].copy() } else { action.expressions[place] };
+        out.push(value);
+    }
+    return out;
+}
+
+## PlanMergeIntoAction
+func planMergeAction(op: LogicalMergeInto, kind: int, action: BoundMergeIntoAction): MergeOperator {
+    # with RETURNING the last column is what happened to the row, which the merge itself adds
+    var types: list[LogicalType] = op.types;
+    if (op.returnChunk) {
+        types = types.slice(0, types.length() - 1);
+    }
+    let cardinality = op.estimatedCardinality;
+    let what = action.actionType;
+    if (what == MERGE_ACTION_TYPE_MERGE_UPDATE) {
+        let update: PhysicalOperator = PhysicalUpdate(types, op.table, action.columns, action.expressions,
+            op.boundDefaults, op.boundConstraints, cardinality, op.returnChunk, action.updateIsDelAndInsert);
+        return MergeOperator(kind, what, action.condition, Some(update), []);
+    }
+    if (what == MERGE_ACTION_TYPE_MERGE_DELETE) {
+        let remove: PhysicalOperator = PhysicalDelete(types, op.table, op.boundConstraints, op.rowIdStart, cardinality,
+            op.returnChunk);
+        return MergeOperator(kind, what, action.condition, Some(remove), []);
+    }
+    if (what == MERGE_ACTION_TYPE_MERGE_INSERT) {
+        let insert: PhysicalOperator = PhysicalInsert(types, Some(op.table), op.boundConstraints, cardinality,
+            op.returnChunk, not op.returnChunk);
+        return MergeOperator(kind, what, action.condition, Some(insert), mergeInsertValues(op, action));
+    }
+    return MergeOperator(kind, what, action.condition, None,
+        if (what == MERGE_ACTION_TYPE_MERGE_ERROR) { action.expressions } else { [] });
+}
+
+pub func planMergeInto(generator: PlanGeneratorBase, op: LogicalMergeInto): PhysicalOperator {
+    safe { generator.dependencies.add(dependencyOf(op.table)); }
+    let child = planChild(generator, op, 0);
+    var actions: list[MergeOperator] = [];
+    # two actions that insert do not work side by side
+    var inserting = 0;
+    for (group in op.actions) {
+        for (action in group.actions) {
+            if (action.actionType == MERGE_ACTION_TYPE_MERGE_INSERT
+                or (action.actionType == MERGE_ACTION_TYPE_MERGE_UPDATE and action.updateIsDelAndInsert)) {
+                inserting = inserting + 1;
+            }
+            let planned = planMergeAction(op, group.kind, action);
+            actions.push(planned);
+        }
+    }
+    let made = PhysicalMergeInto(op.types, actions, op.rowIdStart, op.sourceMarker,
+        inserting <= 1 and not op.returnChunk, op.returnChunk);
+    made.addChild(child);
+    return made;
+}
+
 pub func planPhysicalDelete(generator: PlanGeneratorBase, op: LogicalDelete): PhysicalOperator {
     let child = planChild(generator, op, 0);
     let ids: BoundReferenceExpression = op.expressions[0] as BoundReferenceExpression;
-    let made = PhysicalDelete(op.types, op.table, ids.index, op.estimatedCardinality, op.returnChunk);
+    let made = PhysicalDelete(op.types, op.table, op.boundConstraints, ids.index, op.estimatedCardinality,
+        op.returnChunk);
     made.addChild(child);
     return made;
 }

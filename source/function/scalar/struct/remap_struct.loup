@@ -1,0 +1,557 @@
+@mode(host.dual)
+
+# remap_struct: a nested value as another nested type, whose fields come from named fields or from defaults.
+# Upstream: src/function/scalar/struct/remap_struct.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_SQLNULL,
+    LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR, LOGICAL_TYPE_ID_VARIANT);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, InternalException, InvalidInputException,
+    ParameterNotResolvedException);
+from common.string_util import (lower);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (isUnnamedStruct, listType, LogicalType, mapKeyType, mapType, mapValueType,
+    nestedChildType, structInfo, structType);
+from common.types.nested_vector import (mapKeys, mapValues);
+from common.types.value import (sqlNull, Value);
+from common.types.vector import (constantIsNull, constantSetNull, flatSetNull, listBuffer, structBuffer, Vector);
+from common.unordered_order import (ciHash, unorderedOrder);
+from execution.constant_evaluation import (evaluateConstant);
+from execution.expression_executor_state import (ExpressionState);
+from function.function import (ArgumentList, FunctionData);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load64, store64);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
+
+func isRemappable(t: LogicalType): bool { return t.isNested() and t.id != LOGICAL_TYPE_ID_VARIANT; }
+
+# ---- the mapping that the function runs with
+
+## RemapColumnInfo: where a field comes from. -1: no field, no default.
+class RemapColumn {
+    pub let index: int;
+    pub let defaultIndex: int;
+    pub let children: list[RemapColumn];
+
+    pub func constructor(index: int, defaultIndex: int, children: list[RemapColumn]) {
+        this.index = index;
+        this.defaultIndex = defaultIndex;
+        this.children = children;
+    }
+}
+
+func sameColumns(a: list[RemapColumn], b: list[RemapColumn]): bool {
+    if (a.length() != b.length()) {
+        return false;
+    }
+    for ((i, column) in a.enumerate()) {
+        let other = b[i];
+        if (column.index != other.index or column.defaultIndex != other.defaultIndex
+            or not sameColumns(column.children, other.children)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+class RemapStructBindData : FunctionData {
+    pub let columns: list[RemapColumn];
+
+    pub func constructor(columns: list[RemapColumn]) {
+        super();
+        this.columns = columns;
+    }
+
+    pub override func copy(): FunctionData { return RemapStructBindData(this.columns); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: RemapStructBindData = other as RemapStructBindData;
+        return sameColumns(this.columns, o.columns);
+    }
+}
+
+# ---- running it
+
+## RemapChildVectors. `nullRows` rows of the result may be NULL; then a default is NULL there, too.
+func remapChildren(result: Vector, sources: list[Vector], targets: list[Vector], columns: list[RemapColumn],
+    defaults: Vector, hasNulls: bool, nullRows: int, count: int) {
+    for ((i, column) in columns.enumerate()) {
+        let target = targets[i];
+        if (column.index >= 0 and column.children.length() > 0) {
+            if (column.defaultIndex >= 0) {
+                let own = structBuffer(defaults);
+                remapNested(sources[column.index], own.children[column.defaultIndex], target, count, column.children);
+            } else {
+                remapNested(sources[column.index], defaults, target, count, column.children);
+            }
+        } else if (column.defaultIndex >= 0) {
+            let own = structBuffer(defaults);
+            target.reference(own.children[column.defaultIndex]);
+            if (not target.isConstant()) {
+                throw InternalException("Default value in remap struct must be a constant");
+            }
+            if (hasNulls and not constantIsNull(target)) {
+                target.flatten(count);
+                for (row in 0..(if (count < nullRows) { count } else { nullRows })) {
+                    if (not result.validity.rowIsValid(row)) {
+                        flatSetNull(target, row);
+                    }
+                }
+            }
+        } else {
+            target.reference(sources[column.index]);
+        }
+    }
+}
+
+## The NULL rows of the input are NULL in the result: whether there are any.
+func copyNulls(input: Vector, result: Vector, count: int): bool {
+    let rows = input.toUnifiedFormat(count);
+    if (rows.validity.allValid()) {
+        return false;
+    }
+    var found = false;
+    for (row in 0..count) {
+        if (not rows.isValid(row)) {
+            safe {
+                result.validity.setInvalid(row);
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
+## RemapList and RemapMap: the lists stay as they are.
+func remapLists(input: Vector, defaults: Vector, result: Vector, count: int, columns: list[RemapColumn]) {
+    let source = listBuffer(input);
+    let target = listBuffer(result);
+    let size = source.size;
+    target.reserve(size);
+    target.setSize(size);
+    var hasNulls = false;
+    if (input.isConstant()) {
+        store64(result.data, load64(input.data));
+        store64(result.data + 8, load64(input.data + 8));
+    } else {
+        hasNulls = copyNulls(input, result, count);
+        let rows = input.toUnifiedFormat(count);
+        for (row in 0..count) {
+            let entry = rows.data + rows.index(row) * 16;
+            store64(result.data + row * 16, load64(entry));
+            store64(result.data + row * 16 + 8, load64(entry + 8));
+        }
+    }
+    if (input.valueType.id == LOGICAL_TYPE_ID_MAP) {
+        remapChildren(result, [mapKeys(input), mapValues(input)], [mapKeys(result), mapValues(result)], columns,
+            defaults, hasNulls, count, size);
+    } else {
+        remapChildren(result, [source.child], [target.child], columns, defaults, hasNulls, count, size);
+    }
+}
+
+func remapFields(input: Vector, defaults: Vector, result: Vector, count: int, columns: list[RemapColumn]) {
+    let targets = structBuffer(result);
+    if (targets.children.length() != columns.length()) {
+        throw InternalException("Remap info unaligned in remap struct");
+    }
+    let hasNulls = not input.isConstant() and copyNulls(input, result, count);
+    let sources = structBuffer(input);
+    remapChildren(result, sources.children, targets.children, columns, defaults, hasNulls, count, count);
+}
+
+func remapNested(input: Vector, defaults: Vector, result: Vector, count: int, columns: list[RemapColumn]) {
+    let id = input.valueType.id;
+    if (id != LOGICAL_TYPE_ID_STRUCT and id != LOGICAL_TYPE_ID_LIST and id != LOGICAL_TYPE_ID_MAP) {
+        throw InvalidInputException("Can't RemapNested for type '" + input.valueType.toString() + "'");
+    }
+    if (input.isConstant() and constantIsNull(input)) {
+        result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        constantSetNull(result);
+    } else if (id == LOGICAL_TYPE_ID_STRUCT) {
+        remapFields(input, defaults, result, count, columns);
+    } else {
+        remapLists(input, defaults, result, count, columns);
+    }
+}
+
+class RemapStructBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let call: BoundFunctionExpression = state.expr as BoundFunctionExpression;
+        let info: RemapStructBindData = call.bindInfo as RemapStructBindData;
+        remapNested(arguments.data[0], arguments.data[3], result, arguments.count, info.columns);
+        if (arguments.allConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+# ---- binding
+
+## The children that can be mapped: the fields of a struct, "list" of a list, "key" and "value" of a map.
+class NestedChildren {
+    pub let names: list[string];
+    pub let types: list[LogicalType];
+
+    pub func constructor(t: LogicalType, action: string) {
+        if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+            let info = structInfo(t);
+            this.names = info.childNames;
+            this.types = info.childTypes;
+        } else if (t.id == LOGICAL_TYPE_ID_LIST) {
+            this.names = ["list"];
+            this.types = [nestedChildType(t, 0)];
+        } else if (t.id == LOGICAL_TYPE_ID_MAP) {
+            this.names = ["key", "value"];
+            this.types = [mapKeyType(t), mapValueType(t)];
+        } else {
+            throw BinderException(action + t.toString());
+        }
+    }
+
+    ## The place of a child, or -1.
+    pub func find(name: string): int {
+        let key = lower(name);
+        for ((i, own) in this.names.enumerate()) {
+            if (lower(own) == key) {
+                return i;
+            }
+        }
+        return -1;
+    }
+}
+
+func remappableChildren(t: LogicalType): NestedChildren { return NestedChildren(t, "Can't remap type "); }
+
+## RemapIndex::GetMap also looks at everything below, where some types cannot be mapped.
+func checkRemappable(t: LogicalType) {
+    let children = remappableChildren(t);
+    for (child in children.types) {
+        if (isRemappable(child)) {
+            checkRemappable(child);
+        }
+    }
+}
+
+## RemapEntry: what a target gets.
+class RemapEntry {
+    pub let name: string;
+    pub let index: int;
+    pub var defaultIndex: int;
+    pub let targetType: LogicalType;
+    pub let children: RemapMap?;
+
+    pub func constructor(name: string, index: int, defaultIndex: int, targetType: LogicalType, children: RemapMap?) {
+        this.name = name;
+        this.index = index;
+        this.defaultIndex = defaultIndex;
+        this.targetType = targetType;
+        this.children = children;
+    }
+
+    pub safe func setDefaultIndex(index: int) {
+        let me = this;
+        me.defaultIndex = index;
+    }
+}
+
+## case_insensitive_map_t<RemapEntry>
+class RemapMap {
+    pub var entries: list[RemapEntry] = [];
+
+    pub func constructor() {}
+
+    pub func find(name: string): RemapEntry? {
+        let key = lower(name);
+        for (entry in this.entries) {
+            if (lower(entry.name) == key) {
+                return Some(entry);
+            }
+        }
+        return None;
+    }
+
+    ## Whether the name was new; else nothing changes.
+    pub safe func add(entry: RemapEntry): bool {
+        let me = this;
+        if (me.find(entry.name).is_some()) {
+            return false;
+        }
+        me.entries.push(entry);
+        return true;
+    }
+
+    ## For each of `count` source children the entry that takes it: of several the one that the map gives first.
+    pub func bySource(count: int): list[RemapEntry?] {
+        var hashes: list[int] = [];
+        for (entry in this.entries) {
+            hashes.push(ciHash(entry.name));
+        }
+        let order = unorderedOrder(hashes);
+        var out: list[RemapEntry?] = [];
+        for (i in 0..count) {
+            var taken: RemapEntry? = None;
+            for (k in order) {
+                let entry = this.entries[k];
+                if (entry.index == i and taken.is_none()) {
+                    taken = Some(entry);
+                }
+            }
+            out.push(taken);
+        }
+        return out;
+    }
+}
+
+## RemapEntry::PerformRemap
+func performRemap(target: string, given: Value, sourceType: LogicalType, targetType: LogicalType, out: RemapMap) {
+    var sourceName = "";
+    var nested = sqlNull();
+    if (given.valueType.id == LOGICAL_TYPE_ID_VARCHAR) {
+        sourceName = given.toString();
+    } else if (given.valueType.id == LOGICAL_TYPE_ID_STRUCT) {
+        if (not isUnnamedStruct(given.valueType)) {
+            throw BinderException("Remap keys for remap_struct needs to be an unnamed struct");
+        }
+        if (given.children.length() != 2) {
+            throw BinderException("Remap keys for remap_struct needs to have two children");
+        }
+        let first = given.children[0];
+        let second = given.children[1];
+        if (first.valueType.id != LOGICAL_TYPE_ID_VARCHAR or second.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+            throw BinderException("Remap keys for remap_struct need to be varchar and struct");
+        }
+        sourceName = first.toString();
+        nested = second;
+    } else {
+        throw BinderException("Remap keys for remap_struct needs to be a string or struct");
+    }
+    let sources = remappableChildren(sourceType);
+    let targets = remappableChildren(targetType);
+    let place = sources.find(sourceName);
+    if (place < 0) {
+        throw BinderException("Source value " + sourceName + " not found");
+    }
+    let targetPlace = targets.find(target);
+    if (targetPlace < 0) {
+        throw BinderException("Target value " + target + " not found");
+    }
+    let from0 = sources.types[place];
+    let to = targets.types[targetPlace];
+    let fromNested = isRemappable(from0);
+    let toNested = isRemappable(to);
+    var children: RemapMap? = None;
+    if (fromNested or toNested or not nested.isNull) {
+        if (from0.id != to.id) {
+            throw typeChangeError(from0, to);
+        }
+        if (not nested.isNull) {
+            if (not fromNested or not toNested) {
+                throw BinderException("Found a struct value (" + nested.toString() + ") as a remap, this is only "
+                    + "expected for a nested type, source type is '" + from0.toString() + "', target type is '"
+                    + to.toString() + "'");
+            }
+            let below = RemapMap();
+            let info = structInfo(nested.valueType);
+            for ((i, name) in info.childNames.enumerate()) {
+                let child = nested.children[i];
+                performRemap(name, child, from0, to, below);
+            }
+            children = Some(below);
+        }
+    }
+    out.add(RemapEntry(target, place, -1, to, children));
+}
+
+func typeChangeError(from0: LogicalType, to: LogicalType): BinderException {
+    let a = from0.toString();
+    let b = to.toString();
+    return BinderException("Can't change source type (" + a + ") to target type (" + b
+        + "), type conversion not allowed");
+}
+
+## RemapEntry::HandleDefault
+func handleDefault(index: int, target: string, defaultType: LogicalType, parent: LogicalType, out: RemapMap) {
+    let targets = remappableChildren(parent);
+    let place = targets.find(target);
+    if (place < 0) {
+        throw BinderException("Default value " + target + " not found for remap");
+    }
+    let to = targets.types[place];
+    if (defaultType.id != LOGICAL_TYPE_ID_STRUCT) {
+        if (not defaultType.equals(to)) {
+            throw BinderException("Default key " + target + " does not match target type " + to.toString()
+                + " - add a cast");
+        }
+        if (not out.add(RemapEntry(target, -1, index, LogicalType(LOGICAL_TYPE_ID_SQLNULL), None))) {
+            throw BinderException("Duplicate value provided for target " + target);
+        }
+        return;
+    }
+    if (not isRemappable(to)) {
+        throw BinderException("Default value is a struct - target value should be a nested type, is '"
+            + to.toString() + "'");
+    }
+    var children: RemapMap? = None;
+    match (out.find(target)) {
+        Some(entry) => {
+            entry.setDefaultIndex(index);
+            children = entry.children;
+        }
+        None => {
+            children = Some(RemapMap());
+            out.add(RemapEntry(target, -1, index, LogicalType(LOGICAL_TYPE_ID_SQLNULL), children));
+        }
+    }
+    let info = structInfo(defaultType);
+    for ((i, name) in info.childNames.enumerate()) {
+        match (children) {
+            Some(below) => { handleDefault(i, name, info.childTypes[i], to, below); }
+            None => { throw BinderException("No child remaps found"); }
+        }
+    }
+}
+
+## RemapEntry::ConstructMap
+func constructMap(t: LogicalType, map: RemapMap): list[RemapColumn] {
+    let targets = remappableChildren(t);
+    var out: list[RemapColumn] = [];
+    for ((i, name) in targets.names.enumerate()) {
+        match (map.find(name)) {
+            Some(entry) => {
+                var children: list[RemapColumn] = [];
+                match (entry.children) {
+                    Some(below) => {
+                        if (isRemappable(targets.types[i])) {
+                            children = constructMap(targets.types[i], below);
+                        }
+                    }
+                    None => {}
+                }
+                out.push(RemapColumn(entry.index, entry.defaultIndex, children));
+            }
+            None => { throw BinderException("Missing target value " + name + " for remap"); }
+        }
+    }
+    return out;
+}
+
+func remappedChild(t: LogicalType, entry: RemapEntry): LogicalType {
+    match (entry.children) {
+        Some(below) => {
+            if (isRemappable(t)) {
+                return remapCast(t, below);
+            }
+        }
+        None => {}
+    }
+    return entry.targetType;
+}
+
+## RemapEntry::RemapCast: the type of the source with the types of the targets.
+func remapCast(t: LogicalType, map: RemapMap): LogicalType {
+    let sources = remappableChildren(t);
+    var types: list[LogicalType] = [];
+    for ((i, taken) in map.bySource(sources.types.length()).enumerate()) {
+        match (taken) {
+            Some(entry) => { types.push(remappedChild(sources.types[i], entry)); }
+            None => { types.push(sources.types[i]); }
+        }
+    }
+    if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+        return structType(sources.names, types);
+    }
+    return if (t.id == LOGICAL_TYPE_ID_LIST) { listType(types[0]) } else { mapType(types[0], types[1]) };
+}
+
+class RemapStructBinding : ScalarBinding {
+    pub func constructor() { super("RemapStructBind"); }
+
+    func checkArguments(arguments: ArgumentList) {
+        for (i in 0..3) {
+            let t = arguments.at(i).returnType;
+            if (t.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+            if (t.id != LOGICAL_TYPE_ID_SQLNULL or i != 2) {
+                if (not isRemappable(t)) {
+                    throw BinderException("Struct remap can only remap nested types, not '" + t.toString() + "'");
+                }
+                if (t.id == LOGICAL_TYPE_ID_STRUCT and isUnnamedStruct(t)) {
+                    throw BinderException("Struct remap can only remap named structs");
+                }
+            }
+        }
+        let defaults = arguments.at(3).returnType;
+        if (defaults.id != LOGICAL_TYPE_ID_SQLNULL and defaults.id != LOGICAL_TYPE_ID_STRUCT) {
+            throw BinderException("The defaults provided to 'remap_struct' should be of type STRUCT if they're not "
+                + "NULL");
+        }
+        if (defaults.id == LOGICAL_TYPE_ID_STRUCT and isUnnamedStruct(defaults)) {
+            throw BinderException("The defaults have to be either NULL or a named STRUCT, not an unnamed struct");
+        }
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        this.checkArguments(arguments);
+        let from0 = arguments.at(0).returnType;
+        let to = arguments.at(1).returnType;
+        if (from0.id != to.id) {
+            throw typeChangeError(from0, to);
+        }
+        let keys = arguments.at(2);
+        if (not keys.isFoldable()) {
+            throw BinderException("Remap keys for remap_struct needs to be a constant value");
+        }
+        checkRemappable(from0);
+        checkRemappable(to);
+        let given = evaluateConstant(keys);
+        let map = RemapMap();
+        if (not given.isNull) {
+            let info = structInfo(keys.returnType);
+            for ((i, value) in given.children.enumerate()) {
+                performRemap(info.childNames[i], value, from0, to, map);
+            }
+        }
+        let defaults = arguments.at(3);
+        if (not defaults.isFoldable()) {
+            throw BinderException("Default values must be constants");
+        }
+        if (defaults.returnType.id != LOGICAL_TYPE_ID_SQLNULL) {
+            let info = structInfo(defaults.returnType);
+            for ((i, name) in info.childNames.enumerate()) {
+                handleDefault(i, name, info.childTypes[i], to, map);
+            }
+        }
+        let columns = constructMap(to, map);
+        let source = remapCast(from0, map);
+        let changed = function;
+        safe {
+            changed.setArgument(0, source);
+            changed.setArgument(1, to);
+            changed.setArgument(2, keys.returnType);
+            changed.setArgument(3, defaults.returnType);
+            changed.setReturnType(to);
+        }
+        return RemapStructBindData(columns);
+    }
+}
+
+## RemapStructFun
+pub func remapStructFunction(): ScalarFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let binding = RemapStructBinding();
+    let out = ScalarFunction("remap_struct", [any, any, any, any], any, RemapStructBody(), Some(binding));
+    safe {
+        out.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return out;
+}

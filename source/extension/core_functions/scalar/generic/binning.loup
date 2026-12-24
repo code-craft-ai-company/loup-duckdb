@@ -1,0 +1,428 @@
+@mode(host.dual)
+
+# equi_width_bins: the upper bounds of bins of the same width, with numbers that read well if asked for.
+# Upstream: extension/core_functions/scalar/generic/binning.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_TIMESTAMP,
+    LOGICAL_TYPE_ID_UNKNOWN);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, InternalException, InvalidInputException);
+from common.operator.decimal_cast import (roundAway);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.data_chunk import (DataChunk);
+from common.types.date import (daysOfCivil, dateDay, dateMonth, dateYear, isValidDate);
+from common.types.datetime import (isFiniteTimestamp, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE,
+    MICROS_PER_SEC);
+from common.types.double_text import (isInfinite, isNan);
+from common.types.hugeint import (add128, Hugeint, hugeintDivMod, hugeintEquals, hugeintLess, hugeintOf, isZero,
+    multiply128, negate128, subtract128);
+from common.types.interval import (Interval, interval, invertInterval, timestampAdd);
+from common.types.logical_type import (anyType, listType, LogicalType);
+from common.types.time import (timeHour, timeMicros, timeMinute, timeOf, timeSecond);
+from common.types.timestamp import (timestampDate, timestampOf, timestampTime);
+from common.types.vector import (flatSetNull, listBuffer, UnifiedVectorFormat, Vector);
+from core.math import (ceil, floor);
+from execution.expression_executor_state import (ExpressionState);
+from function.cast.default_casts import (CastParameters);
+from function.cast.value_cast import (castVector);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (load64, load8, loadDouble, store64, storeDouble);
+
+const MAX_BIN_COUNT: int = 1000000;
+const NOT_FINITE: string = "equi_width_bucket does not support infinite or nan as min/max value";
+
+# ---- whole numbers: EquiWidthBinsInteger
+
+func divide(a: Hugeint, b: Hugeint): Hugeint {
+    let parts = hugeintDivMod(a, b);
+    return parts.quotient;
+}
+
+func times(a: Hugeint, by: int): Hugeint { return multiply128(a, hugeintOf(by)); }
+
+func distance(a: Hugeint, b: Hugeint): Hugeint {
+    let out = subtract128(a, b);
+    return if (hugeintLess(out, hugeintOf(0))) { negate128(out) } else { out };
+}
+
+## GetPreviousPowerOfTen
+func hugeintPowerBelow(v: Hugeint): Hugeint {
+    var power = hugeintOf(1);
+    while (hugeintLess(power, v)) {
+        power = times(power, 10);
+    }
+    return divide(power, hugeintOf(10));
+}
+
+## RoundToNumber: a multiple of `by`.
+func hugeintMultiple(v: Hugeint, by: Hugeint, roundsUp: bool): Hugeint {
+    let more = if (roundsUp) { subtract128(by, hugeintOf(1)) } else { divide(by, hugeintOf(2)) };
+    return multiply128(divide(add128(v, more), by), by);
+}
+
+## MakeNumberNice of a step: a multiple of 2 or 5 times the power of ten below it.
+func niceHugeint(step: Hugeint): Hugeint {
+    let power = hugeintPowerBelow(step);
+    let two = times(power, if (hugeintLess(step, times(power, 3))) { 2 } else { 10 });
+    let five = times(power, if (hugeintLess(step, times(power, 2))) { 1 } else { 5 });
+    if (isZero(power)) {
+        return step;
+    }
+    let toTwo = hugeintMultiple(step, two, false);
+    let toFive = hugeintMultiple(step, five, false);
+    return if (hugeintLess(distance(step, toTwo), distance(step, toFive))) { toTwo } else { toFive };
+}
+
+## The bounds from the last to the first, computed in thousandths.
+func integerBins(low: int, high: int, wanted: int, isNice: bool): list[int] {
+    let factor = hugeintOf(1000);
+    let start = times(hugeintOf(low), 1000);
+    var end = times(hugeintOf(high), 1000);
+    var step = divide(subtract128(end, start), hugeintOf(wanted));
+    var count = wanted;
+    if (isNice) {
+        let nicer = niceHugeint(step);
+        if (not isZero(nicer)) {
+            let top = hugeintMultiple(end, nicer, true);
+            if (not hugeintEquals(top, start)) {
+                end = top;
+                step = nicer;
+            }
+        }
+        count = count * 2;
+    }
+    var out: list[int] = [];
+    var at = end;
+    while (hugeintLess(start, at)) {
+        let bound = divide(at, factor).lower;
+        let n = out.length();
+        if (n > 0 and (bound < low or n >= count or isZero(step))) {
+            break;
+        }
+        if (n == 0 or out[n - 1] != bound) {
+            out.push(bound);
+        }
+        at = subtract128(at, step);
+    }
+    return out;
+}
+
+# ---- EquiWidthBinsDouble
+
+func isFinite(v: float): bool { return not isNan(v) and not isInfinite(v); }
+
+func absolute(v: float): float { return if (v < 0.0) { -v } else { v }; }
+
+func powerBelow(v: float): float {
+    var power = 1.0;
+    if (v < 1.0) {
+        while (power > v) {
+            power = power / 10.0;
+        }
+        return power;
+    }
+    while (power < v) {
+        power = power * 10.0;
+    }
+    return power / 10.0;
+}
+
+func multipleOf(v: float, by: float, roundsUp: bool): float {
+    let out = if (roundsUp) { ceil(v / by) * by } else { roundAway(v / by) * by };
+    return if (isFinite(out)) { out } else { v };
+}
+
+func niceNumber(step: float): float {
+    if (step == 0.0) {
+        return 0.0;
+    }
+    let power = powerBelow(step);
+    let two = if (power * 3.0 <= step) { power * 2.0 * 5.0 } else { power * 2.0 };
+    let five = if (power * 2.0 <= step) { power * 5.0 } else { power };
+    let toTwo = multipleOf(step, two, false);
+    let toFive = multipleOf(step, five, false);
+    return if (absolute(step - toTwo) < absolute(step - toFive)) { toTwo } else { toFive };
+}
+
+func doubleBins(low: float, high: float, wanted: int, isNice: bool): list[float] {
+    if (not isFinite(low) or not isFinite(high)) {
+        throw InvalidInputException(NOT_FINITE);
+    }
+    let bins = wanted as float;
+    let span = high - low;
+    var step = if (isFinite(span)) { span / bins } else { high / bins - low / bins };
+    let power = powerBelow(step);
+    var end = high;
+    var count = wanted;
+    if (isNice) {
+        step = niceNumber(step);
+        end = multipleOf(high, step, true);
+        count = count * 2;
+    }
+    if (step == 0.0) {
+        throw InternalException("step is 0!?");
+    }
+    let scale = 10.0 / power;
+    var out: list[float] = [];
+    var at = end;
+    while (at > low) {
+        # adding steps makes small errors
+        let bound = if (isNice) { roundAway(at * scale) / scale } else { at };
+        let n = out.length();
+        if (n == 0 or out[n - 1] != bound) {
+            if (bound <= low or n >= count) {
+                break;
+            }
+            out.push(bound);
+        }
+        at = at - step;
+    }
+    return out;
+}
+
+# ---- EquiWidthBinsTimestamp
+
+func nextDay(days: int): int { return days + 1; }
+
+func nextMonth(days: int): int {
+    let year = dateYear(days);
+    let month = dateMonth(days);
+    return if (month == 12) { daysOfCivil(year + 1, 1, 1) } else { daysOfCivil(year, month + 1, 1) };
+}
+
+## MakeTimestampNice: up to a whole month, day, hour, minute or second, for how long a step is.
+func niceTimestamp(value: int, step: Interval): int {
+    let days = timestampDate(value);
+    let time = timestampTime(value);
+    if (step.months >= 12) {
+        return if (dateDay(days) > 1 or time > 0) { timestampOf(nextMonth(days), 0) } else { value };
+    }
+    if (step.months > 0 or step.days >= 1) {
+        return if (time > 0) { timestampOf(nextDay(days), 0) } else { value };
+    }
+    var unit = 1;
+    if (step.days > 0 or step.micros >= MICROS_PER_HOUR) {
+        unit = MICROS_PER_HOUR;
+    } else if (step.micros >= MICROS_PER_MINUTE) {
+        unit = MICROS_PER_MINUTE;
+    } else if (step.micros >= MICROS_PER_SEC) {
+        unit = MICROS_PER_SEC;
+    }
+    let up = (time + unit - 1) / unit * unit;
+    return if (up >= MICROS_PER_DAY) { timestampOf(nextDay(days), up - MICROS_PER_DAY) } else { timestampOf(days, up) };
+}
+
+func nearestMultiple(v: int, by: int): int { return (v + by / 2) / by * by; }
+
+## MakeIntervalNice: small units do not matter beside large ones.
+func niceInterval(v: Interval): Interval {
+    if (v.months >= 6) {
+        return interval(v.months, 0, 0);
+    }
+    if (v.months > 0 or v.days >= 5) {
+        return interval(v.months, v.days, 0);
+    }
+    var unit = 1;
+    if (v.days > 0 or v.micros >= 6 * MICROS_PER_HOUR) {
+        unit = MICROS_PER_HOUR;
+    } else if (v.micros >= MICROS_PER_HOUR) {
+        unit = MICROS_PER_MINUTE * 15;
+    } else if (v.micros >= MICROS_PER_MINUTE * 10) {
+        unit = MICROS_PER_MINUTE;
+    } else if (v.micros >= MICROS_PER_MINUTE) {
+        unit = MICROS_PER_SEC * 15;
+    } else if (v.micros >= MICROS_PER_SEC * 10) {
+        unit = MICROS_PER_SEC;
+    }
+    return interval(v.months, v.days, nearestMultiple(v.micros, unit));
+}
+
+## The difference of each part by itself, which can be below 0, over the number of bins.
+func timestampStep(low: int, high: int, count: int): Interval {
+    let a = timestampDate(low);
+    let b = timestampDate(high);
+    let bins = count as float;
+    let months = (dateYear(b) - dateYear(a)) * 12 + dateMonth(b) - dateMonth(a);
+    let stepMonths = (months as float) / bins;
+    var stepDays = ((dateDay(b) - dateDay(a)) as float) / bins;
+    var stepMicros = ((timestampTime(high) - timestampTime(low)) as float) / bins;
+    if (stepMonths > 0.0) {
+        stepDays = stepDays + (stepMonths - floor(stepMonths)) * 30.0;
+    }
+    if (stepDays > 0.0) {
+        stepMicros = stepMicros + (stepDays - floor(stepDays)) * (MICROS_PER_DAY as float);
+    }
+    return interval(stepMonths as int, stepDays as int, stepMicros as int);
+}
+
+func timestampBins(low: int, high: int, count: int, isNice: bool): list[int] {
+    if (not isFiniteTimestamp(low) or not isFiniteTimestamp(high)) {
+        throw InvalidInputException(NOT_FINITE);
+    }
+    if (not isNice) {
+        return integerBins(low, high, count, false);
+    }
+    var step = niceInterval(timestampStep(low, high, count));
+    var at = niceTimestamp(high, step);
+    if (step.months <= 0 and step.days <= 0 and step.micros <= 0) {
+        step = interval(0, 0, 1);
+    }
+    let back = invertInterval(step);
+    var out: list[int] = [];
+    while (at >= low and out.length() < count) {
+        out.push(at);
+        at = timestampAdd(at, back);
+    }
+    return out;
+}
+
+# ---- the function
+
+func setBinLists(result: Vector, row: int, count: int): int {
+    let holder = listBuffer(result);
+    let start = holder.size;
+    holder.reserve(start + count);
+    holder.setSize(start + count);
+    store64(result.data + row * 16, start);
+    store64(result.data + row * 16 + 8, count);
+    return holder.child.data + start * 8;
+}
+
+## EquiWidthBinFunction
+class EquiWidthBody : ScalarBody {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super();
+        this.kind = kind;
+    }
+
+    func checkArguments(isBelow: bool, bins: int, state: ExpressionState) {
+        let place = state.expr.queryLocation;
+        if (isBelow) {
+            throw InvalidInputException("Invalid input for bin function - max value is smaller than min value", place);
+        }
+        if (bins <= 0) {
+            throw InvalidInputException("Invalid input for bin function - there must be > 0 bins", place);
+        }
+        if (bins > MAX_BIN_COUNT) {
+            throw InvalidInputException("Invalid input for bin function - max bin count of "
+                + MAX_BIN_COUNT.to_string() + " exceeded", place);
+        }
+    }
+
+    ## The bins of one row, the last bound first; the first bin of the answer ends with the input's maximum at least.
+    func storeDoubles(low: float, high: float, bins: int, isNice: bool, row: int, result: Vector) {
+        let bounds: list[float] = if (low == high) { [high] } else { doubleBins(low, high, bins, isNice) };
+        let n = bounds.length();
+        let target = setBinLists(result, row, n);
+        for ((i, bound) in bounds.enumerate()) {
+            storeDouble(target + (n - 1 - i) * 8, if (i == 0 and bound < high) { high } else { bound });
+        }
+    }
+
+    func storeIntegers(low: int, high: int, bins: int, isNice: bool, row: int, result: Vector) {
+        var bounds: list[int] = [high];
+        if (low != high) {
+            bounds = if (this.kind == LOGICAL_TYPE_ID_TIMESTAMP) { timestampBins(low, high, bins, isNice) }
+                else { integerBins(low, high, bins, isNice) };
+        }
+        let n = bounds.length();
+        let target = setBinLists(result, row, n);
+        for ((i, bound) in bounds.enumerate()) {
+            store64(target + (n - 1 - i) * 8, if (i == 0 and bound < high) { high } else { bound });
+        }
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        if (this.kind == LOGICAL_TYPE_ID_ANY) {
+            let given = arguments.data[0].valueType;
+            throw BinderException("Unsupported type \"" + given.toString() + "\" for equi_width_bins",
+                state.expr.queryLocation);
+        }
+        let count = arguments.count;
+        var views: list[UnifiedVectorFormat] = [];
+        for (argument in arguments.data) {
+            views.push(argument.toUnifiedFormat(count));
+        }
+        let made = Vector(listType(LogicalType(this.kind)));
+        for (row in 0..count) {
+            var isValid = true;
+            for (view in views) {
+                isValid = isValid and view.isValid(row);
+            }
+            if (isValid) {
+                let low = views[0].data + views[0].index(row) * 8;
+                let high = views[1].data + views[1].index(row) * 8;
+                let bins = load64(views[2].data + views[2].index(row) * 8);
+                let isNice = load8(views[3].data + views[3].index(row)) != 0;
+                if (this.kind == LOGICAL_TYPE_ID_DOUBLE) {
+                    this.checkArguments(loadDouble(high) < loadDouble(low), bins, state);
+                    this.storeDoubles(loadDouble(low), loadDouble(high), bins, isNice, row, made);
+                } else {
+                    this.checkArguments(load64(high) < load64(low), bins, state);
+                    this.storeIntegers(load64(low), load64(high), bins, isNice, row, made);
+                }
+            } else {
+                flatSetNull(made, row);
+            }
+        }
+        castVector(made, result, count, CastParameters());
+        if (arguments.allConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+## BindEquiWidthFunction: the bounds have the type of the maximum.
+class EquiWidthBinding : ScalarBinding {
+    pub func constructor() { super("BindEquiWidthFunction"); }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let given = arguments.at(1).returnType;
+        if (given.id != LOGICAL_TYPE_ID_UNKNOWN and given.id != LOGICAL_TYPE_ID_SQLNULL) {
+            let isDecimal = given.id == LOGICAL_TYPE_ID_DECIMAL;
+            let element: LogicalType = if (isDecimal) { LogicalType(LOGICAL_TYPE_ID_DOUBLE) } else { given };
+            let changed = function;
+            safe {
+                changed.setReturnType(listType(element));
+            }
+        }
+        return NoFunctionData();
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: ScalarFunction) {}
+
+    pub override func deserialize(deserializer: Deserializer, function: ScalarFunction,
+        returnType: LogicalType): FunctionData {
+        let changed = function;
+        safe {
+            changed.setReturnType(returnType);
+        }
+        return NoFunctionData();
+    }
+}
+
+## EquiWidthBinsFun
+pub func equiWidthBinsFunctions(): ScalarFunctionSet {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    let out = ScalarFunctionSet("equi_width_bins");
+    for (id in [LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_ANY]) {
+        let given: LogicalType = if (id == LOGICAL_TYPE_ID_ANY) { anyType(any, 150) } else { LogicalType(id) };
+        let types = [given, given, LogicalType(LOGICAL_TYPE_ID_BIGINT), LogicalType(LOGICAL_TYPE_ID_BOOLEAN)];
+        let function = ScalarFunction("", types, listType(any), EquiWidthBody(id), Some(EquiWidthBinding()));
+        safe {
+            function.setFallible();
+            out.addFunction(function);
+        }
+    }
+    return out;
+}

@@ -4,21 +4,34 @@
 # Upstream: src/storage/local_storage.cpp, src/include/duckdb/transaction/local_storage.hpp, and LocalAppendState and
 # ConstraintState of src/include/duckdb/storage/table/append_state.hpp.
 # A LocalStorage does not know its transaction, which has it: it is given to what needs it.
-# Not ported here yet: the indexes (E16), rows that are written before the commit (E13.27).
+# Not ported here yet: rows that are written before the commit (E13.27).
 
 from catalog.catalog_entry import (ClientContextBase);
 from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
-from common.exception import (InternalException);
+from common.constants import (MAX_ROW_ID, MAX_TRANSACTION_ID);
+from common.engine_enums import (INDEX_APPEND_MODE_DEFAULT, INDEX_APPEND_MODE_IGNORE_DUPLICATES);
+from common.enum_util import (INDEX_CONSTRAINT_TYPE_NONE, LOGICAL_TYPE_ID_BIGINT);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (DuckDBException, InternalException);
 from common.types.data_chunk import (DataChunk);
 from common.types.logical_type import (LogicalType, physicalTypeSize);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.vector import (Vector);
 from execution.expression_executor import (ExpressionExecutor);
+from execution.index.bound_index import (BoundIndex, DELTA_INDEX_LOCAL_APPEND, DELTA_INDEX_LOCAL_DELETE,
+    IndexAppendInfo);
+from execution.index.unbound_index import (sortedNumbers);
 from function.partition_stats import (PartitionStatistics);
+from os.memory import (load64, store64);
 from planner.bound_constraint import (BoundConstraint);
 from planner.expression import (Expression);
 from platform.thread import (Lock);
 from storage.optimistic_data_writer import (createWriteCollection, OptimisticWriteCollection);
 from storage.storage_commit_state import (StorageCommitState);
 from storage.storage_index import (StorageIndex);
+from storage.table.index_changes import (appendToIndexes, CollectionChunks, INDEX_REMOVAL_MAIN_INDEX_ONLY,
+    removeFromIndexes, rowIdsFrom, tableChunkOf);
+from storage.table_index_list import (TableIndexList);
 from storage.table.column_scan import (ScanCasts);
 from storage.table.column_segment import (ColumnFetchState);
 from storage.table.commit_drop_state import (CommitDropState);
@@ -55,6 +68,17 @@ pub class LocalAppendState {
     }
 }
 
+## What indexRows has done: the rows up to `end` are in the indexes.
+pub class IndexedRows {
+    pub let error: ErrorData;
+    pub let end: int;
+
+    pub func constructor(error: ErrorData, end: int) {
+        this.error = error;
+        this.end = end;
+    }
+}
+
 ## The rows for one table.
 pub class LocalTableStorage {
     pub var table: TableRows;
@@ -64,6 +88,11 @@ pub class LocalTableStorage {
     ## Those of the threads of a statement.
     let collectionsLock: Lock;
     var collections: list[OptimisticWriteCollection?] = [];
+    ## For the keys of the table: those of the rows here, and those of the rows that the transaction has deleted.
+    pub let appendIndexes: TableIndexList;
+    pub var deleteIndexes: TableIndexList;
+    ## INDEX_APPEND_MODE_...
+    pub var appendMode: int = INDEX_APPEND_MODE_DEFAULT;
 
     pub func constructor(table: TableRows) {
         this.table = table;
@@ -71,7 +100,22 @@ pub class LocalTableStorage {
         this.collectionsLock = Lock();
         let own = this.rows.collection;
         own.initializeEmpty();
+        this.appendIndexes = TableIndexList();
+        this.deleteIndexes = TableIndexList();
+        let indexes = table.info.indexes.indexes();
+        for (index in indexes) {
+            if (index.constraintType != INDEX_CONSTRAINT_TYPE_NONE and index.isBound()) {
+                let bound: BoundIndex = index as BoundIndex;
+                this.deleteIndexes.add(bound.createDelta(DELTA_INDEX_LOCAL_DELETE));
+                this.appendIndexes.add(bound.createDelta(DELTA_INDEX_LOCAL_APPEND));
+            }
+        }
     }
+
+    pub safe func setAppendMode(mode: int) { let me = this; me.appendMode = mode; }
+
+    ## Upstream's constructors for an ALTER do not take over the delete indexes.
+    pub safe func forgetDeleteIndexes() { let me = this; me.deleteIndexes = TableIndexList(); }
 
     ## GetCollection
     pub func collection(): RowGroupCollection { return this.rows.collection; }
@@ -84,6 +128,15 @@ pub class LocalTableStorage {
 
     ## How many bytes it would add to the write-ahead log, about.
     pub func estimatedSize(): int {
+        var out = this.rowsSize();
+        let indexes = this.appendIndexes.entries();
+        for (entry in indexes) {
+            out = out + entry.bound().inMemorySize();
+        }
+        return out;
+    }
+
+    func rowsSize(): int {
         let own = this.rows.collection;
         if (own.totalRows >= own.info.rowGroupSize and this.deletedRows == 0) {
             return (this.rows.completeRowGroups + 1)
@@ -94,6 +147,100 @@ pub class LocalTableStorage {
             rowSize = rowSize + physicalTypeSize(t.internalType());
         }
         return (own.totalRows - this.deletedRows) * rowSize;
+    }
+
+    ## AppendToIndexes: puts the rows of a collection into the indexes, with ids from `start` on.
+    pub func indexRows(transaction: StorageTransaction, source: RowGroupCollection, indexes: TableIndexList,
+        start: int): IndexedRows {
+        let ids = indexes.columnIds();
+        let members = ids.items();
+        let columns = sortedNumbers(members);
+        let checkpoint = this.table.info.database.activeCheckpoint();
+        let chunks = CollectionChunks(source, transaction.data(), columns);
+        var next = start;
+        while (chunks.next()) {
+            let chunk = tableChunkOf(this.table.types, columns, chunks.chunk);
+            let error = appendToIndexes(indexes, Some(this.deleteIndexes), chunk, next, this.appendMode, checkpoint);
+            if (error.hasError) {
+                return IndexedRows(error, next);
+            }
+            next = next + chunk.count;
+        }
+        return IndexedRows(noError(), next);
+    }
+
+    ## AppendToIndexes, for those of the table. After an error, they are as they were.
+    pub func indexForTable(transaction: StorageTransaction, start: int) {
+        let indexes = this.table.info.indexes;
+        if (indexes.count() == 0) {
+            return;
+        }
+        let own = this.rows.collection;
+        let result = this.indexRows(transaction, own, indexes, start);
+        if (not result.error.hasError) {
+            return;
+        }
+        var error = result.error;
+        var columns: list[int] = [];
+        for (i in 0..own.types.length()) {
+            columns.push(i);
+        }
+        let chunks = CollectionChunks(own, transaction.data(), columns);
+        var row = start;
+        while (row < result.end and chunks.next()) {
+            try {
+                let rowIds = rowIdsFrom(row, chunks.chunk.count);
+                let entries = indexes.entries();
+                for (entry in entries) {
+                    entry.bound().delete(chunks.chunk, rowIds);
+                }
+            } catch (DuckDBException as e) {
+                error = errorOf(e);
+                break;
+            }
+            row = row + chunks.chunk.count;
+        }
+        error.raise();
+    }
+
+    ## AppendToDeleteIndexes: remembers the keys of rows that are deleted, for rows that come with the same ones. The
+    ## chunk has all columns.
+    pub func indexDeleted(ids: Vector, chunk: DataChunk) {
+        if (chunk.count == 0) {
+            return;
+        }
+        ids.flatten(chunk.count);
+        # those of the rows here are gone from appendIndexes
+        let kept = selectionWithRoom(chunk.count);
+        var count = 0;
+        for (i in 0..chunk.count) {
+            if (load64(ids.data + i * 8) < MAX_ROW_ID) {
+                kept.set(count, i);
+                count = count + 1;
+            }
+        }
+        if (count == 0) {
+            return;
+        }
+        let rows = DataChunk();
+        let rowIds = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT), true, false, count);
+        safe {
+            rows.initializeEmpty(chunk.getTypes());
+            rows.sliceOf(chunk, kept, count);
+        }
+        for (i in 0..count) {
+            store64(rowIds.data + i * 8, load64(ids.data + kept.get(i) * 8));
+        }
+        let entries = this.deleteIndexes.entries();
+        for (entry in entries) {
+            let index = entry.bound();
+            if (index.isUnique()) {
+                let error = index.append(rows, rowIds, IndexAppendInfo(INDEX_APPEND_MODE_IGNORE_DUPLICATES));
+                if (error.hasError) {
+                    throw InternalException("unexpected constraint violation on delete ART: ");
+                }
+            }
+        }
     }
 
     ## AppendToTable
@@ -258,7 +405,16 @@ pub class LocalStorage {
     }
 
     pub func append(state: LocalAppendState, chunk: DataChunk) {
-        let rows = state.storage.collection();
+        let storage = state.storage;
+        let rows = storage.collection();
+        if (storage.appendIndexes.count() > 0) {
+            let start = MAX_ROW_ID + rows.totalRows + state.rows.totalCount;
+            let error = appendToIndexes(storage.appendIndexes, Some(storage.deleteIndexes), chunk, start,
+                storage.appendMode, MAX_TRANSACTION_ID);
+            if (error.hasError) {
+                error.raise();
+            }
+        }
         rows.append(chunk, state.rows);
     }
 
@@ -268,8 +424,16 @@ pub class LocalStorage {
     }
 
     ## LocalMerge: takes the row groups of a thread.
-    pub func merge(table: TableRows, collection: OptimisticWriteCollection) {
+    pub func merge(transaction: StorageTransaction, table: TableRows, collection: OptimisticWriteCollection) {
         let storage = this.storageToWrite(table);
+        if (storage.appendIndexes.count() > 0) {
+            let own = storage.collection();
+            let result = storage.indexRows(transaction, collection.collection, storage.appendIndexes,
+                MAX_ROW_ID + own.totalRows);
+            if (result.error.hasError) {
+                result.error.raise();
+            }
+        }
         storage.rows.merge(collection);
     }
 
@@ -278,6 +442,10 @@ pub class LocalStorage {
     pub func delete(table: TableRows, ids: int, count: int): int {
         let storage = this.storageOf(table)!;
         let rows = storage.collection();
+        if (storage.appendIndexes.count() > 0) {
+            removeFromIndexes(rows, storage.appendIndexes, ids, count, INDEX_REMOVAL_MAIN_INDEX_ONLY,
+                MAX_TRANSACTION_ID);
+        }
         let deleted = rows.delete(TransactionData(0, 0), table, ids, count);
         storage.addDeleted(deleted);
         return deleted;
@@ -329,9 +497,11 @@ pub class LocalStorage {
         table.lockAppend(transaction, state);
         try {
             if ((state.rowStart == 0 or rows.totalRows >= rows.info.rowGroupSize) and storage.deletedRows == 0) {
+                storage.indexForTable(transaction, state.rowStart);
                 table.mergeRows(rows, commitState);
             } else {
                 storage.rollback();
+                storage.indexForTable(transaction, state.rowStart);
                 storage.appendToTable(transaction, state);
             }
             transaction.pushAppend(table, state.rowStart, count);
@@ -434,6 +604,7 @@ pub class LocalStorage {
             let storage = this.storageOf(new_)!;
             let rows = storage.collection();
             let changed = rows.addColumn(newType, executor);
+            storage.forgetDeleteIndexes();
             storage.rows.setCollection(changed);
         }
     }
@@ -443,6 +614,7 @@ pub class LocalStorage {
             let storage = this.storageOf(new_)!;
             let rows = storage.collection();
             let changed = rows.removeColumn(removed);
+            storage.forgetDeleteIndexes();
             rows.dropColumnNow(removed);
             storage.rows.setCollection(changed);
         }
@@ -455,6 +627,7 @@ pub class LocalStorage {
             let storage = this.storageOf(new_)!;
             let rows = storage.collection();
             let made = rows.alterType(context, changed, newType, bound, cast);
+            storage.forgetDeleteIndexes();
             rows.dropColumnNow(changed);
             storage.rows.setCollection(made);
         }

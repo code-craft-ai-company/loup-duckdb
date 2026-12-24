@@ -1,0 +1,204 @@
+@mode(host.dual)
+
+# CREATE INDEX: builds the tree of an index and adds it to the catalog and the table.
+# Upstream: src/execution/operator/schema/physical_create_index.cpp and its header, and the functions that build an ART
+# (ARTBuildSinkUnsorted, ARTBuildSinkSorted, ARTBuildCombine, ARTBuildFinalize) of
+# src/execution/index/art/art_index.cpp.
+
+from catalog.catalog import (alterIn, getCatalog);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.duck_index_entry import (DuckIndexEntry);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_entry import (createDuckIndex);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.allocator import (defaultAllocator);
+from common.engine_enums import (INDEX_APPEND_MODE_DEFAULT, PHYSICAL_OPERATOR_TYPE_CREATE_INDEX,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT,
+    SOURCE_RESULT_TYPE_FINISHED);
+from common.enum_util import (CATALOG_TYPE_INDEX_ENTRY, ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT);
+from common.exception import (CatalogException, ConstraintException, TransactionException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.vector_operations.null_operations import (hasNull);
+from execution.index.art.art import (Art, rowIdKeysOf);
+from execution.index.art.art_operator import (insertKey);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorSinkInput,
+    OperatorSourceInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from parser.parsed_data.alter_table_info import (AlterTableInfo);
+from parser.parsed_data.create_index_info import (CreateIndexInfo);
+from planner.expression import (Expression);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.data_table import (DataTable, dataTableOf);
+
+class CreateIndexGlobalState : GlobalSinkState {
+    pub let index: Art;
+
+    pub func constructor(index: Art) {
+        super();
+        this.index = index;
+    }
+
+    ## ARTBuildCombine: false when a key is there twice and may not be.
+    pub func merge(other: Art): bool {
+        this.acquire();
+        try {
+            return this.index.mergeIndex(other);
+        } finally {
+            this.release();
+        }
+    }
+}
+
+class CreateIndexLocalState : LocalSinkState {
+    pub let index: Art;
+
+    pub func constructor(index: Art) {
+        super();
+        this.index = index;
+    }
+}
+
+func throwDuplicates() { throw ConstraintException("Data contains duplicates on indexed column(s)"); }
+
+pub class PhysicalCreateIndex : PhysicalOperator {
+    let table: TableCatalogEntry;
+    let storage: DataTable;
+    pub let info: CreateIndexInfo;
+    let expressions: list[Expression];
+    ## The columns of the index as they are stored.
+    let columns: list[int];
+    let isSorted: bool;
+    let alterInfo: AlterTableInfo?;
+
+    pub func constructor(types: list[LogicalType], table: TableCatalogEntry, info: CreateIndexInfo,
+        expressions: list[Expression], estimatedCardinality: int, isSorted: bool, alterInfo: AlterTableInfo?) {
+        super(PHYSICAL_OPERATOR_TYPE_CREATE_INDEX, types, estimatedCardinality);
+        this.table = table;
+        this.storage = dataTableOf(table);
+        this.info = info;
+        this.expressions = expressions;
+        var columns: list[int] = [];
+        for (column in info.columnIds) {
+            columns.push(table.columns.logicalToPhysical(column));
+        }
+        this.columns = columns;
+        this.isSorted = isSorted;
+        this.alterInfo = alterInfo;
+    }
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    ## An index without rows; `like` is one whose memory it uses.
+    func emptyIndex(like: Art?): Art {
+        let table = this.storage.info;
+        return Art(this.info.indexName, this.info.constraintType, this.columns, table.blockManager, this.expressions,
+            table.database, match (like) { Some(other) => Some(other.memory.allocators), None => None });
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return CreateIndexGlobalState(this.emptyIndex(None));
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return CreateIndexLocalState(this.emptyIndex(None));
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let own: CreateIndexLocalState = input.localState as CreateIndexLocalState;
+        let count = chunk.count;
+        chunk.flatten();
+        let keyCount = chunk.columnCount() - 1;
+        let values = DataChunk();
+        values.initializeEmpty(chunk.getTypes().slice(0, keyCount));
+        for (i in 0..keyCount) {
+            values.data[i].reference(chunk.data[i]);
+            if (not this.alterInfo.is_none() and hasNull(chunk.data[i], count)) {
+                throw ConstraintException("NOT NULL constraint failed: " + this.info.indexName);
+            }
+        }
+        values.setCardinality(count);
+        let arena = ArenaAllocator(defaultAllocator());
+        let index = own.index;
+        let keys = index.keysOf(arena, values);
+        let ids = rowIdKeysOf(arena, chunk.data[keyCount], count);
+        if (this.isSorted) {
+            let part = this.emptyIndex(Some(index));
+            if (not part.build(keys, ids, count) or not index.mergeIndex(part)) {
+                throwDuplicates();
+            }
+            return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let memory = index.memory;
+        for (i in 0..count) {
+            if (not insertKey(arena, memory, memory.root, keys.at(i), 0, ids.at(i), false, [],
+                INDEX_APPEND_MODE_DEFAULT)) {
+                throwDuplicates();
+            }
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: CreateIndexGlobalState = input.globalState as CreateIndexGlobalState;
+        let own: CreateIndexLocalState = input.localState as CreateIndexLocalState;
+        if (not all.merge(own.index)) {
+            throwDuplicates();
+        }
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    ## FinalizeIndexBuild
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: CreateIndexGlobalState = state as CreateIndexGlobalState;
+        let index = all.index;
+        index.vacuum();
+        if (not this.storage.isMainTable()) {
+            throw TransactionException(
+                "Transaction conflict: cannot add an index to a table that has been altered or dropped");
+        }
+        let info = this.info;
+        safe { info.columnIds = this.columns; }
+        let transaction = context.catalogTransaction(this.table.catalog);
+        match (this.alterInfo) {
+            None => {
+                let schema: DuckSchemaEntry = this.table.schema as DuckSchemaEntry;
+                let there = schema.getEntry(transaction, CATALOG_TYPE_INDEX_ENTRY, info.indexName);
+                if (not there.is_none()) {
+                    if (info.onConflict != ON_CREATE_CONFLICT_IGNORE_ON_CONFLICT) {
+                        throw CatalogException("Index with name \"" + info.indexName + "\" already exists!");
+                    }
+                    # another connection made it since the plan was made
+                    return SINK_FINALIZE_TYPE_READY;
+                }
+                match (createDuckIndex(transaction, schema, info, this.table)) {
+                    Some(made) => {
+                        let entry: DuckIndexEntry = made as DuckIndexEntry;
+                        entry.setInitialSize(index.inMemorySize());
+                    }
+                    None => {}
+                }
+            }
+            Some(alter) => {
+                if (not this.storage.info.indexes.isUniqueName(info.indexName)) {
+                    throw CatalogException("an index with that name already exists for this table: " + info.indexName);
+                }
+                let catalog = getCatalog(context, info.catalog);
+                alterIn(context.catalogTransaction(catalog), catalog, alter);
+            }
+        }
+        this.storage.addIndex(index);
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+}

@@ -1,0 +1,419 @@
+@mode(host.dual)
+
+# The scan of a table with a filter that an index answers: first the row ids, and then the rows.
+# Upstream: DuckIndexScanState, DuckIndexScanInitGlobal, TryScanIndex and what they call, in
+# src/function/table/table_scan.cpp.
+# Not ported here yet: the partitions of the scan (E09.16) and the numbers for EXPLAIN ANALYZE (E09.30).
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR, ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    TABLE_FILTER_TYPE_BLOOM_FILTER, TABLE_FILTER_TYPE_CONJUNCTION_AND, TABLE_FILTER_TYPE_CONSTANT_COMPARISON,
+    TABLE_FILTER_TYPE_IN_FILTER, TABLE_FILTER_TYPE_OPTIONAL_FILTER);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_EQUAL, LOGICAL_TYPE_ID_BIGINT);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from common.types.value_map import (ValueMap);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.index.art.art import (Art, ART_TYPE_NAME);
+from execution.index.art.art_index_scan import (indexScanOf);
+from execution.index.art.iterator import (RowIdSet);
+from function.table.table_scan_bind_data import (TableScanBindData);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInitInput,
+    TableFunctionInput);
+from os.memory import (store64);
+from parser.column_definition import (ColumnDefinition);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression_iterator import (ExpressionAction, enumerateExpression);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.in_filter import (InFilter);
+from planner.filter.optional_filter import (OptionalFilter);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_set import (TableFilterSet);
+from platform.thread import (Lock);
+from storage.data_table import (DataTable);
+from storage.storage_index import (StorageIndex);
+from storage.storage_lock import (StorageLockKey);
+from storage.table.column_segment import (ColumnFetchState);
+from storage.table.scan_state import (TableScanState);
+from storage.table_index_list import (IndexEntry);
+from transaction.duck_transaction import (DuckTransaction);
+
+const PHASE_NONE: int = 0;
+const PHASE_STORAGE: int = 1;
+const PHASE_LOCAL_STORAGE: int = 2;
+
+## The comparisons and IN filters in a filter, when there is nothing else in it.
+class PlainFilters {
+    let comparisons: list[ConstantFilter] = [];
+    let lists: list[InFilter] = [];
+
+    pub func constructor() {}
+
+    ## ExtractComparisonsAndInFilters
+    pub safe func take(filter: TableFilter): bool {
+        let me = this;
+        let kind = filter.filterType;
+        if (kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+            me.comparisons.push(filter as ConstantFilter);
+            return true;
+        }
+        if (kind == TABLE_FILTER_TYPE_IN_FILTER) {
+            me.lists.push(filter as InFilter);
+            return true;
+        }
+        if (kind == TABLE_FILTER_TYPE_BLOOM_FILTER) {
+            return true;
+        }
+        if (kind == TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+            let optional: OptionalFilter = filter as OptionalFilter;
+            return me.take(optional.child);
+        }
+        if (kind != TABLE_FILTER_TYPE_CONJUNCTION_AND) {
+            return false;
+        }
+        let all: ConjunctionFilter = filter as ConjunctionFilter;
+        for (child in all.children) {
+            if (not me.take(child)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## GetUniqueValues
+    pub func values(): list[Value] {
+        let known = ValueMap();
+        var out: list[Value] = [];
+        for (one in this.lists) {
+            for (value in one.values) {
+                if (known.find(value) >= 0) {
+                    continue;
+                }
+                safe {
+                    known.put(value, 0);
+                }
+                var passes = true;
+                for (comparison in this.comparisons) {
+                    passes = passes and comparison.compare(value);
+                }
+                if (passes) {
+                    out.push(value);
+                }
+            }
+        }
+        return out;
+    }
+}
+
+## ExtractFilterExpressions: one of them has to be true.
+func filterExpressions(column: ColumnDefinition, filter: TableFilter, place: int): list[Expression] {
+    let reference: Expression = BoundColumnRefExpression(column.name, column.columnType, ColumnBinding(0, place));
+    var out: list[Expression] = [];
+    let plain = PlainFilters();
+    if (plain.take(filter)) {
+        let values = plain.values();
+        for (value in values) {
+            let constant: Expression = BoundConstantExpression(value);
+            let left = reference.copy();
+            let equal: Expression = BoundComparisonExpression(EXPRESSION_TYPE_COMPARE_EQUAL, left, constant);
+            out.push(equal);
+        }
+    }
+    if (out.length() == 0) {
+        let whole = filter.toExpression(reference);
+        out.push(whole);
+    }
+    return out;
+}
+
+## Turns the columns of an index expression, which are numbered in the index, into those of the scan.
+class ColumnsOfScan : ExpressionAction {
+    let places: list[int];
+    pub var isPossible: bool = true;
+
+    pub func constructor(places: list[int]) {
+        super();
+        this.places = places;
+    }
+
+    pub override modifier func apply(expression: Expression) {
+        if (expression.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            return;
+        }
+        let reference: BoundColumnRefExpression = expression as BoundColumnRefExpression;
+        let own = reference.binding.columnIndex;
+        if (own >= this.places.length()) {
+            this.isPossible = false;
+            return;
+        }
+        safe {
+            reference.binding = ColumnBinding(reference.binding.tableIndex, this.places[own]);
+        }
+    }
+}
+
+## The place in the scan of a column of the table, or -1.
+func placeInScan(columns: list[ColumnIndex], logical: int): int {
+    for (i in 0..columns.length()) {
+        if (columns[i].primaryIndex() == logical) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## TryScanIndex: false when the index does not help, or when there would be more than `maxCount` rows.
+func scanIndex(entry: IndexEntry, table: TableCatalogEntry, columns: list[ColumnIndex], filters: TableFilterSet,
+    maxCount: int, rowIds: RowIdSet): bool {
+    let index: Art = entry.bound() as Art;
+    let ids = index.columnIds;
+    if (index.expressions.length() > 1 or ids.length() != 1) {
+        return false;
+    }
+    let logical = table.columns.physicalToLogical(ids[0]);
+    let place = placeInScan(columns, logical);
+    if (place < 0) {
+        return false;
+    }
+    let indexed = index.expressions[0].copy();
+    let rebind = ColumnsOfScan([place]);
+    enumerateExpression(indexed, rebind);
+    if (not rebind.isPossible) {
+        return false;
+    }
+    let only = filters.filters[0];
+    if (only.column != place) {
+        return false;
+    }
+    entry.lock.acquire();
+    try {
+        var trees: list[Art] = [index];
+        match (entry.deletedRowsInUse) {
+            Some(more) => { trees.push(more as Art); }
+            None => {}
+        }
+        match (entry.added) {
+            Some(more) => { trees.push(more as Art); }
+            None => {}
+        }
+        return scanTrees(trees, indexed, filterExpressions(table.columns.columnAt(logical), only.filter, place),
+            maxCount, rowIds);
+    } finally {
+        entry.lock.release();
+    }
+}
+
+func scanTrees(trees: list[Art], indexed: Expression, wanted: list[Expression], maxCount: int, rowIds: RowIdSet): bool {
+    for (filter in wanted) {
+        for (tree in trees) {
+            match (indexScanOf(indexed, filter)) {
+                Some(state) => {
+                    if (not tree.scan(state, maxCount, rowIds)) {
+                        rowIds.clear();
+                        return false;
+                    }
+                }
+                None => { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+## DuckIndexScanState
+pub class IndexScanGlobalState : GlobalTableFunctionState {
+    let table: DataTable;
+    let transaction: DuckTransaction;
+    let rowIds: list[int];
+    let threads: int;
+    let lock: Lock;
+    ## As long as somebody has it, a checkpoint does not give the rows other ids.
+    let vacuumKey: StorageLockKey?;
+    let projectionIds: list[int];
+    let scannedTypes: list[LogicalType];
+    let columns: list[StorageIndex];
+    var nextBatch: int = 0;
+    var isStorageDone: bool;
+    var isLastStarted: bool = false;
+
+    pub func constructor(table: DataTable, transaction: DuckTransaction, rowIds: list[int], threads: int,
+        vacuumKey: StorageLockKey?, columns: list[StorageIndex], projectionIds: list[int],
+        scannedTypes: list[LogicalType]) {
+        super();
+        this.table = table;
+        this.transaction = transaction;
+        this.rowIds = rowIds;
+        this.threads = threads;
+        this.lock = Lock();
+        this.vacuumKey = vacuumKey;
+        this.columns = columns;
+        this.projectionIds = projectionIds;
+        this.scannedTypes = scannedTypes;
+        this.isStorageDone = rowIds.length() == 0;
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub func makeLocal(context: ClientContextBase, input: TableFunctionInitInput): LocalTableFunctionState {
+        let scan = TableScanState(this.columns, Some(context), input.filters);
+        scan.settings.setFetchesRows(context.forceFetchRow());
+        this.transaction.localStorage.initializeScan(this.table, scan.localState, scan.casts);
+        let out = IndexScanLocalState(scan);
+        if (this.projectionIds.length() > 0) {
+            out.allColumns.initialize(this.scannedTypes);
+        }
+        return out;
+    }
+
+    ## Which part comes next. Only one thread reads the rows of the transaction.
+    safe func nextPhase(local: IndexScanLocalState): int {
+        let myLocal = local;
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (not me.isStorageDone) {
+                myLocal.batch = me.nextBatch;
+                me.nextBatch = me.nextBatch + 1;
+                me.isStorageDone = me.rowIds.length() - local.batch * STANDARD_VECTOR_SIZE <= STANDARD_VECTOR_SIZE;
+                return PHASE_STORAGE;
+            }
+            if (not me.isLastStarted) {
+                me.isLastStarted = true;
+                myLocal.isLast = true;
+            }
+            return if (local.isLast) { PHASE_LOCAL_STORAGE } else { PHASE_NONE };
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    func fetch(local: IndexScanLocalState, target: DataChunk) {
+        let from_ = local.batch * STANDARD_VECTOR_SIZE;
+        var count = this.rowIds.length() - from_;
+        if (count > STANDARD_VECTOR_SIZE) {
+            count = STANDARD_VECTOR_SIZE;
+        }
+        let ids = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        for (i in 0..count) {
+            store64(ids.data + i * 8, this.rowIds[from_ + i]);
+        }
+        this.table.fetch(this.transaction, target, this.columns, ids, count, local.fetchState);
+    }
+
+    ## TableScanFunc
+    pub func execute(input: TableFunctionInput, output: DataChunk) {
+        let local: IndexScanLocalState = input.localState as IndexScanLocalState;
+        let removes = this.projectionIds.length() > 0;
+        let target: DataChunk = if (removes) { local.allColumns } else { output };
+        while (true) {
+            let phase = this.nextPhase(local);
+            if (phase == PHASE_NONE) {
+                return;
+            }
+            if (removes) {
+                target.reset();
+            }
+            if (phase == PHASE_STORAGE) {
+                this.fetch(local, target);
+            } else {
+                local.scan.localState.scan(this.transaction.data(), target);
+            }
+            if (removes) {
+                output.referenceColumns(target, this.projectionIds);
+            }
+            if (output.count > 0 or phase == PHASE_LOCAL_STORAGE) {
+                return;
+            }
+            if (input.executionMode == ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR) {
+                input.asyncResult.setResult(ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT);
+                return;
+            }
+        }
+    }
+
+    pub func progress(): float {
+        let total = this.rowIds.length();
+        if (total == 0) {
+            return 100.0;
+        }
+        let percentage = 100.0 * (((this.nextBatch * STANDARD_VECTOR_SIZE) as float) / (total as float));
+        return if (percentage > 100.0) { 100.0 } else { percentage };
+    }
+}
+
+class IndexScanLocalState : LocalTableFunctionState {
+    pub let scan: TableScanState;
+    ## With the columns that are read only for the filters.
+    pub let allColumns: DataChunk;
+    pub let fetchState: ColumnFetchState;
+    pub var batch: int = 0;
+    pub var isLast: bool = false;
+
+    pub func constructor(scan: TableScanState) {
+        super();
+        this.scan = scan;
+        this.allColumns = DataChunk();
+        this.fetchState = ColumnFetchState();
+    }
+}
+
+## The part of TableScanInitGlobal that looks for an index: None when there is none for the filters. `scannedTypes` are
+## those of the columns, when some of them do not leave the scan.
+pub func tryIndexScan(context: ClientContextBase, input: TableFunctionInitInput, table: DataTable,
+    transaction: DuckTransaction, scannedTypes: list[LogicalType]): IndexScanGlobalState? {
+    let filters: TableFilterSet = match (input.filters) {
+        Some(some) => { some }
+        None => { return None; }
+    };
+    let info = table.info;
+    if (filters.filters.length() != 1 or info.indexes.count() == 0) {
+        return None;
+    }
+    let data: TableScanBindData = input.bindData as TableScanBindData;
+    let percentage = context.requireSetting("index_scan_percentage");
+    let most = context.requireSetting("index_scan_max_count");
+    var maxCount = most.number;
+    let share = ((table.totalRows() as float) * percentage.real) as int;
+    if (share > maxCount) {
+        maxCount = share;
+    }
+    var vacuumKey: StorageLockKey? = None;
+    if (info.database.vacuumRebuildLimit() != 0) {
+        let key = transaction.holdVacuum();
+        vacuumKey = Some(key);
+    }
+    table.bindIndexes(context, ART_TYPE_NAME);
+    let found = RowIdSet();
+    let entries = info.indexes.entries();
+    for (entry in entries) {
+        if (entry.index.indexType != ART_TYPE_NAME
+            or not scanIndex(entry, data.table, input.columnIndexes, filters, maxCount, found)) {
+            continue;
+        }
+        var columns: list[StorageIndex] = [];
+        for (i in 0..input.columnIndexes.length()) {
+            let column = data.table.getStorageIndex(input.columnIndexes[i]);
+            columns.push(column);
+        }
+        let projection: list[int] = if (input.canRemoveFilterColumns()) { input.projectionIds } else { [] };
+        safe {
+            data.isIndexScan = true;
+        }
+        return Some(IndexScanGlobalState(table, transaction, found.sorted(), table.maxThreads(context), vacuumKey,
+            columns, projection, scannedTypes));
+    }
+    match (vacuumKey) {
+        Some(key) => { key.release(); }
+        None => {}
+    }
+    return None;
+}

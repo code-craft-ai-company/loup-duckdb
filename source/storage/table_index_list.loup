@@ -1,0 +1,291 @@
+@mode(host.dual)
+
+# The indexes of a table.
+# Upstream: src/storage/table_index_list.cpp and src/include/duckdb/storage/table/table_index_list.hpp.
+# TableIndexList::Bind needs the binder, and is in bind_indexes.loup.
+
+from common.engine_enums import (INDEX_APPEND_MODE_INSERT_DUPLICATES);
+from common.exception import (InternalException);
+from common.index_map import (IndexSet);
+from common.types.conflict_manager import (ConflictManager, VERIFY_EXISTENCE_APPEND_FK);
+from common.types.data_chunk import (DataChunk);
+from execution.index.bound_index import (BoundIndex, IndexAppendInfo);
+from execution.index.unbound_index import (UnboundIndex);
+from parser.named_expressions import (NamedValues);
+from platform.thread import (Lock);
+from storage.index import (TableIndex);
+from storage.index_storage_info import (IndexStorageInfo);
+
+## An index with what belongs to it.
+pub class IndexEntry {
+    pub var index: TableIndex;
+    ## Held by who needs `index` and the others at the same time.
+    pub let lock: Lock;
+    ## Rows that are deleted, but that older transactions still see.
+    pub var deletedRowsInUse: BoundIndex? = None;
+    ## What was added and removed while a checkpoint ran.
+    pub var added: BoundIndex? = None;
+    pub var removed: BoundIndex? = None;
+    ## last_written_checkpoint, or -1.
+    pub var lastCheckpoint: int = -1;
+
+    pub func constructor(index: TableIndex) {
+        this.index = index;
+        this.lock = Lock();
+    }
+
+    ## Throws for an index that is not bound.
+    pub func bound(): BoundIndex {
+        let index = this.index;
+        if (not index.isBound()) {
+            throw InternalException("Index \"" + index.name + "\" is not bound");
+        }
+        return index as BoundIndex;
+    }
+
+    pub safe func setIndex(index: TableIndex) { let me = this; me.index = index; }
+
+    pub safe func setDeletedRowsInUse(index: BoundIndex?) { let me = this; me.deletedRowsInUse = index; }
+
+    pub safe func setAdded(index: BoundIndex?) { let me = this; me.added = index; }
+
+    pub safe func setRemoved(index: BoundIndex?) { let me = this; me.removed = index; }
+
+    pub safe func setLastCheckpoint(id: int) { let me = this; me.lastCheckpoint = id; }
+}
+
+pub class TableIndexList {
+    let lock: Lock;
+    var items: list[IndexEntry] = [];
+    var unboundCount: int = 0;
+
+    pub func constructor() { this.lock = Lock(); }
+
+    ## IndexEntries, as they are now.
+    pub func entries(): list[IndexEntry] {
+        this.lock.acquire();
+        let out = this.items;
+        this.lock.release();
+        return out;
+    }
+
+    ## Indexes
+    pub func indexes(): list[TableIndex] {
+        var out: list[TableIndex] = [];
+        let all = this.entries();
+        for (entry in all) {
+            let index = entry.index;
+            out.push(index);
+        }
+        return out;
+    }
+
+    pub func count(): int { return this.entries().length(); }
+
+    pub func hasUnbound(): bool { return this.unboundCount != 0; }
+
+    pub safe func add(index: TableIndex) {
+        let me = this;
+        let entry = IndexEntry(index);
+        me.lock.acquire();
+        me.items.push(entry);
+        if (not index.isBound()) {
+            me.unboundCount = me.unboundCount + 1;
+        }
+        me.lock.release();
+    }
+
+    ## What Bind does at last.
+    pub safe func replaceUnbound(entry: IndexEntry, index: BoundIndex) {
+        let me = this;
+        let target = entry;
+        me.lock.acquire();
+        target.setIndex(index);
+        me.unboundCount = me.unboundCount - 1;
+        me.lock.release();
+    }
+
+    pub safe func remove(name: string) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            var rest: list[IndexEntry] = [];
+            var isFound = false;
+            for (entry in me.items) {
+                let index = entry.index;
+                if (isFound or index.name != name) {
+                    rest.push(entry);
+                    continue;
+                }
+                isFound = true;
+                if (not index.isBound()) {
+                    me.unboundCount = me.unboundCount - 1;
+                }
+                index.resetStorage();
+            }
+            me.items = rest;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## NameIsUnique: among the indexes of keys.
+    pub func isUniqueName(name: string): bool {
+        let all = this.indexes();
+        for (index in all) {
+            if ((index.isUnique() or index.isForeign()) and index.name == name) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub func find(name: string): BoundIndex? {
+        let all = this.entries();
+        for (entry in all) {
+            let index = entry.index;
+            if (index.name == name) {
+                if (not index.isBound()) {
+                    throw InternalException("cannot return an unbound index in TableIndexList::Find");
+                }
+                return Some(entry.bound());
+            }
+        }
+        return None;
+    }
+
+    ## DistinctIndexTypes
+    pub func indexTypes(): list[string] {
+        var out: list[string] = [];
+        let all = this.indexes();
+        for (index in all) {
+            if (not out.contains(index.indexType)) {
+                out.push(index.indexType);
+            }
+        }
+        return out;
+    }
+
+    ## Move: takes over the indexes of another list.
+    pub safe func takeFrom(other: TableIndexList) {
+        let me = this;
+        let source = other;
+        me.items = source.items;
+        me.unboundCount = source.unboundCount;
+        source.items = [];
+        source.unboundCount = 0;
+    }
+
+    ## FindForeignKeyIndex: the index for these columns, of the table that has the primary key or of the one with the
+    ## foreign key.
+    pub func foreignKeyIndex(columnIds: list[int], isPrimaryKeyTable: bool): IndexEntry? {
+        let all = this.entries();
+        for (entry in all) {
+            let index = entry.index;
+            let fits = if (isPrimaryKeyTable) { index.isUnique() } else { index.isForeign() };
+            if (fits and hasSameColumns(columnIds, index.columnIds)) {
+                return Some(entry);
+            }
+        }
+        return None;
+    }
+
+    ## VerifyForeignKey. `deleted` are the indexes of what the transaction deleted, if it changed the table.
+    pub func verifyForeignKey(deleted: TableIndexList?, columnIds: list[int], chunk: DataChunk,
+        manager: ConflictManager) {
+        let entry = this.foreignKeyIndex(columnIds, manager.kind == VERIFY_EXISTENCE_APPEND_FK)!;
+        let index = entry.bound();
+        entry.lock.acquire();
+        try {
+            let info = IndexAppendInfo();
+            match (deleted) {
+                Some(own) => { info.addDeleteIndex(own.find(index.name)); }
+                None => {}
+            }
+            info.addDeleteIndex(entry.removed);
+            index.verifyConstraint(chunk, info, manager);
+            match (entry.added) {
+                Some(added) => { added.verifyConstraint(chunk, IndexAppendInfo(), manager); }
+                None => {}
+            }
+        } finally {
+            entry.lock.release();
+        }
+    }
+
+    ## GetRequiredColumns: all columns that an index has.
+    pub func columnIds(): IndexSet {
+        let out = IndexSet();
+        let all = this.indexes();
+        for (index in all) {
+            for (id in index.columnIds) {
+                out.insert(id);
+            }
+        }
+        return out;
+    }
+
+    ## SerializeToDisk: writes the buffers of the bound indexes.
+    pub func serializeToDisk(options: list[NamedValues]): list[IndexStorageInfo] {
+        var out: list[IndexStorageInfo] = [];
+        let all = this.entries();
+        for (entry in all) {
+            let index = entry.index;
+            if (index.isBound()) {
+                let info = entry.bound().serializeToDisk(options);
+                out.push(info);
+            } else {
+                let unbound = index as UnboundIndex;
+                let info = unbound.storageInfo;
+                out.push(info);
+            }
+        }
+        return out;
+    }
+
+    ## Brings what was done while the checkpoint ran into the indexes.
+    pub func mergeCheckpointDeltas(checkpoint: int) {
+        let all = this.entries();
+        for (entry in all) {
+            if (not entry.index.isBound()) {
+                continue;
+            }
+            let index = entry.bound();
+            entry.lock.acquire();
+            try {
+                match (entry.removed) {
+                    Some(removed) => { index.removeAll(removed); }
+                    None => {}
+                }
+                match (entry.added) {
+                    Some(added) => {
+                        # A commit adds first and deletes then, so a key may be there twice for a while.
+                        let error = index.insertAll(added, INDEX_APPEND_MODE_INSERT_DUPLICATES);
+                        if (error.hasError) {
+                            throw InternalException("Failed to append while merging checkpoint deltas - this "
+                                + "signifies a bug or broken index: " + error.message);
+                        }
+                    }
+                    None => {}
+                }
+                entry.setRemoved(None);
+                entry.setAdded(None);
+                entry.setLastCheckpoint(checkpoint);
+            } finally {
+                entry.lock.release();
+            }
+        }
+    }
+}
+
+func hasSameColumns(wanted: list[int], own: list[int]): bool {
+    if (wanted.length() != own.length()) {
+        return false;
+    }
+    for (id in wanted) {
+        if (not own.contains(id)) {
+            return false;
+        }
+    }
+    return true;
+}

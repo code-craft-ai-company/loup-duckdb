@@ -1,0 +1,227 @@
+@mode(host.dual)
+
+# The rows of a chunk that clash with a UNIQUE index, and what to do about them.
+# Upstream: src/common/types/{conflict_manager,conflict_info}.cpp with their headers, and
+# src/include/duckdb/common/enums/index_constraint_type.hpp and verify_existence type.
+# FinalizeGlobal and FinalizeLocal get what they ask the table for as a function, as this is below the storage.
+
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT);
+from common.exception import (InternalException);
+from common.index_map import (IndexSet);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (Vector);
+from os.memory import (load64, store64);
+from storage.index import (TableIndex);
+
+## Upstream: VerifyExistenceType
+pub const VERIFY_EXISTENCE_APPEND: int = 0;
+pub const VERIFY_EXISTENCE_APPEND_FK: int = 1;
+pub const VERIFY_EXISTENCE_DELETE_FK: int = 2;
+
+## Upstream: ConflictManagerMode. SCAN gathers conflicts; THROW tells of those that were not found before.
+pub const CONFLICT_MANAGER_SCAN: int = 0;
+pub const CONFLICT_MANAGER_THROW: int = 1;
+
+## The target of an ON CONFLICT.
+pub class ConflictInfo {
+    ## Empty for no target: all indexes count.
+    pub let columnIds: IndexSet;
+    pub let onlyUnique: bool;
+
+    pub func constructor(columnIds: IndexSet, onlyUnique: bool = true) {
+        this.columnIds = columnIds;
+        this.onlyUnique = onlyUnique;
+    }
+
+    pub func matches(index: TableIndex): bool {
+        if (this.onlyUnique and not index.isUnique()) {
+            return false;
+        }
+        if (this.columnIds.isEmpty()) {
+            return true;
+        }
+        let ids = this.columnIds.items();
+        if (ids.length() != index.columnIdSet.items().length()) {
+            return false;
+        }
+        for (id in ids) {
+            if (not index.columnIdSet.contains(id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## SingleIndexTarget
+    pub func hasTarget(): bool { return not this.columnIds.isEmpty(); }
+}
+
+## ConflictData: conflicts by their number, with the row of the chunk and the id of the row in the table.
+class ConflictRows {
+    pub let rows: SelectionVector;
+    pub let rowIds: Vector;
+    ## For each row of the chunk the number of its conflict, or -1.
+    pub var places: list[int] = [];
+    pub var count: int = 0;
+
+    pub func constructor(capacity: int) {
+        this.rows = selectionWithRoom(capacity);
+        this.rowIds = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT), true, false, capacity);
+        for (i in 0..capacity) {
+            this.places.push(-1);
+        }
+    }
+
+    pub safe func insert(row: int, rowId: int) {
+        let me = this;
+        me.places[row] = me.count;
+        me.rows.set(me.count, row);
+        store64(me.rowIds.data + me.count * 8, rowId);
+        me.count = me.count + 1;
+    }
+}
+
+## One for each chunk.
+pub class ConflictManager {
+    ## VERIFY_EXISTENCE_...
+    pub let kind: int;
+    let chunkSize: int;
+    pub let info: ConflictInfo?;
+    var mode: int = CONFLICT_MANAGER_THROW;
+    ## The indexes of the target, and what the transaction deleted from each.
+    pub var indexes: list[TableIndex] = [];
+    pub var deleteIndexes: list[TableIndex?] = [];
+    ## No more conflicts are needed.
+    var isFinished: bool = false;
+    ## A key may have two rows, of which the transaction sees one. The second ones are here until finalize().
+    var firsts: ConflictRows? = None;
+    var seconds: ConflictRows? = None;
+
+    pub func constructor(kind: int, chunkSize: int, info: ConflictInfo? = None) {
+        this.kind = kind;
+        this.chunkSize = chunkSize;
+        this.info = info;
+    }
+
+    pub safe func setMode(mode: int) { let me = this; me.mode = mode; }
+
+    pub safe func addIndex(index: TableIndex, deleteIndex: TableIndex?) {
+        let me = this;
+        me.indexes.push(index);
+        me.deleteIndexes.push(deleteIndex);
+    }
+
+    ## IndexMatches
+    pub func hasIndex(index: TableIndex): bool {
+        for (known in this.indexes) {
+            if (ciEquals(known.name, index.name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## Whether this must be an error. If not, it is written down.
+    pub safe func addHit(row: int, rowId: int): bool {
+        let me = this;
+        if (me.mode == CONFLICT_MANAGER_THROW) {
+            return not me.hasConflict(row);
+        }
+        # only DO NOTHING has several indexes, and it does not need the row ids
+        if (not me.isFinished and not me.hasConflict(row)) {
+            if (me.firsts == None) {
+                me.firsts = Some(ConflictRows(me.chunkSize));
+            }
+            me.firsts!.insert(row, rowId);
+        }
+        return false;
+    }
+
+    pub safe func addSecondHit(row: int, rowId: int) {
+        let me = this;
+        if (me.mode == CONFLICT_MANAGER_THROW or me.isFinished) {
+            return;
+        }
+        if (me.seconds == None) {
+            me.seconds = Some(ConflictRows(me.chunkSize));
+        }
+        me.seconds!.insert(row, rowId);
+    }
+
+    pub func addNull(row: int): bool {
+        # a foreign key that is NULL is not looked for
+        return this.kind == VERIFY_EXISTENCE_APPEND_FK and this.addHit(row, -1);
+    }
+
+    ## One index is done with. The others for the same target would find the same.
+    pub safe func finishLookup() {
+        let me = this;
+        if (me.mode == CONFLICT_MANAGER_SCAN and me.info!.hasTarget()) {
+            me.isFinished = me.hasConflicts();
+        }
+    }
+
+    ## Finalize: of two rows the one stays that `isVisible` finds.
+    pub safe func finalize(isVisible: func(int): bool) {
+        let me = this;
+        match (me.seconds) {
+            Some(seconds) => {
+                let firsts = me.firsts!;
+                for (i in 0..seconds.count) {
+                    let rowId = load64(seconds.rowIds.data + i * 8);
+                    if (isVisible(rowId)) {
+                        let place = firsts.places[seconds.rows.get(i)];
+                        store64(firsts.rowIds.data + place * 8, rowId);
+                    }
+                }
+            }
+            None => {}
+        }
+        me.seconds = None;
+    }
+
+    pub func hasConflicts(): bool { return this.firsts != None; }
+
+    pub func conflictCount(): int {
+        match (this.firsts) {
+            Some(rows) => { return rows.count; }
+            None => { return 0; }
+        }
+    }
+
+    ## Whether this row of the chunk has a conflict: GetFirstValidity.
+    pub func hasConflict(row: int): bool {
+        match (this.firsts) {
+            Some(rows) => { return rows.places[row] >= 0; }
+            None => { return false; }
+        }
+    }
+
+    ## GetFirstInvalidIndex: the first row with a conflict, or without one, or -1.
+    pub func firstRow(count: int, withConflict: bool): int {
+        for (i in 0..count) {
+            if (this.hasConflict(i) == withConflict) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    ## The ids of the rows in the table, by the number of the conflict.
+    pub func rowIds(): Vector {
+        match (this.firsts) {
+            Some(rows) => { return rows.rowIds; }
+            None => { throw InternalException("There are no conflicts"); }
+        }
+    }
+
+    ## GetInvertedSel: the rows of the chunk, by the number of the conflict.
+    pub func conflictRows(): SelectionVector {
+        match (this.firsts) {
+            Some(rows) => { return rows.rows; }
+            None => { throw InternalException("There are no conflicts"); }
+        }
+    }
+}

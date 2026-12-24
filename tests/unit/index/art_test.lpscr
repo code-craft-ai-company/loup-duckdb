@@ -1,0 +1,504 @@
+@mode(host.scripted)
+
+# The adaptive radix tree (E17.4 to E17.12), against the reference build. art_steps.tsv has what a C++ program got that
+# does the same steps with random numbers on trees over nine kinds of columns: after each step what it gave, a hash of
+# all nodes with their places in the buffers, the segments and KiB of each allocator, and the results of six scans.
+
+from catalog.duck_catalog import (AttachedDatabaseBase);
+from common.allocator import (defaultAllocator);
+from common.engine_enums import (INDEX_APPEND_MODE_DEFAULT);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, INDEX_CONSTRAINT_TYPE_NONE, INDEX_CONSTRAINT_TYPE_UNIQUE,
+    LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_HUGEINT,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_VARCHAR);
+from common.local_file_system import (createLocalFileSystem);
+from common.numeric import (addWrap, mulWrap, uint64ToString);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.value import (booleanValue, integerValue, nullValue, realValue, Value, varcharValue);
+from common.types.vector import (Vector);
+from debug.assert import (expectEq);
+from execution.index.art.art import (rowIdKeysOf, Art, ArtScanState);
+from execution.index.art.iterator import (RowIdSet);
+from execution.index.art.node import (ArtMemory, hasNode, LEAF_NEXT, LEAF_ROW_IDS, nextByte, nextChild, nextChildByte,
+    nextChildPlace, NODE_TYPE_7_LEAF, NODE_TYPE_LEAF, NODE_TYPE_LEAF_INLINED, NODE_TYPE_PREFIX, nodeType);
+from execution.index.bound_index import (IndexAppendInfo);
+from os.memory import (load64, load8, store64);
+from os.threads import (hasThreads);
+from parser.named_expressions import (NamedValues);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from row_samples import (textOfFile);
+from storage.arena_allocator import (ArenaAllocator);
+from storage.buffer.block_handle import (BlockManager, InMemoryBlockManager);
+from storage.buffer.buffer_pool import (BufferPool);
+from storage.standard_buffer_manager import (StandardBufferManager);
+from storage.storage_info import (DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+
+const FILE: string = "tests/unit/index/art_steps.tsv";
+const UNLIMITED: int = 1099511627776;
+const KIND_COUNT: int = 9;
+
+class TestDatabase : AttachedDatabaseBase {
+    pub func constructor() { super(); }
+
+    pub override func nextOid(): int { return 0; }
+}
+
+class Numbers {
+    var x: int;
+
+    pub func constructor(seed: int) { this.x = seed; }
+
+    pub safe func below(n: int): int {
+        let me = this;
+        me.x = (me.x * 1103515245 + 12345) % 2147483648;
+        return me.x / 65536 % n;
+    }
+}
+
+class Hash {
+    pub var h: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func add(v: int) { let me = this; me.h = addWrap(mulWrap(me.h, 31), v); }
+}
+
+## Every node, its bytes and its children.
+func walk(memory: ArtMemory, node: int, hash: Hash) {
+    hash.add(node);
+    let kind = nodeType(node);
+    if (kind == NODE_TYPE_LEAF_INLINED) {
+        return;
+    }
+    if (kind == NODE_TYPE_PREFIX) {
+        let a = memory.at(node, false);
+        let count = load8(a + memory.prefixCount);
+        hash.add(count);
+        for (i in 0..count) {
+            hash.add(load8(a + i));
+        }
+        walk(memory, load64(a + memory.prefixCount + 1), hash);
+        return;
+    }
+    if (kind == NODE_TYPE_LEAF) {
+        var next = node;
+        while (hasNode(next)) {
+            let a = memory.at(next, false);
+            hash.add(load8(a));
+            for (i in 0..load8(a)) {
+                hash.add(load64(a + LEAF_ROW_IDS + i * 8));
+            }
+            next = load64(a + LEAF_NEXT);
+            hash.add(next);
+        }
+        return;
+    }
+    var byte = 0;
+    while (byte < 256) {
+        if (kind >= NODE_TYPE_7_LEAF) {
+            byte = nextByte(memory, node, byte);
+            if (byte < 0) {
+                return;
+            }
+            hash.add(byte);
+        } else {
+            let next = nextChild(memory, node, byte);
+            if (next == 0) {
+                return;
+            }
+            byte = nextChildByte(next);
+            hash.add(byte);
+            walk(memory, load64(nextChildPlace(next)), hash);
+        }
+        byte = byte + 1;
+    }
+}
+
+class Rows {
+    ## -1 for NULL.
+    pub var keys: list[int] = [];
+    pub var ids: list[int] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(key: int, id: int) {
+        let me = this;
+        me.keys.push(key);
+        me.ids.push(id);
+    }
+
+    ## Takes out one row; the last one comes to its place.
+    pub safe func take(place: int, out: Rows) {
+        let me = this;
+        out.add(me.keys[place], me.ids[place]);
+        let last = me.keys.length() - 1;
+        me.keys[place] = me.keys[last];
+        me.ids[place] = me.ids[last];
+        me.keys.pop();
+        me.ids.pop();
+    }
+
+    pub func count(): int { return this.keys.length(); }
+
+    pub func addTo(other: Rows, withNulls: bool) {
+        for (i in 0..this.count()) {
+            if (withNulls or this.keys[i] >= 0) {
+                other.add(this.keys[i], this.ids[i]);
+            }
+        }
+    }
+
+    ## By the key and the id, without those that are NULL.
+    pub func sorted(): Rows {
+        var all: list[int] = [];
+        for (i in 0..this.count()) {
+            if (this.keys[i] >= 0) {
+                all.push((this.keys[i] << 40) | this.ids[i]);
+            }
+        }
+        all.sort(func(a: int, b: int): int { return if (a < b) { -1 } else { 1 }; });
+        let out = Rows();
+        for (one in all) {
+            out.add(one >> 40, one & ((1 << 40) - 1));
+        }
+        return out;
+    }
+}
+
+func typesOf(kind: int): list[LogicalType] {
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    if (kind == 2 or kind == 5) {
+        return [text];
+    }
+    if (kind == 3) {
+        return [LogicalType(LOGICAL_TYPE_ID_INTEGER), text];
+    }
+    if (kind == 6) {
+        return [LogicalType(LOGICAL_TYPE_ID_DOUBLE)];
+    }
+    if (kind == 7) {
+        return [LogicalType(LOGICAL_TYPE_ID_HUGEINT)];
+    }
+    if (kind == 8) {
+        return [LogicalType(LOGICAL_TYPE_ID_FLOAT)];
+    }
+    return [bigint];
+}
+
+func valueOf(kind: int, column: int, n: int): Value {
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    if (kind == 1) {
+        return integerValue(bigint, n * 7919 - 1000000);
+    }
+    if (kind == 2) {
+        return varcharValue("k" + n.to_string() + if (n % 5 == 0) { "\u{0}x" } else { "" }
+            + if (n % 7 == 0) { "\u{1}" } else { "" });
+    }
+    if (kind == 3) {
+        if (column == 0) {
+            return integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), n % 20 - 10);
+        }
+        return varcharValue("v" + (n / 20).to_string());
+    }
+    if (kind == 5) {
+        return varcharValue("a common beginning of text that is longer than a prefix can be " + n.to_string()
+            + " and more");
+    }
+    if (kind == 6) {
+        return realValue(LogicalType(LOGICAL_TYPE_ID_DOUBLE), ((n - 500) as float) * 0.25);
+    }
+    if (kind == 7) {
+        return integerValue(LogicalType(LOGICAL_TYPE_ID_HUGEINT), n * 12345678901, n - 300);
+    }
+    if (kind == 8) {
+        return realValue(LogicalType(LOGICAL_TYPE_ID_FLOAT), ((n - 100) as float) * 0.5);
+    }
+    return integerValue(bigint, n);
+}
+
+class Steps {
+    let kind: int;
+    let types: list[LogicalType];
+    let isUnique: bool;
+    let range: int;
+    let appendMax: int;
+    let blocks: BlockManager;
+    let database: TestDatabase;
+    let numbers: Numbers;
+    var lastId: int = 0;
+    let live: Rows;
+    var isOld: bool = false;
+    let tree: Art;
+
+    pub func constructor(kind: int, blocks: BlockManager, database: TestDatabase) {
+        let ranges: list[int] = [3000, 32000, 2000, 6000, 5, 3000, 1000, 600, 200];
+        let sizes: list[int] = [300, 40, 300, 300, 600, 20, 300, 200, 300];
+        this.kind = kind;
+        this.types = typesOf(kind);
+        this.isUnique = kind == 1 or kind == 5;
+        this.range = ranges[kind];
+        this.appendMax = sizes[kind];
+        this.blocks = blocks;
+        this.database = database;
+        this.numbers = Numbers(kind + 1);
+        this.live = Rows();
+        this.tree = makeTree(this.types, this.isUnique, blocks, database);
+    }
+
+    func other(): Art { return makeTree(this.types, this.isUnique, this.blocks, this.database); }
+
+    safe func newRows(count: int): Rows {
+        let me = this;
+        let out = Rows();
+        for (i in 0..count) {
+            var key = me.numbers.below(me.range);
+            if (me.numbers.below(20) == 0) {
+                key = -1;
+            }
+            let b = me.numbers.below(100);
+            let a = me.numbers.below(3);
+            me.lastId = me.lastId + 1 + a * b;
+            out.add(key, me.lastId);
+        }
+        return out;
+    }
+
+    func chunkOf(rows: Rows): DataChunk {
+        let chunk = DataChunk();
+        safe {
+            chunk.initialize(this.types);
+            for (i in 0..rows.count()) {
+                for (c in 0..this.types.length()) {
+                    let key = rows.keys[i];
+                    let value = if (key < 0) { nullValue(this.types[c]) } else { valueOf(this.kind, c, key) };
+                    chunk.setValue(c, i, value);
+                }
+            }
+            chunk.setCardinality(rows.count());
+        }
+        return chunk;
+    }
+
+    func idsOf(rows: Rows): Vector {
+        let ids = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        for (i in 0..rows.count()) {
+            store64(ids.data + i * 8, rows.ids[i]);
+        }
+        return ids;
+    }
+
+    ## One step, as the line of the file has it.
+    pub safe func step(number: int): string {
+        let me = this;
+        let numbers = me.numbers;
+        let tree = me.tree;
+        let op = numbers.below(12);
+        var out = me.kind.to_string() + "\t" + number.to_string() + "\t" + op.to_string() + "\t";
+        if (op < 5) {
+            let rows = me.newRows(1 + numbers.below(me.appendMax));
+            let error = tree.append(me.chunkOf(rows), me.idsOf(rows), IndexAppendInfo());
+            if (error.hasError) {
+                out = out + error.message;
+            } else {
+                out = out + "ok";
+                rows.addTo(me.live, true);
+            }
+        } else if (op < 8) {
+            let rows = Rows();
+            var count = 1 + numbers.below(me.appendMax + 200);
+            if (count > me.live.count()) {
+                count = me.live.count();
+            }
+            for (i in 0..count) {
+                me.live.take(numbers.below(me.live.count()), rows);
+            }
+            if (numbers.below(4) == 0) {
+                rows.add(numbers.below(me.range), 1000000000);
+            }
+            let deleted = selectionWithRoom(2048);
+            let rest = selectionWithRoom(2048);
+            let done = tree.tryDelete(me.chunkOf(rows), me.idsOf(rows), Some(deleted), Some(rest));
+            out = out + done.to_string() + " of " + rows.count().to_string();
+        } else if (op == 8) {
+            tree.vacuum();
+            out = out + "vacuum";
+        } else if (op == 9) {
+            var options: list[NamedValues] = [];
+            if (numbers.below(4) > 0) {
+                let option = NamedValues("v1_0_0_storage", [booleanValue(false)]);
+                options.push(option);
+            } else {
+                me.isOld = true;
+            }
+            let info = tree.serializeToLog(options);
+            out = out + info.buffers.length().to_string();
+            for (a in info.allocators) {
+                out = out + " " + a.segmentSize.to_string() + ":";
+                for (i in 0..a.bufferIds.length()) {
+                    out = out + a.bufferIds[i].to_string() + "/" + a.segmentCounts[i].to_string() + "/"
+                        + a.allocationSizes[i].to_string() + ",";
+                }
+                for (id in a.buffersWithFreeSpace) {
+                    out = out + id.to_string() + ";";
+                }
+            }
+        } else {
+            out = out + me.combine(op);
+        }
+        let hash = Hash();
+        let root = load64(tree.memory.root);
+        hash.add(if (hasNode(root)) { 1 } else { 0 });
+        if (hasNode(root)) {
+            walk(tree.memory, root, hash);
+        }
+        out = out + "\t" + uint64ToString(hash.h) + "\t";
+        for (allocator in tree.memory.allocators.items) {
+            out = out + allocator.segmentCount.to_string() + " " + (allocator.inMemorySize() / 1024).to_string() + " ";
+        }
+        out = out + "\t";
+        if (me.types.length() == 1) {
+            for (i in 0..6) {
+                out = out + me.scanOnce(i);
+            }
+        }
+        return out;
+    }
+
+    ## Another tree comes into this one.
+    safe func combine(op: int): string {
+        let me = this;
+        let numbers = me.numbers;
+        let tree = me.tree;
+        let drawn = me.newRows(1 + numbers.below(me.appendMax));
+        let isSorted = me.types.length() == 1 and me.kind != 2 and me.kind != 5 and numbers.below(2) == 0;
+        let rows: Rows = if (isSorted) { drawn.sorted() } else { drawn };
+        let chunk = me.chunkOf(rows);
+        let ids = me.idsOf(rows);
+        if (isSorted and rows.count() == 0) {
+            return "none";
+        }
+        if (isSorted and not me.isUnique) {
+            let part = Art("ix", INDEX_CONSTRAINT_TYPE_NONE, [0], me.blocks, tree.expressions, me.database,
+                Some(tree.memory.allocators));
+            part.memory.setPrefixCount(tree.memory.prefixCount);
+            let arena = ArenaAllocator(defaultAllocator());
+            let keys = tree.keysOf(arena, chunk);
+            let idKeys = rowIdKeysOf(arena, ids, rows.count());
+            let isBuilt = part.build(keys, idKeys, rows.count());
+            let isMerged = tree.mergeIndex(part);
+            rows.addTo(me.live, true);
+            return if (isBuilt) { "built" } else { "conflict" } + if (isMerged) { " merged" } else { " conflict" };
+        }
+        let other = me.other();
+        let error = other.append(chunk, ids, IndexAppendInfo());
+        if (error.hasError) {
+            return error.message;
+        }
+        if (not me.isOld and not me.isUnique and op == 10) {
+            let isMerged = tree.mergeIndex(other);
+            rows.addTo(me.live, true);
+            return if (isMerged) { "merged" } else { "conflict" };
+        }
+        let conflict = tree.insertAll(other, INDEX_APPEND_MODE_DEFAULT);
+        if (conflict.hasError) {
+            return conflict.message;
+        }
+        if (numbers.below(2) == 0) {
+            tree.removeAll(other);
+            return "inserted removed";
+        }
+        rows.addTo(me.live, false);
+        return "inserted";
+    }
+
+    safe func scanOnce(number: int): string {
+        let me = this;
+        let numbers = me.numbers;
+        let low = valueOf(me.kind, 0, numbers.below(me.range));
+        let high = valueOf(me.kind, 0, numbers.below(me.range));
+        let maxCount = 1 + numbers.below(500);
+        let state = ArtScanState();
+        if (number < 5) {
+            let comparisons: list[int] = [EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+                EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+                EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO];
+            state.add(low, comparisons[number]);
+        } else {
+            let isLowInclusive = numbers.below(2) != 0;
+            let isHighInclusive = numbers.below(2) != 0;
+            state.add(low, if (isLowInclusive) { EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO } else {
+                EXPRESSION_TYPE_COMPARE_GREATERTHAN
+            });
+            state.add(high, if (isHighInclusive) { EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO } else {
+                EXPRESSION_TYPE_COMPARE_LESSTHAN
+            });
+        }
+        let found = RowIdSet();
+        let isComplete = me.tree.scan(state, maxCount, found);
+        let hash = Hash();
+        let ids = found.sorted();
+        for (id in ids) {
+            hash.add(id);
+        }
+        return if (isComplete) { "1 " } else { "0 " } + ids.length().to_string() + " " + uint64ToString(hash.h) + " ";
+    }
+
+    pub func close() { this.tree.resetStorage(); }
+}
+
+func makeTree(types: list[LogicalType], isUnique: bool, blocks: BlockManager, database: TestDatabase): Art {
+    var expressions: list[Expression] = [];
+    var ids: list[int] = [];
+    for (i in 0..types.length()) {
+        let column: Expression = BoundColumnRefExpression("", types[i], ColumnBinding(0, i));
+        expressions.push(column);
+        ids.push(i);
+    }
+    return Art("ix", if (isUnique) { INDEX_CONSTRAINT_TYPE_UNIQUE } else { INDEX_CONSTRAINT_TYPE_NONE }, ids, blocks,
+        expressions, database);
+}
+
+@test
+func test_steps(): void {
+    let lines = textOfFile(FILE, 200000).split("\n");
+    let buffers = StandardBufferManager(BufferPool(UNLIMITED), createLocalFileSystem());
+    let blocks = InMemoryBlockManager(buffers, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_SIZE);
+    let database = TestDatabase();
+    var steps: Steps? = None;
+    var kind = -1;
+    var number = 0;
+    var bad = 0;
+    for (line in lines) {
+        if (line == "") {
+            continue;
+        }
+        let fields = line.split("\t");
+        if (fields[0].to_int() != kind) {
+            kind = kind + 1;
+            number = 0;
+            match (steps) {
+                Some(before) => { before.close(); }
+                None => {}
+            }
+            steps = Some(Steps(kind, blocks, database));
+        }
+        # the interpreter does a few steps of each kind
+        if (hasThreads() or number < 4) {
+            let got = steps!.step(number);
+            if (got != line and bad < 5) {
+                bad = bad + 1;
+                print("wanted " + line);
+                print("got    " + got);
+            }
+        }
+        number = number + 1;
+    }
+    expectEq(kind, KIND_COUNT - 1, "kinds");
+    expectEq(bad, 0, "lines that differ");
+}

@@ -5,17 +5,24 @@
 # Upstream: src/transaction/{undo_buffer,commit_state,cleanup_state,rollback_state}.cpp and their headers,
 # src/include/duckdb/common/enums/undo_flags.hpp. Upstream keeps the entries in the memory of blocks and tells them
 # apart by their UndoFlags; here they are objects, and only updates have their values in such blocks.
-# Not ported here yet: what goes out of the indexes (E16), and the entry of ATTACH (E24).
+# Not ported here yet: the entry of ATTACH (E24).
 
 from catalog.catalog_entry import (CatalogEntry);
 from catalog.catalog_entry.dependency.dependency_entry import (DependencyEntry);
+from catalog.catalog_entry.duck_index_entry import (DuckIndexEntry);
 from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
 from common.constants import (NOT_DELETED_ID);
-from common.enum_util import (CATALOG_TYPE_DELETED_ENTRY, CATALOG_TYPE_DEPENDENCY_ENTRY, CATALOG_TYPE_TABLE_ENTRY);
-from common.exception import (TransactionException);
+from common.enum_util import (CATALOG_TYPE_DELETED_ENTRY, CATALOG_TYPE_DEPENDENCY_ENTRY, CATALOG_TYPE_INDEX_ENTRY,
+    CATALOG_TYPE_TABLE_ENTRY);
+from common.error_data import (errorOf);
+from common.exception import (FatalException, TransactionException);
+from os.memory import (store64);
 from parser.parsed_data.alter_info import (AlterInfo);
+from platform.allocator import (allocateBytes, freeBytes);
 from storage.table.commit_drop_state import (CommitDropState);
 from storage.table.data_table_info import (StoredTable);
+from storage.table.index_changes import (INDEX_REMOVAL_DELETED_ROWS_IN_USE, INDEX_REMOVAL_MAIN_INDEX,
+    INDEX_REMOVAL_MAIN_INDEX_ONLY, INDEX_REMOVAL_REVERT_MAIN_INDEX, INDEX_REMOVAL_REVERT_MAIN_INDEX_ONLY);
 from transaction.delete_info import (AppendInfo, DeleteInfo);
 from transaction.transaction_data import (StorageTransaction);
 from transaction.update_info import (UpdateInfo, UpdateTarget);
@@ -40,8 +47,11 @@ pub class CommitInfo {
     pub let commitId: int;
     pub let startTime: int;
     pub let dropped: CommitDropState;
+    ## Upstream: ActiveTransactionState
+    pub let hasOthers: bool;
 
-    pub func constructor(commitId: int, startTime: int, dropped: CommitDropState) {
+    pub func constructor(commitId: int, startTime: int, dropped: CommitDropState, hasOthers: bool) {
+        this.hasOthers = hasOthers;
         this.commitId = commitId;
         this.startTime = startTime;
         this.dropped = dropped;
@@ -65,13 +75,13 @@ pub abstract class UndoEntry {
     pub abstract func commit(info: CommitInfo);
 
     ## CommitState::RevertCommit: the version is that of the open transaction again.
-    pub abstract func revertCommit(transaction: StorageTransaction, transactionId: int);
+    pub abstract func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool);
 
     ## RollbackState::RollbackEntry
     pub abstract func rollback(transaction: StorageTransaction);
 
     ## CleanupState::CleanupEntry: all transactions that are open see the change.
-    pub abstract func cleanup(lowestActive: int);
+    pub abstract func cleanup(lowestActive: int, hasOthers: bool);
 
     pub abstract func describe(properties: UndoBufferProperties);
 
@@ -93,7 +103,15 @@ class CatalogUndo : UndoEntry {
     ## CommitEntryDrop: gives up the blocks that only the old version has.
     func dropBlocks(newer: CatalogEntry, info: CommitInfo) {
         let old = this.entry;
-        if (old.temporary or newer.temporary or old.entryType != CATALOG_TYPE_TABLE_ENTRY) {
+        if (old.temporary or newer.temporary) {
+            return;
+        }
+        if (old.entryType == CATALOG_TYPE_INDEX_ENTRY and newer.entryType == CATALOG_TYPE_DELETED_ENTRY) {
+            let index: DuckIndexEntry = old as DuckIndexEntry;
+            index.commitDrop(info.dropped);
+            return;
+        }
+        if (old.entryType != CATALOG_TYPE_TABLE_ENTRY) {
             return;
         }
         let table: StoredTableEntry = old as StoredTableEntry;
@@ -141,7 +159,7 @@ class CatalogUndo : UndoEntry {
         this.dropBlocks(newer, info);
     }
 
-    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool) {
         let old = this.entry;
         let newer = old.getParent()!;
         let set = old.set!;
@@ -157,7 +175,7 @@ class CatalogUndo : UndoEntry {
         set.undo(old);
     }
 
-    pub override func cleanup(lowestActive: int) {
+    pub override func cleanup(lowestActive: int, hasOthers: bool) {
         let old = this.entry;
         let set = old.set!;
         set.cleanupEntry(old);
@@ -169,6 +187,9 @@ class CatalogUndo : UndoEntry {
         let newer = this.entry.getParent()!;
         if (newer.entryType == CATALOG_TYPE_DELETED_ENTRY) {
             out.hasDroppedEntries = true;
+        } else if (newer.entryType == CATALOG_TYPE_INDEX_ENTRY) {
+            let index: DuckIndexEntry = newer as DuckIndexEntry;
+            out.addSize(index.initialSize);
         }
     }
 
@@ -190,7 +211,7 @@ class AppendUndo : UndoEntry {
         table.commitAppend(info.commitId, this.info.startRow, this.info.count);
     }
 
-    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool) {
         this.rollback(transaction);
     }
 
@@ -199,7 +220,7 @@ class AppendUndo : UndoEntry {
         table.revertAppend(transaction, this.info.startRow, this.info.count);
     }
 
-    pub override func cleanup(lowestActive: int) {
+    pub override func cleanup(lowestActive: int, hasOthers: bool) {
         let table = this.info.table;
         table.cleanupAppend(lowestActive, this.info.startRow, this.info.count);
     }
@@ -226,15 +247,45 @@ class DeleteUndo : UndoEntry {
     pub override func commit(info: CommitInfo) {
         verifyTable(this.info.table);
         this.setVersion(info.commitId);
+        this.changeIndexes(if (info.hasOthers) { INDEX_REMOVAL_MAIN_INDEX } else { INDEX_REMOVAL_MAIN_INDEX_ONLY });
     }
 
-    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+    ## IndexDataRemover::PushDelete
+    func changeIndexes(kind: int) {
+        let table = this.info.table;
+        let count = this.info.count;
+        if (count == 0 or not table.info.hasIndexes()) {
+            return;
+        }
+        let ids = allocateBytes(8 * count);
+        try {
+            for (i in 0..count) {
+                store64(ids + 8 * i, this.info.rowId(i));
+            }
+            table.removeFromIndexes(ids, count, kind, table.info.database.activeCheckpoint());
+        } catch (Exception as e) {
+            # the index is not as it should be now
+            throw FatalException(errorOf(e).message);
+        } finally {
+            freeBytes(ids, 8 * count);
+        }
+    }
+
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool) {
         this.setVersion(transactionId);
+        this.changeIndexes(if (hasOthers) { INDEX_REMOVAL_REVERT_MAIN_INDEX } else {
+            INDEX_REMOVAL_REVERT_MAIN_INDEX_ONLY
+        });
     }
 
     pub override func rollback(transaction: StorageTransaction) { this.setVersion(NOT_DELETED_ID); }
 
-    pub override func cleanup(lowestActive: int) {}
+    ## CleanupDelete
+    pub override func cleanup(lowestActive: int, hasOthers: bool) {
+        if (hasOthers) {
+            this.changeIndexes(INDEX_REMOVAL_DELETED_ROWS_IN_USE);
+        }
+    }
 
     pub override safe func describe(properties: UndoBufferProperties) {
         let out = properties;
@@ -268,13 +319,13 @@ class UpdateUndo : UndoEntry {
         this.info.version.store(info.commitId);
     }
 
-    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool) {
         this.info.version.store(transactionId);
     }
 
     pub override func rollback(transaction: StorageTransaction) { this.target.rollbackUpdate(this.info); }
 
-    pub override func cleanup(lowestActive: int) { this.target.cleanupUpdate(this.info); }
+    pub override func cleanup(lowestActive: int, hasOthers: bool) { this.target.cleanupUpdate(this.info); }
 
     pub override safe func describe(properties: UndoBufferProperties) { let out = properties; out.hasUpdates = true; }
 
@@ -301,9 +352,9 @@ class SequenceUndo : UndoEntry {
     }
 
     pub override func commit(info: CommitInfo) {}
-    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {}
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int, hasOthers: bool) {}
     pub override func rollback(transaction: StorageTransaction) {}
-    pub override func cleanup(lowestActive: int) {}
+    pub override func cleanup(lowestActive: int, hasOthers: bool) {}
     pub override func describe(properties: UndoBufferProperties) {}
 
     pub override func writeToLog(state: WalWriteState) {
@@ -315,6 +366,8 @@ pub class UndoBuffer {
     var entries: list[UndoEntry] = [];
     ## How many of them the commit has got to.
     var committed: int = 0;
+    ## active_transaction_state: whether others were at work when it was committed.
+    var hasOthers: bool = true;
 
     pub func constructor() {}
 
@@ -384,6 +437,7 @@ pub class UndoBuffer {
     pub safe func commit(info: CommitInfo) {
         let me = this;
         me.committed = 0;
+        me.hasOthers = info.hasOthers;
         while (me.committed < me.entries.length()) {
             let entry = me.entries[me.committed];
             entry.commit(info);
@@ -395,7 +449,7 @@ pub class UndoBuffer {
     pub func revertCommit(transaction: StorageTransaction, transactionId: int) {
         for (i in 0..this.committed) {
             let entry = this.entries[i];
-            entry.revertCommit(transaction, transactionId);
+            entry.revertCommit(transaction, transactionId, this.hasOthers);
         }
     }
 
@@ -412,7 +466,7 @@ pub class UndoBuffer {
     pub func cleanup(lowestActive: int) {
         for (i in 0..this.entries.length()) {
             let entry = this.entries[i];
-            entry.cleanup(lowestActive);
+            entry.cleanup(lowestActive, this.hasOthers);
         }
     }
 

@@ -1,0 +1,383 @@
+@mode(host.dual)
+
+# approx_top_k: about the k values that come most often.
+# Upstream: extension/core_functions/aggregate/holistic/approx_top_k.cpp ("A parallel space saving algorithm for
+# frequent items and the Hurwitz zeta distribution", arXiv:1401.0702, with the filter of "Estimating Top-k Destinations
+# in Data Streams").
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_UNKNOWN,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InvalidInputException, NotImplementedException, ParameterNotResolvedException);
+from common.numeric import (nextPowerOfTwo);
+from common.types.logical_type import (listType, LogicalType, PHYSICAL_TYPE_VARCHAR);
+from common.types.string_type import (hashStringT, isInlined, setString, stringData, stringsEqual, stringSize);
+from common.types.vector import (flatSetNull, listBuffer, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from extension.core_functions.aggregate.nested.histogram_map import (HISTOGRAM_KEYS_SORT, HISTOGRAM_KEYS_USUAL,
+    HistogramKeys);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction);
+from function.aggregate_state import (StateFunctions);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.arena_allocator import (ArenaAllocator);
+
+const MAX_APPROX_K: int = 1000000;
+## How many values are watched for each one that is wanted, and how large the filter is.
+const MONITORED_VALUES_RATIO: int = 3;
+const FILTER_RATIO: int = 8;
+
+# InternalApproxTopKState, whose address (or 0) is the state of the aggregate; 8 bytes each: k, for how many values
+# there is room, how many there are, and the places of the values, of their order (from the highest count to the
+# lowest), of the buckets by which a value is found, and of the filter.
+const K: int = 0;
+const ROOM: int = 8;
+const SIZE: int = 16;
+const STORED: int = 24;
+const ORDER: int = 32;
+const BUCKETS: int = 40;
+const BUCKET_COUNT: int = 48;
+const FILTER: int = 56;
+const FILTER_SIZE: int = 64;
+const TOP_SIZE: int = 72;
+
+# ApproxTopKValue, 8 bytes each: the count, the place in the order, the hash, the next value of the bucket; a string_t;
+# and memory for its text and how much that is.
+const COUNT: int = 0;
+const PLACE: int = 8;
+const HASH: int = 16;
+const NEXT: int = 24;
+const TEXT: int = 32;
+const MEMORY: int = 48;
+const MEMORY_SIZE: int = 56;
+const VALUE_SIZE: int = 64;
+
+func zeroBytes(size: int): int {
+    let out = allocateBytes(size);
+    fillMemory(out, 0, size);
+    return out;
+}
+
+func createTop(k: int): int {
+    let top = zeroBytes(TOP_SIZE);
+    let room = k * MONITORED_VALUES_RATIO;
+    let bucketCount = nextPowerOfTwo(room);
+    let filterSize = nextPowerOfTwo(room * FILTER_RATIO);
+    store64(top + K, k);
+    store64(top + ROOM, room);
+    store64(top + STORED, zeroBytes(room * VALUE_SIZE));
+    store64(top + ORDER, zeroBytes(room * 8));
+    store64(top + BUCKETS, zeroBytes(bucketCount * 8));
+    store64(top + BUCKET_COUNT, bucketCount);
+    store64(top + FILTER, zeroBytes(filterSize * 8));
+    store64(top + FILTER_SIZE, filterSize);
+    return top;
+}
+
+func freeTop(top: int) {
+    freeBytes(load64(top + STORED), load64(top + ROOM) * VALUE_SIZE);
+    freeBytes(load64(top + ORDER), load64(top + ROOM) * 8);
+    freeBytes(load64(top + BUCKETS), load64(top + BUCKET_COUNT) * 8);
+    freeBytes(load64(top + FILTER), load64(top + FILTER_SIZE) * 8);
+    freeBytes(top, TOP_SIZE);
+}
+
+## The value at a place of the order.
+func valueAt(top: int, place: int): int { return load64(load64(top + ORDER) + place * 8); }
+
+func lowestCount(top: int): int { return load64(valueAt(top, load64(top + SIZE) - 1) + COUNT); }
+
+func filterAt(top: int, hash: int): int { return load64(top + FILTER) + (hash & (load64(top + FILTER_SIZE) - 1)) * 8; }
+
+func bucketAt(top: int, hash: int): int {
+    return load64(top + BUCKETS) + (hash & (load64(top + BUCKET_COUNT) - 1)) * 8;
+}
+
+func findValue(top: int, text: int, hash: int): int {
+    var value = load64(bucketAt(top, hash));
+    while (value != 0) {
+        if (load64(value + HASH) == hash and stringsEqual(value + TEXT, text)) {
+            return value;
+        }
+        value = load64(value + NEXT);
+    }
+    return 0;
+}
+
+func forgetValue(top: int, value: int) {
+    var place = bucketAt(top, load64(value + HASH));
+    while (load64(place) != value) {
+        place = load64(place) + NEXT;
+    }
+    store64(place, load64(value + NEXT));
+}
+
+## CopyValue
+func storeText(value: int, text: int, hash: int, arena: ArenaAllocator) {
+    store64(value + HASH, hash);
+    if (isInlined(text)) {
+        copyMemory(value + TEXT, text, 16);
+        return;
+    }
+    let size = stringSize(text);
+    if (size > load64(value + MEMORY_SIZE)) {
+        let room = nextPowerOfTwo(size);
+        let memory = arena;
+        safe {
+            store64(value + MEMORY, memory.allocate(room));
+        }
+        store64(value + MEMORY_SIZE, room);
+    }
+    copyMemory(load64(value + MEMORY), stringData(text), size);
+    setString(value + TEXT, load64(value + MEMORY), size);
+}
+
+## IncrementCount: a value goes before those with a lower count.
+func increment(top: int, value: int, by: int) {
+    let count = load64(value + COUNT) + by;
+    store64(value + COUNT, count);
+    let order = load64(top + ORDER);
+    var place = load64(value + PLACE);
+    while (place > 0) {
+        let before = load64(order + place * 8 - 8);
+        if (count <= load64(before + COUNT)) {
+            break;
+        }
+        store64(order + place * 8, before);
+        store64(before + PLACE, place);
+        place = place - 1;
+    }
+    store64(order + place * 8, value);
+    store64(value + PLACE, place);
+}
+
+## InsertOrReplaceEntry
+func insertValue(top: int, text: int, hash: int, by: int, arena: ArenaAllocator) {
+    let size = load64(top + SIZE);
+    if (size < load64(top + ROOM)) {
+        let added = load64(top + STORED) + size * VALUE_SIZE;
+        store64(added + PLACE, size);
+        store64(load64(top + ORDER) + size * 8, added);
+        store64(top + SIZE, size + 1);
+    }
+    let value = valueAt(top, load64(top + SIZE) - 1);
+    let lowest = load64(value + COUNT);
+    if (lowest > 0) {
+        # a value is only watched once its number in the filter reaches the lowest count
+        let seen = filterAt(top, hash);
+        if (load64(seen) + by < lowest) {
+            store64(seen, load64(seen) + by);
+            return;
+        }
+        store64(filterAt(top, load64(value + HASH)), lowest);
+        forgetValue(top, value);
+    }
+    storeText(value, text, hash, arena);
+    let bucket = bucketAt(top, hash);
+    store64(value + NEXT, load64(bucket));
+    store64(bucket, value);
+    increment(top, value, by);
+}
+
+func combineTops(source: int, target: int, arena: ArenaAllocator) {
+    let lowestOfSource = lowestCount(source);
+    var lowestOfTarget = 0;
+    if (load64(target + SIZE) > 0) {
+        if (load64(source + K) != load64(target + K)) {
+            throw NotImplementedException("Approx Top K - cannot combine approx_top_K with different k values. "
+                + "K values must be the same for all entries within the same group");
+        }
+        lowestOfTarget = lowestCount(target);
+    }
+    for (i in 0..load64(target + SIZE)) {
+        let value = valueAt(target, i);
+        let its = findValue(source, value + TEXT, load64(value + HASH));
+        increment(target, value, if (its != 0) { load64(its + COUNT) } else { lowestOfSource });
+    }
+    for (i in 0..load64(source + SIZE)) {
+        let value = valueAt(source, i);
+        let hash = load64(value + HASH);
+        if (findValue(target, value + TEXT, hash) != 0) {
+            continue;
+        }
+        var by = load64(value + COUNT) + lowestOfTarget;
+        if (load64(target + SIZE) >= load64(target + ROOM)) {
+            let lowest = lowestCount(target);
+            if (by <= lowest) {
+                continue;
+            }
+            by = by - lowest;
+        }
+        insertValue(target, value + TEXT, hash, by, arena);
+    }
+    let its = load64(source + FILTER);
+    let mine = load64(target + FILTER);
+    for (i in 0..load64(source + FILTER_SIZE)) {
+        store64(mine + i * 8, load64(mine + i * 8) + load64(its + i * 8));
+    }
+}
+
+# ---- the function
+
+class ApproxTopKFunctions : StateFunctions {
+    let keys: HistogramKeys;
+
+    pub func constructor(keys: HistogramKeys) {
+        super();
+        this.keys = keys;
+    }
+
+    pub override func initialize(state: int) { store64(state, 0); }
+
+    ## ApproxTopKUpdate: k is that of the first row of a group.
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let input = this.keys.prepared(payload[first], count);
+        let values = input.toUnifiedFormat(count);
+        let places = states.toUnifiedFormat(count);
+        let wanted = payload[first + 1];
+        let wantedRows = wanted.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (not values.isValid(i)) {
+                continue;
+            }
+            let state = load64(places.data + places.index(i) * 8);
+            if (load64(state) == 0) {
+                if (not wantedRows.isValid(i)) {
+                    throw InvalidInputException("Invalid input for approx_top_k: k value cannot be NULL");
+                }
+                store64(state, createTop(checkedK(load64(wantedRows.data + wantedRows.index(i) * 8))));
+            }
+            let top = load64(state);
+            let text = values.data + values.index(i) * 16;
+            let hash = hashStringT(text);
+            let known = findValue(top, text, hash);
+            if (known != 0) {
+                increment(top, known, 1);
+            } else {
+                insertValue(top, text, hash, 1, data.arena);
+            }
+        }
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            let its = load64(load64(source.data + i * 8));
+            let state = load64(target.data + i * 8);
+            if (its != 0) {
+                if (load64(state) == 0) {
+                    store64(state, createTop(load64(its + K)));
+                }
+                combineTops(its, load64(state), data.arena);
+            }
+        }
+    }
+
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        let places = states.toUnifiedFormat(count);
+        let elements = listBuffer(result);
+        var total = elements.size;
+        for (i in 0..count) {
+            total = total + resultSize(load64(places.data + places.index(i) * 8));
+        }
+        elements.reserve(total);
+        var at = elements.size;
+        for (i in 0..count) {
+            let state = load64(places.data + places.index(i) * 8);
+            let size = resultSize(state);
+            if (size == 0) {
+                flatSetNull(result, i + offset);
+                continue;
+            }
+            store64(result.data + (i + offset) * 16, at);
+            store64(result.data + (i + offset) * 16 + 8, size);
+            for (j in 0..size) {
+                this.keys.write(valueAt(load64(state), j) + TEXT, elements.child, at + j);
+            }
+            at = at + size;
+        }
+        elements.setSize(at);
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func destroyAll(states: Vector, data: AggregateInput, count: int) {
+        let places = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            let state = load64(places.data + places.index(i) * 8);
+            if (load64(state) != 0) {
+                freeTop(load64(state));
+                store64(state, 0);
+            }
+        }
+    }
+}
+
+func checkedK(k: int): int {
+    if (k <= 0) {
+        throw InvalidInputException("Invalid input for approx_top_k: k value must be > 0");
+    }
+    if (k >= MAX_APPROX_K) {
+        throw InvalidInputException("Invalid input for approx_top_k: k value must be < " + MAX_APPROX_K.to_string());
+    }
+    return k;
+}
+
+func resultSize(state: int): int {
+    let top = load64(state);
+    if (top == 0) {
+        return 0;
+    }
+    let size = load64(top + SIZE);
+    let k = load64(top + K);
+    return if (size < k) { size } else { k };
+}
+
+class ApproxTopKBody : AggregateBody {
+    let isText: bool;
+
+    pub func constructor(isText: bool) {
+        super(if (isText) { "ApproxTopK string" } else { "ApproxTopK" }, 8);
+        this.isText = isText;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+    pub override func hasSimpleUpdate(): bool { return false; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let keys = HistogramKeys(PHYSICAL_TYPE_VARCHAR, if (this.isText) { HISTOGRAM_KEYS_USUAL }
+            else { HISTOGRAM_KEYS_SORT });
+        return ApproxTopKFunctions(keys);
+    }
+}
+
+class ApproxTopKBinding : AggregateBinding {
+    pub func constructor() { super("ApproxTopKBind"); }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        for (i in 0..arguments.count()) {
+            let argument = arguments.at(i);
+            if (argument.returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+        }
+        let first = arguments.at(0);
+        let t = first.returnType;
+        let changed = function;
+        safe {
+            if (t.id == LOGICAL_TYPE_ID_VARCHAR) {
+                changed.setBody(ApproxTopKBody(true));
+            }
+            changed.setReturnType(listType(t));
+        }
+        return NoFunctionData();
+    }
+}
+
+pub func approxTopKFunction(): AggregateFunction {
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    return AggregateFunction("approx_top_k", [any, LogicalType(LOGICAL_TYPE_ID_BIGINT)], listType(any),
+        ApproxTopKBody(false), Some(ApproxTopKBinding()));
+}

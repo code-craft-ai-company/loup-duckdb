@@ -3,25 +3,30 @@
 # DELETE.
 # Upstream: src/execution/operator/persistent/physical_delete.cpp,
 # src/include/duckdb/execution/operator/persistent/physical_delete.hpp.
-# Not ported here yet: the indexes of what a transaction has deleted (E16).
 
+from catalog.catalog_entry import (ClientContextBase);
 from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
 from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_DELETE_OPERATOR, SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.index_map import (IndexSet);
 from common.types.data_chunk import (DataChunk);
 from common.types.logical_type import (LogicalType);
 from common.types.selection_vector import (selectionWithRoom);
+from common.types.value import (nullValue);
 from common.types.vector import (Vector);
 from execution.operator.persistent.changed_rows import (ChangedRowsState, PhysicalTableChange);
 from execution.physical_operator import (ExecutionContext);
-from execution.physical_operator_states import (LocalSinkState, OperatorSinkInput);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorSinkInput);
 from os.memory import (load64);
+from planner.bound_constraint import (BoundConstraint);
+from storage.constraint_checks import (hasUniqueIndexes);
 from storage.data_table import (DataTable, dataTableOf, TableDeleteState);
+from storage.local_storage import (LocalTableStorage);
 from storage.storage_index import (StorageIndex);
 from storage.table.column_segment import (ColumnFetchState);
 from transaction.duck_transaction import (DuckTransaction, duckTransactionOf);
 
 class DeleteLocalState : LocalSinkState {
-    let hold: TableDeleteState;
+    pub let hold: TableDeleteState;
 
     pub func constructor(hold: TableDeleteState) {
         super();
@@ -39,54 +44,125 @@ func compareDeleted(a: DeletedRow, b: DeletedRow): int {
     return if (a.id < b.id) { -1 } else if (a.id == b.id) { 0 } else { 1 };
 }
 
+class DeleteGlobalState : ChangedRowsState {
+    ## The rows of the transaction, when the keys of deleted rows have to be remembered: others may come with them.
+    pub let local: LocalTableStorage?;
+    ## The columns of those keys.
+    pub var keyColumns: list[int] = [];
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], local: LocalTableStorage?) {
+        super(context, types);
+        this.local = local;
+        match (local) {
+            Some(storage) => {
+                let wanted = IndexSet();
+                let indexes = storage.deleteIndexes.indexes();
+                for (index in indexes) {
+                    if (index.isUnique()) {
+                        for (column in index.columnIds) {
+                            wanted.insert(column);
+                        }
+                    }
+                }
+                this.keyColumns = wanted.items();
+                this.keyColumns.sort(func(a: int, b: int): int { return a - b; });
+            }
+            None => {}
+        }
+    }
+}
+
 pub class PhysicalDelete : PhysicalTableChange {
     pub let table: TableCatalogEntry;
     let storage: DataTable;
     ## The column of what comes in that has the ids of the rows.
     pub let rowIdIndex: int;
 
-    pub func constructor(types: list[LogicalType], table: TableCatalogEntry, rowIdIndex: int,
-        estimatedCardinality: int, returnsRows: bool) {
+    let constraints: list[BoundConstraint];
+
+    pub func constructor(types: list[LogicalType], table: TableCatalogEntry, constraints: list[BoundConstraint],
+        rowIdIndex: int, estimatedCardinality: int, returnsRows: bool) {
         super(PHYSICAL_OPERATOR_TYPE_DELETE_OPERATOR, types, estimatedCardinality, returnsRows);
         this.table = table;
         this.storage = dataTableOf(table);
+        this.constraints = constraints;
         this.rowIdIndex = rowIdIndex;
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        if (not hasUniqueIndexes(this.storage.info.indexes)) {
+            return DeleteGlobalState(context, this.types, None);
+        }
+        this.storage.bindIndexes(context);
+        let transaction = duckTransactionOf(context, this.table.catalog);
+        let state = this.storage.initializeLocalAppend(transaction, this.table, this.constraints, false);
+        return DeleteGlobalState(context, this.types, Some(state.storage));
     }
 
     pub override func parallelSink(): bool { return true; }
 
     pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
         let transaction = duckTransactionOf(context.client, this.table.catalog);
-        return DeleteLocalState(this.storage.initializeDelete(transaction));
+        return DeleteLocalState(this.storage.initializeDelete(transaction, this.table, context.client,
+            this.constraints));
     }
 
-    ## The rows as they were.
-    func fetchRows(transaction: DuckTransaction, ids: Vector, count: int): DataChunk {
+    ## The rows as they were. Without RETURNING only the columns of the keys, and NULL for the others.
+    func fetchRows(transaction: DuckTransaction, ids: Vector, count: int, keyColumns: list[int]): DataChunk {
         let types = this.table.getTypes();
+        var wanted: list[int] = keyColumns;
+        if (this.returnsRows) {
+            wanted = [];
+            for (i in 0..types.length()) {
+                wanted.push(i);
+            }
+        }
         var columns: list[StorageIndex] = [];
-        for (i in 0..types.length()) {
-            columns.push(StorageIndex(i));
+        var fetchedTypes: list[LogicalType] = [];
+        for (column in wanted) {
+            columns.push(StorageIndex(column));
+            fetchedTypes.push(types[column]);
+        }
+        let fetched = DataChunk();
+        fetched.initialize(fetchedTypes);
+        this.storage.fetch(transaction, fetched, columns, ids, count, ColumnFetchState());
+        if (this.returnsRows) {
+            return fetched;
         }
         let out = DataChunk();
-        out.initialize(types);
-        this.storage.fetch(transaction, out, columns, ids, count, ColumnFetchState());
+        out.initializeEmpty(types);
+        for (i in 0..types.length()) {
+            out.data[i].referenceValue(nullValue(types[i]));
+        }
+        for (i in 0..wanted.length()) {
+            out.data[wanted[i]].reference(fetched.data[i]);
+        }
+        out.setCardinality(fetched.count);
         return out;
     }
 
     pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
-        let all: ChangedRowsState = input.globalState as ChangedRowsState;
+        let all: DeleteGlobalState = input.globalState as DeleteGlobalState;
+        let own: DeleteLocalState = input.localState as DeleteLocalState;
         let transaction = duckTransactionOf(context.client, this.table.catalog);
         let ids = chunk.data[this.rowIdIndex];
         all.changeLock.acquire();
         try {
-            if (not this.returnsRows) {
-                all.addCount(this.storage.delete(transaction, ids, chunk.count));
+            if (not this.returnsRows and all.local.is_none()) {
+                all.addCount(this.storage.delete(transaction, own.hold, context.client, ids, chunk.count));
                 return SINK_RESULT_TYPE_NEED_MORE_INPUT;
             }
             ids.flatten(chunk.count);
-            let rows = this.fetchRows(transaction, ids, chunk.count);
-            let deleted = this.storage.delete(transaction, ids, chunk.count);
+            let rows = this.fetchRows(transaction, ids, chunk.count, all.keyColumns);
+            match (all.local) {
+                Some(storage) => { storage.indexDeleted(ids, rows); }
+                None => {}
+            }
+            let deleted = this.storage.delete(transaction, own.hold, context.client, ids, chunk.count);
             all.addCount(deleted);
+            if (not this.returnsRows) {
+                return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+            }
             # in the order of their ids if a row came more than once
             var found: list[DeletedRow] = [];
             for (i in 0..chunk.count) {

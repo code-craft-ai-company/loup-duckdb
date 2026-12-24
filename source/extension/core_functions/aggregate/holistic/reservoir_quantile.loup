@@ -1,0 +1,335 @@
+@mode(host.dual)
+
+# reservoir_quantile: a quantile of a sample of the values.
+# Upstream: extension/core_functions/aggregate/holistic/reservoir_quantile.cpp.
+#
+# Upstream draws when to replace a value of a full sample, but never counts the rows that went by, so that no value is
+# ever replaced: the sample is the first values.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_LESSTHAN, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_TINYINT);
+from common.exception import (BinderException, InternalException, ParameterNotResolvedException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.logical_type import (listType, LogicalType, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, physicalTypeSize);
+from common.types.value import (Value);
+from common.types.vector import (listBuffer, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from execution.expression_executor import (evaluateScalar);
+from extension.core_functions.aggregate.holistic.quantile_state import (growQuantileState, initializeQuantileState,
+    QUANTILE_STATE_SIZE, quantileCount, QuantileOrder, quantileValues, selectNthValue);
+from function.aggregate.state_values import (copyValue);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (KernelFunctions, StateFunctions);
+from function.function import (ArgumentList, FunctionData);
+from function.function_set import (AggregateFunctionSet);
+from os.memory import (copyMemory, store64);
+
+const DEFAULT_SAMPLE_SIZE: int = 8192;
+
+## ReservoirQuantileBindData
+class ReservoirQuantileData : FunctionData {
+    pub let quantiles: list[float];
+    pub let sampleSize: int;
+
+    pub func constructor(quantiles: list[float], sampleSize: int) {
+        super();
+        this.quantiles = quantiles;
+        this.sampleSize = sampleSize;
+    }
+
+    pub override func copy(): FunctionData { return ReservoirQuantileData(this.quantiles, this.sampleSize); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone()) {
+            return false;
+        }
+        let o: ReservoirQuantileData = other as ReservoirQuantileData;
+        if (this.sampleSize != o.sampleSize or this.quantiles.length() != o.quantiles.length()) {
+            return false;
+        }
+        for (i in 0..this.quantiles.length()) {
+            if (this.quantiles[i] != o.quantiles[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+class ReservoirQuantileKernel : AggregateKernel {
+    let data: ReservoirQuantileData;
+    let isList: bool;
+    let order: QuantileOrder;
+
+    pub func constructor(data: ReservoirQuantileData, physical: int, isList: bool) {
+        super(QUANTILE_STATE_SIZE, physicalTypeSize(physical));
+        this.data = data;
+        this.isList = isList;
+        this.order = QuantileOrder(comparisonOf(EXPRESSION_TYPE_COMPARE_LESSTHAN, physical), false);
+    }
+
+    pub override func initialize(state: int) { initializeQuantileState(state); }
+
+    ## How many of `count` more values the sample has room for.
+    func taken(state: int, count: int): int {
+        let room = this.data.sampleSize - quantileCount(state);
+        return if (count < room) { count } else { room };
+    }
+
+    pub override func update(state: int, input: int, isValid: bool, count: int, data: AggregateInput) {
+        let size = this.inputSize;
+        let taken = this.taken(state, count);
+        if (taken > 0) {
+            let place = growQuantileState(state, taken, size, data.arena);
+            for (i in 0..taken) {
+                copyValue(place + i * size, input, size);
+            }
+        }
+    }
+
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        let size = this.inputSize;
+        let taken = this.taken(state, count);
+        if (taken > 0) {
+            copyMemory(growQuantileState(state, taken, size, data.arena), input, taken * size);
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        let count = quantileCount(source);
+        if (count > 0) {
+            this.updateRows(target, quantileValues(source), count, data);
+        }
+    }
+
+    func writeQuantile(state: int, quantile: float, target: int) {
+        let count = quantileCount(state);
+        let size = this.inputSize;
+        let place = (((count - 1) as float) * quantile) as int;
+        selectNthValue(quantileValues(state), size, 0, place, count, this.order);
+        copyValue(target, quantileValues(state) + place * size, size);
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (quantileCount(state) == 0) {
+            return false;
+        }
+        let quantiles = this.data.quantiles;
+        let size = this.inputSize;
+        if (not this.isList) {
+            this.writeQuantile(state, quantiles[0], result.data + row * size);
+            return true;
+        }
+        let count = quantiles.length();
+        let elements = listBuffer(result);
+        let first = elements.size;
+        elements.reserve(first + count);
+        for (i in 0..count) {
+            this.writeQuantile(state, quantiles[i], elements.child.data + (first + i) * size);
+        }
+        store64(result.data + row * 16, first);
+        store64(result.data + row * 16 + 8, count);
+        elements.setSize(first + count);
+        return true;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+}
+
+class ReservoirQuantileBody : AggregateBody {
+    let physical: int;
+    let isList: bool;
+
+    pub func constructor(physical: int, isList: bool) {
+        super("ReservoirQuantile " + (if (isList) { "list " } else { "" }) + physical.to_string(),
+            QUANTILE_STATE_SIZE);
+        this.physical = physical;
+        this.isList = isList;
+    }
+
+    pub override func hasDestructor(): bool { return true; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let data: ReservoirQuantileData = bindInfo as ReservoirQuantileData;
+        let kernel = ReservoirQuantileKernel(data, this.physical, this.isList);
+        return KernelFunctions(kernel);
+    }
+}
+
+# ---- binding
+
+func sampledQuantileValue(value: Value): float {
+    if (value.isNull) {
+        throw BinderException("RESERVOIR_QUANTILE QUANTILE parameter cannot be NULL");
+    }
+    let quantile = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+    if (quantile.real < 0.0 or quantile.real > 1.0) {
+        throw BinderException("RESERVOIR_QUANTILE can only take parameters in the range [0, 1]");
+    }
+    return quantile.real;
+}
+
+func bindSample(context: ClientContextBase, function: AggregateFunction, arguments: ArgumentList): FunctionData {
+    let given = arguments.at(1);
+    if (given.hasParameter()) {
+        throw ParameterNotResolvedException();
+    }
+    if (not given.isFoldable()) {
+        throw BinderException("RESERVOIR_QUANTILE can only take constant quantile parameters");
+    }
+    let value = evaluateScalar(given, Some(context));
+    var quantiles: list[float] = [];
+    if (value.valueType.id != LOGICAL_TYPE_ID_LIST) {
+        quantiles.push(sampledQuantileValue(value));
+    } else {
+        for (i in 0..value.children.length()) {
+            let element = value.children[i];
+            quantiles.push(sampledQuantileValue(element));
+        }
+    }
+    let count = arguments.count();
+    var sampleSize = DEFAULT_SAMPLE_SIZE;
+    if (count > 2) {
+        sampleSize = sampleSizeOf(context, arguments);
+    }
+    # the function of a DECIMAL has only the values as its argument
+    let changed = function;
+    let rest = arguments;
+    safe {
+        if (function.arguments.length() == count) {
+            for (i in 1..count) {
+                changed.eraseArgument(rest, count - i);
+            }
+        } else {
+            rest.shorten(1);
+        }
+    }
+    return ReservoirQuantileData(quantiles, sampleSize);
+}
+
+func sampleSizeOf(context: ClientContextBase, arguments: ArgumentList): int {
+    let given = arguments.at(2);
+    if (not given.isFoldable()) {
+        throw BinderException("RESERVOIR_QUANTILE can only take constant sample size parameters");
+    }
+    let value = evaluateScalar(given, Some(context));
+    if (value.isNull) {
+        throw BinderException("Size of the RESERVOIR_QUANTILE sample cannot be NULL");
+    }
+    let size = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_INTEGER));
+    if (size.number <= 0) {
+        throw BinderException("Size of the RESERVOIR_QUANTILE sample must be bigger than 0");
+    }
+    return size.number;
+}
+
+## GetReservoirQuantileAggregateFunction: for the integers that a DECIMAL is kept in.
+func functionOfDecimal(physical: int): AggregateFunction {
+    var id = LOGICAL_TYPE_ID_HUGEINT;
+    if (physical == PHYSICAL_TYPE_INT16) {
+        id = LOGICAL_TYPE_ID_SMALLINT;
+    } else if (physical == PHYSICAL_TYPE_INT32) {
+        id = LOGICAL_TYPE_ID_INTEGER;
+    } else if (physical == PHYSICAL_TYPE_INT64) {
+        id = LOGICAL_TYPE_ID_BIGINT;
+    } else if (physical != PHYSICAL_TYPE_INT128) {
+        throw InternalException("Unimplemented reservoir quantile aggregate");
+    }
+    let t = LogicalType(id);
+    return AggregateFunction("", [t], t, ReservoirQuantileBody(physical, false),
+        Some(ReservoirQuantileBinding("")));
+}
+
+const BIND_DECIMAL: string = "BindReservoirQuantileDecimal";
+
+class ReservoirQuantileBinding : AggregateBinding {
+    pub func constructor(key: string) { super(key); }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        if (this.key == BIND_DECIMAL) {
+            let argument = arguments.at(0);
+            let t = argument.returnType;
+            let chosen = functionOfDecimal(t.internalType());
+            let changed = function;
+            safe {
+                changed.become(chosen);
+                changed.setName("reservoir_quantile");
+            }
+        }
+        return bindSample(context, function, arguments);
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: AggregateFunction) {
+        let data: ReservoirQuantileData = bindData as ReservoirQuantileData;
+        let s = serializer;
+        safe {
+            s.onPropertyBegin(100, "quantiles");
+            s.onListBegin(data.quantiles.length());
+            for (quantile in data.quantiles) {
+                s.writeDouble(quantile);
+            }
+            s.onListEnd();
+            s.onPropertyEnd();
+            s.unsignedProperty(101, "sample_size", data.sampleSize);
+        }
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: AggregateFunction,
+        returnType: LogicalType): FunctionData {
+        return readReservoirQuantile(deserializer);
+    }
+}
+
+safe func readReservoirQuantile(deserializer: Deserializer): ReservoirQuantileData {
+    let d = deserializer;
+    var quantiles: list[float] = [];
+    d.onPropertyBegin(100, "quantiles");
+    for (_ in 0..d.onListBegin()) {
+        quantiles.push(d.readDouble());
+    }
+    d.onListEnd();
+    d.onPropertyEnd();
+    let sampleSize = d.unsignedProperty(101, "sample_size");
+    return ReservoirQuantileData(quantiles, sampleSize);
+}
+
+# ---- the functions
+
+func addTwo(set: AggregateFunctionSet, arguments: list[LogicalType], target: LogicalType, body: AggregateBody,
+    key: string) {
+    let out = set;
+    let one = AggregateFunction("", arguments, target, body, Some(ReservoirQuantileBinding(key)));
+    var more: list[LogicalType] = arguments;
+    more.push(LogicalType(LOGICAL_TYPE_ID_INTEGER));
+    let sized = AggregateFunction("", more, target, body, Some(ReservoirQuantileBinding(key)));
+    safe {
+        out.addFunction(one);
+        out.addFunction(sized);
+    }
+}
+
+pub func reservoirQuantileFunctions(): AggregateFunctionSet {
+    let out = AggregateFunctionSet("reservoir_quantile");
+    let double_ = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+    let doubles = listType(double_);
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    addTwo(out, [decimal, double_], decimal, UnboundAggregateBody(), BIND_DECIMAL);
+    addTwo(out, [decimal, doubles], listType(decimal), UnboundAggregateBody(), BIND_DECIMAL);
+    let ids = [LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT,
+        LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_DOUBLE];
+    for (id in ids) {
+        let t = LogicalType(id);
+        let physical = t.internalType();
+        addTwo(out, [t, double_], t, ReservoirQuantileBody(physical, false), "BindReservoirQuantile");
+        addTwo(out, [t, doubles], listType(t), ReservoirQuantileBody(physical, true), "BindReservoirQuantile");
+    }
+    return out;
+}
