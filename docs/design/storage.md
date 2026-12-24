@@ -1,6 +1,7 @@
 # Storage
 
-How `source/storage/` differs from upstream's `src/storage/`. What a file says, and which block comes where, is the same.
+How `source/storage/` differs from upstream's `src/storage/`. What a file says, and which block comes where, is the
+same.
 
 ## Who owns whom
 
@@ -20,9 +21,9 @@ The columns of a type are made by `column_data_factory.loup`, inner ones first: 
 
 ## Scans
 
-As upstream, a scan of whole vectors lets a vector point into the block of the segment, which stays pinned until the next
-vector (`ColumnScanState.scanState` and `previousStates`). A filter that a segment can apply itself, or a selection, goes
-to the segment only for a whole vector without updates.
+As upstream, a scan of whole vectors lets a vector point into the block of the segment, which stays pinned until the
+next vector (`ColumnScanState.scanState` and `previousStates`). A filter that a segment can apply itself, or a
+selection, goes to the segment only for a whole vector without updates.
 
 A cast of a field that a scan takes out of a struct needs an executor, which is above the storage: `ScanExpression` is
 the abstract class, `ScanCast` in `column_scan.loup` the only one.
@@ -35,9 +36,9 @@ strings, constants, and empty validity; the others come with E14.
 
 ## Blocks and the header
 
-`single_file_block_manager.loup` keeps the free blocks in an ordered set and those in use more than once in a map that is
-walked as the reference build's hash table, because the order shows in the file. A new file has leftover bytes of the
-main header in its two database headers, as upstream's has.
+`single_file_block_manager.loup` keeps the free blocks in an ordered set and those in use more than once in a map that
+is walked as the reference build's hash table, because the order shows in the file. A new file has leftover bytes of
+the main header in its two database headers, as upstream's has.
 
 `tests/unit/storage/block_files_test.lpscr` makes files with the same steps as a program linked with the reference
 library, and compares their bytes.
