@@ -1,0 +1,264 @@
+@mode(host.dual)
+
+# Starts and ends the transactions of a DuckDB database, and gives up versions that nobody sees any more.
+# Upstream: src/transaction/duck_transaction_manager.cpp, src/include/duckdb/transaction/duck_transaction_manager.hpp.
+# Not ported here yet: checkpoints and the write-ahead log (E13.35, E13.41), PushAttach (E24), log lines (E03).
+
+from catalog.catalog_entry import (ClientContextBase, Transaction);
+from catalog.duck_catalog import (AttachedDatabaseBase);
+from common.constants import (MAX_TRANSACTION_ID, TRANSACTION_ID_START);
+from common.error_data import (ErrorData);
+from common.exception import (FatalException, InternalException);
+from platform.thread import (AtomicWord, Lock);
+from storage.buffer.block_handle import (BlockManager);
+from transaction.duck_transaction import (DuckTransaction, SharedTransactionState);
+from transaction.transaction_manager import (TransactionManager);
+
+## Upstream: DuckCleanupInfo
+class CleanupInfo {
+    pub let lowestStart: int;
+    pub var transactions: list[DuckTransaction] = [];
+
+    pub func constructor(lowestStart: int) { this.lowestStart = lowestStart; }
+
+    pub safe func add(transaction: DuckTransaction) { let me = this; me.transactions.push(transaction); }
+
+    pub func cleanup() {
+        for (i in 0..this.transactions.length()) {
+            let transaction = this.transactions[i];
+            if (transaction.awaitsCleanup) {
+                transaction.cleanup(this.lowestStart);
+            }
+            transaction.release();
+        }
+    }
+}
+
+pub class DuckTransactionManager : TransactionManager {
+    let database: AttachedDatabaseBase;
+    let blockManager: BlockManager?;
+    pub let shared_: SharedTransactionState;
+    # Two is the first start time. An id is much higher than any of them, or uncommitted rows could be read.
+    var nextStart: int = 2;
+    var nextId: int;
+    let lowestId: AtomicWord;
+    let lowestStart: AtomicWord;
+    let lastCommitId: AtomicWord;
+    let checkpointId: AtomicWord;
+    var active: list[DuckTransaction] = [];
+    ## In the order of their commits.
+    var recentlyCommitted: list[DuckTransaction] = [];
+    let transactionLock: Lock;
+    ## Held by FORCE CHECKPOINT, so that no new transaction starts.
+    let startLock: Lock;
+    var committedVersion: int = 0;
+    ## One at a time, in order: a table may be dropped by one transaction and made anew by the next.
+    let cleanupLock: Lock;
+    let queueLock: Lock;
+    var cleanups: list[CleanupInfo] = [];
+
+    pub func constructor(database: AttachedDatabaseBase, blockManager: BlockManager?) {
+        super();
+        this.database = database;
+        this.blockManager = blockManager;
+        this.shared_ = SharedTransactionState();
+        this.nextId = TRANSACTION_ID_START;
+        this.lowestId = AtomicWord(TRANSACTION_ID_START);
+        this.lowestStart = AtomicWord(MAX_TRANSACTION_ID);
+        this.lastCommitId = AtomicWord();
+        this.checkpointId = AtomicWord(MAX_TRANSACTION_ID);
+        this.transactionLock = Lock();
+        this.startLock = Lock();
+        this.cleanupLock = Lock();
+        this.queueLock = Lock();
+    }
+
+    pub override func lowestActiveStart(): int { return this.lowestStart.load(); }
+    pub override func lowestActiveId(): int { return this.lowestId.load(); }
+    pub override func lastCommit(): int { return this.lastCommitId.load(); }
+    pub override func activeCheckpoint(): int { return this.checkpointId.load(); }
+
+    pub override safe func startTransaction(context: ClientContextBase, isReadOnly: bool): Transaction {
+        let me = this;
+        if (not isReadOnly) {
+            me.startLock.acquire();
+        }
+        me.transactionLock.acquire();
+        let start = me.nextStart;
+        let id = me.nextId;
+        me.nextStart = start + 1;
+        me.nextId = id + 1;
+        if (me.active.length() == 0) {
+            me.lowestStart.store(start);
+            me.lowestId.store(id);
+        }
+        let made = DuckTransaction(me.shared_, context, start, id, me.committedVersion);
+        me.active.push(made);
+        me.transactionLock.release();
+        if (not isReadOnly) {
+            me.startLock.release();
+        }
+        return made;
+    }
+
+    ## HasOtherTransactions
+    func hasOthers(transaction: DuckTransaction): bool {
+        for (i in 0..this.active.length()) {
+            if (this.active[i] != transaction) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## CleanupTransactions
+    safe func cleanupTransactions() {
+        let me = this;
+        me.cleanupLock.acquire();
+        try {
+            while (true) {
+                me.queueLock.acquire();
+                let count = me.cleanups.length();
+                if (count == 0) {
+                    me.queueLock.release();
+                    break;
+                }
+                let first = me.cleanups[0];
+                me.cleanups = me.cleanups.slice(1, count);
+                me.queueLock.release();
+                first.cleanup();
+            }
+        } finally {
+            me.cleanupLock.release();
+        }
+    }
+
+    ## RemoveTransaction: what is to be cleaned up now that it is not active any more.
+    safe func remove(transaction: DuckTransaction, isKept: bool) {
+        let me = this;
+        var lowestStart = TRANSACTION_ID_START;
+        var lowestId = MAX_TRANSACTION_ID;
+        var others: list[DuckTransaction] = [];
+        for (i in 0..me.active.length()) {
+            let other = me.active[i];
+            if (other == transaction) {
+                continue;
+            }
+            others.push(other);
+            if (other.startTime < lowestStart) {
+                lowestStart = other.startTime;
+            }
+            if (other.transactionId < lowestId) {
+                lowestId = other.transactionId;
+            }
+        }
+        let checkpoint = me.checkpointId.load();
+        if (checkpoint != MAX_TRANSACTION_ID and checkpoint < lowestStart) {
+            lowestStart = checkpoint;
+        }
+        me.lowestStart.store(lowestStart);
+        me.lowestId.store(lowestId);
+        me.active = others;
+        let info = CleanupInfo(lowestStart);
+        if (isKept) {
+            if (transaction.commitId != 0) {
+                me.recentlyCommitted.push(transaction);
+            } else {
+                info.add(transaction);
+            }
+        } else if (transaction.changesMade()) {
+            transaction.setAwaitsCleanup();
+            info.add(transaction);
+        }
+        transaction.detach();
+        var i = 0;
+        while (i < me.recentlyCommitted.length()) {
+            let committed = me.recentlyCommitted[i];
+            if (committed.commitId >= lowestStart) {
+                break;
+            }
+            committed.setAwaitsCleanup();
+            info.add(committed);
+            i = i + 1;
+        }
+        if (i > 0) {
+            me.recentlyCommitted = me.recentlyCommitted.slice(i, me.recentlyCommitted.length());
+        }
+        if (info.transactions.length() > 0) {
+            me.queueLock.acquire();
+            me.cleanups.push(info);
+            me.queueLock.release();
+        }
+    }
+
+    pub override safe func commitTransaction(context: ClientContextBase, transaction: Transaction): ErrorData {
+        let me = this;
+        let own: DuckTransaction = transaction as DuckTransaction;
+        var error: ErrorData? = None;
+        me.transactionLock.acquire();
+        try {
+            if (not me.database.isSystem() and not me.database.isTemporary() and own.changesMade()
+                and own.isReadOnly) {
+                throw InternalException("Attempting to commit a transaction that is read-only but has made changes - "
+                    + "this should not be possible");
+            }
+            let properties = own.undoProperties();
+            let commitId = me.nextStart;
+            me.nextStart = commitId + 1;
+            let result = own.commit(me.blockManager, commitId);
+            error = Some(result);
+            if (result.hasError) {
+                own.resetCommitId();
+                let second = own.rollback();
+                if (second.hasError) {
+                    throw FatalException("Failed to rollback transaction. Cannot continue operation.\nOriginal Error: "
+                        + result.message + "\nRollback Error: " + second.message);
+                }
+            } else {
+                me.lastCommitId.store(commitId);
+                if (own.catalogVersion >= TRANSACTION_ID_START) {
+                    me.committedVersion = me.committedVersion + 1;
+                    own.setCatalogVersion(me.committedVersion);
+                }
+            }
+            me.remove(own, properties.hasUpdates or properties.hasIndexDeletes or properties.hasCatalogChanges
+                or result.hasError);
+        } finally {
+            me.transactionLock.release();
+        }
+        me.cleanupTransactions();
+        return error!;
+    }
+
+    pub override func rollbackTransaction(transaction: Transaction) {
+        let own: DuckTransaction = transaction as DuckTransaction;
+        this.transactionLock.acquire();
+        let error = own.rollback();
+        this.remove(own, own.changesMade());
+        this.transactionLock.release();
+        this.cleanupTransactions();
+        if (error.hasError) {
+            throw FatalException("Failed to rollback transaction. Cannot continue operation.\nError: "
+                + error.message);
+        }
+    }
+
+    pub override func checkpoint(context: ClientContextBase, isForced: bool) {
+        throw InternalException("Checkpoints are not ported yet");
+    }
+
+    pub override func catalogVersion(transaction: Transaction): int {
+        let own: DuckTransaction = transaction as DuckTransaction;
+        return own.catalogVersion;
+    }
+
+    pub override safe func close() {
+        let me = this;
+        for (i in 0..me.recentlyCommitted.length()) {
+            let committed = me.recentlyCommitted[i];
+            committed.release();
+        }
+        me.recentlyCommitted = [];
+        me.cleanups = [];
+    }
+}

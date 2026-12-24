@@ -2,61 +2,43 @@
 
 # The scan of a table of DuckDB's own.
 # Upstream: src/function/table/table_scan.cpp, src/include/duckdb/function/table/table_scan.hpp.
-# Not ported here yet: the scan itself and its progress, index scans (E13, E17), reading the row groups in their order
-# (E10). The table answers what its storage knows (E13): how many rows it has, and the statistics of its columns and of
-# its partitions.
+# Not ported here yet: index scans (E16), reading the row groups in the order that ORDER BY wants (row_group_reorderer.cpp),
+# the partitions of the scan (E09.16) and the numbers for EXPLAIN ANALYZE (E09.30).
 
 from catalog.catalog import (CatalogEntryRetriever, getEntry);
 from catalog.catalog_entry import (ClientContextBase, dependencyOf, StandardEntry);
+from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
 from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
 from catalog.dependency_list import (LogicalDependencyList);
 from catalog.entry_lookup_info import (EntryLookupInfo);
 from common.column_index import (ColumnIndex);
-from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_VARIANT);
-from common.exception import (CatalogException, InternalException, NotImplementedException);
+from common.engine_enums import (ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR, ASYNC_RESULT_TYPE_FINISHED,
+    ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DOUBLE, SAMPLE_METHOD_SYSTEM_SAMPLE,
+    CATALOG_TYPE_TABLE_ENTRY, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (InterruptException, CatalogException, InternalException);
 from common.insertion_order_preserving_map import (TextMap);
 from common.serializer.deserializer import (Deserializer);
 from common.serializer.serializer import (Serializer);
 from common.table_column import (VirtualColumns);
 from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+
+from function.cast.value_cast import (castValueAs);
 from function.function import (FunctionData);
 from function.partition_stats import (PartitionStatistics);
-from function.table_function import (TableFunction, TableFunctionBinding, TableFunctionBody, TableFunctionInput);
+from function.table.table_scan_bind_data import (TableScanBindData);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInitInput,
+    TableFunction, TableFunctionBinding, TableFunctionBody, TableFunctionInput);
 from parser.qualified_name import (qualifierToString);
+from storage.data_table import (DataTable);
 from storage.statistics.base_statistics import (BaseStatistics);
 from storage.statistics.node_statistics import (NodeStatistics);
+from storage.storage_index import (StorageIndex);
+from storage.table.row_group_collection import (ParallelTableScanState);
 from storage.table.row_group_order_options import (RowGroupOrderOptions);
-
-pub class TableScanBindData : FunctionData {
-    pub let table: TableCatalogEntry;
-    pub var isIndexScan: bool = false;
-    ## Whether the rows are for a new index.
-    pub var isCreateIndex: bool = false;
-
-    ## In which order the row groups are read.
-    pub var orderOptions: RowGroupOrderOptions? = None;
-
-    pub func constructor(table: TableCatalogEntry) {
-        super();
-        this.table = table;
-    }
-
-    pub override func copy(): FunctionData {
-        let out = TableScanBindData(this.table);
-        safe {
-            out.isIndexScan = this.isIndexScan;
-            out.isCreateIndex = this.isCreateIndex;
-            out.orderOptions = this.orderOptions;
-        }
-        return out;
-    }
-
-    ## `other` is of the same function.
-    pub override func equals(other: FunctionData): bool {
-        let its: TableScanBindData = other as TableScanBindData;
-        return its.table == this.table;
-    }
-}
+from storage.table.scan_state import (TableScanState);
+from transaction.duck_transaction import (DuckTransaction, duckTransactionOf);
 
 func scanDataOf(bindData: FunctionData): TableScanBindData { return bindData as TableScanBindData; }
 
@@ -74,11 +56,175 @@ func findScannedTable(context: ClientContextBase, catalog: string, schema: strin
     }
 }
 
+## TableScanGlobalState with DuckTableScanState.
+class DuckScanGlobalState : GlobalTableFunctionState {
+    pub let table: DataTable;
+    pub let transaction: DuckTransaction;
+    pub let state: ParallelTableScanState;
+    ## The places of the columns that leave the scan, when others are read only for the filters.
+    pub var projectionIds: list[int] = [];
+    ## The types of all columns that are read; only then.
+    pub var scannedTypes: list[LogicalType] = [];
+    let threads: int;
+
+    pub func constructor(table: DataTable, transaction: DuckTransaction, threads: int) {
+        super();
+        this.table = table;
+        this.transaction = transaction;
+        this.threads = threads;
+        this.state = ParallelTableScanState();
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub safe func setProjection(projectionIds: list[int], scannedTypes: list[LogicalType]) {
+        let me = this;
+        me.projectionIds = projectionIds;
+        me.scannedTypes = scannedTypes;
+    }
+
+    pub func removesColumns(): bool { return this.projectionIds.length() > 0; }
+}
+
+## Upstream: TableScanLocalState
+class DuckScanLocalState : LocalTableFunctionState {
+    pub let scan: TableScanState;
+    ## With the columns that are read only for the filters.
+    pub let allColumns: DataChunk;
+    pub var rowsInRowGroup: int = 0;
+    pub var rowGroupsScanned: int = 0;
+
+    pub func constructor(scan: TableScanState) {
+        super();
+        this.scan = scan;
+        this.allColumns = DataChunk();
+    }
+
+    ## Whether there is another row group.
+    pub safe func next(context: ClientContextBase, all: DuckScanGlobalState): bool {
+        let me = this;
+        me.rowsInRowGroup = all.table.nextParallelScan(context, all.transaction, all.state, me.scan);
+        if (me.rowsInRowGroup > 0) {
+            me.rowGroupsScanned = me.rowGroupsScanned + 1;
+        }
+        return me.rowsInRowGroup > 0;
+    }
+}
+
+func storedTableOf(data: TableScanBindData): DataTable {
+    let table: StoredTableEntry = data.table as StoredTableEntry;
+    let rows = table.rows();
+    return rows as DataTable;
+}
+
+func scannedTypesOf(table: TableCatalogEntry, columns: list[ColumnIndex]): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (i in 0..columns.length()) {
+        let index = columns[i];
+        if (index.isRowIdColumn()) {
+            out.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        } else if (index.hasType()) {
+            out.push(index.scanType());
+        } else {
+            let column = table.columns.columnAt(index.primaryIndex());
+            out.push(column.columnType);
+        }
+    }
+    return out;
+}
+
 class TableScanBody : TableFunctionBody {
     pub func constructor() { super(); }
 
+    pub override func hasInitGlobal(): bool { return true; }
+
+    pub override func initGlobal(context: ClientContextBase, input: TableFunctionInitInput): GlobalTableFunctionState {
+        let data = scanDataOf(input.bindData);
+        let table = storedTableOf(data);
+        let transaction = duckTransactionOf(context, data.table.catalog);
+        let out = DuckScanGlobalState(table, transaction, table.maxThreads(context));
+        table.initializeParallelScan(transaction, out.state);
+        if (input.canRemoveFilterColumns()) {
+            out.setProjection(input.projectionIds, scannedTypesOf(data.table, input.columnIndexes));
+        }
+        return out;
+    }
+
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        let all: DuckScanGlobalState = globalState as DuckScanGlobalState;
+        let data = scanDataOf(input.bindData);
+        var columns: list[StorageIndex] = [];
+        for (i in 0..input.columnIndexes.length()) {
+            let column = data.table.getStorageIndex(input.columnIndexes[i]);
+            columns.push(column);
+        }
+        let scan = TableScanState(columns, Some(context), input.filters);
+        match (input.sampleOptions) {
+            Some(options) => {
+                if (options.method == SAMPLE_METHOD_SYSTEM_SAMPLE) {
+                    let size = castValueAs(options.sampleSize, LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+                    scan.setSample(size.real, options.seed);
+                }
+            }
+            None => {}
+        }
+        scan.settings.setFetchesRows(context.forceFetchRow());
+        let out = DuckScanLocalState(scan);
+        out.next(context, all);
+        if (all.removesColumns()) {
+            out.allColumns.initialize(all.scannedTypes);
+        }
+        return out;
+    }
+
+    ## TableScanFunc
     pub override func execute(context: ClientContextBase, input: TableFunctionInput, output: DataChunk): void {
-        throw NotImplementedException("Scanning tables is not ported yet");
+        let all: DuckScanGlobalState = input.globalState as DuckScanGlobalState;
+        let local: DuckScanLocalState = input.localState as DuckScanLocalState;
+        let data = scanDataOf(input.bindData);
+        while (true) {
+            if (data.isCreateIndex) {
+                all.table.scanForIndex(output, local.scan);
+            } else if (all.removesColumns()) {
+                local.allColumns.reset();
+                all.table.scan(all.transaction, local.allColumns, local.scan);
+                output.referenceColumns(local.allColumns, all.projectionIds);
+            } else {
+                all.table.scan(all.transaction, output, local.scan);
+            }
+            if (output.count > 0) {
+                return;
+            }
+            let hasMore = local.next(context, all);
+            if (input.executionMode == ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR) {
+                input.asyncResult.setResult(if (hasMore) {
+                    ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT
+                } else {
+                    ASYNC_RESULT_TYPE_FINISHED
+                });
+                return;
+            }
+            if (not hasMore) {
+                return;
+            }
+            if (context.isInterrupted()) {
+                throw InterruptException();
+            }
+        }
+    }
+
+    ## TableScanProgress
+    pub override func progress(context: ClientContextBase, bindData: FunctionData,
+        globalState: GlobalTableFunctionState): float {
+        let all: DuckScanGlobalState = globalState as DuckScanGlobalState;
+        let total = all.table.totalRows();
+        if (total == 0) {
+            return 100.0;
+        }
+        let scanned = all.state.tableState.processedRows.load() + all.state.localState.processedRows.load();
+        let percentage = 100.0 * ((scanned as float) / (total as float));
+        return if (percentage > 100.0) { 100.0 } else { percentage };
     }
 }
 

@@ -1,0 +1,287 @@
+@mode(host.dual)
+
+# A transaction of a DuckDB database.
+# Upstream: src/transaction/duck_transaction.cpp, src/include/duckdb/transaction/duck_transaction.hpp.
+# Not ported here yet: PushAttach (E24), the write-ahead log and automatic checkpoints (E13.41).
+
+from catalog.catalog_entry import (Catalog, CatalogEntry, ClientContextBase);
+from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
+from common.constants import (TRANSACTION_ID_START);
+from common.error_data import (ErrorData, errorOf, noError);
+from common.exception import (InternalException);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value);
+from function.cast.value_cast import (castValueAs);
+from os.memory import (load64, store16);
+from parser.parsed_data.alter_info import (AlterInfo);
+from planner.statement_properties import (DATABASE_DELETE_DATA, DATABASE_INSERT_DATA);
+from platform.thread import (AtomicWord, Lock);
+from storage.buffer.block_handle import (BlockManager, BufferManager);
+from storage.local_storage import (LocalStorage);
+from storage.storage_lock import (SharedHold, SharedKeeper, StorageLock, StorageLockKey);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from transaction.delete_info import (AppendInfo, DeleteInfo, DeleteTarget);
+from transaction.transaction_data import (StorageTransaction, TransactionData);
+from transaction.undo_buffer import (CommitInfo, UndoBuffer, UndoBufferProperties);
+from transaction.undo_buffer_allocator import (UndoBufferAllocator);
+from transaction.update_info import (UpdateInfo, updateInfoSize, UpdateTarget);
+
+## What the transactions of a DuckTransactionManager share.
+pub class SharedTransactionState {
+    ## Held, shared, by a transaction that has changes a checkpoint must not see half of.
+    pub let checkpointLock: StorageLock;
+    ## The same for a vacuum.
+    pub let vacuumLock: StorageLock;
+    ## last_uncommitted_catalog_version
+    pub let catalogVersion: AtomicWord;
+
+    pub func constructor() {
+        this.checkpointLock = StorageLock();
+        this.vacuumLock = StorageLock();
+        this.catalogVersion = AtomicWord(TRANSACTION_ID_START);
+    }
+}
+
+pub class DuckTransaction : StorageTransaction {
+    pub let startTime: int;
+    pub let transactionId: int;
+    pub var commitId: int = 0;
+    ## Each change of the catalog gives it a new one.
+    pub var catalogVersion: int;
+    pub var awaitsCleanup: bool = false;
+    pub let localStorage: LocalStorage;
+    let shared_: SharedTransactionState;
+    ## Until the transaction ends.
+    var context: ClientContextBase?;
+    let lock: Lock;
+    let undo: UndoBuffer;
+    var allocator: UndoBufferAllocator? = None;
+    var checkpointKey: StorageLockKey? = None;
+    var vacuumKey: StorageLockKey? = None;
+    ## active_locks
+    var tableLocks: list[SharedKeeper] = [];
+
+    pub func constructor(shared_: SharedTransactionState, context: ClientContextBase, startTime: int,
+        transactionId: int, catalogVersion: int) {
+        super();
+        this.shared_ = shared_;
+        this.context = Some(context);
+        this.startTime = startTime;
+        this.transactionId = transactionId;
+        this.catalogVersion = catalogVersion;
+        this.localStorage = LocalStorage();
+        this.lock = Lock();
+        this.undo = UndoBuffer();
+    }
+
+    pub override func data(): TransactionData {
+        let me: StorageTransaction = this;
+        return TransactionData(this.startTime, this.transactionId, Some(me));
+    }
+
+    func bufferManager(): BufferManager {
+        match (this.context) {
+            Some(context) => { return context.bufferManager()!; }
+            None => { throw InternalException("The transaction has ended"); }
+        }
+    }
+
+    # ---- what it changes
+
+    pub override safe func pushCatalogEntry(entry: CatalogEntry, alterInfo: AlterInfo?): void {
+        let me = this;
+        me.catalogVersion = me.shared_.catalogVersion.add(1) + 1;
+        me.lock.acquire();
+        me.undo.pushCatalogEntry(entry, alterInfo);
+        me.lock.release();
+    }
+
+    pub override func pushSequenceUsage(sequence: CatalogEntry, usageCount: int, counter: int): void {
+        this.lock.acquire();
+        this.undo.pushSequence(sequence, usageCount, counter);
+        this.lock.release();
+    }
+
+    pub override func dropLocalRows(table: CatalogEntry): void {
+        if (table is StoredTableEntry) {
+            let stored: StoredTableEntry = table as StoredTableEntry;
+            this.localStorage.dropTable(stored.rows());
+        }
+    }
+
+    pub override func pushDelete(table: StoredTable, versions: DeleteTarget, vectorIndex: int, rows: int, count: int,
+        baseRow: int) {
+        var isConsecutive = true;
+        for (i in 0..count) {
+            if (load64(rows + i * 8) != i) {
+                isConsecutive = false;
+                break;
+            }
+        }
+        let info = DeleteInfo(table, versions, vectorIndex, count, baseRow, isConsecutive);
+        if (not isConsecutive) {
+            for (i in 0..count) {
+                store16(info.rows + i * 2, load64(rows + i * 8));
+            }
+        }
+        this.lock.acquire();
+        this.undo.pushDelete(info);
+        this.lock.release();
+    }
+
+    pub override func pushAppend(table: StoredTable, startRow: int, count: int) {
+        let info = AppendInfo(table, startRow, count);
+        this.lock.acquire();
+        this.undo.pushAppend(info);
+        this.lock.release();
+    }
+
+    pub override safe func createUpdateInfo(target: UpdateTarget, table: StoredTable, typeSize: int, columnIndex: int,
+        vectorIndex: int, rowGroupStart: int): UpdateInfo {
+        let me = this;
+        let size = updateInfoSize(typeSize);
+        me.lock.acquire();
+        try {
+            if (me.allocator.is_none()) {
+                let manager = me.bufferManager();
+                let made = UndoBufferAllocator(manager);
+                me.allocator = Some(made);
+            }
+            let allocator = me.allocator!;
+            let place = allocator.allocate(size);
+            let info = UpdateInfo(place, me.transactionId, columnIndex, vectorIndex, rowGroupStart);
+            # with sizeof(UpdateInfo) and the header of an entry
+            me.undo.pushUpdate(table, target, info, size + 88);
+            return info;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    pub override func castValue(value: Value, valueType: LogicalType): Value { return castValueAs(value, valueType); }
+
+    # ---- locks
+
+    pub override safe func sharedLockTable(info: DataTableInfo): SharedHold {
+        let me = this;
+        let wanted = info.checkpointLock;
+        var keeper: SharedKeeper? = None;
+        me.lock.acquire();
+        for (i in 0..me.tableLocks.length()) {
+            let known = me.tableLocks[i];
+            if (known.storageLock == wanted) {
+                keeper = Some(known);
+            }
+        }
+        if (keeper.is_none()) {
+            let made = SharedKeeper(wanted);
+            me.tableLocks.push(made);
+            keeper = Some(made);
+        }
+        me.lock.release();
+        let found = keeper!;
+        return found.hold();
+    }
+
+    ## SetModifications
+    pub override safe func setModifications(kinds: int): void {
+        let me = this;
+        let kindsOfRows = DATABASE_INSERT_DATA | DATABASE_DELETE_DATA;
+        if (me.checkpointKey.is_none() and (kinds & bnot kindsOfRows) != 0) {
+            let key = me.shared_.checkpointLock.shared_();
+            me.checkpointKey = Some(key);
+        }
+        if (me.vacuumKey.is_none() and (kinds & kindsOfRows) != 0) {
+            let key = me.shared_.vacuumLock.shared_();
+            me.vacuumKey = Some(key);
+        }
+    }
+
+    ## TryGetCheckpointLock: the only one that changes the database.
+    pub func tryCheckpointLock(): StorageLockKey? {
+        match (this.checkpointKey) {
+            Some(key) => { return this.shared_.checkpointLock.tryUpgrade(key); }
+            None => { return this.shared_.checkpointLock.tryExclusive(); }
+        }
+    }
+
+    # ---- its end
+
+    pub func changesMade(): bool { return this.undo.changesMade() or this.localStorage.hasChanges(); }
+
+    ## GetUndoProperties
+    pub func undoProperties(): UndoBufferProperties {
+        let out = this.undo.properties();
+        out.addSize(this.localStorage.estimatedSize());
+        return out;
+    }
+
+    pub safe func commit(blockManager: BlockManager?, commitId: int): ErrorData {
+        let me = this;
+        me.commitId = commitId;
+        if (not me.changesMade()) {
+            return noError();
+        }
+        let dropped = CommitDropState(blockManager);
+        let info = CommitInfo(commitId, me.startTime, dropped);
+        try {
+            me.localStorage.commit(me);
+            me.undo.commit(info);
+            dropped.finalizeCommit();
+            return noError();
+        } catch (Exception as e) {
+            me.undo.revertCommit(me, me.transactionId);
+            return errorOf(e);
+        }
+    }
+
+    pub safe func resetCommitId() { let me = this; me.commitId = 0; }
+
+    pub safe func setCatalogVersion(version: int) { let me = this; me.catalogVersion = version; }
+
+    pub safe func setAwaitsCleanup() { let me = this; me.awaitsCleanup = true; }
+
+    pub func rollback(): ErrorData {
+        try {
+            this.localStorage.rollback();
+            this.undo.rollback(this);
+            return noError();
+        } catch (Exception as e) {
+            return errorOf(e);
+        }
+    }
+
+    pub func cleanup(lowestActive: int) { this.undo.cleanup(lowestActive); }
+
+    ## The connection does not have it any more. Upstream: what the end of the unique_ptr<DuckTransaction> releases when
+    ## there is nothing to clean up, and the weak pointer to the context.
+    pub safe func detach() {
+        let me = this;
+        me.context = None;
+        match (me.checkpointKey) {
+            Some(key) => { key.release(); }
+            None => {}
+        }
+        match (me.vacuumKey) {
+            Some(key) => { key.release(); }
+            None => {}
+        }
+        me.checkpointKey = None;
+        me.vacuumKey = None;
+        me.tableLocks = [];
+    }
+
+    ## The end of the transaction for all.
+    pub func release() {
+        this.detach();
+        this.undo.clear();
+    }
+}
+
+## DuckTransaction::Get: that of the connection for the database of this catalog.
+pub func duckTransactionOf(context: ClientContextBase, catalog: Catalog): DuckTransaction {
+    let all = context.catalogTransaction(catalog);
+    let own = all.transaction!;
+    return own as DuckTransaction;
+}

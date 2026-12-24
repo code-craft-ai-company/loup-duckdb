@@ -1,0 +1,471 @@
+@mode(host.dual)
+
+# The rows that a transaction has added to tables. They go into the tables when it commits.
+# Upstream: src/storage/local_storage.cpp, src/include/duckdb/transaction/local_storage.hpp, and LocalAppendState and
+# ConstraintState of src/include/duckdb/storage/table/append_state.hpp.
+# A LocalStorage does not know its transaction, which has it: it is given to what needs it.
+# Not ported here yet: the indexes (E16), rows that are written before the commit (E13.27).
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, physicalTypeSize);
+from execution.expression_executor import (ExpressionExecutor);
+from function.partition_stats import (PartitionStatistics);
+from planner.bound_constraint import (BoundConstraint);
+from planner.expression import (Expression);
+from platform.thread import (Lock);
+from storage.optimistic_data_writer import (createWriteCollection, OptimisticWriteCollection);
+from storage.storage_index import (StorageIndex);
+from storage.table.column_scan import (ScanCasts);
+from storage.table.column_segment import (ColumnFetchState);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.row_group import (CollectionScanState);
+from storage.table.row_group_collection import (nextParallelScan, ParallelCollectionScanState, RowGroupCollection,
+    TableAppendState);
+from storage.table.scan_settings import (ScanSettings);
+from storage.table.table_rows import (TableRows);
+from transaction.transaction_data import (StorageTransaction, TransactionData);
+
+# sizeof of what the write-ahead log has for rows that are written already
+const PERSISTENT_ROW_GROUP_SIZE: int = 64;
+const PERSISTENT_COLUMN_SIZE: int = 264;
+
+pub class ConstraintState {
+    pub let table: TableCatalogEntry;
+    pub let constraints: list[BoundConstraint];
+
+    pub func constructor(table: TableCatalogEntry, constraints: list[BoundConstraint]) {
+        this.table = table;
+        this.constraints = constraints;
+    }
+}
+
+pub class LocalAppendState {
+    pub let rows: TableAppendState;
+    pub let storage: LocalTableStorage;
+    pub let constraints: ConstraintState;
+
+    pub func constructor(storage: LocalTableStorage, constraints: ConstraintState) {
+        this.rows = TableAppendState();
+        this.storage = storage;
+        this.constraints = constraints;
+    }
+}
+
+## The rows for one table.
+pub class LocalTableStorage {
+    pub var table: TableRows;
+    pub let rows: OptimisticWriteCollection;
+    pub var deletedRows: int = 0;
+    pub var isDropped: bool = false;
+    ## Those of the threads of a statement.
+    let collectionsLock: Lock;
+    var collections: list[OptimisticWriteCollection?] = [];
+
+    pub func constructor(table: TableRows) {
+        this.table = table;
+        this.rows = createWriteCollection(table.info, table.types);
+        this.collectionsLock = Lock();
+        let own = this.rows.collection;
+        own.initializeEmpty();
+    }
+
+    ## GetCollection
+    pub func collection(): RowGroupCollection { return this.rows.collection; }
+
+    pub safe func setTable(table: TableRows) { let me = this; me.table = table; }
+
+    pub safe func setDropped() { let me = this; me.isDropped = true; }
+
+    pub safe func addDeleted(count: int) { let me = this; me.deletedRows = me.deletedRows + count; }
+
+    ## How many bytes it would add to the write-ahead log, about.
+    pub func estimatedSize(): int {
+        let own = this.rows.collection;
+        if (own.totalRows >= own.info.rowGroupSize and this.deletedRows == 0) {
+            return (this.rows.completeRowGroups + 1)
+                * (PERSISTENT_ROW_GROUP_SIZE + own.types.length() * PERSISTENT_COLUMN_SIZE);
+        }
+        var rowSize = 0;
+        for (t in own.types) {
+            rowSize = rowSize + physicalTypeSize(t.internalType());
+        }
+        return (own.totalRows - this.deletedRows) * rowSize;
+    }
+
+    ## AppendToTable
+    pub func appendToTable(transaction: StorageTransaction, state: TableAppendState) {
+        let table = this.table;
+        table.initializeAppend(transaction, state);
+        let own = this.rows.collection;
+        var columns: list[StorageIndex] = [];
+        for (i in 0..own.types.length()) {
+            let index = StorageIndex(i);
+            columns.push(index);
+        }
+        let scan = CollectionScanState(ScanSettings(columns));
+        own.initializeScan(scan, None);
+        let chunk = DataChunk();
+        safe {
+            chunk.initialize(own.types);
+        }
+        let reader = transaction.data();
+        while (true) {
+            chunk.reset();
+            if (not scan.scan(reader, chunk)) {
+                break;
+            }
+            table.append(chunk, state);
+        }
+        table.finalizeAppend(state);
+    }
+
+    pub safe func createCollection(collection: OptimisticWriteCollection): int {
+        let me = this;
+        me.collectionsLock.acquire();
+        me.collections.push(Some(collection));
+        let out = me.collections.length() - 1;
+        me.collectionsLock.release();
+        return out;
+    }
+
+    pub func collectionAt(index: int): OptimisticWriteCollection {
+        this.collectionsLock.acquire();
+        let out = this.collections[index]!;
+        this.collectionsLock.release();
+        return out;
+    }
+
+    pub safe func resetCollection(index: int) {
+        let me = this;
+        me.collectionsLock.acquire();
+        me.collections[index] = None;
+        me.collectionsLock.release();
+    }
+
+    pub safe func rollback() {
+        let me = this;
+        let own = me.rows.collection;
+        let dropped = CommitDropState(Some(own.info.blockManager));
+        for (i in 0..me.collections.length()) {
+            match (me.collections[i]) {
+                Some(other) => {
+                    let theirs = other.collection;
+                    theirs.dropTable(dropped);
+                }
+                None => {}
+            }
+        }
+        me.collections = [];
+        own.dropTable(dropped);
+        dropped.finalizeCommit();
+    }
+}
+
+pub class LocalStorage {
+    ## LocalTableManager
+    let lock: Lock;
+    var tables: list[LocalTableStorage] = [];
+
+    pub func constructor() { this.lock = Lock(); }
+
+    func placeOf(table: TableRows): int {
+        for (i in 0..this.tables.length()) {
+            if (this.tables[i].table == table) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    ## GetStorage
+    pub func storageOf(table: TableRows): LocalTableStorage? {
+        this.lock.acquire();
+        let place = this.placeOf(table);
+        let out: LocalTableStorage? = if (place < 0) { None } else { Some(this.tables[place]) };
+        this.lock.release();
+        return out;
+    }
+
+    ## GetOrCreateStorage
+    pub safe func storageToWrite(table: TableRows): LocalTableStorage {
+        let me = this;
+        me.lock.acquire();
+        let place = me.placeOf(table);
+        let out: LocalTableStorage = if (place < 0) { LocalTableStorage(table) } else { me.tables[place] };
+        if (place < 0) {
+            me.tables.push(out);
+        }
+        me.lock.release();
+        return out;
+    }
+
+    ## MoveEntries
+    safe func takeAll(): list[LocalTableStorage] {
+        let me = this;
+        me.lock.acquire();
+        let out = me.tables;
+        me.tables = [];
+        me.lock.release();
+        return out;
+    }
+
+    # ---- scans
+
+    pub func initializeScan(table: TableRows, state: CollectionScanState, casts: ScanCasts?) {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                if (rows.totalRows > 0) {
+                    rows.initializeScan(state, casts);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe func initializeParallelScan(table: TableRows, state: ParallelCollectionScanState) {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                rows.initializeParallelScan(state);
+            }
+            None => {
+                let target = state;
+                target.maxRow = 0;
+                target.vectorIndex = 0;
+                target.current = None;
+            }
+        }
+    }
+
+    pub func nextParallelScan(table: TableRows, state: ParallelCollectionScanState, scan: CollectionScanState,
+        casts: ScanCasts?, verifyParallelism: bool): bool {
+        if (not this.has(table)) {
+            return false;
+        }
+        return nextParallelScan(state, scan, casts, verifyParallelism);
+    }
+
+    # ---- appends
+
+    pub func initializeAppend(state: LocalAppendState, transaction: StorageTransaction) {
+        let rows = state.storage.collection();
+        rows.initializeAppend(state.rows, transaction.data());
+    }
+
+    pub func append(state: LocalAppendState, chunk: DataChunk) {
+        let rows = state.storage.collection();
+        rows.append(chunk, state.rows);
+    }
+
+    pub func finalizeAppend(state: LocalAppendState) {
+        let rows = state.storage.collection();
+        rows.finalizeAppend(state.rows);
+    }
+
+    ## LocalMerge: takes the row groups of a thread.
+    pub func merge(table: TableRows, collection: OptimisticWriteCollection) {
+        let storage = this.storageToWrite(table);
+        storage.rows.merge(collection);
+    }
+
+    # ---- changes. `ids` is the address of the row ids, 8 bytes for each.
+
+    pub func delete(table: TableRows, ids: int, count: int): int {
+        let storage = this.storageOf(table)!;
+        let rows = storage.collection();
+        let deleted = rows.delete(TransactionData(0, 0), table, ids, count);
+        storage.addDeleted(deleted);
+        return deleted;
+    }
+
+    pub func update(table: TableRows, ids: int, columns: list[int], updates: DataChunk) {
+        let storage = this.storageOf(table)!;
+        let rows = storage.collection();
+        rows.update(TransactionData(0, 0), table, ids, columns, updates);
+    }
+
+    ## FetchChunk
+    pub func fetch(transaction: StorageTransaction, table: TableRows, ids: int, count: int, columns: list[StorageIndex],
+        result: DataChunk, state: ColumnFetchState) {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                rows.fetch(transaction.data(), result, columns, ids, count, state);
+            }
+            None => { throw InternalException("LocalStorage::FetchChunk - local storage not found"); }
+        }
+    }
+
+    pub func canFetch(transaction: StorageTransaction, table: TableRows, id: int): bool {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                return rows.canFetch(transaction.data(), id);
+            }
+            None => { throw InternalException("LocalStorage::CanFetch - local storage not found"); }
+        }
+    }
+
+    # ---- the end of the transaction
+
+    ## Flush
+    func flush(transaction: StorageTransaction, storage: LocalTableStorage) {
+        if (storage.isDropped) {
+            return;
+        }
+        let rows = storage.collection();
+        if (rows.totalRows <= storage.deletedRows) {
+            storage.rollback();
+            return;
+        }
+        let count = rows.totalRows - storage.deletedRows;
+        let table = storage.table;
+        let state = TableAppendState();
+        table.lockAppend(transaction, state);
+        try {
+            if ((state.rowStart == 0 or rows.totalRows >= rows.info.rowGroupSize) and storage.deletedRows == 0) {
+                table.mergeRows(rows);
+            } else {
+                storage.rollback();
+                storage.appendToTable(transaction, state);
+            }
+            transaction.pushAppend(table, state.rowStart, count);
+        } finally {
+            table.unlockAppend(state);
+        }
+    }
+
+    pub func commit(transaction: StorageTransaction) {
+        let storages = this.takeAll();
+        for (i in 0..storages.length()) {
+            let storage = storages[i];
+            this.flush(transaction, storage);
+        }
+    }
+
+    pub func rollback() {
+        let storages = this.takeAll();
+        for (i in 0..storages.length()) {
+            let storage = storages[i];
+            storage.rollback();
+        }
+    }
+
+    # ---- what others ask
+
+    ## ChangesMade
+    pub func hasChanges(): bool {
+        this.lock.acquire();
+        let out = this.tables.length() > 0;
+        this.lock.release();
+        return out;
+    }
+
+    ## Find
+    pub func has(table: TableRows): bool {
+        this.lock.acquire();
+        let out = this.placeOf(table) >= 0;
+        this.lock.release();
+        return out;
+    }
+
+    pub func estimatedSize(): int {
+        this.lock.acquire();
+        var out = 0;
+        for (i in 0..this.tables.length()) {
+            let storage = this.tables[i];
+            out = out + storage.estimatedSize();
+        }
+        this.lock.release();
+        return out;
+    }
+
+    ## AddedRows
+    pub func addedRows(table: TableRows): int {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                return rows.totalRows - storage.deletedRows;
+            }
+            None => { return 0; }
+        }
+    }
+
+    ## GetPartitionStats
+    pub func partitions(table: TableRows): list[PartitionStatistics] {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                return rows.partitions();
+            }
+            None => { return []; }
+        }
+    }
+
+    # ---- when the table changes
+
+    pub func dropTable(table: TableRows) {
+        match (this.storageOf(table)) {
+            Some(storage) => { storage.setDropped(); }
+            None => {}
+        }
+    }
+
+    ## MoveStorage: the rows are for the new version of the table. Whether there are any.
+    pub func moveStorage(old: TableRows, new_: TableRows): bool {
+        match (this.storageOf(old)) {
+            Some(storage) => {
+                storage.setTable(new_);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## AddColumn: the last one, with the values of the expression.
+    pub func addColumn(old: TableRows, new_: TableRows, newType: LogicalType, executor: ExpressionExecutor) {
+        if (this.moveStorage(old, new_)) {
+            let storage = this.storageOf(new_)!;
+            let rows = storage.collection();
+            let changed = rows.addColumn(newType, executor);
+            storage.rows.setCollection(changed);
+        }
+    }
+
+    pub func dropColumn(old: TableRows, new_: TableRows, removed: int) {
+        if (this.moveStorage(old, new_)) {
+            let storage = this.storageOf(new_)!;
+            let rows = storage.collection();
+            let changed = rows.removeColumn(removed);
+            rows.dropColumnNow(removed);
+            storage.rows.setCollection(changed);
+        }
+    }
+
+    ## ChangeType: the column gets the values of `cast`, whose input are the columns `bound`.
+    pub func changeType(context: ClientContextBase, old: TableRows, new_: TableRows, changed: int,
+        newType: LogicalType, bound: list[StorageIndex], cast: Expression) {
+        if (this.moveStorage(old, new_)) {
+            let storage = this.storageOf(new_)!;
+            let rows = storage.collection();
+            let made = rows.alterType(context, changed, newType, bound, cast);
+            rows.dropColumnNow(changed);
+            storage.rows.setCollection(made);
+        }
+    }
+
+    ## VerifyNewConstraint: whether NOT NULL holds for this column.
+    pub func verifyNotNull(table: TableRows, index: int, name: string) {
+        match (this.storageOf(table)) {
+            Some(storage) => {
+                let rows = storage.collection();
+                rows.verifyNotNull(index, name);
+            }
+            None => {}
+        }
+    }
+}

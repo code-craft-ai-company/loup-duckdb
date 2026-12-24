@@ -1,0 +1,396 @@
+@mode(host.dual)
+
+# What a transaction has changed, in order: to make it visible to others, to take it back, or to give up what only older
+# transactions could see.
+# Upstream: src/transaction/{undo_buffer,commit_state,cleanup_state,rollback_state}.cpp and their headers,
+# src/include/duckdb/common/enums/undo_flags.hpp. Upstream keeps the entries in the memory of blocks and tells them
+# apart by their UndoFlags; here they are objects, and only updates have their values in such blocks.
+# Not ported here yet: the write-ahead log (wal_write_state.cpp, E13.41), what goes out of the indexes (E16), and the
+# entry of ATTACH (E24).
+
+from catalog.catalog_entry import (CatalogEntry);
+from catalog.catalog_entry.dependency.dependency_entry import (DependencyEntry);
+from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
+from common.constants import (NOT_DELETED_ID);
+from common.enum_util import (CATALOG_TYPE_DELETED_ENTRY, CATALOG_TYPE_DEPENDENCY_ENTRY, CATALOG_TYPE_TABLE_ENTRY);
+from common.exception import (TransactionException);
+from parser.parsed_data.alter_info import (AlterInfo);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.data_table_info import (StoredTable);
+from transaction.delete_info import (AppendInfo, DeleteInfo);
+from transaction.transaction_data import (StorageTransaction);
+from transaction.update_info import (UpdateInfo, UpdateTarget);
+
+## UndoBufferProperties
+pub class UndoBufferProperties {
+    pub var estimatedSize: int = 0;
+    pub var hasUpdates: bool = false;
+    pub var hasDeletes: bool = false;
+    pub var hasIndexDeletes: bool = false;
+    pub var hasCatalogChanges: bool = false;
+    pub var hasDroppedEntries: bool = false;
+
+    pub func constructor() {}
+
+    pub safe func addSize(size: int) { let me = this; me.estimatedSize = me.estimatedSize + size; }
+}
+
+## CommitInfo
+pub class CommitInfo {
+    pub let commitId: int;
+    pub let startTime: int;
+    pub let dropped: CommitDropState;
+
+    pub func constructor(commitId: int, startTime: int, dropped: CommitDropState) {
+        this.commitId = commitId;
+        this.startTime = startTime;
+        this.dropped = dropped;
+    }
+}
+
+func verifyTable(table: StoredTable) {
+    if (not table.isMainTable()) {
+        throw TransactionException("Attempting to modify table " + table.info.tableName()
+            + " but another transaction has " + table.modification() + " this table");
+    }
+}
+
+pub abstract class UndoEntry {
+    ## With the header that upstream gives an entry.
+    pub let size: int;
+
+    pub func constructor(size: int) { this.size = size; }
+
+    ## CommitState::CommitEntry
+    pub abstract func commit(info: CommitInfo);
+
+    ## CommitState::RevertCommit: the version is that of the open transaction again.
+    pub abstract func revertCommit(transaction: StorageTransaction, transactionId: int);
+
+    ## RollbackState::RollbackEntry
+    pub abstract func rollback(transaction: StorageTransaction);
+
+    ## CleanupState::CleanupEntry: all transactions that are open see the change.
+    pub abstract func cleanup(lowestActive: int);
+
+    pub abstract func describe(properties: UndoBufferProperties);
+}
+
+## CATALOG_ENTRY: `entry` is the version before the change.
+class CatalogUndo : UndoEntry {
+    let entry: CatalogEntry;
+    let alterInfo: AlterInfo?;
+
+    pub func constructor(entry: CatalogEntry, alterInfo: AlterInfo?) {
+        super(16);
+        this.entry = entry;
+        this.alterInfo = alterInfo;
+    }
+
+    ## CommitEntryDrop: gives up the blocks that only the old version has.
+    func dropBlocks(newer: CatalogEntry, info: CommitInfo) {
+        let old = this.entry;
+        if (old.temporary or newer.temporary or old.entryType != CATALOG_TYPE_TABLE_ENTRY) {
+            return;
+        }
+        let table: StoredTableEntry = old as StoredTableEntry;
+        if (newer.entryType == CATALOG_TYPE_DELETED_ENTRY) {
+            table.commitDrop(info.dropped);
+            return;
+        }
+        match (this.alterInfo) {
+            Some(alter) => {
+                let column = alter.getColumnName();
+                if (newer.entryType == CATALOG_TYPE_TABLE_ENTRY and column != "") {
+                    table.commitAlter(column, info.dropped);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub override func commit(info: CommitInfo) {
+        let old = this.entry;
+        let newer = old.getParent()!;
+        if (old.entryType == CATALOG_TYPE_TABLE_ENTRY and newer.entryType == CATALOG_TYPE_TABLE_ENTRY) {
+            let before: StoredTableEntry = old as StoredTableEntry;
+            let after: StoredTableEntry = newer as StoredTableEntry;
+            let oldRows = before.rows();
+            if (oldRows != after.rows() and oldRows.isMainTable()) {
+                throw TransactionException("Failed to alter table \"" + old.name
+                    + "\" because the underlying table state was reverted by a concurrent transaction");
+            }
+        }
+        if (newer.entryType == CATALOG_TYPE_DEPENDENCY_ENTRY) {
+            let dependency: DependencyEntry = newer as DependencyEntry;
+            if (dependency.isSubject) {
+                let set = newer.set!;
+                set.verifyExistenceOfDependency(info.commitId, newer);
+            }
+        } else if (newer.entryType == CATALOG_TYPE_DELETED_ENTRY) {
+            match (old.set) {
+                Some(set) => { set.commitDrop(info.commitId, info.startTime, old); }
+                None => {}
+            }
+        }
+        let set = old.set!;
+        set.updateTimestamp(newer, info.commitId);
+        this.dropBlocks(newer, info);
+    }
+
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+        let old = this.entry;
+        let newer = old.getParent()!;
+        let set = old.set!;
+        set.updateTimestamp(newer, transactionId);
+        if (old.name != newer.name) {
+            set.updateTimestamp(old, transactionId);
+        }
+    }
+
+    pub override func rollback(transaction: StorageTransaction) {
+        let old = this.entry;
+        let set = old.set!;
+        set.undo(old);
+    }
+
+    pub override func cleanup(lowestActive: int) {
+        let old = this.entry;
+        let set = old.set!;
+        set.cleanupEntry(old);
+    }
+
+    pub override safe func describe(properties: UndoBufferProperties) {
+        let out = properties;
+        out.hasCatalogChanges = true;
+        let newer = this.entry.getParent()!;
+        if (newer.entryType == CATALOG_TYPE_DELETED_ENTRY) {
+            out.hasDroppedEntries = true;
+        }
+    }
+}
+
+## INSERT_TUPLE
+class AppendUndo : UndoEntry {
+    let info: AppendInfo;
+
+    pub func constructor(info: AppendInfo) {
+        super(32);
+        this.info = info;
+    }
+
+    pub override func commit(info: CommitInfo) {
+        let table = this.info.table;
+        verifyTable(table);
+        table.commitAppend(info.commitId, this.info.startRow, this.info.count);
+    }
+
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+        this.rollback(transaction);
+    }
+
+    pub override func rollback(transaction: StorageTransaction) {
+        let table = this.info.table;
+        table.revertAppend(transaction, this.info.startRow, this.info.count);
+    }
+
+    pub override func cleanup(lowestActive: int) {
+        let table = this.info.table;
+        table.cleanupAppend(lowestActive, this.info.startRow, this.info.count);
+    }
+
+    pub override func describe(properties: UndoBufferProperties) {}
+}
+
+## DELETE_TUPLE
+class DeleteUndo : UndoEntry {
+    let info: DeleteInfo;
+
+    pub func constructor(info: DeleteInfo) {
+        super(info.byteSize());
+        this.info = info;
+    }
+
+    func setVersion(id: int) {
+        let versions = this.info.versions;
+        versions.commitDelete(this.info.vectorIndex, id, this.info.rows, this.info.count);
+    }
+
+    pub override func commit(info: CommitInfo) {
+        verifyTable(this.info.table);
+        this.setVersion(info.commitId);
+    }
+
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+        this.setVersion(transactionId);
+    }
+
+    pub override func rollback(transaction: StorageTransaction) { this.setVersion(NOT_DELETED_ID); }
+
+    pub override func cleanup(lowestActive: int) {}
+
+    pub override safe func describe(properties: UndoBufferProperties) {
+        let out = properties;
+        out.hasDeletes = true;
+        if (this.info.isConsecutive()) {
+            out.addSize(8 * this.info.count);
+        }
+        if (this.info.table.info.hasIndexes()) {
+            out.hasIndexDeletes = true;
+        }
+    }
+}
+
+## UPDATE_TUPLE
+class UpdateUndo : UndoEntry {
+    let table: StoredTable;
+    let target: UpdateTarget;
+    let info: UpdateInfo;
+
+    pub func constructor(table: StoredTable, target: UpdateTarget, info: UpdateInfo, size: int) {
+        super(size);
+        this.table = table;
+        this.target = target;
+        this.info = info;
+    }
+
+    pub override func commit(info: CommitInfo) {
+        verifyTable(this.table);
+        this.info.version.store(info.commitId);
+    }
+
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {
+        this.info.version.store(transactionId);
+    }
+
+    pub override func rollback(transaction: StorageTransaction) { this.target.rollbackUpdate(this.info); }
+
+    pub override func cleanup(lowestActive: int) { this.target.cleanupUpdate(this.info); }
+
+    pub override safe func describe(properties: UndoBufferProperties) { let out = properties; out.hasUpdates = true; }
+}
+
+## SEQUENCE_VALUE: for the write-ahead log alone.
+class SequenceUndo : UndoEntry {
+    pub let sequence: CatalogEntry;
+    pub var usageCount: int;
+    pub var counter: int;
+
+    pub func constructor(sequence: CatalogEntry, usageCount: int, counter: int) {
+        super(32);
+        this.sequence = sequence;
+        this.usageCount = usageCount;
+        this.counter = counter;
+    }
+
+    pub safe func use(usageCount: int, counter: int) {
+        let me = this;
+        me.usageCount = usageCount;
+        me.counter = counter;
+    }
+
+    pub override func commit(info: CommitInfo) {}
+    pub override func revertCommit(transaction: StorageTransaction, transactionId: int) {}
+    pub override func rollback(transaction: StorageTransaction) {}
+    pub override func cleanup(lowestActive: int) {}
+    pub override func describe(properties: UndoBufferProperties) {}
+}
+
+pub class UndoBuffer {
+    var entries: list[UndoEntry] = [];
+    ## How many of them the commit has got to.
+    var committed: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func pushCatalogEntry(entry: CatalogEntry, alterInfo: AlterInfo?) {
+        let me = this;
+        let made = CatalogUndo(entry, alterInfo);
+        me.entries.push(made);
+    }
+
+    pub safe func pushAppend(info: AppendInfo) {
+        let me = this;
+        let made = AppendUndo(info);
+        me.entries.push(made);
+    }
+
+    pub safe func pushDelete(info: DeleteInfo) {
+        let me = this;
+        let made = DeleteUndo(info);
+        me.entries.push(made);
+    }
+
+    pub safe func pushUpdate(table: StoredTable, target: UpdateTarget, info: UpdateInfo, size: int) {
+        let me = this;
+        let made = UpdateUndo(table, target, info, size);
+        me.entries.push(made);
+    }
+
+    ## The state of a sequence; there is one entry for each.
+    pub safe func pushSequence(sequence: CatalogEntry, usageCount: int, counter: int) {
+        let me = this;
+        for (i in 0..me.entries.length()) {
+            let entry = me.entries[i];
+            if (entry is SequenceUndo) {
+                let known: SequenceUndo = entry as SequenceUndo;
+                if (known.sequence == sequence) {
+                    known.use(usageCount, counter);
+                    return;
+                }
+            }
+        }
+        let made = SequenceUndo(sequence, usageCount, counter);
+        me.entries.push(made);
+    }
+
+    pub func changesMade(): bool { return this.entries.length() > 0; }
+
+    pub func properties(): UndoBufferProperties {
+        let out = UndoBufferProperties();
+        for (i in 0..this.entries.length()) {
+            let entry = this.entries[i];
+            out.addSize(entry.size);
+            entry.describe(out);
+        }
+        return out;
+    }
+
+    pub safe func commit(info: CommitInfo) {
+        let me = this;
+        me.committed = 0;
+        while (me.committed < me.entries.length()) {
+            let entry = me.entries[me.committed];
+            entry.commit(info);
+            me.committed = me.committed + 1;
+        }
+    }
+
+    ## A commit that failed: what came before the entry that did.
+    pub func revertCommit(transaction: StorageTransaction, transactionId: int) {
+        for (i in 0..this.committed) {
+            let entry = this.entries[i];
+            entry.revertCommit(transaction, transactionId);
+        }
+    }
+
+    pub safe func rollback(transaction: StorageTransaction) {
+        let me = this;
+        var i = me.entries.length();
+        while (i > 0) {
+            i = i - 1;
+            let entry = me.entries[i];
+            entry.rollback(transaction);
+        }
+    }
+
+    pub func cleanup(lowestActive: int) {
+        for (i in 0..this.entries.length()) {
+            let entry = this.entries[i];
+            entry.cleanup(lowestActive);
+        }
+    }
+
+    ## Nobody needs what is in here any more.
+    pub safe func clear() { let me = this; me.entries = []; me.committed = 0; }
+}

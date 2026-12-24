@@ -1,0 +1,562 @@
+@mode(host.dual)
+
+# Which transactions inserted and deleted the rows of one vector of a row group: one id for all rows, or one for each.
+# Upstream: src/storage/table/chunk_info.cpp, src/include/duckdb/storage/table/chunk_info.hpp.
+# The ids of the rows are in memory of their own, where upstream has a FixedSizeAllocator on the buffer manager.
+
+from common.constants import (MAX_TRANSACTION_ID, NOT_DELETED_ID, TRANSACTION_ID_START);
+from common.exception import (SerializationException, TransactionException);
+from common.serializer.memory_stream import (ByteStream, readSmall, readWord, writeSmall, writeWord);
+from common.types.selection_vector import (SelectionVector);
+from common.types.validity_mask import (ValidityMask);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (load16, load64, store64);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.table.scan_options import (DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED,
+    DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES, INSERTED_SCAN_TYPE_ALL_ROWS, ScanOptions);
+from transaction.transaction_data import (TransactionData);
+
+# ChunkInfoType
+const CONSTANT_INFO: int = 0;
+const VECTOR_INFO: int = 1;
+const EMPTY_INFO: int = 2;
+
+# DeleteIdState
+## All rows have one id.
+const DELETES_CONSTANT: int = 0;
+## Some rows are deleted, all of them with one committed id.
+const DELETES_MASKED: int = 1;
+const DELETES_ARRAY: int = 2;
+
+# VersionCompressionResult
+pub const VERSIONS_FULLY_COMPRESSED: int = 0;
+## There will be more to compress when older transactions have ended.
+pub const VERSIONS_PENDING: int = 1;
+pub const VERSIONS_SETTLED: int = 2;
+
+const IDS_SIZE: int = 8 * STANDARD_VECTOR_SIZE;
+
+const CONFLICT: string = "Conflict on tuple deletion!";
+
+## Whether the transaction sees what the one with this id did.
+func usesVersion(startTime: int, transactionId: int, id: int): bool { return id < startTime or id == transactionId; }
+
+## Whether a row with this deletion is left out.
+func isDeletedFor(deleteType: int, startTime: int, transactionId: int, id: int): bool {
+    if (deleteType == DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED) {
+        return false;
+    }
+    return id < startTime or (id == transactionId and deleteType != DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES);
+}
+
+func filledIds(id: int): int {
+    let out = allocateBytes(IDS_SIZE);
+    for (i in 0..STANDARD_VECTOR_SIZE) {
+        store64(out + 8 * i, id);
+    }
+    return out;
+}
+
+func deletesWholeVector(rows: int, count: int): bool {
+    for (i in 0..count) {
+        if (load64(rows + 8 * i) != i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub class ChunkVectorInfo implements Finalizable {
+    ## The first row, in the row group.
+    let start: int;
+    ## The ids by which the rows were inserted, 0 when there is only one.
+    var inserted: int = 0;
+    var constantInsertId: int;
+    ## The ids by which the rows were deleted, in the state DELETES_ARRAY.
+    var deleted: int = 0;
+    var constantDeleteId: int;
+    ## In the state DELETES_MASKED: a set bit is a deleted row.
+    let deletedMask: ValidityMask;
+    var maskDeleteId: int = 0;
+    ## DELETES_...
+    var deleteState: int = 0;
+    ## Whether something changed since the ids were looked at.
+    var rechecks: bool = true;
+
+    pub func constructor(start: int, insertId: int = 0, deleteId: int = NOT_DELETED_ID) {
+        this.start = start;
+        this.constantInsertId = insertId;
+        this.constantDeleteId = deleteId;
+        this.deletedMask = ValidityMask();
+    }
+
+    pub func finalize() {
+        if (this.inserted != 0) {
+            freeBytes(this.inserted, IDS_SIZE);
+        }
+        if (this.deleted != 0) {
+            freeBytes(this.deleted, IDS_SIZE);
+        }
+    }
+
+    ## RecheckCompression
+    pub func needsRecheck(): bool { return this.rechecks; }
+
+    func insertIdOf(row: int): int {
+        return if (this.inserted == 0) { this.constantInsertId } else { load64(this.inserted + 8 * row) };
+    }
+
+    func deleteIdOf(row: int): int {
+        if (this.deleteState == DELETES_CONSTANT) {
+            return this.constantDeleteId;
+        }
+        if (this.deleteState == DELETES_MASKED) {
+            return if (this.deletedMask.rowIsValid(row)) { this.maskDeleteId } else { NOT_DELETED_ID };
+        }
+        return load64(this.deleted + 8 * row);
+    }
+
+    ## GetSelVector: how many of the first `maxCount` rows are seen. Unless that is all or none, `sel` has them.
+    pub func selectVisible(options: ScanOptions, sel: SelectionVector?, maxCount: int): int {
+        let startTime = options.transaction.startTime;
+        let id = options.transaction.transactionId;
+        let deleteType = options.deleteType;
+        let seesAll = options.insertType == INSERTED_SCAN_TYPE_ALL_ROWS;
+        if (seesAll and deleteType == DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED) {
+            return maxCount;
+        }
+        let state = this.deleteState;
+        if (state == DELETES_CONSTANT and isDeletedFor(deleteType, startTime, id, this.constantDeleteId)) {
+            return 0;
+        }
+        let checksRows = this.inserted != 0 and not seesAll;
+        if (this.inserted == 0 and not seesAll and not usesVersion(startTime, id, this.constantInsertId)) {
+            return 0;
+        }
+        let masked = state == DELETES_MASKED and isDeletedFor(deleteType, startTime, id, this.maskDeleteId);
+        if (not checksRows and state != DELETES_ARRAY and not masked) {
+            if (this.inserted != 0) {
+                # upstream writes the selection here, as the ids are there
+                this.selectAll(sel, maxCount);
+            }
+            return maxCount;
+        }
+        let target = if (sel.is_none()) { 0 } else { this.selectionRows(sel!) };
+        var count = 0;
+        for (i in 0..maxCount) {
+            if (checksRows and not usesVersion(startTime, id, load64(this.inserted + 8 * i))) {
+                continue;
+            }
+            if (masked) {
+                if (this.deletedMask.rowIsValid(i)) {
+                    continue;
+                }
+            } else if (state == DELETES_ARRAY and isDeletedFor(deleteType, startTime, id,
+                load64(this.deleted + 8 * i))) {
+                continue;
+            }
+            if (target != 0) {
+                sel!.set(count, i);
+            }
+            count = count + 1;
+        }
+        return count;
+    }
+
+    func selectionRows(sel: SelectionVector): int { return sel.rows; }
+
+    func selectAll(sel: SelectionVector?, count: int) {
+        match (sel) {
+            Some(target) => {
+                for (i in 0..count) {
+                    target.set(i, i);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func committedDeletedCount(maxCount: int): int {
+        let reader = TransactionData(TRANSACTION_ID_START, 0);
+        let options = ScanOptions(reader, INSERTED_SCAN_TYPE_ALL_ROWS, DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES);
+        return maxCount - this.selectVisible(options, None, maxCount);
+    }
+
+    ## Fetch: whether the transaction sees the row.
+    pub func isVisible(transaction: TransactionData, row: int): bool {
+        let startTime = transaction.startTime;
+        let id = transaction.transactionId;
+        return usesVersion(startTime, id, this.insertIdOf(row)) and not usesVersion(startTime, id,
+            this.deleteIdOf(row));
+    }
+
+    # ---- deletes
+
+    ## GetInitializedDeletedPointer
+    safe func initializeDeleted() {
+        let me = this;
+        if (me.deleteState == DELETES_ARRAY) {
+            return;
+        }
+        let made = filledIds(if (me.deleteState == DELETES_MASKED) { NOT_DELETED_ID } else { me.constantDeleteId });
+        if (me.deleteState == DELETES_MASKED) {
+            for (i in 0..STANDARD_VECTOR_SIZE) {
+                if (me.deletedMask.rowIsValid(i)) {
+                    store64(made + 8 * i, me.maskDeleteId);
+                }
+            }
+            me.deletedMask.reset();
+            me.rechecks = true;
+        }
+        me.deleted = made;
+        me.deleteState = DELETES_ARRAY;
+    }
+
+    ## FreeDeleteData, and all rows have this id now.
+    safe func setConstantDeleteId(id: int) {
+        let me = this;
+        if (me.deleted != 0) {
+            freeBytes(me.deleted, IDS_SIZE);
+            me.deleted = 0;
+        }
+        me.deletedMask.reset();
+        me.deleteState = DELETES_CONSTANT;
+        me.constantDeleteId = id;
+    }
+
+    ## CompressDeleteToMask
+    safe func deletesToMask(id: int) {
+        let me = this;
+        me.deletedMask.initialize(STANDARD_VECTOR_SIZE);
+        for (i in 0..STANDARD_VECTOR_SIZE) {
+            if (load64(me.deleted + 8 * i) == NOT_DELETED_ID) {
+                me.deletedMask.setInvalid(i);
+            }
+        }
+        freeBytes(me.deleted, IDS_SIZE);
+        me.deleted = 0;
+        me.maskDeleteId = id;
+        me.deleteState = DELETES_MASKED;
+    }
+
+    ## Delete: `rows` is the address of the rows, 8 bytes each. Those that were not deleted before are there after it;
+    ## it returns how many these are.
+    pub safe func delete(transactionId: int, rows: int, count: int): int {
+        let me = this;
+        if (me.deleteState == DELETES_CONSTANT) {
+            if (me.constantDeleteId != NOT_DELETED_ID) {
+                if (me.constantDeleteId == transactionId) {
+                    return 0;
+                }
+                throw TransactionException(CONFLICT);
+            }
+            if (count == STANDARD_VECTOR_SIZE and deletesWholeVector(rows, count)) {
+                me.constantDeleteId = transactionId;
+                return count;
+            }
+        }
+        me.rechecks = true;
+        me.initializeDeleted();
+        let deleted = me.deleted;
+        var out = 0;
+        for (i in 0..count) {
+            let row = load64(rows + 8 * i);
+            let id = load64(deleted + 8 * row);
+            if (id == transactionId) {
+                continue;
+            }
+            if (id != NOT_DELETED_ID) {
+                # upstream undoes it by what `rows` has by now
+                for (k in 0..i) {
+                    store64(deleted + 8 * load64(rows + 8 * k), NOT_DELETED_ID);
+                }
+                throw TransactionException(CONFLICT);
+            }
+            store64(deleted + 8 * row, transactionId);
+            store64(rows + 8 * out, row);
+            out = out + 1;
+        }
+        return out;
+    }
+
+    ## CommitDelete: `rows` is the address of the rows, 2 bytes each, or 0 for the first `count` ones.
+    pub safe func commitDelete(commitId: int, rows: int, count: int) {
+        let me = this;
+        if (rows == 0 and count == STANDARD_VECTOR_SIZE) {
+            me.setConstantDeleteId(commitId);
+            return;
+        }
+        if (me.deleteState == DELETES_CONSTANT and me.constantDeleteId == commitId) {
+            return;
+        }
+        me.rechecks = true;
+        me.initializeDeleted();
+        let deleted = me.deleted;
+        for (i in 0..count) {
+            let row = if (rows == 0) { i } else { load16(rows + 2 * i) };
+            store64(deleted + 8 * row, commitId);
+        }
+        for (i in 0..STANDARD_VECTOR_SIZE) {
+            if (load64(deleted + 8 * i) != commitId) {
+                return;
+            }
+        }
+        me.setConstantDeleteId(commitId);
+    }
+
+    # ---- inserts
+
+    pub safe func append(start: int, end: int, commitId: int) {
+        let me = this;
+        if (start == 0) {
+            me.constantInsertId = commitId;
+            return;
+        }
+        if (me.inserted == 0) {
+            if (me.constantInsertId == commitId) {
+                return;
+            }
+            me.inserted = filledIds(me.constantInsertId);
+        }
+        me.setInserted(start, end, commitId);
+    }
+
+    safe func setInserted(start: int, end: int, id: int) {
+        let me = this;
+        me.rechecks = true;
+        for (i in start..end) {
+            store64(me.inserted + 8 * i, id);
+        }
+    }
+
+    pub safe func commitAppend(commitId: int, start: int, end: int) {
+        let me = this;
+        if (me.inserted == 0) {
+            me.constantInsertId = commitId;
+            return;
+        }
+        me.setInserted(start, end, commitId);
+    }
+
+    # ---- fewer ids
+
+    ## Cleanup: whether no transaction needs this any more.
+    pub func canBeDropped(lowestTransaction: int): bool {
+        if (this.hasDeletedRows()) {
+            return false;
+        }
+        if (this.inserted == 0) {
+            return this.constantInsertId <= lowestTransaction;
+        }
+        # as upstream, the first row is not looked at
+        for (i in 1..STANDARD_VECTOR_SIZE) {
+            if (load64(this.inserted + 8 * i) > lowestTransaction) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## AnyDeleted
+    func hasDeletedRows(): bool {
+        return this.deleteState != DELETES_CONSTANT or this.constantDeleteId != NOT_DELETED_ID;
+    }
+
+    ## CompressVersionIds: VERSIONS_...
+    pub safe func compress(lowestActiveStart: int): int {
+        let me = this;
+        if (not me.rechecks) {
+            let isConstant = me.deleteState == DELETES_CONSTANT and me.inserted == 0;
+            return if (isConstant) { VERSIONS_FULLY_COMPRESSED } else { VERSIONS_SETTLED };
+        }
+        var isPending = false;
+        if (me.deleteState == DELETES_ARRAY) {
+            isPending = me.compressDeletes(lowestActiveStart);
+        }
+        if (me.inserted != 0) {
+            var canCompress = true;
+            for (i in 0..STANDARD_VECTOR_SIZE) {
+                if (load64(me.inserted + 8 * i) >= lowestActiveStart) {
+                    canCompress = false;
+                    break;
+                }
+            }
+            if (canCompress) {
+                freeBytes(me.inserted, IDS_SIZE);
+                me.inserted = 0;
+                me.constantInsertId = 0;
+            } else {
+                isPending = true;
+            }
+        }
+        me.rechecks = isPending;
+        if (me.deleteState == DELETES_CONSTANT and me.inserted == 0) {
+            return VERSIONS_FULLY_COMPRESSED;
+        }
+        return if (isPending) { VERSIONS_PENDING } else { VERSIONS_SETTLED };
+    }
+
+    ## Whether there may be more to do later.
+    safe func compressDeletes(lowestActiveStart: int): bool {
+        let me = this;
+        var hasRows = false;
+        var hasPending = false;
+        var hasUncommitted = false;
+        var isShared = true;
+        var largest = 0;
+        var shared_ = NOT_DELETED_ID;
+        for (i in 0..STANDARD_VECTOR_SIZE) {
+            let id = load64(me.deleted + 8 * i);
+            if (id == NOT_DELETED_ID) {
+                hasRows = true;
+                continue;
+            }
+            if (id >= lowestActiveStart) {
+                hasPending = true;
+                hasUncommitted = hasUncommitted or id >= TRANSACTION_ID_START;
+            } else if (id > largest) {
+                largest = id;
+            }
+            if (shared_ == NOT_DELETED_ID) {
+                shared_ = id;
+            } else if (id != shared_) {
+                isShared = false;
+            }
+        }
+        if (not hasRows) {
+            if (hasPending) {
+                return true;
+            }
+            me.setConstantDeleteId(largest);
+            return false;
+        }
+        if (not hasPending) {
+            me.deletesToMask(0);
+            return false;
+        }
+        if (isShared and not hasUncommitted) {
+            me.deletesToMask(shared_);
+            return false;
+        }
+        return true;
+    }
+
+    # ---- the file
+
+    ## HasDeletes
+    pub func hasDeletes(transactionId: int = MAX_TRANSACTION_ID): bool {
+        if (this.inserted == 0 and this.constantInsertId >= TRANSACTION_ID_START) {
+            return true;
+        }
+        if (not this.hasDeletedRows()) {
+            return false;
+        }
+        if (transactionId == MAX_TRANSACTION_ID) {
+            return true;
+        }
+        if (this.deleteState == DELETES_CONSTANT) {
+            return this.constantDeleteId <= transactionId;
+        }
+        if (this.deleteState == DELETES_MASKED) {
+            return this.maskDeleteId <= transactionId;
+        }
+        for (i in 0..STANDARD_VECTOR_SIZE) {
+            if (load64(this.deleted + 8 * i) <= transactionId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub func write(sink: ByteStream, checkpointId: int) {
+        let startTime = if (checkpointId == MAX_TRANSACTION_ID) { TRANSACTION_ID_START - 1 } else { checkpointId + 1 };
+        let sel = SelectionVector();
+        safe {
+            sel.initialize();
+        }
+        let reader = TransactionData(startTime, MAX_TRANSACTION_ID);
+        let options = ScanOptions(reader);
+        let count = this.selectVisible(options, Some(sel), STANDARD_VECTOR_SIZE);
+        if (count == STANDARD_VECTOR_SIZE) {
+            writeSmall(sink, EMPTY_INFO, 1);
+            return;
+        }
+        writeSmall(sink, if (count == 0) { CONSTANT_INFO } else { VECTOR_INFO }, 1);
+        writeWord(sink, this.start);
+        if (count == 0) {
+            return;
+        }
+        let mask = ValidityMask();
+        safe {
+            mask.initialize(STANDARD_VECTOR_SIZE);
+            for (i in 0..count) {
+                mask.setInvalid(sel.get(i));
+            }
+        }
+        mask.write(sink, STANDARD_VECTOR_SIZE);
+    }
+
+    safe func readMask(source: ByteStream) {
+        let me = this;
+        me.deletedMask.read(source, STANDARD_VECTOR_SIZE);
+        if (me.deletedMask.checkAllValid(STANDARD_VECTOR_SIZE)
+            or me.deletedMask.checkAllInvalid(STANDARD_VECTOR_SIZE)) {
+            throw SerializationException("Partial-delete vector info mask marks either all rows deleted or all rows "
+                + "alive, but a VECTOR_INFO block must always encode a partial delete. The database file may be "
+                + "corrupted.");
+        }
+        me.deleteState = DELETES_MASKED;
+    }
+
+    pub safe func setSettled() { let me = this; me.rechecks = false; }
+
+    pub func toString(maxCount: int): string {
+        var out = "Vector [Count: " + maxCount.to_string() + ", ";
+        if (this.inserted == 0) {
+            out = out + "Insert Id: " + this.constantInsertId.to_string();
+        } else {
+            out = out + "Insert Ids: [" + idList(this.inserted, maxCount) + "]";
+        }
+        if (this.deleteState == DELETES_CONSTANT) {
+            if (this.constantDeleteId != NOT_DELETED_ID) {
+                out = out + ", Delete Id: " + this.constantDeleteId.to_string();
+            }
+        } else if (this.deleteState == DELETES_MASKED) {
+            var parts: list[string] = [];
+            for (i in 0..maxCount) {
+                parts.push(if (this.deletedMask.rowIsValid(i)) { "1" } else { "0" });
+            }
+            out = out + ", Delete Id: " + this.maskDeleteId.to_string() + ", Deleted (mask): [" + parts.join(", ")
+                + "]";
+        } else {
+            out = out + ", Delete Ids: [" + idList(this.deleted, maxCount) + "]";
+        }
+        return out + "]";
+    }
+}
+
+func idList(ids: int, count: int): string {
+    var parts: list[string] = [];
+    for (i in 0..count) {
+        parts.push(load64(ids + 8 * i).to_string());
+    }
+    return parts.join(", ");
+}
+
+## Read: None when no row is deleted.
+pub func readChunkInfo(source: ByteStream): ChunkVectorInfo? {
+    let infoType = readSmall(source, 1);
+    if (infoType == EMPTY_INFO) {
+        return None;
+    }
+    if (infoType != CONSTANT_INFO and infoType != VECTOR_INFO) {
+        throw SerializationException("Could not deserialize Chunk Info Type: unrecognized type");
+    }
+    let start = readWord(source);
+    let out = ChunkVectorInfo(start, 0, if (infoType == CONSTANT_INFO) { 0 } else { NOT_DELETED_ID });
+    if (infoType == VECTOR_INFO) {
+        out.readMask(source);
+    }
+    out.setSettled();
+    return Some(out);
+}

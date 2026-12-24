@@ -1,0 +1,771 @@
+@mode(host.dual)
+
+# The rows of a table, or those that a transaction adds to one: a list of row groups with their statistics.
+# Upstream: src/storage/table/row_group_collection.cpp, src/include/duckdb/storage/table/row_group_collection.hpp,
+# src/include/duckdb/storage/table/append_state.hpp, OptimisticWriteCollection of
+# src/storage/optimistic_data_writer.cpp.
+# Not ported here yet: checkpoints and vacuums (E13.35, E13.36), rows that are written before the commit
+# (OptimisticDataWriter; E13.27), and the indexes: RemoveFromIndexes (E16).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.constants import (MAX_ROW_ID);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (ConstraintException, InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (containsType, LogicalType);
+from common.types.vector import (Vector);
+from common.vector_operations.null_operations import (hasNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from function.partition_stats import (PartitionStatistics);
+from os.memory import (load64);
+from planner.expression import (Expression);
+from platform.thread import (AtomicWord, Lock);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.storage_index import (StorageIndex);
+from storage.storage_lock import (SharedHold);
+from storage.table.column_data import (COLUMN_DATA_TYPE_INITIAL_TRANSACTION_LOCAL, COLUMN_DATA_TYPE_MAIN_TABLE,
+    COLUMN_DATA_TYPE_TRANSACTION_LOCAL, SegmentInfoList);
+from storage.table.column_scan import (ScanCasts);
+from storage.table.column_segment import (ColumnFetchState);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.row_group import (CollectionScanState, RowGroup, RowGroupAppendState, RowGroupList, RowGroupNode);
+from storage.table.scan_options import (TABLE_SCAN_OMIT_PERMANENTLY_DELETED);
+from storage.table.scan_state import (TableScanState);
+from storage.table.table_statistics import (TableStatistics);
+from transaction.transaction_data import (TransactionData);
+
+## Upstream: RowGroupAppendMode. Whether new rows go to the last row group.
+pub const ROW_GROUP_APPEND_MODE_APPEND_TO_EXISTING: int = 0;
+## Only if there are indexes, as then a vacuum could not make one row group of several small ones.
+pub const ROW_GROUP_APPEND_MODE_SUGGEST_NEW: int = 1;
+pub const ROW_GROUP_APPEND_MODE_REQUIRE_NEW: int = 2;
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+pub class TableAppendState {
+    pub let rowGroupState: RowGroupAppendState;
+    ## The ids that the first and the next row get.
+    pub var rowStart: int = 0;
+    pub var currentRow: int = 0;
+    pub var totalCount: int = 0;
+    ## The first row of the row group that is appended to.
+    pub var rowGroupStart: int = 0;
+    pub var rowGroups: RowGroupList? = None;
+    pub var firstRowGroup: RowGroupNode? = None;
+    pub var transaction: TransactionData;
+    pub let stats: TableStatistics;
+    pub let hashes: Vector;
+    ## Of a table, not of the rows of a transaction: no checkpoint until the rows are there.
+    pub var tableLock: SharedHold? = None;
+
+    pub func constructor() {
+        this.rowGroupState = RowGroupAppendState();
+        this.transaction = TransactionData(0, 0);
+        this.stats = TableStatistics();
+        this.hashes = Vector(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    }
+}
+
+## Hands the row groups of a table to several threads.
+pub class ParallelCollectionScanState {
+    pub let lock: Lock;
+    pub var collection: RowGroupCollection? = None;
+    pub var rowGroups: RowGroupList? = None;
+    pub var current: RowGroupNode? = None;
+    pub var vectorIndex: int = 0;
+    pub var maxRow: int = 0;
+    pub var batchIndex: int = 0;
+    pub let processedRows: AtomicWord;
+
+    pub func constructor() {
+        this.lock = Lock();
+        this.processedRows = AtomicWord();
+    }
+}
+
+pub class ParallelTableScanState {
+    pub let tableState: ParallelCollectionScanState;
+    pub let localState: ParallelCollectionScanState;
+
+    pub func constructor() {
+        this.tableState = ParallelCollectionScanState();
+        this.localState = ParallelCollectionScanState();
+    }
+}
+
+func dataTypeOf(rowStart: int): int {
+    if (rowStart == MAX_ROW_ID) {
+        return COLUMN_DATA_TYPE_INITIAL_TRANSACTION_LOCAL;
+    }
+    return if (rowStart > MAX_ROW_ID) { COLUMN_DATA_TYPE_TRANSACTION_LOCAL } else { COLUMN_DATA_TYPE_MAIN_TABLE };
+}
+
+## A type whose values are stored in a form that depends on them.
+func isShredded(t: LogicalType): bool {
+    return containsType(t, func(inner: LogicalType): bool {
+        return inner.id == LOGICAL_TYPE_ID_VARIANT or inner.id == LOGICAL_TYPE_ID_GEOMETRY;
+    });
+}
+
+pub class RowGroupCollection {
+    pub let info: DataTableInfo;
+    pub let types: list[LogicalType];
+    ## A revert puts another list here, so that who reads the old one is not disturbed.
+    var rowGroups: RowGroupList;
+    let pointerLock: Lock;
+    pub var totalRows: int;
+    pub let stats: TableStatistics;
+    ## The bytes in memory of what was appended.
+    pub var allocationSize: int = 0;
+    var appendMode: int = ROW_GROUP_APPEND_MODE_APPEND_TO_EXISTING;
+    ## can_append_to_checkpointed_row_group
+    var canAppendToWritten: bool = true;
+
+    pub func constructor(info: DataTableInfo, types: list[LogicalType], rowStart: int, totalRows: int = 0) {
+        this.info = info;
+        this.types = types;
+        this.rowGroups = RowGroupList(rowStart);
+        this.pointerLock = Lock();
+        this.totalRows = totalRows;
+        this.stats = TableStatistics();
+        for (t in types) {
+            if (isShredded(t)) {
+                this.appendMode = ROW_GROUP_APPEND_MODE_REQUIRE_NEW;
+                this.canAppendToWritten = false;
+                break;
+            }
+        }
+    }
+
+    ## InitializeEmpty
+    pub func initializeEmpty() { this.stats.initializeEmpty(this.types); }
+
+    ## GetRowGroups
+    pub func groups(): RowGroupList {
+        this.pointerLock.acquire();
+        let out = this.rowGroups;
+        this.pointerLock.release();
+        return out;
+    }
+
+    ## GetRowGroupCount
+    pub func rowGroupCount(): int {
+        let groups = this.groups();
+        return groups.length();
+    }
+
+    ## SetRowGroupAppendMode
+    pub safe func setAppendMode(mode: int) {
+        let me = this;
+        if (mode == ROW_GROUP_APPEND_MODE_SUGGEST_NEW and not me.canAppendToWritten) {
+            me.appendMode = ROW_GROUP_APPEND_MODE_REQUIRE_NEW;
+            return;
+        }
+        me.appendMode = mode;
+    }
+
+    ## AppendRowGroup: an empty one.
+    safe func addRowGroup(groups: RowGroupList, start: int) {
+        let me = this;
+        let made = RowGroup(me.info, 0);
+        made.initializeEmpty(me.types, dataTypeOf(start));
+        groups.append(made, start);
+        me.appendMode = ROW_GROUP_APPEND_MODE_APPEND_TO_EXISTING;
+    }
+
+    # ---- scans
+
+    pub safe func initializeScan(state: CollectionScanState, casts: ScanCasts?) {
+        let target = state;
+        let groups = this.groups();
+        target.rowGroups = Some(groups);
+        target.maxRow = groups.baseRowId + this.totalRows;
+        target.initialize(this.types, casts);
+        let first = groups.first();
+        target.startAt(first);
+    }
+
+    ## Of the rows from `startRow` to `endRow`, and those before them in the same vector.
+    pub safe func initializeScanWithOffset(state: CollectionScanState, casts: ScanCasts?, startRow: int, endRow: int) {
+        let target = state;
+        let groups = this.groups();
+        target.rowGroups = Some(groups);
+        let node = groups.ofRow(startRow);
+        target.maxRow = endRow;
+        target.initialize(this.types, casts);
+        let group = node.rowGroup;
+        if (not group.initializeScanWithOffset(state, node, (startRow - node.rowStart) / STANDARD_VECTOR_SIZE)) {
+            throw InternalException("Failed to initialize row group scan with offset");
+        }
+    }
+
+    pub safe func initializeParallelScan(state: ParallelCollectionScanState) {
+        let target = state;
+        let groups = this.groups();
+        target.collection = Some(this);
+        target.rowGroups = Some(groups);
+        target.current = groups.first();
+        target.vectorIndex = 0;
+        target.maxRow = groups.baseRowId + this.totalRows;
+        target.batchIndex = 0;
+        target.processedRows.store(0);
+    }
+
+    ## GetPartitionStats
+    pub func partitions(): list[PartitionStatistics] {
+        var out: list[PartitionStatistics] = [];
+        let groups = this.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let node = nodes[i];
+            let partition = node.partition();
+            out.push(partition);
+        }
+        return out;
+    }
+
+    # ---- fetching rows by their ids
+
+    ## Fetch: `ids` is the address of the row ids. Those that the transaction does not see are left out, but for a
+    ## fetch that `isForced`.
+    pub func fetch(transaction: TransactionData, result: DataChunk, columns: list[StorageIndex], ids: int, count: int,
+        state: ColumnFetchState, isForced: bool = false) {
+        let groups = this.groups();
+        var found = 0;
+        for (i in 0..count) {
+            let id = load64(ids + i * 8);
+            match (groups.find(id)) {
+                Some(node) => {
+                    let group = node.rowGroup;
+                    let row = id - node.rowStart;
+                    if (isForced or group.isVisible(transaction, row)) {
+                        state.setRowGroupStart(node.rowStart);
+                        group.fetchRow(transaction, state, columns, row, result, found);
+                        found = found + 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        result.setCardinality(found);
+    }
+
+    pub func canFetch(transaction: TransactionData, id: int): bool {
+        let groups = this.groups();
+        match (groups.find(id)) {
+            Some(node) => {
+                let group = node.rowGroup;
+                return group.isVisible(transaction, id - node.rowStart);
+            }
+            None => { return false; }
+        }
+    }
+
+    # ---- appends
+
+    pub safe func initializeAppend(state: TableAppendState, transaction: TransactionData) {
+        let me = this;
+        let target = state;
+        target.rowStart = me.totalRows;
+        target.currentRow = me.totalRows;
+        target.totalCount = 0;
+        let groups = me.groups();
+        target.rowGroups = Some(groups);
+        var needsNew = groups.length() == 0 or me.appendMode == ROW_GROUP_APPEND_MODE_REQUIRE_NEW;
+        if (not needsNew) {
+            if (me.info.hasIndexes()) {
+                needsNew = me.info.rowGroupSize < groups.last()!.rowGroup.count;
+            } else {
+                needsNew = me.appendMode == ROW_GROUP_APPEND_MODE_SUGGEST_NEW;
+            }
+        }
+        if (needsNew) {
+            me.addRowGroup(groups, groups.baseRowId + me.totalRows);
+        }
+        let node = groups.last()!;
+        target.firstRowGroup = Some(node);
+        let group = node.rowGroup;
+        group.initializeAppend(target.rowGroupState);
+        target.transaction = transaction;
+        target.rowGroupStart = node.rowStart;
+        target.stats.initializeEmpty(me.types);
+    }
+
+    ## Append: whether there is a new row group. The chunk may have only some of its rows after that.
+    pub safe func append(chunk: DataChunk, state: TableAppendState): bool {
+        let me = this;
+        let target = state;
+        let total = chunk.count;
+        var remaining = total;
+        var isNew = false;
+        target.totalCount = target.totalCount + total;
+        let rows = target.rowGroupState;
+        while (true) {
+            let group = rows.rowGroup!;
+            let count = smaller(remaining, me.info.rowGroupSize - rows.offset);
+            if (count > 0) {
+                let before = group.allocationSize;
+                group.append(rows, chunk, count);
+                me.allocationSize = me.allocationSize + group.allocationSize - before;
+                group.mergeInto(me.stats);
+            }
+            remaining = remaining - count;
+            if (remaining == 0) {
+                break;
+            }
+            if (remaining < chunk.count) {
+                chunk.sliceRange(count, remaining);
+            }
+            isNew = true;
+            let start = target.rowGroupStart + rows.offset;
+            let groups = target.rowGroups!;
+            me.addRowGroup(groups, start);
+            let node = groups.last()!;
+            let next = node.rowGroup;
+            next.initializeAppend(rows);
+            target.rowGroupStart = start;
+        }
+        target.currentRow = target.currentRow + total;
+        for (i in 0..me.types.length()) {
+            let column = target.stats.columns[i];
+            let values = chunk.data[i];
+            column.updateDistinct(values, chunk.count, target.hashes);
+        }
+        return isNew;
+    }
+
+    ## FinalizeAppend: the rows belong to the transaction now.
+    pub safe func finalizeAppend(state: TableAppendState) {
+        let me = this;
+        let target = state;
+        var remaining = target.totalCount;
+        var node = target.firstRowGroup;
+        while (remaining > 0) {
+            let here = node!;
+            let group = here.rowGroup;
+            let count = smaller(remaining, me.info.rowGroupSize - group.count);
+            group.appendVersions(target.transaction, count);
+            remaining = remaining - count;
+            node = target.rowGroups!.after(here);
+        }
+        me.totalRows = me.totalRows + target.totalCount;
+        target.totalCount = 0;
+        target.firstRowGroup = None;
+        me.stats.lock.acquire();
+        for (i in 0..me.types.length()) {
+            let own = me.stats.columns[i];
+            let added = target.stats.columns[i];
+            match (own.distinct) {
+                Some(distinct) => {
+                    match (added.distinct) {
+                        Some(its) => { distinct.merge(its); }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        me.stats.lock.release();
+    }
+
+    ## CommitAppend: from now on others see these rows.
+    pub func commitAppend(commitId: int, start: int, count: int) {
+        let groups = this.groups();
+        var node = groups.ofRow(start);
+        var row = start;
+        var remaining = count;
+        while (true) {
+            let group = node.rowGroup;
+            let offset = row - node.rowStart;
+            let part = smaller(group.count - offset, remaining);
+            group.commitAppend(commitId, offset, part);
+            row = row + part;
+            remaining = remaining - part;
+            if (remaining == 0) {
+                break;
+            }
+            let next = groups.after(node)!;
+            node = next;
+        }
+    }
+
+    ## CleanupAppend: nobody needs to know any more when these rows were added.
+    pub func cleanupAppend(lowestTransaction: int, start: int, count: int) {
+        let groups = this.groups();
+        var node = groups.ofRow(start);
+        var row = start;
+        var remaining = count;
+        while (true) {
+            let group = node.rowGroup;
+            let offset = row - node.rowStart;
+            let part = smaller(group.count - offset, remaining);
+            group.cleanupAppend(lowestTransaction, offset, part);
+            row = row + part;
+            remaining = remaining - part;
+            if (remaining == 0) {
+                break;
+            }
+            let next = groups.after(node)!;
+            node = next;
+        }
+    }
+
+    ## RevertAppendInternal: only the first `newCount` rows stay.
+    pub safe func revertAppend(newCount: int) {
+        let me = this;
+        let groups = me.groups();
+        match (groups.last()) {
+            Some(last) => {
+                if (last.rowEnd() <= newCount) {
+                    return;
+                }
+            }
+            None => { return; }
+        }
+        let kept = RowGroupList(groups.baseRowId);
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let node = nodes[i];
+            if (node.rowStart >= newCount) {
+                break;
+            }
+            let group = node.rowGroup;
+            if (node.rowEnd() > newCount) {
+                group.revertAppend(newCount - node.rowStart);
+            }
+            kept.append(group);
+        }
+        me.pointerLock.acquire();
+        me.rowGroups = kept;
+        me.pointerLock.release();
+        me.totalRows = newCount;
+    }
+
+    pub func isPersistent(): bool {
+        let groups = this.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            if (not group.isPersistent()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## MergeStorage: takes the row groups of the other collection.
+    pub safe func merge(other: RowGroupCollection) {
+        let me = this;
+        let theirs = other.groups();
+        let nodes = theirs.takeAll();
+        let groups = me.groups();
+        var isPersistent = false;
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            isPersistent = i == nodes.length() - 1 and group.isPersistent();
+            group.moveToTable();
+            groups.append(group);
+        }
+        me.stats.merge(other.stats);
+        me.totalRows = me.totalRows + other.totalRows;
+        if (isPersistent) {
+            me.setAppendMode(ROW_GROUP_APPEND_MODE_SUGGEST_NEW);
+        }
+    }
+
+    # ---- changes
+
+    ## Delete: `ids` is the address of the row ids. How many of them were there still.
+    pub func delete(transaction: TransactionData, table: StoredTable, ids: int, count: int): int {
+        let groups = this.groups();
+        var deleted = 0;
+        var i = 0;
+        while (i < count) {
+            let start = i;
+            let node = groups.ofRow(load64(ids + i * 8));
+            let end = node.rowEnd();
+            i = i + 1;
+            while (i < count) {
+                let id = load64(ids + i * 8);
+                if (id < node.rowStart or id >= end) {
+                    break;
+                }
+                i = i + 1;
+            }
+            let group = node.rowGroup;
+            deleted = deleted + group.delete(transaction, table, ids + start * 8, i - start, node.rowStart);
+        }
+        return deleted;
+    }
+
+    ## NextUpdateRowGroup: how many ids from `start` on are in the same vector as the first of them.
+    func sameVector(node: RowGroupNode, ids: int, start: int, count: int): int {
+        let offset = load64(ids + start * 8) - node.rowStart;
+        let least = node.rowStart + offset / STANDARD_VECTOR_SIZE * STANDARD_VECTOR_SIZE;
+        let end = smaller(least + STANDARD_VECTOR_SIZE, node.rowEnd());
+        var i = start + 1;
+        while (i < count) {
+            let id = load64(ids + i * 8);
+            if (id < least or id >= end) {
+                break;
+            }
+            i = i + 1;
+        }
+        return i - start;
+    }
+
+    ## Update: the chunk has a column for each of `columns`.
+    pub func update(transaction: TransactionData, table: StoredTable, ids: int, columns: list[int], updates: DataChunk) {
+        let groups = this.groups();
+        var start = 0;
+        while (start < updates.count) {
+            let node = groups.ofRow(load64(ids + start * 8));
+            let count = this.sameVector(node, ids, start, updates.count);
+            let group = node.rowGroup;
+            group.update(transaction, table, updates, ids, start, count, columns, node.rowStart);
+            this.stats.lock.acquire();
+            for (index in columns) {
+                let column = group.column(index);
+                let stats = column.statistics();
+                this.stats.mergeColumn(index, stats);
+            }
+            this.stats.lock.release();
+            start = start + count;
+        }
+    }
+
+    ## UpdateColumn: of a part of a column.
+    pub func updateColumn(transaction: TransactionData, table: StoredTable, ids: int, path: list[int],
+        updates: DataChunk) {
+        let groups = this.groups();
+        var start = 0;
+        while (start < updates.count) {
+            let node = groups.ofRow(load64(ids + start * 8));
+            let count = this.sameVector(node, ids, start, updates.count);
+            let group = node.rowGroup;
+            group.updateColumn(transaction, table, updates, ids, start, count, path, node.rowStart);
+            this.stats.lock.acquire();
+            group.mergeColumnInto(path[0], this.stats.columns[path[0]].statistics);
+            this.stats.lock.release();
+            start = start + count;
+        }
+    }
+
+    ## CommitDropColumn: its blocks are free after the commit.
+    pub func dropColumn(index: int, dropped: CommitDropState) {
+        let groups = this.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            group.dropColumn(index, dropped);
+        }
+    }
+
+    ## CommitDropColumn: its blocks are free now.
+    pub func dropColumnNow(index: int) {
+        let dropped = CommitDropState(Some(this.info.blockManager));
+        this.dropColumn(index, dropped);
+        dropped.finalizeCommit();
+    }
+
+    ## CommitDropTable
+    pub func dropTable(dropped: CommitDropState) {
+        let groups = this.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            group.drop_(dropped);
+        }
+    }
+
+    ## Destroy
+    pub func destroy() {
+        let groups = this.groups();
+        groups.clear();
+    }
+
+    # ---- the table with other columns
+
+    pub safe func addColumn(newType: LogicalType, executor: ExpressionExecutor): RowGroupCollection {
+        var types = this.types;
+        types.push(newType);
+        let groups = this.groups();
+        let out = RowGroupCollection(this.info, types, groups.baseRowId, this.totalRows);
+        out.stats.initializeAddColumn(this.stats, newType);
+        let added = out.stats.columns[types.length() - 1];
+        let values = Vector(newType);
+        let own = out.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            let made = group.addColumn(newType, executor, values);
+            made.mergeColumnInto(types.length() - 1, added.statistics);
+            own.append(made);
+        }
+        return out;
+    }
+
+    pub safe func removeColumn(removed: int): RowGroupCollection {
+        var types: list[LogicalType] = [];
+        for (i in 0..this.types.length()) {
+            if (i != removed) {
+                types.push(this.types[i]);
+            }
+        }
+        let groups = this.groups();
+        let out = RowGroupCollection(this.info, types, groups.baseRowId, this.totalRows);
+        out.stats.initializeRemoveColumn(this.stats, removed);
+        let own = out.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            let made = group.removeColumn(removed);
+            own.append(made);
+        }
+        return out;
+    }
+
+    ## AlterType: the column gets the values of `cast`, whose input are the columns `bound`.
+    pub safe func alterType(context: ClientContextBase, changed: int, newType: LogicalType, bound: list[StorageIndex],
+        cast: Expression): RowGroupCollection {
+        var types: list[LogicalType] = [];
+        for (i in 0..this.types.length()) {
+            types.push(if (i == changed) { newType } else { this.types[i] });
+        }
+        let groups = this.groups();
+        let out = RowGroupCollection(this.info, types, groups.baseRowId, this.totalRows);
+        out.stats.initializeAlterType(this.stats, changed, newType);
+        let scanTypes = typesOfColumns(bound, this.types);
+        let chunk = DataChunk();
+        chunk.initialize(scanTypes);
+        let executor = executorOf([cast], Some(context));
+        let scan = TableScanState(bound, Some(context));
+        let state = scan.tableState;
+        state.initialize(this.types, scan.casts);
+        state.maxRow = groups.baseRowId + this.totalRows;
+        let changedStats = out.stats.columns[changed];
+        let own = out.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let node = nodes[i];
+            let group = node.rowGroup;
+            let made = group.alterType(newType, changed, executor, state, node, chunk);
+            made.mergeColumnInto(changed, changedStats.statistics);
+            own.append(made);
+        }
+        return out;
+    }
+
+    ## VerifyNewConstraint: whether NOT NULL holds for this column. `name` is the column's.
+    pub func verifyNotNull(index: int, name: string) {
+        if (this.totalRows == 0) {
+            return;
+        }
+        let chunk = DataChunk();
+        safe {
+            chunk.initialize([this.types[index]]);
+        }
+        let scan = TableScanState([StorageIndex(index)]);
+        let state = scan.tableState;
+        this.initializeScan(state, None);
+        while (true) {
+            chunk.reset();
+            if (not state.scanAll(chunk, TABLE_SCAN_OMIT_PERMANENTLY_DELETED)) {
+                break;
+            }
+            let values = chunk.data[0];
+            if (hasNull(values, chunk.count)) {
+                throw ConstraintException("NOT NULL constraint failed: " + this.info.tableName() + "." + name);
+            }
+        }
+    }
+
+    # ---- what others ask
+
+    ## CopyStats of a column.
+    pub func statistics(index: StorageIndex): BaseStatistics? { return this.stats.copyColumn(index); }
+
+    ## GetColumnSegmentInfo
+    pub func segmentInfo(): SegmentInfoList {
+        let out = SegmentInfoList();
+        let groups = this.groups();
+        let nodes = groups.all();
+        for (i in 0..nodes.length()) {
+            let group = nodes[i].rowGroup;
+            group.addSegmentInfo(i, out);
+        }
+        return out;
+    }
+}
+
+## The types of the columns of a scan.
+pub func typesOfColumns(columns: list[StorageIndex], types: list[LogicalType]): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (column in columns) {
+        if (column.isRowIdColumn()) {
+            out.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+        } else {
+            out.push(types[column.index]);
+        }
+    }
+    return out;
+}
+
+## NextParallelScan: gives the scan the next rows, a row group of them, or a vector with ClientConfig::verify_parallelism.
+## False when there are none left.
+pub safe func nextParallelScan(state: ParallelCollectionScanState, scan: CollectionScanState, casts: ScanCasts?,
+    verifyParallelism: bool): bool {
+    let source = state;
+    let target = scan;
+    target.rowGroups = source.rowGroups;
+    while (true) {
+        source.lock.acquire();
+        let node = source.current;
+        var hasRows = false;
+        var vectorIndex = 0;
+        var maxRow = 0;
+        match (node) {
+            Some(here) => {
+                let count = here.rowGroup.count;
+                hasRows = count > 0;
+                if (not hasRows) {
+                    # an empty row group is the last one
+                } else if (verifyParallelism) {
+                    vectorIndex = source.vectorIndex;
+                    maxRow = here.rowStart + smaller(count, (vectorIndex + 1) * STANDARD_VECTOR_SIZE);
+                    source.vectorIndex = vectorIndex + 1;
+                    if (source.vectorIndex * STANDARD_VECTOR_SIZE >= count) {
+                        source.current = source.rowGroups!.after(here);
+                        source.vectorIndex = 0;
+                    }
+                } else {
+                    source.processedRows.add(count);
+                    maxRow = here.rowStart + count;
+                    source.current = source.rowGroups!.after(here);
+                }
+            }
+            None => {}
+        }
+        if (not hasRows) {
+            target.batchIndex = source.batchIndex;
+            source.lock.release();
+            return false;
+        }
+        source.batchIndex = source.batchIndex + 1;
+        target.batchIndex = source.batchIndex;
+        target.maxRow = smaller(maxRow, source.maxRow);
+        source.lock.release();
+        # InitializeScanInRowGroup
+        if (target.columnScans.length() == 0) {
+            target.initialize(source.collection!.types, casts);
+        }
+        let here = node!;
+        let group = here.rowGroup;
+        if (group.initializeScanWithOffset(target, here, vectorIndex)) {
+            return true;
+        }
+    }
+    return false;
+}

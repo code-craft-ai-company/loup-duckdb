@@ -1,0 +1,317 @@
+@mode(host.dual)
+
+# Which transactions inserted and deleted the rows of a row group.
+# Upstream: src/storage/table/row_version_manager.cpp, src/include/duckdb/storage/table/row_version_manager.hpp.
+
+from common.constants import (MAX_TRANSACTION_ID);
+from common.exception import (IOException);
+from common.serializer.memory_stream import (readWord, writeWord);
+from common.types.selection_vector import (SelectionVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from platform.thread import (Lock);
+from storage.block_pointer import (isMetaBlockPointer, MetaBlockPointer);
+from storage.metadata.metadata_manager import (MetaBlockPointers, MetadataManager);
+from storage.metadata.metadata_reader import (MetadataReader);
+from storage.metadata.metadata_writer import (MetadataWriter);
+from storage.storage_info import (MAX_ROW_GROUP_SIZE);
+from storage.table.chunk_info import (ChunkVectorInfo, readChunkInfo, VERSIONS_PENDING);
+from storage.table.scan_options import (ScanOptions);
+from transaction.delete_info import (DeleteTarget);
+from transaction.transaction_data import (TransactionData);
+
+pub class RowVersionManager : DeleteTarget {
+    let versionLock: Lock;
+    ## By vector; None when every transaction sees all of its rows.
+    var infos: list[Option[ChunkVectorInfo]] = [];
+    ## The latest commit with deletes that the file does not have, or -1.
+    var uncheckpointedCommit: int = -1;
+    var storagePointers: list[MetaBlockPointer] = [];
+    ## Whether there may be ids to compress.
+    var needsCheck: bool = false;
+
+    pub func constructor() {
+        super();
+        this.versionLock = Lock();
+    }
+
+    pub func committedDeletedCount(count: int): int {
+        this.versionLock.acquire();
+        var out = 0;
+        for (i in 0..this.infos.length()) {
+            let left = count - i * STANDARD_VECTOR_SIZE;
+            if (left <= 0) {
+                break;
+            }
+            match (this.infos[i]) {
+                Some(info) => {
+                    out = out + info.committedDeletedCount(if (left < STANDARD_VECTOR_SIZE) { left } else {
+                        STANDARD_VECTOR_SIZE });
+                }
+                None => {}
+            }
+        }
+        this.versionLock.release();
+        return out;
+    }
+
+    ## GetChunkInfo
+    func infoOf(vectorIndex: int): ChunkVectorInfo? {
+        return if (vectorIndex < this.infos.length()) { this.infos[vectorIndex] } else { None };
+    }
+
+    ## GetSelVector: how many of the first `maxCount` rows of the vector are seen; `sel` has them unless that is all.
+    pub func selectVisible(options: ScanOptions, vectorIndex: int, sel: SelectionVector, maxCount: int): int {
+        this.versionLock.acquire();
+        var out = maxCount;
+        match (this.infoOf(vectorIndex)) {
+            Some(info) => { out = info.selectVisible(options, Some(sel), maxCount); }
+            None => {}
+        }
+        this.versionLock.release();
+        return out;
+    }
+
+    ## Fetch: whether the transaction sees the row.
+    pub func isVisible(transaction: TransactionData, row: int): bool {
+        this.versionLock.acquire();
+        var out = true;
+        let vectorIndex = row / STANDARD_VECTOR_SIZE;
+        match (this.infoOf(vectorIndex)) {
+            Some(info) => { out = info.isVisible(transaction, row - vectorIndex * STANDARD_VECTOR_SIZE); }
+            None => {}
+        }
+        this.versionLock.release();
+        return out;
+    }
+
+    ## FillVectorInfo
+    safe func makeRoom(vectorIndex: int) {
+        let me = this;
+        while (me.infos.length() <= vectorIndex) {
+            me.infos.push(None);
+        }
+    }
+
+    ## GetVectorInfo: makes it when there is none.
+    safe func madeInfo(vectorIndex: int): ChunkVectorInfo {
+        let me = this;
+        me.makeRoom(vectorIndex);
+        match (me.infos[vectorIndex]) {
+            Some(info) => { return info; }
+            None => {}
+        }
+        let made = ChunkVectorInfo(vectorIndex * STANDARD_VECTOR_SIZE);
+        me.infos[vectorIndex] = Some(made);
+        return made;
+    }
+
+    ## AppendVersionInfo: the transaction inserted the rows from `start` to `end`.
+    pub safe func append(transaction: TransactionData, start: int, end: int) {
+        let me = this;
+        me.versionLock.acquire();
+        me.needsCheck = true;
+        let id = transaction.transactionId;
+        let first = start / STANDARD_VECTOR_SIZE;
+        let last = (end - 1) / STANDARD_VECTOR_SIZE;
+        me.makeRoom(last);
+        for (i in first..last + 1) {
+            let from_ = if (i == first) { start - first * STANDARD_VECTOR_SIZE } else { 0 };
+            let to = if (i == last) { end - last * STANDARD_VECTOR_SIZE } else { STANDARD_VECTOR_SIZE };
+            if (from_ == 0 and to == STANDARD_VECTOR_SIZE) {
+                let made = ChunkVectorInfo(i * STANDARD_VECTOR_SIZE, id);
+                me.infos[i] = Some(made);
+            } else {
+                let info = me.madeInfo(i);
+                info.append(from_, to, id);
+            }
+        }
+        me.versionLock.release();
+    }
+
+    pub safe func commitAppend(commitId: int, start: int, count: int) {
+        let me = this;
+        if (count == 0) {
+            return;
+        }
+        me.versionLock.acquire();
+        let end = start + count;
+        let first = start / STANDARD_VECTOR_SIZE;
+        let last = (end - 1) / STANDARD_VECTOR_SIZE;
+        for (i in first..last + 1) {
+            let from_ = if (i == first) { start - first * STANDARD_VECTOR_SIZE } else { 0 };
+            let to = if (i == last) { end - last * STANDARD_VECTOR_SIZE } else { STANDARD_VECTOR_SIZE };
+            let info = me.infos[i]!;
+            info.commitAppend(commitId, from_, to);
+        }
+        me.versionLock.release();
+    }
+
+    ## CleanupAppend: gives up what every transaction sees.
+    pub safe func cleanupAppend(lowestTransaction: int, start: int, count: int) {
+        let me = this;
+        if (count == 0) {
+            return;
+        }
+        me.versionLock.acquire();
+        let end = start + count;
+        let first = start / STANDARD_VECTOR_SIZE;
+        # a vector that is not full is left alone
+        let last = end / STANDARD_VECTOR_SIZE;
+        for (i in first..last) {
+            var drops = false;
+            match (me.infoOf(i)) {
+                Some(info) => { drops = info.canBeDropped(lowestTransaction); }
+                None => {}
+            }
+            if (drops) {
+                me.infos[i] = None;
+            }
+        }
+        me.versionLock.release();
+    }
+
+    pub safe func revertAppend(newCount: int) {
+        let me = this;
+        me.versionLock.acquire();
+        for (i in (newCount + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE..me.infos.length()) {
+            me.infos[i] = None;
+        }
+        me.versionLock.release();
+    }
+
+    ## DeleteRows: as ChunkVectorInfo.delete.
+    pub safe func deleteRows(vectorIndex: int, transactionId: int, rows: int, count: int): int {
+        let me = this;
+        me.versionLock.acquire();
+        try {
+            me.needsCheck = true;
+            let info = me.madeInfo(vectorIndex);
+            return info.delete(transactionId, rows, count);
+        } finally {
+            me.versionLock.release();
+        }
+    }
+
+    ## CommitDelete: as ChunkVectorInfo.commitDelete.
+    pub override safe func commitDelete(vectorIndex: int, commitId: int, rows: int, count: int) {
+        let me = this;
+        me.versionLock.acquire();
+        me.needsCheck = true;
+        if (commitId > me.uncheckpointedCommit) {
+            me.uncheckpointedCommit = commitId;
+        }
+        let info = me.madeInfo(vectorIndex);
+        info.commitDelete(commitId, rows, count);
+        me.versionLock.release();
+    }
+
+    ## CompressVersionIds
+    pub safe func compress(lowestActiveStart: int) {
+        let me = this;
+        me.versionLock.acquire();
+        if (me.needsCheck) {
+            var isPending = false;
+            for (i in 0..me.infos.length()) {
+                match (me.infos[i]) {
+                    Some(info) => {
+                        if (info.compress(lowestActiveStart) == VERSIONS_PENDING) {
+                            isPending = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            me.needsCheck = isPending;
+        }
+        me.versionLock.release();
+    }
+
+    # ---- the file
+
+    ## Checkpoint: writes what is deleted up to `transactionId`; the pointers to it.
+    pub safe func checkpoint(manager: MetadataManager, transactionId: int = MAX_TRANSACTION_ID)
+        : list[MetaBlockPointer] {
+        let me = this;
+        me.versionLock.acquire();
+        try {
+            if (me.uncheckpointedCommit < 0) {
+                manager.clearModifiedBlocks(me.storagePointers);
+                return me.storagePointers;
+            }
+            var toWrite: list[int] = [];
+            for (i in 0..me.infos.length()) {
+                match (me.infos[i]) {
+                    Some(info) => {
+                        if (info.hasDeletes(transactionId)) {
+                            toWrite.push(i);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let written = MetaBlockPointers();
+            if (toWrite.length() > 0) {
+                let writer = MetadataWriter(manager, Some(written));
+                writeWord(writer, toWrite.length());
+                for (i in toWrite) {
+                    let info = me.infos[i]!;
+                    writeWord(writer, i);
+                    info.write(writer, transactionId);
+                }
+                writer.flush();
+            }
+            me.storagePointers = written.items;
+            if (me.uncheckpointedCommit <= transactionId) {
+                me.uncheckpointedCommit = -1;
+            }
+            return me.storagePointers;
+        } finally {
+            me.versionLock.release();
+        }
+    }
+
+    pub func hasUnserializedChanges(): bool {
+        this.versionLock.acquire();
+        let out = this.uncheckpointedCommit >= 0;
+        this.versionLock.release();
+        return out;
+    }
+
+    ## GetStoragePointers
+    pub func pointers(): list[MetaBlockPointer] {
+        this.versionLock.acquire();
+        let out = this.storagePointers;
+        this.versionLock.release();
+        return out;
+    }
+
+    ## Deserialize
+    pub safe func read(manager: MetadataManager, pointer: MetaBlockPointer) {
+        let me = this;
+        let readPointers = MetaBlockPointers();
+        let source = MetadataReader(manager, pointer, Some(readPointers));
+        let count = readWord(source);
+        for (i in 0..count) {
+            let vectorIndex = readWord(source);
+            if (vectorIndex < 0 or vectorIndex >= MAX_ROW_GROUP_SIZE / STANDARD_VECTOR_SIZE) {
+                throw IOException("In DeserializeDeletes, vector_index " + vectorIndex.to_string()
+                    + " is out of range for the max row group size of " + MAX_ROW_GROUP_SIZE.to_string()
+                    + ". Corrupted file?");
+            }
+            me.makeRoom(vectorIndex);
+            let info = readChunkInfo(source);
+            me.infos[vectorIndex] = info;
+        }
+        me.storagePointers = readPointers.items;
+    }
+}
+
+## Deserialize: None when the pointer leads nowhere.
+pub func readVersionInfo(manager: MetadataManager, pointer: MetaBlockPointer): RowVersionManager? {
+    if (not isMetaBlockPointer(pointer)) {
+        return None;
+    }
+    let out = RowVersionManager();
+    out.read(manager, pointer);
+    return Some(out);
+}

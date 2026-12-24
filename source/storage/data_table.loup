@@ -1,0 +1,628 @@
+@mode(host.dual)
+
+# A table with its rows, for statements.
+# Upstream: src/storage/data_table.cpp, src/include/duckdb/storage/data_table.hpp, src/include/duckdb/storage/table/
+# {delete_state,update_state}.hpp. What a transaction does with it is in src/storage/table/table_rows.loup.
+# Upstream keeps the ColumnDefinitions, of which nothing is used but the types.
+# Not ported here yet: indexes, with unique and foreign keys (E16); LocalAppend of a ColumnDataCollection (E24, for the
+# appender); Checkpoint (E13.35), LocalWALAppend (E13.41).
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.constants import (MAX_ROW_ID, MAX_TRANSACTION_ID, TRANSACTION_ID_START);
+from common.enum_util import (CONSTRAINT_TYPE_CHECK, CONSTRAINT_TYPE_NOT_NULL, CONSTRAINT_TYPE_UNIQUE,
+    LOGICAL_TYPE_ID_INTEGER);
+from common.error_data import (errorOf);
+from common.exception import (ConstraintException, DuckDBException, InternalException, NotImplementedException);
+from common.index_map import (IndexSet);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (copyAll, Vector);
+from common.vector_operations.null_operations import (hasNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (executorOf);
+from function.partition_stats import (PartitionStatistics);
+from os.memory import (load32, load64, store64);
+from parser.constraints.check_constraint import (CheckConstraint);
+from parser.constraints.not_null_constraint import (NotNullConstraint);
+from planner.binder import (Binder);
+from planner.bound_constraint import (BoundConstraint);
+from planner.constraints.bound_check_constraint import (BoundCheckConstraint);
+from planner.constraints.bound_not_null_constraint import (BoundNotNullConstraint);
+from planner.expression import (Expression);
+from planner.expression_binder.check_binder import (CheckBinder);
+from planner.table_filter_set import (TableFilterSet);
+from storage.local_storage import (ConstraintState, LocalAppendState);
+from storage.optimistic_data_writer import (OptimisticWriteCollection);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.storage_index import (StorageIndex);
+from storage.storage_lock import (SharedHold);
+from storage.table.column_segment import (ColumnFetchState);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.data_table_info import (DATA_TABLE_VERSION_ALTERED, DATA_TABLE_VERSION_DROPPED,
+    DATA_TABLE_VERSION_MAIN_TABLE, DataTableInfo);
+from storage.table.row_group_collection import (nextParallelScan, ParallelTableScanState, RowGroupCollection);
+from storage.table.scan_options import (TABLE_SCAN_OMIT_PERMANENTLY_DELETED);
+from storage.table.scan_state import (TableScanState);
+from storage.table.table_rows import (TableRows);
+from storage.table_storage_info import (TableStorageInfo);
+from transaction.duck_transaction import (DuckTransaction);
+from transaction.transaction_data import (TransactionData);
+
+pub class TableDeleteState {
+    pub let hold: SharedHold;
+
+    pub func constructor(hold: SharedHold) { this.hold = hold; }
+}
+
+# ---- the constraints
+
+func verifyNotNullColumn(table: TableCatalogEntry, values: Vector, count: int, columnName: string) {
+    if (hasNull(values, count)) {
+        throw ConstraintException("NOT NULL constraint failed: " + table.name + "." + columnName);
+    }
+}
+
+func checkFailure(table: TableCatalogEntry, check: CheckConstraint, more: string): ConstraintException {
+    return ConstraintException("CHECK constraint failed on table " + table.name + " with expression "
+        + check.toString() + more);
+}
+
+func verifyCheck(context: ClientContextBase, table: TableCatalogEntry, expression: Expression, chunk: DataChunk,
+    check: CheckConstraint) {
+    let executor = executorOf([expression], Some(context));
+    let result = Vector(LogicalType(LOGICAL_TYPE_ID_INTEGER));
+    var problem: string? = None;
+    try {
+        executor.executeOnly(chunk, result);
+    } catch (DuckDBException as thrown) {
+        let error = errorOf(thrown);
+        problem = Some(error.rawMessage);
+    }
+    match (problem) {
+        Some(message) => { throw checkFailure(table, check, " (Error: " + message + ")"); }
+        None => {}
+    }
+    let format = result.toUnifiedFormat(chunk.count);
+    for (i in 0..chunk.count) {
+        if (format.isValid(i) and load32(format.data + format.index(i) * 4) == 0) {
+            throw checkFailure(table, check, "");
+        }
+    }
+}
+
+## VerifyGeneratedExpressionSuccess: an INSERT fails, and not every SELECT after it.
+func verifyGenerated(context: ClientContextBase, table: TableCatalogEntry, chunk: DataChunk, expression: Expression,
+    index: int) {
+    let column = table.columns.columnAt(index);
+    let executor = executorOf([expression], Some(context));
+    let result = Vector(column.columnType);
+    var problem: string? = None;
+    try {
+        executor.executeOnly(chunk, result);
+    } catch (InternalException as thrown) {
+        throw thrown;
+    } catch (DuckDBException as thrown) {
+        let error = errorOf(thrown);
+        problem = Some(error.rawMessage);
+    }
+    match (problem) {
+        Some(message) => {
+            let written = column.generatedExpression();
+            throw ConstraintException("Incorrect value for generated column \"" + column.name + " "
+                + column.columnType.toString() + " AS (" + written.toString() + ")\" : " + message);
+        }
+        None => {}
+    }
+}
+
+func verifyGeneratedColumns(context: ClientContextBase, table: TableCatalogEntry, chunk: DataChunk) {
+    let binder = Binder(context);
+    try {
+        for (i in 0..table.columns.logicalColumnCount()) {
+            let column = table.columns.columnAt(i);
+            if (not column.isGenerated()) {
+                continue;
+            }
+            let clause = CheckBinder(binder, table.name, table.columns);
+            var bound: Expression? = None;
+            try {
+                clause.setTargetType(column.columnType);
+                let written = column.generatedExpression();
+                let copied = written.copy();
+                bound = Some(clause.bind(copied));
+            } finally {
+                clause.close();
+            }
+            verifyGenerated(context, table, chunk, bound!, i);
+        }
+    } finally {
+        binder.globalState.release();
+    }
+}
+
+## VerifyAppendConstraints. The chunk has all stored columns.
+pub func verifyAppendConstraints(state: ConstraintState, context: ClientContextBase, chunk: DataChunk) {
+    let table = state.table;
+    if (table.hasGeneratedColumns()) {
+        verifyGeneratedColumns(context, table, chunk);
+    }
+    for (i in 0..state.constraints.length()) {
+        let written = table.constraints[i];
+        let bound = state.constraints[i];
+        let kind = written.constraintType;
+        if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+            let place: BoundNotNullConstraint = bound as BoundNotNullConstraint;
+            let own: NotNullConstraint = written as NotNullConstraint;
+            let column = table.columns.columnAt(own.index);
+            let values = chunk.data[place.index];
+            verifyNotNullColumn(table, values, chunk.count, column.name);
+        } else if (kind == CONSTRAINT_TYPE_CHECK) {
+            let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+            verifyCheck(context, table, check.expression, chunk, written as CheckConstraint);
+        }
+    }
+}
+
+## CreateMockChunk: a chunk with all stored columns, of which only those in `columns` have values. None if the
+## constraint uses none of them.
+func chunkOfUpdate(table: TableCatalogEntry, columns: list[int], wanted: IndexSet, chunk: DataChunk): DataChunk? {
+    var found = 0;
+    for (column in columns) {
+        if (wanted.contains(column)) {
+            found = found + 1;
+        }
+    }
+    if (found == 0) {
+        return None;
+    }
+    if (found != wanted.items().length()) {
+        throw InternalException(
+            "Not all columns required for the CHECK constraint are present in the UPDATED chunk!");
+    }
+    let out = DataChunk();
+    safe {
+        out.initializeEmpty(table.getTypes());
+    }
+    for (i in 0..columns.length()) {
+        let target = out.data[columns[i]];
+        let source = chunk.data[i];
+        target.reference(source);
+    }
+    out.setCardinality(chunk.count);
+    return Some(out);
+}
+
+## VerifyUpdateConstraints: the chunk has the columns `columns`.
+pub func verifyUpdateConstraints(state: ConstraintState, context: ClientContextBase, chunk: DataChunk,
+    columns: list[int]) {
+    let table = state.table;
+    for (i in 0..state.constraints.length()) {
+        let written = table.constraints[i];
+        let bound = state.constraints[i];
+        let kind = bound.constraintType;
+        if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+            let place: BoundNotNullConstraint = bound as BoundNotNullConstraint;
+            let own: NotNullConstraint = written as NotNullConstraint;
+            for (c in 0..columns.length()) {
+                if (columns[c] == place.index) {
+                    let column = table.columns.columnAt(own.index);
+                    let values = chunk.data[c];
+                    verifyNotNullColumn(table, values, chunk.count, column.name);
+                    break;
+                }
+            }
+        } else if (kind == CONSTRAINT_TYPE_CHECK) {
+            let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+            match (chunkOfUpdate(table, columns, check.boundColumns, chunk)) {
+                Some(rows) => { verifyCheck(context, table, check.expression, rows, written as CheckConstraint); }
+                None => {}
+            }
+        }
+    }
+}
+
+# ---- the table
+
+pub class DataTable : TableRows {
+    pub func constructor(info: DataTableInfo, types: list[LogicalType], rowGroups: RowGroupCollection) {
+        super(info, types, rowGroups);
+    }
+
+    pub func setAsMainTable() { this.version.store(DATA_TABLE_VERSION_MAIN_TABLE); }
+
+    pub func setAsDropped() { this.version.store(DATA_TABLE_VERSION_DROPPED); }
+
+    func setAsAltered() { this.version.store(DATA_TABLE_VERSION_ALTERED); }
+
+    # ---- scans
+
+    ## InitializeScan
+    pub func initializeScan(context: ClientContextBase, transaction: DuckTransaction, columns: list[StorageIndex],
+        filters: TableFilterSet? = None): TableScanState {
+        let state = TableScanState(columns, Some(context), filters);
+        let rows = this.rowGroups;
+        rows.initializeScan(state.tableState, state.casts);
+        transaction.localStorage.initializeScan(this, state.localState, state.casts);
+        return state;
+    }
+
+    ## Scan: an empty chunk is the end.
+    pub func scan(transaction: DuckTransaction, result: DataChunk, state: TableScanState) {
+        let reader = transaction.data();
+        if (state.tableState.scan(reader, result)) {
+            return;
+        }
+        state.localState.scan(reader, result);
+    }
+
+    ## CreateIndexScan: all rows that somebody may see.
+    pub func scanForIndex(result: DataChunk, state: TableScanState): bool {
+        return state.tableState.scanAll(result, TABLE_SCAN_OMIT_PERMANENTLY_DELETED);
+    }
+
+    pub func maxThreads(context: ClientContextBase): int {
+        let vectors = if (context.verifyParallelism()) { 1 } else { this.info.rowGroupSize / STANDARD_VECTOR_SIZE };
+        return this.totalRows() / (STANDARD_VECTOR_SIZE * vectors) + 1;
+    }
+
+    pub func initializeParallelScan(transaction: DuckTransaction, state: ParallelTableScanState) {
+        let rows = this.rowGroups;
+        rows.initializeParallelScan(state.tableState);
+        transaction.localStorage.initializeParallelScan(this, state.localState);
+    }
+
+    ## NextParallelScan: how many rows the next row group has, 0 at the end.
+    pub func nextParallelScan(context: ClientContextBase, transaction: DuckTransaction, state: ParallelTableScanState,
+        scan: TableScanState): int {
+        let verifies = context.verifyParallelism();
+        if (nextParallelScan(state.tableState, scan.tableState, scan.casts, verifies)) {
+            let node = scan.tableState.rowGroup!;
+            let group = node.rowGroup;
+            return group.count;
+        }
+        if (transaction.localStorage.nextParallelScan(this, state.localState, scan.localState, scan.casts,
+            verifies)) {
+            let node = scan.localState.rowGroup!;
+            let group = node.rowGroup;
+            return group.count;
+        }
+        return 0;
+    }
+
+    ## GetRowGroupCountWithLocalStorage
+    pub func rowGroupCount(transaction: DuckTransaction): int {
+        let rows = this.rowGroups;
+        let own = rows.rowGroupCount();
+        match (transaction.localStorage.storageOf(this)) {
+            Some(storage) => {
+                let added = storage.collection();
+                return own + added.rowGroupCount();
+            }
+            None => { return own; }
+        }
+    }
+
+    # ---- rows by their ids
+
+    ## Fetch: `ids` is a flat vector. Rows that the transaction does not see are left out.
+    pub func fetch(transaction: DuckTransaction, result: DataChunk, columns: list[StorageIndex], ids: Vector,
+        count: int, state: ColumnFetchState) {
+        var local = 0;
+        for (i in 0..count) {
+            if (load64(ids.data + i * 8) >= MAX_ROW_ID) {
+                local = local + 1;
+            }
+        }
+        if (local == count and count > 0) {
+            transaction.localStorage.fetch(transaction, this, ids.data, count, columns, result, state);
+            return;
+        }
+        let rows = this.rowGroups;
+        rows.fetch(transaction.data(), result, columns, ids.data, count, state);
+        if (local == 0) {
+            return;
+        }
+        # those of the table come first, and then all get their places
+        let first = count - local;
+        let localIds = Vector(LogicalType(ids.valueType.id));
+        let places = selectionWithRoom(count);
+        var here = 0;
+        var there = 0;
+        for (i in 0..count) {
+            let id = load64(ids.data + i * 8);
+            if (id >= MAX_ROW_ID) {
+                store64(localIds.data + there * 8, id);
+                places.set(i, first + there);
+                there = there + 1;
+            } else {
+                places.set(i, here);
+                here = here + 1;
+            }
+        }
+        let chunk = DataChunk();
+        safe {
+            chunk.initialize(result.getTypes());
+        }
+        transaction.localStorage.fetch(transaction, this, localIds.data, local, columns, chunk, ColumnFetchState());
+        for (c in 0..result.columnCount()) {
+            let source = chunk.data[c];
+            let target = result.data[c];
+            copyAll(source, target, local, 0, first);
+        }
+        result.setCardinality(count);
+        result.slice(places, count);
+    }
+
+    pub func fetchCommitted(result: DataChunk, columns: list[StorageIndex], ids: Vector, count: int,
+        state: ColumnFetchState) {
+        let rows = this.rowGroups;
+        rows.fetch(TransactionData(MAX_TRANSACTION_ID, TRANSACTION_ID_START - 1), result, columns, ids.data, count,
+            state);
+    }
+
+    pub func canFetch(transaction: DuckTransaction, id: int): bool {
+        let rows = this.rowGroups;
+        return rows.canFetch(transaction.data(), id);
+    }
+
+    # ---- INSERT
+
+    ## InitializeLocalAppend, and InitializeLocalStorage without `isAppending`: then rows come by localMerge.
+    pub func initializeLocalAppend(transaction: DuckTransaction, table: TableCatalogEntry,
+        constraints: list[BoundConstraint], isAppending: bool = true): LocalAppendState {
+        this.verifyMain("insert into");
+        let storages = transaction.localStorage;
+        let storage = storages.storageToWrite(this);
+        let state = LocalAppendState(storage, ConstraintState(table, constraints));
+        if (isAppending) {
+            storages.initializeAppend(state, transaction);
+        }
+        return state;
+    }
+
+    ## LocalAppend. `isVerified`: the rows are known to hold the constraints.
+    pub func localAppend(transaction: DuckTransaction, state: LocalAppendState, context: ClientContextBase,
+        chunk: DataChunk, isVerified: bool = false) {
+        if (chunk.count == 0) {
+            return;
+        }
+        this.verifyMain("insert into");
+        if (not isVerified) {
+            verifyAppendConstraints(state.constraints, context, chunk);
+        }
+        transaction.localStorage.append(state, chunk);
+    }
+
+    pub func finalizeLocalAppend(transaction: DuckTransaction, state: LocalAppendState) {
+        transaction.localStorage.finalizeAppend(state);
+    }
+
+    ## LocalAppend of one chunk.
+    pub func localAppendOnce(transaction: DuckTransaction, table: TableCatalogEntry, context: ClientContextBase,
+        chunk: DataChunk, constraints: list[BoundConstraint]) {
+        let state = this.initializeLocalAppend(transaction, table, constraints);
+        this.localAppend(transaction, state, context, chunk);
+        this.finalizeLocalAppend(transaction, state);
+    }
+
+    pub func localMerge(transaction: DuckTransaction, collection: OptimisticWriteCollection) {
+        transaction.localStorage.merge(this, collection);
+    }
+
+    # ---- DELETE
+
+    pub func initializeDelete(transaction: DuckTransaction): TableDeleteState {
+        return TableDeleteState(transaction.sharedLockTable(this.info));
+    }
+
+    ## Delete: how many of the rows were there.
+    pub func delete(transaction: DuckTransaction, ids: Vector, count: int): int {
+        if (count == 0) {
+            return 0;
+        }
+        ids.flatten(count);
+        let rows = this.rowGroups;
+        var place = 0;
+        var out = 0;
+        while (place < count) {
+            let start = place;
+            let isLocal = load64(ids.data + place * 8) >= MAX_ROW_ID;
+            place = place + 1;
+            while (place < count and (load64(ids.data + place * 8) >= MAX_ROW_ID) == isLocal) {
+                place = place + 1;
+            }
+            let from_ = ids.data + start * 8;
+            if (isLocal) {
+                out = out + transaction.localStorage.delete(this, from_, place - start);
+            } else {
+                out = out + rows.delete(transaction.data(), this, from_, place - start);
+            }
+        }
+        return out;
+    }
+
+    # ---- UPDATE
+
+    ## Update of some of the rows: `sel` has their places.
+    func updatePart(transaction: DuckTransaction, ids: Vector, columns: list[int], updates: DataChunk,
+        sel: SelectionVector, count: int, isLocal: bool) {
+        if (count == 0) {
+            return;
+        }
+        let part = DataChunk();
+        safe {
+            part.initializeEmpty(updates.getTypes());
+        }
+        part.sliceOf(updates, sel, count);
+        part.flatten();
+        let partIds = Vector(LogicalType(ids.valueType.id));
+        for (i in 0..count) {
+            store64(partIds.data + i * 8, load64(ids.data + sel.get(i) * 8));
+        }
+        if (isLocal) {
+            transaction.localStorage.update(this, partIds.data, columns, part);
+        } else {
+            let rows = this.rowGroups;
+            rows.update(transaction.data(), this, partIds.data, columns, part);
+        }
+    }
+
+    ## Update: the chunk has the new values of the columns `columns`, by their places in the storage.
+    pub func update(transaction: DuckTransaction, state: ConstraintState, context: ClientContextBase, ids: Vector,
+        columns: list[int], updates: DataChunk) {
+        let count = updates.count;
+        if (count == 0) {
+            return;
+        }
+        this.verifyMain("update");
+        verifyUpdateConstraints(state, context, updates, columns);
+        ids.flatten(count);
+        let localRows = selectionWithRoom(count);
+        let tableRows = selectionWithRoom(count);
+        var local = 0;
+        var inTable = 0;
+        for (i in 0..count) {
+            if (load64(ids.data + i * 8) >= MAX_ROW_ID) {
+                localRows.set(local, i);
+                local = local + 1;
+            } else {
+                tableRows.set(inTable, i);
+                inTable = inTable + 1;
+            }
+        }
+        this.updatePart(transaction, ids, columns, updates, localRows, local, true);
+        this.updatePart(transaction, ids, columns, updates, tableRows, inTable, false);
+    }
+
+    ## UpdateColumn: of one column, or of what is at `path` inside of it.
+    pub func updateColumn(transaction: DuckTransaction, ids: Vector, path: list[int], updates: DataChunk) {
+        if (updates.count == 0) {
+            return;
+        }
+        this.verifyMain("update");
+        updates.flatten();
+        ids.flatten(updates.count);
+        let rows = this.rowGroups;
+        rows.updateColumn(transaction.data(), this, ids.data, path, updates);
+    }
+
+    # ---- what is known of it
+
+    pub func statistics(column: StorageIndex): BaseStatistics? {
+        if (column.isRowIdColumn()) {
+            return None;
+        }
+        let rows = this.rowGroups;
+        return rows.statistics(column);
+    }
+
+    pub func partitions(transaction: DuckTransaction): list[PartitionStatistics] {
+        let rows = this.rowGroups;
+        var out = rows.partitions();
+        let added = transaction.localStorage.partitions(this);
+        for (i in 0..added.length()) {
+            let partition = added[i];
+            out.push(partition);
+        }
+        return out;
+    }
+
+    pub func storageInfo(): TableStorageInfo { return TableStorageInfo(this.totalRows(), []); }
+
+    # ---- its end
+
+    pub func commitDropColumn(index: int, dropped: CommitDropState) {
+        let rows = this.rowGroups;
+        rows.dropColumn(index, dropped);
+    }
+
+    pub func commitDropTable(dropped: CommitDropState) {
+        let rows = this.rowGroups;
+        rows.dropTable(dropped);
+    }
+
+    # ---- ALTER TABLE: each gives a new version of the table, which takes the place of this one
+
+    ## ADD COLUMN, whose values are those of the expression.
+    pub func withColumn(transaction: DuckTransaction, context: ClientContextBase, newType: LogicalType,
+        defaultValue: Expression): DataTable {
+        var types = this.types;
+        types.push(newType);
+        let executor = executorOf([defaultValue], Some(context));
+        this.appendLock.acquire();
+        try {
+            let rows = this.rowGroups;
+            let changed = rows.addColumn(newType, executor);
+            let out = DataTable(this.info, types, changed);
+            transaction.localStorage.addColumn(this, out, newType, executor);
+            this.setAsAltered();
+            return out;
+        } finally {
+            this.appendLock.release();
+        }
+    }
+
+    ## DROP COLUMN
+    pub func withoutColumn(transaction: DuckTransaction, removed: int): DataTable {
+        var types: list[LogicalType] = [];
+        for (i in 0..this.types.length()) {
+            if (i != removed) {
+                types.push(this.types[i]);
+            }
+        }
+        this.appendLock.acquire();
+        try {
+            let rows = this.rowGroups;
+            let changed = rows.removeColumn(removed);
+            let out = DataTable(this.info, types, changed);
+            transaction.localStorage.dropColumn(this, out, removed);
+            this.setAsAltered();
+            return out;
+        } finally {
+            this.appendLock.release();
+        }
+    }
+
+    ## A new constraint. `columnName` is for the error of NOT NULL.
+    pub func withConstraint(transaction: DuckTransaction, constraint: BoundConstraint, columnName: string): DataTable {
+        this.appendLock.acquire();
+        try {
+            if (constraint.constraintType == CONSTRAINT_TYPE_NOT_NULL) {
+                let place: BoundNotNullConstraint = constraint as BoundNotNullConstraint;
+                let rows = this.rowGroups;
+                rows.verifyNotNull(place.index, columnName);
+                transaction.localStorage.verifyNotNull(this, place.index, columnName);
+            } else if (constraint.constraintType != CONSTRAINT_TYPE_UNIQUE) {
+                throw NotImplementedException("FIXME: ALTER COLUMN with such constraint is not supported yet");
+            }
+            let out = DataTable(this.info, this.types, this.rowGroups);
+            transaction.localStorage.moveStorage(this, out);
+            this.setAsAltered();
+            return out;
+        } finally {
+            this.appendLock.release();
+        }
+    }
+
+    ## ALTER ... TYPE: `cast` makes the new values out of the columns `bound`.
+    pub func withType(transaction: DuckTransaction, context: ClientContextBase, changed: int, newType: LogicalType,
+        bound: list[StorageIndex], cast: Expression): DataTable {
+        var types = this.types;
+        types[changed] = newType;
+        let rows = this.rowGroups;
+        let made = rows.alterType(context, changed, newType, bound, cast);
+        let out = DataTable(this.info, types, made);
+        transaction.localStorage.changeType(context, this, out, changed, newType, bound, cast);
+        this.setAsAltered();
+        return out;
+    }
+}
+
+## A table without rows.
+pub func emptyDataTable(info: DataTableInfo, types: list[LogicalType]): DataTable {
+    let rows = RowGroupCollection(info, types, 0);
+    rows.initializeEmpty();
+    return DataTable(info, types, rows);
+}

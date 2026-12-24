@@ -1,0 +1,811 @@
+@mode(host.dual)
+
+# A table of a DuckDB database.
+# Upstream: src/catalog/catalog_entry/duck_table_entry.cpp,
+# src/include/duckdb/catalog/catalog_entry/duck_table_entry.hpp. ALTER TABLE for fields inside of columns is in
+# duck_table_fields.loup. DuckSchemaEntry::CreateTable is createDuckTable here, or the catalog would need the storage.
+# Not ported here yet: indexes and thus UNIQUE, PRIMARY KEY and FOREIGN KEY, and Rollback, which takes them back (E16);
+# the data and indexes of a table in a file (E13.24); GetSample (E19), GetColumnSegmentInfo's caller (E22); the checks
+# of the storage version for VARIANT and GEOMETRY (E13.35).
+
+from catalog.catalog_entry import (Catalog, CatalogEntry, CatalogTransaction, ClientContextBase, SchemaCatalogEntry);
+from catalog.catalog_entry.column_dependency_manager import (ColumnDependencyManager);
+from catalog.catalog_entry.duck_schema_entry import (DuckSchemaEntry);
+from catalog.catalog_entry.duck_table_fields import (addFieldChange, removeFieldChange, renameFieldChange);
+from catalog.catalog_entry.stored_table_entry import (StoredTableEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableScan);
+from catalog.duck_catalog import (DuckCatalog);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.column_index import (ColumnIndex);
+from common.enum_util import (ALTER_FOREIGN_KEY_TYPE_AFT_ADD, ALTER_TABLE_TYPE_ADD_COLUMN,
+    ALTER_TABLE_TYPE_ADD_CONSTRAINT, ALTER_TABLE_TYPE_ADD_FIELD, ALTER_TABLE_TYPE_ALTER_COLUMN_TYPE,
+    ALTER_TABLE_TYPE_DROP_NOT_NULL, ALTER_TABLE_TYPE_FOREIGN_KEY_CONSTRAINT, ALTER_TABLE_TYPE_REMOVE_COLUMN,
+    ALTER_TABLE_TYPE_REMOVE_FIELD, ALTER_TABLE_TYPE_RENAME_COLUMN, ALTER_TABLE_TYPE_RENAME_FIELD,
+    ALTER_TABLE_TYPE_RENAME_TABLE, ALTER_TABLE_TYPE_RESET_TABLE_OPTIONS, ALTER_TABLE_TYPE_SET_DEFAULT,
+    ALTER_TABLE_TYPE_SET_NOT_NULL, ALTER_TABLE_TYPE_SET_PARTITIONED_BY, ALTER_TABLE_TYPE_SET_SORTED_BY,
+    ALTER_TABLE_TYPE_SET_TABLE_OPTIONS, ALTER_TYPE_ALTER_TABLE, ALTER_TYPE_SET_COLUMN_COMMENT, CONSTRAINT_TYPE_CHECK,
+    CONSTRAINT_TYPE_FOREIGN_KEY, CONSTRAINT_TYPE_NOT_NULL, CONSTRAINT_TYPE_UNIQUE,
+    FOREIGN_KEY_TYPE_FK_TYPE_FOREIGN_KEY_TABLE, FOREIGN_KEY_TYPE_FK_TYPE_PRIMARY_KEY_TABLE,
+    FOREIGN_KEY_TYPE_FK_TYPE_SELF_REFERENCE_TABLE, LOGICAL_TYPE_ID_TYPE, LOGICAL_TYPE_ID_UNKNOWN);
+from common.exception import (BinderException, CatalogException, InternalException, InvalidInputException,
+    NotImplementedException);
+from common.index_map import (IndexSet);
+from common.types.logical_type import (containsType, LogicalType);
+from function.partition_stats import (PartitionStatistics);
+from function.table.table_scan import (tableScanFunction);
+from function.table.table_scan_bind_data import (TableScanBindData);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID, ColumnList);
+from parser.constraint import (ForeignKeyInfo, Constraint, copyConstraints);
+from parser.constraints.check_constraint import (CheckConstraint);
+from parser.constraints.foreign_key_constraint import (ForeignKeyConstraint);
+from parser.constraints.not_null_constraint import (NotNullConstraint);
+from parser.constraints.unique_constraint import (UniqueConstraint);
+from parser.parsed_data.alter_info import (AlterInfo);
+from parser.parsed_data.alter_table_info import (AddColumnInfo, AddConstraintInfo, AddFieldInfo, AlterForeignKeyInfo,
+    AlterTableInfo, ChangeColumnTypeInfo, DropNotNullInfo, RemoveColumnInfo, RemoveFieldInfo, RenameColumnInfo,
+    RenameFieldInfo, RenameTableInfo, SetDefaultInfo, SetNotNullInfo);
+from parser.parsed_data.comment_on_column_info import (SetColumnCommentInfo);
+from parser.parsed_data.create_table_info import (CreateTableInfo);
+from parser.parsed_expression import (copyOptional, ParsedExpression);
+from parser.parsed_expression_iterator import (columnRefsOf);
+from planner.binder import (Binder);
+from planner.binder.bind_logical_type import (bindLogicalType);
+from planner.binder.statement.bind_constraints import (bindConstraints);
+from planner.binder.statement.bind_create_table import (bindCreateTableCheckpoint, bindCreateTableInfo,
+    bindDefaultValues);
+from planner.bound_constraint import (BoundConstraint);
+from planner.constraints.bound_check_constraint import (BoundCheckConstraint);
+from planner.constraints.bound_not_null_constraint import (BoundNotNullConstraint);
+from planner.constraints.bound_unique_constraint import (BoundUniqueConstraint);
+from planner.expression import (Expression);
+from planner.expression_binder.alter_binder import (AlterBinder);
+from planner.parsed_data.bound_create_table_info import (BoundCreateTableInfo);
+from storage.data_table import (DataTable, emptyDataTable);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.node_statistics import (NodeStatistics);
+from storage.storage_index import (StorageIndex);
+from storage.table.commit_drop_state import (CommitDropState);
+from storage.table.data_table_info import (DataTableInfo);
+from storage.table.table_rows import (TableRows);
+from storage.table_storage_info import (TableStorageInfo);
+from transaction.duck_transaction import (duckTransactionOf);
+
+## CheckTypeIsSupported
+func checkTypeIsSupported(t: LogicalType) {
+    if (containsType(t, func(inner: LogicalType): bool { return inner.id == LOGICAL_TYPE_ID_TYPE; })) {
+        throw InvalidInputException("A table cannot be created with a 'TYPE' column");
+    }
+}
+
+## The storage of a new table.
+func storageFor(catalog: Catalog, schema: SchemaCatalogEntry, info: CreateTableInfo): DataTable {
+    let owner: DuckCatalog = catalog as DuckCatalog;
+    let database = owner.database;
+    var types: list[LogicalType] = [];
+    for (i in 0..info.columns.physicalColumnCount()) {
+        let column = info.columns.physicalColumnAt(i);
+        checkTypeIsSupported(column.columnType);
+        types.push(column.columnType);
+    }
+    for (i in 0..info.constraints.length()) {
+        let constraint = info.constraints[i];
+        if (constraint.constraintType == CONSTRAINT_TYPE_UNIQUE
+            or constraint.constraintType == CONSTRAINT_TYPE_FOREIGN_KEY) {
+            throw NotImplementedException("Tables with keys are not ported yet: they need indexes");
+        }
+    }
+    let about = DataTableInfo(database, database.blockManager(), schema.name, info.table, database.rowGroupSize());
+    return emptyDataTable(about, types);
+}
+
+## The names of the columns that a foreign key uses of this table.
+func columnsOfForeignKey(key: ForeignKeyConstraint): list[string] {
+    if (key.info.foreignKeyType == FOREIGN_KEY_TYPE_FK_TYPE_FOREIGN_KEY_TABLE) {
+        return key.fkColumns;
+    }
+    var out = key.pkColumns;
+    if (key.info.foreignKeyType == FOREIGN_KEY_TYPE_FK_TYPE_SELF_REFERENCE_TABLE) {
+        for (name in key.fkColumns) {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+## RenameExpression
+func renameColumnIn(expression: ParsedExpression, info: RenameColumnInfo) {
+    let refs = columnRefsOf(expression);
+    for (i in 0..refs.length()) {
+        let ref = refs[i];
+        let last = ref.columnNames.length() - 1;
+        if (ref.columnNames[last] == info.oldName) {
+            safe {
+                ref.columnNames[last] = info.newName;
+            }
+        }
+    }
+}
+
+## SetAlterDependencies
+func setDependencies(info: BoundCreateTableInfo, change: AlterInfo) {
+    let target = change;
+    let found = info.base.dependencies;
+    safe {
+        target.newDependencies = Some(found.copy());
+    }
+}
+
+pub class DuckTableEntry : StoredTableEntry {
+    pub let storage: DataTable;
+    ## Which generated columns need which others.
+    pub let columnDependencies: ColumnDependencyManager;
+
+    ## `storage` is that of the version before.
+    pub func constructor(catalog: Catalog, schema: SchemaCatalogEntry, info: BoundCreateTableInfo,
+        storage: DataTable? = None) {
+        super(catalog, schema, info.base);
+        this.columnDependencies = info.columnDependencies;
+        match (storage) {
+            Some(given) => { this.storage = given; }
+            None => {
+                let made = storageFor(catalog, schema, info.base);
+                this.storage = made;
+            }
+        }
+    }
+
+    pub override func isDuckTable(): bool { return true; }
+
+    pub override func rows(): TableRows { return this.storage; }
+
+    # ---- what others ask
+
+    ## GetScanFunction
+    pub override func getScan(context: ClientContextBase, lookup: EntryLookupInfo): TableScan {
+        let function = tableScanFunction();
+        let data = TableScanBindData(this);
+        return TableScan(function, data);
+    }
+
+    pub override func getCardinality(context: ClientContextBase): NodeStatistics {
+        let transaction = duckTransactionOf(context, this.catalog);
+        let count = this.storage.totalRows();
+        return NodeStatistics(true, count, true, count + transaction.localStorage.addedRows(this.storage));
+    }
+
+    pub override func getStatistics(context: ClientContextBase, column: ColumnIndex): BaseStatistics? {
+        if (column.isRowIdColumn()) {
+            return None;
+        }
+        let definition = this.columns.columnAt(column.primaryIndex());
+        if (definition.isGenerated()) {
+            return None;
+        }
+        return this.storage.statistics(this.getStorageIndex(column));
+    }
+
+    pub override func getPartitionStatistics(context: ClientContextBase): list[PartitionStatistics] {
+        let transaction = duckTransactionOf(context, this.catalog);
+        return this.storage.partitions(transaction);
+    }
+
+    pub override func getStorageInfo(context: ClientContextBase): TableStorageInfo {
+        return this.storage.storageInfo();
+    }
+
+    # ---- versions
+
+    pub override func copy(context: ClientContextBase): CatalogEntry {
+        let info = this.tableInfo();
+        let bound = bindCreateTableCheckpoint(info, this.schema);
+        return DuckTableEntry(this.catalog, this.schema, bound, Some(this.storage));
+    }
+
+    pub override func setAsRoot(): void {
+        this.storage.setAsMainTable();
+        this.storage.info.setTableName(this.name);
+    }
+
+    pub override func onDrop(): void { this.storage.setAsDropped(); }
+
+    pub override func undoAlter(context: ClientContextBase, info: AlterInfo): void {
+        let change: AlterTableInfo = info as AlterTableInfo;
+        if (change.alterTableType == ALTER_TABLE_TYPE_RENAME_TABLE) {
+            this.storage.info.setTableName(this.name);
+        }
+    }
+
+    pub override func commitAlter(columnName: string, dropped: CommitDropState) {
+        for (i in 0..this.columns.logicalColumnCount()) {
+            let column = this.columns.columnAt(i);
+            if (column.name == columnName) {
+                if (not column.isGenerated()) {
+                    this.storage.commitDropColumn(this.columns.logicalToPhysical(i), dropped);
+                }
+                return;
+            }
+        }
+        throw InternalException("The changed column is not in the table");
+    }
+
+    pub override func commitDrop(dropped: CommitDropState) { this.storage.commitDropTable(dropped); }
+
+    # ---- ALTER TABLE
+
+    ## GetInfo
+    func tableInfo(): CreateTableInfo {
+        let info = this.getInfo();
+        return info as CreateTableInfo;
+    }
+
+    ## The same without its columns and constraints.
+    func bareInfo(): CreateTableInfo {
+        let info = this.tableInfo();
+        safe {
+            info.columns = ColumnList();
+            info.constraints = [];
+        }
+        return info;
+    }
+
+    func refuseRowId(index: int, message: string) {
+        if (index == COLUMN_IDENTIFIER_ROW_ID) {
+            throw CatalogException(message);
+        }
+    }
+
+    ## The new version for what `info` describes, with this storage or a changed one.
+    func rebound(context: ClientContextBase, info: CreateTableInfo, change: AlterInfo, storage: DataTable):
+        CatalogEntry {
+        let binder = Binder(context);
+        try {
+            let bound = bindCreateTableInfo(binder, info, this.schema);
+            setDependencies(bound, change);
+            return DuckTableEntry(this.catalog, this.schema, bound, Some(storage));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    pub override func alterEntry(transaction: CatalogTransaction, info: AlterInfo): CatalogEntry? {
+        if (not transaction.hasContext()) {
+            if (info.alterType == ALTER_TYPE_ALTER_TABLE) {
+                let change: AlterTableInfo = info as AlterTableInfo;
+                if (change.alterTableType == ALTER_TABLE_TYPE_FOREIGN_KEY_CONSTRAINT) {
+                    let key: AlterForeignKeyInfo = change as AlterForeignKeyInfo;
+                    if (key.foreignKeyType == ALTER_FOREIGN_KEY_TYPE_AFT_ADD) {
+                        # a table of a file is loaded
+                        return Some(this.addForeignKey(key));
+                    }
+                }
+            }
+            return super.alterEntry(transaction, info);
+        }
+        let context = transaction.getContext();
+        if (info.alterType == ALTER_TYPE_SET_COLUMN_COMMENT) {
+            return Some(this.setColumnComment(context, info as SetColumnCommentInfo));
+        }
+        if (info.alterType != ALTER_TYPE_ALTER_TABLE) {
+            throw CatalogException("Can only modify table with ALTER TABLE statement");
+        }
+        let change: AlterTableInfo = info as AlterTableInfo;
+        let kind = change.alterTableType;
+        if (kind == ALTER_TABLE_TYPE_RENAME_COLUMN) {
+            return Some(this.renameColumn(context, change as RenameColumnInfo));
+        }
+        if (kind == ALTER_TABLE_TYPE_RENAME_FIELD) {
+            let rename: RenameFieldInfo = change as RenameFieldInfo;
+            let changed = renameFieldChange(this.getColumn(rename.columnPath[0]), rename);
+            return Some(this.changeColumnType(context, changed, info));
+        }
+        if (kind == ALTER_TABLE_TYPE_RENAME_TABLE) {
+            let rename: RenameTableInfo = change as RenameTableInfo;
+            let copied = this.copy(context);
+            safe {
+                copied.name = rename.newTableName;
+            }
+            this.storage.info.setTableName(rename.newTableName);
+            return Some(copied);
+        }
+        if (kind == ALTER_TABLE_TYPE_ADD_COLUMN) {
+            return this.addColumn(context, change as AddColumnInfo);
+        }
+        if (kind == ALTER_TABLE_TYPE_ADD_FIELD) {
+            let add: AddFieldInfo = change as AddFieldInfo;
+            match (addFieldChange(this.getColumn(add.columnPath[0]), add)) {
+                Some(changed) => { return Some(this.changeColumnType(context, changed, info)); }
+                None => { return None; }
+            }
+        }
+        if (kind == ALTER_TABLE_TYPE_REMOVE_COLUMN) {
+            return this.removeColumn(context, change as RemoveColumnInfo);
+        }
+        if (kind == ALTER_TABLE_TYPE_REMOVE_FIELD) {
+            let remove: RemoveFieldInfo = change as RemoveFieldInfo;
+            match (removeFieldChange(this.getColumn(remove.columnPath[0]), remove)) {
+                Some(changed) => { return Some(this.changeColumnType(context, changed, info)); }
+                None => { return None; }
+            }
+        }
+        if (kind == ALTER_TABLE_TYPE_SET_DEFAULT) {
+            return Some(this.setDefault(context, change as SetDefaultInfo));
+        }
+        if (kind == ALTER_TABLE_TYPE_ALTER_COLUMN_TYPE) {
+            return Some(this.changeColumnType(context, change as ChangeColumnTypeInfo, info));
+        }
+        if (kind == ALTER_TABLE_TYPE_FOREIGN_KEY_CONSTRAINT) {
+            let key: AlterForeignKeyInfo = change as AlterForeignKeyInfo;
+            if (key.foreignKeyType == ALTER_FOREIGN_KEY_TYPE_AFT_ADD) {
+                return Some(this.addForeignKey(key));
+            }
+            return Some(this.dropForeignKey(context, key));
+        }
+        if (kind == ALTER_TABLE_TYPE_SET_NOT_NULL) {
+            return Some(this.setNotNull(context, change as SetNotNullInfo));
+        }
+        if (kind == ALTER_TABLE_TYPE_DROP_NOT_NULL) {
+            return Some(this.dropNotNull(context, change as DropNotNullInfo));
+        }
+        if (kind == ALTER_TABLE_TYPE_ADD_CONSTRAINT) {
+            return Some(this.addConstraint(context, change as AddConstraintInfo));
+        }
+        if (kind == ALTER_TABLE_TYPE_SET_PARTITIONED_BY) {
+            throw NotImplementedException("SET PARTITIONED BY is not supported for DuckDB tables");
+        }
+        if (kind == ALTER_TABLE_TYPE_SET_SORTED_BY) {
+            throw NotImplementedException("SET SORTED BY is not supported for DuckDB tables");
+        }
+        if (kind == ALTER_TABLE_TYPE_SET_TABLE_OPTIONS) {
+            throw NotImplementedException("SET (<options>) is not supported for DuckDB tables");
+        }
+        if (kind == ALTER_TABLE_TYPE_RESET_TABLE_OPTIONS) {
+            throw NotImplementedException("RESET (<options>) is not supported for DuckDB tables");
+        }
+        throw InternalException("Unrecognized alter table type!");
+    }
+
+    func renameColumn(context: ClientContextBase, info: RenameColumnInfo): CatalogEntry {
+        let renamed = this.getColumnIndex(info.oldName);
+        this.refuseRowId(renamed, "Cannot rename rowid column");
+        let made = this.bareInfo();
+        for (i in 0..this.columns.logicalColumnCount()) {
+            let old = this.columns.columnAt(i);
+            let column = old.copy();
+            safe {
+                if (i == renamed) {
+                    column.name = info.newName;
+                }
+                if (old.isGenerated() and this.columnDependencies.isDependencyOf(i, renamed)) {
+                    let written = column.generatedExpression();
+                    renameColumnIn(written, info);
+                }
+                made.columns.addColumn(column);
+            }
+        }
+        var constraints = copyConstraints(this.constraints);
+        for (i in 0..constraints.length()) {
+            let constraint = constraints[i];
+            let kind = constraint.constraintType;
+            if (kind == CONSTRAINT_TYPE_CHECK) {
+                let check: CheckConstraint = constraint as CheckConstraint;
+                renameColumnIn(check.expression, info);
+            } else if (kind == CONSTRAINT_TYPE_UNIQUE) {
+                let key: UniqueConstraint = constraint as UniqueConstraint;
+                for (c in 0..key.columns.length()) {
+                    if (key.columns[c] == info.oldName) {
+                        safe {
+                            key.columns[c] = info.newName;
+                        }
+                    }
+                }
+            } else if (kind == CONSTRAINT_TYPE_FOREIGN_KEY) {
+                let names = columnsOfForeignKey(constraint as ForeignKeyConstraint);
+                for (name in names) {
+                    if (name == info.oldName) {
+                        throw CatalogException("Cannot rename column \"" + info.oldName
+                            + "\" because this is involved in the foreign key constraint");
+                    }
+                }
+            }
+        }
+        safe {
+            made.constraints = constraints;
+        }
+        return this.rebound(context, made, info, this.storage);
+    }
+
+    func addColumn(context: ClientContextBase, info: AddColumnInfo): CatalogEntry? {
+        let added = info.newColumn;
+        if (info.ifColumnNotExists and this.columnExists(added.name)) {
+            return None;
+        }
+        let made = this.tableInfo();
+        let binder = Binder(context);
+        try {
+            let types = binder.createWithSearchPath(this.catalog.getName(), this.schema.name);
+            let newType = bindLogicalType(types, added.columnType);
+            checkTypeIsSupported(newType);
+            safe {
+                added.columnType = newType;
+                added.oid = this.columns.logicalColumnCount();
+                added.storageOid = this.columns.physicalColumnCount();
+                made.columns.addColumn(added.copy());
+            }
+            let bound = bindCreateTableInfo(binder, made, this.schema);
+            let defaults = bindDefaultValues(binder, bound.base.columns, this.catalog.getName(), this.schema.name);
+            setDependencies(bound, info);
+            let transaction = duckTransactionOf(context, this.catalog);
+            let last = defaults[defaults.length() - 1];
+            let storage = this.storage.withColumn(transaction, context, newType, last);
+            return Some(DuckTableEntry(this.catalog, this.schema, bound, Some(storage)));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    ## UpdateConstraintsOnColumnDrop: the constraints of the table without the column.
+    func constraintsWithout(removed: int, places: list[int], info: RemoveColumnInfo, bounds: list[BoundConstraint],
+        isGenerated: bool): list[Constraint] {
+        var out: list[Constraint] = [];
+        for (i in 0..this.constraints.length()) {
+            let constraint = this.constraints[i];
+            let bound = bounds[i];
+            let kind = constraint.constraintType;
+            if (kind == CONSTRAINT_TYPE_NOT_NULL) {
+                let place: BoundNotNullConstraint = bound as BoundNotNullConstraint;
+                let index = this.columns.physicalToLogical(place.index);
+                if (index != removed) {
+                    out.push(NotNullConstraint(places[index]));
+                }
+                continue;
+            }
+            let copy = constraint.copy();
+            if (kind == CONSTRAINT_TYPE_CHECK) {
+                let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+                if (not isGenerated and check.boundColumns.contains(this.columns.logicalToPhysical(removed))) {
+                    if (check.boundColumns.items().length() > 1) {
+                        throw CatalogException("Cannot drop column \"" + info.removedColumn
+                            + "\" because there is a CHECK constraint that depends on it");
+                    }
+                    # it is about this column alone
+                    continue;
+                }
+            } else if (kind == CONSTRAINT_TYPE_UNIQUE) {
+                let key: UniqueConstraint = copy as UniqueConstraint;
+                if (key.hasIndex()) {
+                    if (key.getIndex() == removed) {
+                        throw CatalogException("Cannot drop column \"" + info.removedColumn
+                            + "\" because there is a UNIQUE constraint that depends on it");
+                    }
+                    safe {
+                        key.index = places[key.index];
+                    }
+                } else {
+                    for (name in key.columns) {
+                        if (name == info.removedColumn) {
+                            throw CatalogException("Cannot drop column \"" + info.removedColumn
+                                + "\" because it is referenced in unique constraint UNIQUE(" + key.columns.join(", ")
+                                + ")");
+                        }
+                    }
+                }
+            } else if (kind == CONSTRAINT_TYPE_FOREIGN_KEY) {
+                let names = columnsOfForeignKey(copy as ForeignKeyConstraint);
+                for (name in names) {
+                    if (name == info.removedColumn) {
+                        throw CatalogException("Cannot drop column \"" + info.removedColumn
+                            + "\" because there is a FOREIGN KEY constraint that depends on it");
+                    }
+                }
+            }
+            out.push(copy);
+        }
+        return out;
+    }
+
+    func removeColumn(context: ClientContextBase, info: RemoveColumnInfo): CatalogEntry? {
+        let removed = this.getColumnIndex(info.removedColumn, info.ifColumnExists);
+        if (removed < 0) {
+            if (not info.ifColumnExists) {
+                throw CatalogException("Cannot drop column: rowid column cannot be dropped");
+            }
+            return None;
+        }
+        let made = this.bareInfo();
+        let dependents = IndexSet();
+        if (this.columnDependencies.hasDependents(removed)) {
+            for (index in this.columnDependencies.getDependents(removed)) {
+                dependents.insert(index);
+            }
+        }
+        if (not dependents.isEmpty() and not info.cascade) {
+            throw CatalogException("Cannot drop column: column is a dependency of 1 or more generated column(s)");
+        }
+        var isGenerated = false;
+        for (i in 0..this.columns.logicalColumnCount()) {
+            let column = this.columns.columnAt(i);
+            if (i == removed or dependents.contains(i)) {
+                if (column.isGenerated()) {
+                    isGenerated = true;
+                }
+                continue;
+            }
+            safe {
+                made.columns.addColumn(column.copy());
+            }
+        }
+        if (made.columns.logicalColumnCount() == 0) {
+            throw CatalogException("Cannot drop column: table only has one column remaining!");
+        }
+        let places = this.columnDependencies.removeColumn(removed, this.columns.logicalColumnCount());
+        let binder = Binder(context);
+        try {
+            let bounds = bindConstraints(binder, this.constraints, this.name, this.columns);
+            let constraints = this.constraintsWithout(removed, places, info, bounds, isGenerated);
+            safe {
+                made.constraints = constraints;
+            }
+            let bound = bindCreateTableInfo(binder, made, this.schema);
+            setDependencies(bound, info);
+            let column = this.columns.columnAt(removed);
+            if (column.isGenerated()) {
+                return Some(DuckTableEntry(this.catalog, this.schema, bound, Some(this.storage)));
+            }
+            let transaction = duckTransactionOf(context, this.catalog);
+            let storage = this.storage.withoutColumn(transaction, this.columns.logicalToPhysical(removed));
+            return Some(DuckTableEntry(this.catalog, this.schema, bound, Some(storage)));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    func setDefault(context: ClientContextBase, info: SetDefaultInfo): CatalogEntry {
+        let index = this.getColumnIndex(info.columnName);
+        this.refuseRowId(index, "Cannot SET DEFAULT for rowid column");
+        let made = this.tableInfo();
+        let column = made.columns.columnAt(index);
+        if (column.isGenerated()) {
+            throw BinderException("Cannot SET DEFAULT for generated column \"" + column.name + "\"");
+        }
+        safe {
+            column.setDefaultValue(copyOptional(info.expression));
+        }
+        return this.rebound(context, made, info, this.storage);
+    }
+
+    ## The place of NOT NULL of this column among the constraints, or -1.
+    func placeOfNotNull(index: int): int {
+        for (i in 0..this.constraints.length()) {
+            let constraint = this.constraints[i];
+            if (constraint.constraintType == CONSTRAINT_TYPE_NOT_NULL) {
+                let own: NotNullConstraint = constraint as NotNullConstraint;
+                if (own.index == index) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    func setNotNull(context: ClientContextBase, info: SetNotNullInfo): CatalogEntry {
+        let index = this.getColumnIndex(info.columnName);
+        let column = this.columns.columnAt(index);
+        if (column.isGenerated()) {
+            throw BinderException("Unsupported constraint for generated column!");
+        }
+        let made = this.tableInfo();
+        let isThere = this.placeOfNotNull(index) >= 0;
+        if (isThere) {
+            return this.rebound(context, made, info, this.storage);
+        }
+        safe {
+            made.constraints.push(NotNullConstraint(index));
+        }
+        let binder = Binder(context);
+        try {
+            let bound = bindCreateTableInfo(binder, made, this.schema);
+            setDependencies(bound, info);
+            let constraint = BoundNotNullConstraint(this.columns.logicalToPhysical(index));
+            let transaction = duckTransactionOf(context, this.catalog);
+            let storage = this.storage.withConstraint(transaction, constraint, column.name);
+            return DuckTableEntry(this.catalog, this.schema, bound, Some(storage));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    func dropNotNull(context: ClientContextBase, info: DropNotNullInfo): CatalogEntry {
+        let index = this.getColumnIndex(info.columnName);
+        let made = this.tableInfo();
+        let place = this.placeOfNotNull(index);
+        if (place >= 0) {
+            var kept: list[Constraint] = [];
+            for (i in 0..made.constraints.length()) {
+                if (i != place) {
+                    let constraint = made.constraints[i];
+                    kept.push(constraint);
+                }
+            }
+            safe {
+                made.constraints = kept;
+            }
+        }
+        return this.rebound(context, made, info, this.storage);
+    }
+
+    ## Whether a constraint is about this column, or the error that it is.
+    func refuseTypeChange(changed: int, bounds: list[BoundConstraint]) {
+        let place = this.columns.logicalToPhysical(changed);
+        let start = "Cannot change the type of a column that has a ";
+        for (i in 0..bounds.length()) {
+            let bound = bounds[i];
+            let kind = bound.constraintType;
+            if (kind == CONSTRAINT_TYPE_CHECK) {
+                let check: BoundCheckConstraint = bound as BoundCheckConstraint;
+                if (check.boundColumns.contains(place)) {
+                    throw BinderException(start + "CHECK constraint specified");
+                }
+            } else if (kind == CONSTRAINT_TYPE_UNIQUE) {
+                let key: BoundUniqueConstraint = bound as BoundUniqueConstraint;
+                if (key.keySet.contains(place)) {
+                    throw BinderException(start + "UNIQUE or PRIMARY KEY constraint specified");
+                }
+            } else if (kind == CONSTRAINT_TYPE_FOREIGN_KEY) {
+                let key: ForeignKeyConstraint = this.constraints[i] as ForeignKeyConstraint;
+                let keyKind = key.info.foreignKeyType;
+                let isForeign = keyKind == FOREIGN_KEY_TYPE_FK_TYPE_FOREIGN_KEY_TABLE;
+                if ((not isForeign and key.info.pkKeys.contains(place))
+                    or (keyKind != FOREIGN_KEY_TYPE_FK_TYPE_PRIMARY_KEY_TABLE and key.info.fkKeys.contains(place))) {
+                    throw BinderException(start + "FOREIGN KEY constraint specified");
+                }
+            }
+        }
+    }
+
+    ## ChangeColumnType. `change` is the ALTER that it is for: that of a field changes the type of its column.
+    func changeColumnType(context: ClientContextBase, info: ChangeColumnTypeInfo, change: AlterInfo): CatalogEntry {
+        let binder = Binder(context);
+        try {
+            let types = binder.createWithSearchPath(this.catalog.getName(), this.schema.name);
+            let target = info;
+            safe {
+                target.targetType = bindLogicalType(types, info.targetType);
+            }
+            let changed = this.getColumnIndex(info.columnName);
+            let clause = AlterBinder(binder, this, info.targetType);
+            var made: Expression? = None;
+            try {
+                let written = info.expression!;
+                let copied = written.copy();
+                made = Some(clause.bind(copied));
+            } finally {
+                clause.close();
+            }
+            let expression = made!;
+            if (info.targetType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                safe {
+                    target.targetType = expression.returnType;
+                }
+            }
+            checkTypeIsSupported(target.targetType);
+            let bounds = bindConstraints(binder, this.constraints, this.name, this.columns);
+            let create = this.bareInfo();
+            for (i in 0..this.columns.logicalColumnCount()) {
+                let old = this.columns.columnAt(i);
+                let column = old.copy();
+                if (i == changed) {
+                    if (column.isGenerated()) {
+                        throw NotImplementedException("Changing types of generated columns is not supported yet");
+                    }
+                    safe {
+                        column.columnType = target.targetType;
+                    }
+                }
+                if (column.isGenerated() and this.columnDependencies.isDependencyOf(i, changed)) {
+                    throw BinderException("This column is referenced by the generated column \"" + column.name
+                        + "\", so its type can not be changed");
+                }
+                safe {
+                    create.columns.addColumn(column);
+                }
+            }
+            this.refuseTypeChange(changed, bounds);
+            let constraints = copyConstraints(this.constraints);
+            safe {
+                create.constraints = constraints;
+            }
+            let bound = bindCreateTableInfo(binder, create, this.schema);
+            setDependencies(bound, change);
+            var used: list[StorageIndex] = [];
+            for (index in clause.usedColumns) {
+                used.push(StorageIndex(this.columns.logicalToPhysical(index)));
+            }
+            if (used.length() == 0) {
+                used.push(StorageIndex(COLUMN_IDENTIFIER_ROW_ID));
+            }
+            let transaction = duckTransactionOf(context, this.catalog);
+            let storage = this.storage.withType(transaction, context, this.columns.logicalToPhysical(changed),
+                target.targetType, used, expression);
+            return DuckTableEntry(this.catalog, this.schema, bound, Some(storage));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    func setColumnComment(context: ClientContextBase, info: SetColumnCommentInfo): CatalogEntry {
+        let index = this.getColumnIndex(info.columnName);
+        this.refuseRowId(index, "Cannot SET COMMENT for rowid column");
+        let made = this.tableInfo();
+        let column = made.columns.columnAt(index);
+        safe {
+            column.comment = info.commentValue;
+        }
+        let binder = Binder(context);
+        try {
+            let bound = bindCreateTableInfo(binder, made, this.schema);
+            return DuckTableEntry(this.catalog, this.schema, bound, Some(this.storage));
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    ## AddForeignKeyConstraint: another table has keys of this one.
+    func addForeignKey(info: AlterForeignKeyInfo): CatalogEntry {
+        let made = this.tableInfo();
+        let link = ForeignKeyInfo(FOREIGN_KEY_TYPE_FK_TYPE_PRIMARY_KEY_TABLE, info.schema, info.fkTable, info.pkKeys,
+            info.fkKeys);
+        safe {
+            made.constraints.push(ForeignKeyConstraint(info.pkColumns, info.fkColumns, link));
+        }
+        let bound = bindCreateTableCheckpoint(made, this.schema);
+        return DuckTableEntry(this.catalog, this.schema, bound, Some(this.storage));
+    }
+
+    ## DropForeignKeyConstraint
+    func dropForeignKey(context: ClientContextBase, info: AlterForeignKeyInfo): CatalogEntry {
+        let made = this.tableInfo();
+        var kept: list[Constraint] = [];
+        for (i in 0..made.constraints.length()) {
+            let constraint = made.constraints[i];
+            if (constraint.constraintType == CONSTRAINT_TYPE_FOREIGN_KEY) {
+                let key: ForeignKeyConstraint = constraint as ForeignKeyConstraint;
+                if (key.info.foreignKeyType == FOREIGN_KEY_TYPE_FK_TYPE_PRIMARY_KEY_TABLE
+                    and key.info.table == info.fkTable) {
+                    continue;
+                }
+            }
+            kept.push(constraint);
+        }
+        safe {
+            made.constraints = kept;
+        }
+        return this.rebound(context, made, info, this.storage);
+    }
+
+    ## AddConstraint: PRIMARY KEY or UNIQUE.
+    func addConstraint(context: ClientContextBase, info: AddConstraintInfo): CatalogEntry {
+        let made = this.tableInfo();
+        let added = info.constraint;
+        if (added.constraintType != CONSTRAINT_TYPE_UNIQUE) {
+            throw InternalException("unsupported constraint type in ALTER TABLE statement");
+        }
+        let key: UniqueConstraint = added as UniqueConstraint;
+        if (key.isPrimaryKey) {
+            match (this.getPrimaryKey()) {
+                Some(existing) => {
+                    throw CatalogException("table \"" + this.name + "\" can have only one primary key: "
+                        + existing.toString());
+                }
+                None => {}
+            }
+        }
+        throw NotImplementedException("Adding keys to tables is not ported yet: it needs indexes");
+    }
+}
+
+## DuckSchemaEntry::CreateTable
+pub func createDuckTable(transaction: CatalogTransaction, schema: DuckSchemaEntry, info: BoundCreateTableInfo):
+    CatalogEntry? {
+    let table = DuckTableEntry(schema.catalog, schema, info);
+    return schema.addTable(transaction, table, info.base);
+}
