@@ -1,0 +1,490 @@
+@mode(host.dual)
+
+# Aggregates of frames from a tree with the aggregates of 16 rows, of 16 times 16 rows and so on.
+# Upstream: src/function/window/window_segment_tree.cpp, src/include/duckdb/function/window/window_segment_tree.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT);
+from common.enum_util import (LOGICAL_TYPE_ID_POINTER, WINDOW_EXCLUDE_MODE_CURRENT_ROW, WINDOW_EXCLUDE_MODE_NO_OTHER,
+    WINDOW_EXCLUDE_MODE_TIES);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityArray, ValidityMask);
+from common.types.vector import (Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from function.aggregate_state import (StateFunctions, FrameStats);
+from function.window.window_aggregate_states import (WindowAggregateStates);
+from function.window.window_aggregator import (windowAggregateOf, WindowAggregator, WindowAggregatorGlobal,
+    WindowAggregatorLocal);
+from function.window.window_boundaries_state import (WindowBounds);
+from function.window.window_collection import (WindowCollection, WindowCursor);
+from os.memory import (load64, store64);
+from parallel.task_scheduler import (yieldThread);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from platform.thread import (AtomicWord);
+from storage.arena_allocator import (ArenaAllocator);
+
+const TREE_FANOUT: int = 16;
+
+## FramePart: a frame with an EXCLUDE clause is computed in two parts.
+const PART_FULL: int = 0;
+const PART_LEFT: int = 1;
+const PART_RIGHT: int = 2;
+
+## CanAggregate
+pub func isSegmentAggregate(call: BoundWindowExpression): bool {
+    let function = windowAggregateOf(call);
+    return function.body.canAggregate() and not call.distinct and call.argOrders.length() == 0;
+}
+
+class SegmentGlobal : WindowAggregatorGlobal {
+    ## The states of all levels above the rows, and where each level starts.
+    pub let states: WindowAggregateStates;
+    pub let starts: list[int];
+    pub let buildLevel: AtomicWord;
+    pub let started: list[AtomicWord];
+    pub let completed: list[AtomicWord];
+
+    pub func constructor(object: AggregateObject, count: int, hasFilter: bool) {
+        super(count, hasFilter);
+        var starts: list[int] = [0];
+        var offset = 0;
+        var size = count;
+        while (size > 1) {
+            let nodes = (size + TREE_FANOUT - 1) / TREE_FANOUT;
+            offset = offset + nodes;
+            starts.push(offset);
+            size = nodes;
+        }
+        this.starts = starts;
+        this.states = WindowAggregateStates(object);
+        this.states.initialize(if (offset == 0) { 1 } else { offset });
+        this.buildLevel = AtomicWord();
+        var started: list[AtomicWord] = [];
+        var completed: list[AtomicWord] = [];
+        for (_ in 0..starts.length()) {
+            let a = AtomicWord();
+            let b = AtomicWord();
+            started.push(a);
+            completed.push(b);
+        }
+        this.started = started;
+        this.completed = completed;
+    }
+}
+
+## WindowSegmentTreePart: aggregates parts of the tree into the states of the rows.
+class SegmentPart {
+    let object: AggregateObject;
+    let functions: StateFunctions;
+    let arena: ArenaAllocator;
+    ## Internal nodes may be combined in any order.
+    let isOrderInsensitive: bool;
+    let filterMask: ValidityArray;
+    let memory: AllocatedData;
+    pub let cursor: WindowCursor;
+    let leaves: DataChunk;
+    let chosen: SelectionVector;
+    ## statef: the states of the rows; statep and statel: what goes where.
+    pub let states: Vector;
+    let targets: Vector;
+    let sources: Vector;
+    var waiting: int = 0;
+    ## right_stack: for each level the nodes right of the middle, which come last.
+    var rightBegins: list[int] = [];
+    var rightEnds: list[int] = [];
+
+    pub func constructor(arena: ArenaAllocator, object: AggregateObject, isOrderInsensitive: bool, cursor: WindowCursor,
+        filterMask: ValidityArray) {
+        this.object = object;
+        this.functions = object.calls();
+        this.arena = arena;
+        this.isOrderInsensitive = isOrderInsensitive;
+        this.filterMask = filterMask;
+        this.memory = defaultAllocator().newData(object.payloadSize * STANDARD_VECTOR_SIZE + 8);
+        this.cursor = cursor;
+        this.leaves = DataChunk();
+        this.leaves.initializeEmpty(cursor.chunk.getTypes());
+        this.chosen = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.states = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.targets = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.sources = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        for (i in 0..STANDARD_VECTOR_SIZE) {
+            store64(this.states.data + i * 8, this.memory.address + i * object.payloadSize);
+        }
+    }
+
+    pub func copy(): SegmentPart {
+        let cursor = this.cursor.copy();
+        return SegmentPart(this.arena, this.object, this.isOrderInsensitive, cursor, this.filterMask);
+    }
+
+    ## FlushStates: `isCombining` for states, else for values.
+    pub safe func flush(isCombining: bool) {
+        let me = this;
+        if (me.waiting == 0) {
+            return;
+        }
+        let data = AggregateInput(me.arena);
+        if (isCombining) {
+            me.functions.combine(me.sources, me.targets, data, me.waiting);
+        } else {
+            me.leaves.sliceOf(me.cursor.chunk, me.chosen, me.waiting);
+            let columns = me.leaves.data;
+            me.functions.update(columns, 0, columns.length(), me.targets, data, me.waiting);
+        }
+        me.waiting = 0;
+    }
+
+    ## ExtractFrame: rows of the chunk of the cursor.
+    safe func addRows(begin: int, end: int, state: int) {
+        let me = this;
+        let first = me.cursor.state.currentRowIndex;
+        for (i in begin..end) {
+            if (me.filterMask.rowIsValid(i)) {
+                store64(me.targets.data + me.waiting * 8, state);
+                me.chosen.set(me.waiting, i - first);
+                me.waiting = me.waiting + 1;
+                if (me.waiting >= STANDARD_VECTOR_SIZE) {
+                    me.flush(false);
+                }
+            }
+        }
+    }
+
+    ## WindowSegmentValue: nodes of a level, or rows for level 0.
+    pub safe func addNodes(tree: SegmentGlobal, level: int, begin: int, end: int, state: int) {
+        let me = this;
+        if (begin == end or me.cursor.chunk.columnCount() == 0) {
+            return;
+        }
+        if (level == 0) {
+            var at = begin;
+            while (at < end) {
+                if (not me.cursor.rowIsVisible(at)) {
+                    me.flush(false);
+                    me.cursor.seek(at);
+                }
+                let last = me.cursor.state.nextRowIndex;
+                let stop = if (end < last) { end } else { last };
+                me.addRows(at, stop, state);
+                at = stop;
+            }
+            return;
+        }
+        let first = tree.starts[level - 1];
+        for (i in begin..end) {
+            store64(me.targets.data + me.waiting * 8, state);
+            store64(me.sources.data + me.waiting * 8, tree.states.at(first + i));
+            me.waiting = me.waiting + 1;
+            if (me.waiting >= STANDARD_VECTOR_SIZE) {
+                me.flush(true);
+            }
+        }
+    }
+
+    ## Combine: the states of the other part into these.
+    pub func combine(other: SegmentPart, count: int) {
+        let data = AggregateInput(this.arena);
+        this.functions.combine(other.states, this.states, data, count);
+    }
+
+    ## Finalize
+    pub func results(result: Vector, count: int) {
+        let data = AggregateInput(this.arena);
+        this.functions.finish(this.states, data, result, count, 0);
+        if (this.object.hasStateDestructor) {
+            this.functions.destroyAll(this.states, data, count);
+        }
+    }
+
+    ## Evaluate. `begins` and `ends` are what is aggregated for each row, and `limits` the other end of the frame when
+    ## it is one part of two.
+    pub func evaluate(tree: SegmentGlobal, begins: int, ends: int, limits: int, count: int, row: int, part: int,
+        excludeMode: int) {
+        for (i in 0..count) {
+            this.functions.initialize(load64(this.states.data + i * 8));
+        }
+        let frames = PartFrames(begins, ends, limits, part, excludeMode, row);
+        if (this.isOrderInsensitive) {
+            this.addUpperLevels(tree, frames, count);
+            this.addLeaves(tree, frames, count, PART_FULL);
+        } else {
+            this.addLeaves(tree, frames, count, PART_LEFT);
+            this.addUpperLevels(tree, frames, count);
+            this.addLeaves(tree, frames, count, PART_RIGHT);
+        }
+    }
+
+    safe func addUpperLevels(tree: SegmentGlobal, frames: PartFrames, count: int) {
+        let me = this;
+        let levels = tree.starts.length() + 1;
+        while (me.rightBegins.length() < levels) {
+            me.rightBegins.push(0);
+            me.rightEnds.push(0);
+        }
+        # rows next to each other often have the same nodes
+        var lastBegin = 1;
+        var lastEnd = 0;
+        var lastState = 0;
+        for (i in 0..count) {
+            let state = load64(me.states.data + i * 8);
+            var begin = frames.begin(i);
+            var end = frames.end(i);
+            if (begin >= end) {
+                continue;
+            }
+            var level = 0;
+            var rightMost = 0;
+            while (level < levels) {
+                var parentBegin = begin / TREE_FANOUT;
+                let parentEnd = end / TREE_FANOUT;
+                if (lastState != 0 and level == 1 and begin == lastBegin and end == lastEnd) {
+                    store64(me.sources.data + me.waiting * 8, lastState);
+                    store64(me.targets.data + me.waiting * 8, state);
+                    me.waiting = me.waiting + 1;
+                    if (me.waiting >= STANDARD_VECTOR_SIZE) {
+                        me.flush(true);
+                    }
+                    break;
+                }
+                if (me.isOrderInsensitive and level == 1) {
+                    lastState = state;
+                    lastBegin = begin;
+                    lastEnd = end;
+                }
+                if (parentBegin == parentEnd) {
+                    if (level > 0) {
+                        me.addNodes(tree, level, begin, end, state);
+                    }
+                    break;
+                }
+                let groupBegin = parentBegin * TREE_FANOUT;
+                if (begin != groupBegin) {
+                    if (level > 0) {
+                        me.addNodes(tree, level, begin, groupBegin + TREE_FANOUT, state);
+                    }
+                    parentBegin = parentBegin + 1;
+                }
+                let groupEnd = parentEnd * TREE_FANOUT;
+                if (end != groupEnd and level > 0) {
+                    if (me.isOrderInsensitive) {
+                        me.addNodes(tree, level, groupEnd, end, state);
+                    } else {
+                        me.rightBegins[level] = groupEnd;
+                        me.rightEnds[level] = end;
+                        rightMost = level;
+                    }
+                }
+                begin = parentBegin;
+                end = parentEnd;
+                level = level + 1;
+            }
+            # the higher a level, the further left its nodes at the right are
+            while (rightMost > 0) {
+                if (me.rightEnds[rightMost] != 0) {
+                    me.addNodes(tree, rightMost, me.rightBegins[rightMost], me.rightEnds[rightMost], state);
+                    me.rightBegins[rightMost] = 0;
+                    me.rightEnds[rightMost] = 0;
+                }
+                rightMost = rightMost - 1;
+            }
+        }
+        me.flush(true);
+    }
+
+    func addLeaves(tree: SegmentGlobal, frames: PartFrames, count: int, leafPart: int) {
+        let addsLeft = leafPart != PART_RIGHT;
+        let addsRight = leafPart != PART_LEFT;
+        # with EXCLUDE TIES the row itself stays
+        let addsRow = addsLeft and frames.part == PART_RIGHT and frames.excludeMode == WINDOW_EXCLUDE_MODE_TIES;
+        for (i in 0..count) {
+            let state = load64(this.states.data + i * 8);
+            let row = frames.firstRow + i;
+            if (addsRow and frames.frameBegin(i) <= row and row < frames.frameEnd(i)) {
+                this.addNodes(tree, 0, row, row + 1, state);
+            }
+            let begin = frames.begin(i);
+            let end = frames.end(i);
+            if (begin >= end) {
+                continue;
+            }
+            let parentBegin = begin / TREE_FANOUT;
+            let parentEnd = end / TREE_FANOUT;
+            if (parentBegin == parentEnd) {
+                if (addsLeft) {
+                    this.addNodes(tree, 0, begin, end, state);
+                }
+                continue;
+            }
+            let groupBegin = parentBegin * TREE_FANOUT;
+            if (begin != groupBegin and addsLeft) {
+                this.addNodes(tree, 0, begin, groupBegin + TREE_FANOUT, state);
+            }
+            let groupEnd = parentEnd * TREE_FANOUT;
+            if (end != groupEnd and addsRight) {
+                this.addNodes(tree, 0, groupEnd, end, state);
+            }
+        }
+        this.flush(false);
+    }
+}
+
+## What a part aggregates for each row.
+class PartFrames {
+    let begins: int;
+    let ends: int;
+    let limits: int;
+    pub let part: int;
+    pub let excludeMode: int;
+    pub let firstRow: int;
+    let beginsAtRow: bool;
+    let endsAtRow: bool;
+
+    pub func constructor(begins: int, ends: int, limits: int, part: int, excludeMode: int, firstRow: int) {
+        this.begins = begins;
+        this.ends = ends;
+        this.limits = limits;
+        this.part = part;
+        this.excludeMode = excludeMode;
+        this.firstRow = firstRow;
+        let isRowOnly = excludeMode == WINDOW_EXCLUDE_MODE_CURRENT_ROW;
+        this.beginsAtRow = part == PART_RIGHT and isRowOnly;
+        this.endsAtRow = part == PART_LEFT and isRowOnly;
+    }
+
+    pub func frameBegin(i: int): int {
+        return load64((if (this.part == PART_RIGHT) { this.limits } else { this.begins }) + i * 8);
+    }
+
+    pub func frameEnd(i: int): int {
+        return load64((if (this.part == PART_LEFT) { this.limits } else { this.ends }) + i * 8);
+    }
+
+    pub func begin(i: int): int {
+        let own = if (this.beginsAtRow) { this.firstRow + i + 1 } else { load64(this.begins + i * 8) };
+        let limit = this.frameBegin(i);
+        return if (own > limit) { own } else { limit };
+    }
+
+    pub func end(i: int): int {
+        let own = if (this.endsAtRow) { this.firstRow + i } else { load64(this.ends + i * 8) };
+        let limit = this.frameEnd(i);
+        return if (own < limit) { own } else { limit };
+    }
+}
+
+class SegmentLocal : WindowAggregatorLocal {
+    var left: SegmentPart? = None;
+    var right: SegmentPart? = None;
+
+    pub func constructor() { super(); }
+
+    pub safe func setLeft(part: SegmentPart) {
+        let me = this;
+        me.left = Some(part);
+    }
+
+    pub func leftPart(): SegmentPart {
+        match (this.left) {
+            Some(part) => { return part; }
+            None => { throw InternalException("A segment tree is not finished"); }
+        }
+    }
+
+    pub safe func rightPart(): SegmentPart {
+        let me = this;
+        match (me.right) {
+            Some(part) => { return part; }
+            None => {}
+        }
+        let left = me.leftPart();
+        let made = left.copy();
+        me.right = Some(made);
+        return made;
+    }
+}
+
+pub class WindowSegmentTree : WindowAggregator {
+    let isOrderInsensitive: bool;
+
+    pub func constructor(call: BoundWindowExpression, childColumns: list[int]) {
+        super(call, childColumns);
+        let function = windowAggregateOf(call);
+        this.isOrderInsensitive = function.orderDependent == AGGREGATE_ORDER_DEPENDENT_NOT_ORDER_DEPENDENT;
+    }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int,
+        partitionMask: ValidityMask): WindowAggregatorGlobal {
+        return SegmentGlobal(this.object, count, this.hasFilter());
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowAggregatorGlobal): WindowAggregatorLocal {
+        return SegmentLocal();
+    }
+
+    ## Builds the tree, together with the other threads.
+    pub override func finish(collection: WindowCollection, stats: FrameStats, all: WindowAggregatorGlobal,
+        local: WindowAggregatorLocal): void {
+        let tree: SegmentGlobal = all as SegmentGlobal;
+        let mine: SegmentLocal = local as SegmentLocal;
+        let cursor = WindowCursor(collection, this.childColumns);
+        let part = SegmentPart(local.arena, this.object, this.isOrderInsensitive, cursor, all.filterMask);
+        while (true) {
+            let level = tree.buildLevel.load();
+            if (level >= tree.starts.length()) {
+                break;
+            }
+            let size = if (level == 0) { collection.count } else { tree.starts[level] - tree.starts[level - 1] };
+            if (size <= 1) {
+                break;
+            }
+            let nodes = (size + TREE_FANOUT - 1) / TREE_FANOUT;
+            let started = tree.started[level];
+            let node = started.add(1);
+            if (node >= nodes) {
+                while (level == tree.buildLevel.load()) {
+                    yieldThread();
+                }
+                continue;
+            }
+            let first = node * TREE_FANOUT;
+            let end = if (first + TREE_FANOUT < size) { first + TREE_FANOUT } else { size };
+            part.addNodes(tree, level, first, end, tree.states.at(tree.starts[level] + node));
+            part.flush(level > 0);
+            let completed = tree.completed[level];
+            if (completed.add(1) + 1 == nodes) {
+                tree.buildLevel.add(1);
+            }
+        }
+        mine.setLeft(part);
+    }
+
+    pub override func evaluate(bounds: WindowBounds, result: Vector, count: int, row: int, all: WindowAggregatorGlobal,
+        local: WindowAggregatorLocal): void {
+        let tree: SegmentGlobal = all as SegmentGlobal;
+        let mine: SegmentLocal = local as SegmentLocal;
+        let part = mine.leftPart();
+        let exclude = this.call.excludeClause;
+        let begins = bounds.frameBegin;
+        let ends = bounds.frameEnd;
+        if (exclude != WINDOW_EXCLUDE_MODE_NO_OTHER) {
+            # what is left of the rows that are left out, and what is right of them
+            let isRowOnly = exclude == WINDOW_EXCLUDE_MODE_CURRENT_ROW;
+            let leftEnd = if (isRowOnly) { bounds.peerEnd } else { bounds.peerBegin };
+            part.evaluate(tree, begins, leftEnd, ends, count, row, PART_LEFT, exclude);
+            let right = mine.rightPart();
+            let rightBegin = if (isRowOnly) { bounds.peerBegin } else { bounds.peerEnd };
+            right.evaluate(tree, rightBegin, ends, begins, count, row, PART_RIGHT, exclude);
+            part.combine(right, count);
+        } else {
+            part.evaluate(tree, begins, ends, 0, count, row, PART_FULL, exclude);
+        }
+        part.results(result, count);
+    }
+}

@@ -1,0 +1,473 @@
+@mode(host.dual)
+
+# Aggregates whose rows come in an order: the wrapper keeps the arguments of each group, sorts them at the end and
+# gives them to the aggregate.
+# Upstream: src/function/aggregate/sorted_aggregate_function.cpp.
+# Where upstream goes from linked lists to chunks and then to collections as a state grows, a state here stays a chain
+# of segments per column in the arena of the aggregate.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT, SOURCE_RESULT_TYPE_FINISHED);
+from common.enum_util import (LOGICAL_TYPE_ID_USMALLINT, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_TYPE_ASCENDING);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.sort.sort import (Sort, SortGlobalSink, SortLocalSink);
+from common.types.data_chunk import (DataChunk);
+from common.types.list_segment import (LINKED_LIST_SIZE, ListSegmentFunctions, segmentDataFunctions);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.aggregate_function import (AggregateBody, AggregateFunction);
+from function.aggregate_state import (constantState, StateFunctions);
+from function.function import (FunctionData);
+from os.memory import (load64, store16, store64);
+from planner.bound_result_modifier import (copyBoundOrders, BoundOrderByNode, simplifiedOrders);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from storage.arena_allocator import (ArenaAllocator);
+
+class SortedAggregateBindData : FunctionData {
+    pub let context: ClientContextBase;
+    ## The aggregate, and what its binding left.
+    pub let function: AggregateFunction;
+    pub let bindInfo: FunctionData;
+    ## Over what is sorted: the number of the group and the kept columns.
+    pub let orders: list[BoundOrderByNode];
+    pub let sortTypes: list[LogicalType];
+    ## The arguments among the sorted columns.
+    pub let scanColumns: list[int];
+    pub let scanTypes: list[LogicalType];
+    ## Which inputs are kept.
+    pub let keptColumns: list[int];
+    pub let keptTypes: list[LogicalType];
+    pub let segments: list[ListSegmentFunctions];
+    ## Whether no order needs an input of its own.
+    pub let isSortedOnArguments: bool;
+
+    pub func constructor(context: ClientContextBase, function: AggregateFunction, bindInfo: FunctionData,
+        children: list[Expression], orders: list[BoundOrderByNode]) {
+        super();
+        this.context = context;
+        this.function = function;
+        this.bindInfo = bindInfo;
+        var kept: list[int] = [];
+        var keptTypes: list[LogicalType] = [];
+        var scanTypes: list[LogicalType] = [];
+        var scanColumns: list[int] = [];
+        for (i in 0..children.length()) {
+            let child = children[i];
+            kept.push(i);
+            keptTypes.push(child.returnType);
+            scanTypes.push(child.returnType);
+            scanColumns.push(i + 1);
+        }
+        let group = LogicalType(LOGICAL_TYPE_ID_USMALLINT);
+        let groupReference: Expression = BoundReferenceExpression("", group, 0);
+        let first = BoundOrderByNode(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_FIRST, groupReference);
+        var sorted: list[BoundOrderByNode] = [];
+        sorted.push(first);
+        var onArguments = true;
+        for (k in 0..orders.length()) {
+            let order = orders[k];
+            let expression = order.expression;
+            var place = -1;
+            for (i in 0..children.length()) {
+                let child = children[i];
+                if (child.equalTo(expression)) {
+                    place = i + 1;
+                    break;
+                }
+            }
+            if (place < 0) {
+                onArguments = false;
+                kept.push(children.length() + k);
+                keptTypes.push(expression.returnType);
+                place = kept.length();
+            }
+            let reference: Expression = BoundReferenceExpression("", expression.returnType, place);
+            let made = BoundOrderByNode(order.orderType, order.nullOrder, reference);
+            sorted.push(made);
+        }
+        var types: list[LogicalType] = [];
+        var segments: list[ListSegmentFunctions] = [];
+        types.push(group);
+        for (i in 0..keptTypes.length()) {
+            types.push(keptTypes[i]);
+            let one = segmentDataFunctions(keptTypes[i]);
+            segments.push(one);
+        }
+        this.orders = sorted;
+        this.sortTypes = types;
+        this.scanColumns = scanColumns;
+        this.scanTypes = scanTypes;
+        this.keptColumns = kept;
+        this.keptTypes = keptTypes;
+        this.segments = segments;
+        this.isSortedOnArguments = onArguments;
+    }
+
+    # nothing of it changes
+    pub override func copy(): FunctionData { return this; }
+
+    pub override func equals(other: FunctionData): bool {
+        if (other.isNone() or not (other instanceof SortedAggregateBindData)) {
+            return false;
+        }
+        let o: SortedAggregateBindData = other as SortedAggregateBindData;
+        if (this.bindInfo.isNone() != o.bindInfo.isNone()) {
+            return false;
+        }
+        if (not this.bindInfo.isNone() and not this.bindInfo.equals(o.bindInfo)) {
+            return false;
+        }
+        if (not this.function.equals(o.function) or this.orders.length() != o.orders.length()) {
+            return false;
+        }
+        for (i in 0..this.orders.length()) {
+            let order = this.orders[i];
+            let theirs = o.orders[i];
+            if (not order.equals(theirs)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+const FIRST_SEGMENT: int = 8;
+const LAST_SEGMENT: int = 16;
+const NEXT_SEGMENT: int = 8;
+
+func stateOfRow(states: Vector, row: int): int {
+    return load64(if (states.isConstant()) { states.data } else { states.data + row * 8 });
+}
+
+func alignArena(arena: ArenaAllocator) {
+    let target = arena;
+    safe { target.alignNext(); }
+}
+
+## SortedAggregateState: a chain (count, first and last segment) for each kept column. All have the same count.
+class SortedStates : StateFunctions {
+    let data: SortedAggregateBindData;
+
+    pub func constructor(data: SortedAggregateBindData) {
+        super();
+        this.data = data;
+    }
+
+    pub override func initialize(state: int) {
+        for (i in 0..this.data.keptTypes.length() * LINKED_LIST_SIZE / 8) {
+            store64(state + i * 8, 0);
+        }
+    }
+
+    ## ScatterUpdate
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let places = states.toUnifiedFormat(count);
+        for (c in 0..this.data.keptColumns.length()) {
+            let column = payload[first + this.data.keptColumns[c]];
+            let input = column.toRecursiveFormat(count);
+            let segments = this.data.segments[c];
+            for (i in 0..count) {
+                alignArena(data.arena);
+                let chain = load64(places.data + places.index(i) * 8) + c * LINKED_LIST_SIZE;
+                segments.appendRow(data.arena, chain, input, i);
+            }
+        }
+    }
+
+    ## LinkedAbsorb
+    func absorb(source: int, target: int) {
+        if (load64(source) == 0) {
+            return;
+        }
+        if (load64(target) == 0) {
+            store64(target, load64(source));
+            store64(target + FIRST_SEGMENT, load64(source + FIRST_SEGMENT));
+        } else {
+            store64(load64(target + LAST_SEGMENT) + NEXT_SEGMENT, load64(source + FIRST_SEGMENT));
+            store64(target, load64(target) + load64(source));
+        }
+        store64(target + LAST_SEGMENT, load64(source + LAST_SEGMENT));
+    }
+
+    func copyValues(column: int, source: int, target: int, data: AggregateInput) {
+        let count = load64(source);
+        if (count == 0) {
+            return;
+        }
+        let values = Vector(this.data.keptTypes[column], true, false, count);
+        let segments = this.data.segments[column];
+        segments.buildListVector(source, values, 0);
+        let input = values.toRecursiveFormat(count);
+        for (i in 0..count) {
+            alignArena(data.arena);
+            segments.appendRow(data.arena, target, input, i);
+        }
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        for (i in 0..count) {
+            let one = stateOfRow(source, i);
+            let other = stateOfRow(target, i);
+            for (c in 0..this.data.keptTypes.length()) {
+                let offset = c * LINKED_LIST_SIZE;
+                if (data.mayTakeSource) {
+                    this.absorb(one + offset, other + offset);
+                } else {
+                    this.copyValues(c, one + offset, other + offset, data);
+                }
+            }
+        }
+    }
+
+    ## SortedAggregateState::Finalize: the rows of a state go to the sort.
+    func sinkState(state: int, group: int, chunk: DataChunk, all: SortGlobalSink, local: SortLocalSink) {
+        let sort = all.sort;
+        let count = load64(state);
+        if (count == 0) {
+            return;
+        }
+        var columns: list[Vector] = [];
+        for (c in 0..this.data.keptTypes.length()) {
+            let values = Vector(this.data.keptTypes[c], true, false, count);
+            let segments = this.data.segments[c];
+            segments.buildListVector(state + c * LINKED_LIST_SIZE, values, 0);
+            columns.push(values);
+        }
+        let numbers = Vector(LogicalType(LOGICAL_TYPE_ID_USMALLINT));
+        store16(numbers.data, group);
+        numbers.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        var row = 0;
+        while (row < count) {
+            let end = if (count - row > STANDARD_VECTOR_SIZE) { row + STANDARD_VECTOR_SIZE } else { count };
+            chunk.data[0].reference(numbers);
+            for (c in 0..columns.length()) {
+                let column = columns[c];
+                chunk.data[c + 1].sliceRange(column, row, end);
+            }
+            chunk.setCardinality(end - row);
+            sort.sink(chunk, all, local);
+            row = end;
+        }
+    }
+
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        let sort = Sort(this.data.context, this.data.orders, this.data.sortTypes, this.data.scanColumns);
+        let inner = SortedResults(this.data, data.arena, result, offset);
+        var left: list[int] = [];
+        for (i in 0..count) {
+            left.push(load64(stateOfRow(states, i)));
+        }
+        let threshold = this.data.context.orderedAggregateThreshold();
+        let chunk = DataChunk();
+        chunk.initializeEmpty(this.data.sortTypes);
+        let scanned = DataChunk();
+        scanned.initialize(this.data.scanTypes);
+        let sliced = DataChunk();
+        sliced.initializeEmpty(this.data.scanTypes);
+        var next = 0;
+        var done = 0;
+        while (next < count) {
+            # as many states as the threshold allows are sorted together
+            let sink = sort.makeGlobalSink();
+            let local = sort.makeLocalSink();
+            var unsorted = 0;
+            while (next < count and unsorted < threshold) {
+                this.sinkState(stateOfRow(states, next), next, chunk, sink, local);
+                unsorted = unsorted + left[next];
+                next = next + 1;
+            }
+            if (unsorted == 0) {
+                break;
+            }
+            sort.combine(sink, local);
+            sort.finishSink(sink);
+            let source = sort.makeGlobalSource(sink);
+            let reader = sort.makeLocalSource(source);
+            inner.start();
+            scanned.reset();
+            while (sort.getData(scanned, source, reader) != SOURCE_RESULT_TYPE_FINISHED) {
+                var consumed = 0;
+                while (consumed < scanned.count) {
+                    while (left[done] == 0) {
+                        inner.write(done);
+                        inner.start();
+                        done = done + 1;
+                    }
+                    let rest = scanned.count - consumed;
+                    let taken = if (left[done] < rest) { left[done] } else { rest };
+                    for (c in 0..scanned.columnCount()) {
+                        let column = scanned.data[c];
+                        sliced.data[c].sliceRange(column, consumed, consumed + taken);
+                    }
+                    sliced.setCardinality(taken);
+                    inner.update(sliced);
+                    consumed = consumed + taken;
+                    left[done] = left[done] - taken;
+                }
+                scanned.reset();
+            }
+            source.destroy();
+            inner.write(done);
+            done = done + 1;
+        }
+        while (done < count) {
+            inner.start();
+            inner.write(done);
+            done = done + 1;
+        }
+    }
+}
+
+## The one state of the aggregate itself.
+class SortedResults {
+    let functions: StateFunctions;
+    let input: AggregateInput;
+    let memory: AllocatedData;
+    let state: Vector;
+    let hasDestructor: bool;
+    let result: Vector;
+    let offset: int;
+
+    pub func constructor(data: SortedAggregateBindData, arena: ArenaAllocator, result: Vector, offset: int) {
+        let body = data.function.body;
+        this.functions = body.functions(data.bindInfo);
+        this.hasDestructor = body.hasDestructor();
+        this.input = AggregateInput(arena);
+        this.memory = defaultAllocator().newData(body.stateSize + 8);
+        this.state = constantState(this.memory.address);
+        # a constant vector of states would give a constant result
+        this.state.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        this.result = result;
+        this.offset = offset;
+    }
+
+    pub func start() { this.functions.initialize(this.memory.address); }
+
+    pub func update(chunk: DataChunk) {
+        let columns = chunk.data;
+        this.functions.updateOne(columns, 0, columns.length(), this.memory.address, this.input, chunk.count);
+    }
+
+    pub func write(row: int) {
+        this.functions.finish(this.state, this.input, this.result, 1, row + this.offset);
+        if (this.hasDestructor) {
+            this.functions.destroyAll(this.state, this.input, 1);
+        }
+    }
+}
+
+class SortedAggregateBody : AggregateBody {
+    pub func constructor(stateSize: int) { super("SortedAggregateFunction", stateSize); }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let data: SortedAggregateBindData = bindInfo as SortedAggregateBindData;
+        return SortedStates(data);
+    }
+}
+
+## The aggregate that sorts; `children` are its arguments, with the orders last if they are not arguments already.
+func sortedFunctionOf(function: AggregateFunction, data: SortedAggregateBindData,
+    children: list[Expression]): AggregateFunction {
+    var types: list[LogicalType] = [];
+    for (i in 0..children.length()) {
+        let child = children[i];
+        types.push(child.returnType);
+    }
+    let body = SortedAggregateBody(data.keptTypes.length() * LINKED_LIST_SIZE);
+    let out = AggregateFunction(function.name, types, function.returnType, body);
+    safe {
+        out.setNullHandling(function.nullHandling);
+    }
+    return out;
+}
+
+func childrenWithOrders(children: list[Expression], orders: list[BoundOrderByNode],
+    data: SortedAggregateBindData): list[Expression] {
+    var out: list[Expression] = [];
+    for (i in 0..children.length()) {
+        out.push(children[i]);
+    }
+    if (not data.isSortedOnArguments) {
+        for (i in 0..orders.length()) {
+            let order = orders[i];
+            out.push(order.expression);
+        }
+    }
+    return out;
+}
+
+## FunctionBinder::BindSortedAggregate: the call changes in place.
+pub func bindSortedAggregate(context: ClientContextBase, aggregate: BoundAggregateExpression, groups: list[Expression],
+    groupingSets: list[list[int]]) {
+    if (aggregate.orders.length() == 0 or aggregate.children.length() == 0) {
+        return;
+    }
+    let changed = aggregate;
+    if (context.enableOptimizer()) {
+        let left = simplifiedOrders(aggregate.orders, groups, groupingSets);
+        safe {
+            changed.setOrders(left);
+        }
+        if (left.length() == 0) {
+            return;
+        }
+    }
+    let function = aggregate.function;
+    let data = SortedAggregateBindData(context, function, aggregate.bindInfo, aggregate.children, aggregate.orders);
+    let children = childrenWithOrders(aggregate.children, aggregate.orders, data);
+    let sorting = sortedFunctionOf(function, data, children);
+    let none: list[BoundOrderByNode] = [];
+    safe {
+        changed.setChildren(children);
+        changed.setFunction(sorting);
+        changed.setBindInfo(data);
+        changed.setOrders(none);
+    }
+}
+
+## The same for a window function.
+pub func bindSortedWindowAggregate(context: ClientContextBase, call: BoundWindowExpression) {
+    match (call.aggregate) {
+        Some(function) => { sortWindowArguments(context, call, function); }
+        None => {}
+    }
+}
+
+func sortWindowArguments(context: ClientContextBase, call: BoundWindowExpression, function: AggregateFunction) {
+    let changed = call;
+    if (function.orderDependent == AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT and call.argOrders.length() == 0) {
+        # the order of the window is that of the arguments
+        let explicit = copyBoundOrders(call.orders);
+        safe {
+            changed.setArgOrders(explicit);
+        }
+    }
+    if (call.argOrders.length() == 0 or call.children.length() == 0) {
+        return;
+    }
+    if (context.enableOptimizer()) {
+        let left = simplifiedOrders(call.argOrders, call.partitions);
+        safe {
+            changed.setArgOrders(left);
+        }
+        if (left.length() == 0) {
+            return;
+        }
+    }
+    let data = SortedAggregateBindData(context, function, call.bindInfo, call.children, call.argOrders);
+    let children = childrenWithOrders(call.children, call.argOrders, data);
+    let sorting = sortedFunctionOf(function, data, children);
+    let none: list[BoundOrderByNode] = [];
+    safe {
+        changed.setChildren(children);
+        changed.setAggregate(sorting, data);
+        changed.setArgOrders(none);
+    }
+}

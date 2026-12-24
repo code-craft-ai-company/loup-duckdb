@@ -1,0 +1,547 @@
+@mode(host.dual)
+
+# FIRST_VALUE, LAST_VALUE, NTH_VALUE, LEAD and LAG.
+# Upstream: src/function/window/window_value_function.cpp,
+# src/include/duckdb/function/window/window_value_function.hpp (FILL is in window_fill_function.loup).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (PHYSICAL_TYPE_INT64);
+from common.enum_util import (EXPRESSION_TYPE_WINDOW_LEAD);
+from common.exception import (InternalException);
+from common.numeric import (subWrap);
+from common.operator.numeric_arithmetic import (ARITHMETIC_ADD, ARITHMETIC_SUBTRACT, checkedArithmetic);
+from common.types.data_chunk import (DataChunk);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (copyAll, flatSetNull, Vector);
+from common.vector_operations.aggregate_executor import (SubFrames);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.merge_sort_tree import (RunCounter, NthElement);
+from function.window.window_boundaries_state import (StartFinder, WindowInput);
+from function.window.window_collection import (cursorOf, WindowCollection, WindowCursor);
+from function.window.window_executor import (setSubFrames, subFramesOf, WindowExecutor, WindowExecutorGlobal,
+    WindowExecutorLocal);
+from function.window.window_index_tree import (WindowIndexTree);
+from function.window.window_merge_sort_tree import (WindowMergeSortTreeLocal);
+from function.window.window_rownumber_function import (needsOwnOrder, registerOrders);
+from function.window.window_shared_expressions import (WindowSharedExpressions);
+from function.window.window_token_tree import (WindowTokenTree);
+from os.memory import (load64);
+from planner.expression import (Expression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+
+## WindowValueGlobalState
+pub class ValueGlobal : WindowExecutorGlobal {
+    ## The mask of the rows that count: all, or with IGNORE NULLS those that have a value.
+    pub var validWords: int = 0;
+    ## Finds the rows in the order of ORDER BY arguments.
+    pub var tree: WindowIndexTree? = None;
+
+    pub func constructor(context: ClientContextBase, call: BoundWindowExpression, orderIndexes: list[int], count: int,
+        partitionMask: ValidityMask, orderMask: ValidityMask) {
+        super(count, partitionMask, orderMask);
+        if (orderIndexes.length() > 0) {
+            let tree = WindowIndexTree(context, call.argOrders, orderIndexes, count);
+            this.tree = Some(tree);
+        }
+    }
+
+    pub safe func setValidWords(words: int) {
+        let me = this;
+        me.validWords = words;
+    }
+
+    pub safe func forgetTree() {
+        let me = this;
+        me.tree = None;
+    }
+}
+
+## WindowValueLocalState
+pub class ValueLocal : WindowExecutorLocal {
+    pub var tree: WindowMergeSortTreeLocal? = None;
+    pub let frames: SubFrames;
+    ## The rows with a value.
+    pub let notNull: SelectionVector;
+    pub let finder: StartFinder;
+    pub let found: NthElement;
+    var reader: WindowCursor? = None;
+
+    pub func constructor(all: ValueGlobal, call: BoundWindowExpression) {
+        super(all, call);
+        this.frames = subFramesOf(call.excludeClause);
+        this.notNull = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.finder = StartFinder();
+        this.found = NthElement();
+        match (all.tree) {
+            Some(tree) => {
+                let made = tree.makeLocal();
+                this.tree = Some(made);
+            }
+            None => {}
+        }
+    }
+
+    pub safe func setCursor(cursor: WindowCursor) {
+        let me = this;
+        me.reader = Some(cursor);
+    }
+
+    ## Reads the values.
+    pub func cursor(): WindowCursor {
+        match (this.reader) {
+            Some(cursor) => { return cursor; }
+            None => { throw InternalException("A window function has no values"); }
+        }
+    }
+}
+
+pub abstract class WindowValueExecutor : WindowExecutor {
+    ## Columns with the values of ORDER BY arguments.
+    pub var orderIndexes: list[int];
+    ## The column with the values in the collection.
+    let childIndex: int;
+    let nthIndex: int;
+    let offsetIndex: int;
+    let defaultIndex: int;
+
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) {
+        super(call, columns);
+        this.orderIndexes = registerOrders(call.argOrders, columns);
+        # only the first argument is for all rows
+        let value = call.children[0];
+        this.childIndex = columns.registerCollection(Some(value), call.ignoreNulls);
+        if (call.children.length() > 1) {
+            let nth = call.children[1];
+            this.nthIndex = columns.registerEvaluate(Some(nth));
+        } else {
+            this.nthIndex = -1;
+        }
+        this.offsetIndex = columns.registerEvaluate(call.offsetExpr);
+        this.defaultIndex = columns.registerEvaluate(call.defaultExpr);
+    }
+
+    pub modifier func forgetOrders() { this.orderIndexes = []; }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int, partitionMask: ValidityMask,
+        orderMask: ValidityMask): WindowExecutorGlobal {
+        return ValueGlobal(context, this.call, this.orderIndexes, count, partitionMask, orderMask);
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowExecutorGlobal): WindowExecutorLocal {
+        let state: ValueGlobal = all as ValueGlobal;
+        return ValueLocal(state, this.call);
+    }
+
+    pub override func sink(sinkChunk: DataChunk, collected: DataChunk, row: int, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.sinkValues(sinkChunk, collected, row, local);
+    }
+
+    pub func sinkValues(sinkChunk: DataChunk, collected: DataChunk, row: int, local: WindowExecutorLocal) {
+        let mine: ValueLocal = local as ValueLocal;
+        match (mine.tree) {
+            Some(tree) => {
+                if (this.call.ignoreNulls) {
+                    let values = collected.data[this.childIndex];
+                    let format = values.toUnifiedFormat(collected.count);
+                    var passed = 0;
+                    for (i in 0..collected.count) {
+                        if (format.isValid(i)) {
+                            mine.notNull.set(passed, i);
+                            passed = passed + 1;
+                        }
+                    }
+                    if (passed < collected.count) {
+                        tree.sink(sinkChunk, row, Some(mine.notNull), passed);
+                        return;
+                    }
+                }
+                tree.sink(sinkChunk, row, None, 0);
+            }
+            None => {}
+        }
+    }
+
+    pub override func finish(collection: WindowCollection, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.finishValues(collection, all, local);
+    }
+
+    pub func finishValues(collection: WindowCollection, all: WindowExecutorGlobal, local: WindowExecutorLocal) {
+        let state: ValueGlobal = all as ValueGlobal;
+        let mine: ValueLocal = local as ValueLocal;
+        if (this.call.ignoreNulls) {
+            let valid = collection.validities[this.childIndex];
+            state.setValidWords(valid.words);
+        }
+        this.prepareRange(collection, local);
+        match (mine.tree) {
+            Some(tree) => { tree.finish(); }
+            None => {}
+        }
+        let cursor = cursorOf(collection, this.childIndex);
+        mine.setCursor(cursor);
+    }
+
+    ## Copies the n-th value (from 0) of the frames in the order of the tree, or NULL.
+    pub func copyNth(tree: WindowIndexTree, mine: ValueLocal, n: int, result: Vector, i: int) {
+        let found = mine.found;
+        tree.selectNth(mine.frames, n, found);
+        let cursor = mine.cursor();
+        if (found.missing != 0 or found.place >= cursor.count()) {
+            flatSetNull(result, i);
+        } else {
+            cursor.copyCell(found.place, result, i);
+        }
+    }
+
+    ## Copies the n-th valid value (from 1) of the frames.
+    pub func copyForward(words: int, mine: ValueLocal, n: int, result: Vector, i: int) {
+        var wanted = n;
+        for (f in 0..mine.frames.count) {
+            let start = mine.frames.start(f);
+            let end = mine.frames.end(f);
+            if (start < end) {
+                let place = mine.finder.next(words, start, end, wanted);
+                wanted = mine.finder.left;
+                if (wanted == 0) {
+                    let cursor = mine.cursor();
+                    cursor.copyCell(place, result, i);
+                    return;
+                }
+            }
+        }
+        flatSetNull(result, i);
+    }
+}
+
+pub class WindowFirstValueExecutor : WindowValueExecutor {
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) { super(call, columns); }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: ValueGlobal = all as ValueGlobal;
+        let mine: ValueLocal = local as ValueLocal;
+        for (i in 0..count) {
+            setSubFrames(mine.frames, local.bounds, this.call.excludeClause, i, row + i);
+            match (state.tree) {
+                Some(tree) => {
+                    if (mine.frames.width() > 0) {
+                        this.copyNth(tree, mine, 0, result, i);
+                    } else {
+                        flatSetNull(result, i);
+                    }
+                }
+                None => { this.copyForward(state.validWords, mine, 1, result, i); }
+            }
+        }
+    }
+}
+
+pub class WindowLastValueExecutor : WindowValueExecutor {
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) { super(call, columns); }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: ValueGlobal = all as ValueGlobal;
+        let mine: ValueLocal = local as ValueLocal;
+        for (i in 0..count) {
+            setSubFrames(mine.frames, local.bounds, this.call.excludeClause, i, row + i);
+            match (state.tree) {
+                Some(tree) => { this.copyLast(tree, mine, result, i); }
+                None => { this.copyBackward(state.validWords, mine, result, i); }
+            }
+        }
+    }
+
+    func copyLast(tree: WindowIndexTree, mine: ValueLocal, result: Vector, i: int) {
+        let width = mine.frames.width();
+        if (width == 0) {
+            flatSetNull(result, i);
+            return;
+        }
+        var n = width - 1;
+        tree.selectNth(mine.frames, n, mine.found);
+        let missing = mine.found.missing;
+        if (missing > 0 and missing <= n) {
+            # rows of the frame are not in the tree: back by as many
+            n = n - missing;
+        }
+        this.copyNth(tree, mine, n, result, i);
+    }
+
+    func copyBackward(words: int, mine: ValueLocal, result: Vector, i: int) {
+        var f = mine.frames.count;
+        while (f > 0) {
+            f = f - 1;
+            let start = mine.frames.start(f);
+            let end = mine.frames.end(f);
+            if (start < end) {
+                let place = mine.finder.previous(words, start, end, 1);
+                if (mine.finder.left == 0) {
+                    let cursor = mine.cursor();
+                    cursor.copyCell(place, result, i);
+                    return;
+                }
+            }
+        }
+        flatSetNull(result, i);
+    }
+}
+
+pub class WindowNthValueExecutor : WindowValueExecutor {
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) { super(call, columns); }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: ValueGlobal = all as ValueGlobal;
+        let mine: ValueLocal = local as ValueLocal;
+        let numbers = WindowInput(arguments, this.nthIndex);
+        for (i in 0..count) {
+            setSubFrames(mine.frames, local.bounds, this.call.excludeClause, i, row + i);
+            if (numbers.cellIsNull(i)) {
+                flatSetNull(result, i);
+                continue;
+            }
+            let n = numbers.integer(i);
+            if (n < 1) {
+                flatSetNull(result, i);
+                continue;
+            }
+            match (state.tree) {
+                Some(tree) => {
+                    if (n - 1 < mine.frames.width()) {
+                        this.copyNth(tree, mine, n - 1, result, i);
+                    } else {
+                        flatSetNull(result, i);
+                    }
+                }
+                None => { this.copyForward(state.validWords, mine, n, result, i); }
+            }
+        }
+    }
+}
+
+# ---- LEAD and LAG
+
+## WindowLeadLagGlobalState. With ORDER BY arguments the rows move within the frame: a token tree has the number of the
+## row itself, and the index tree finds the one that is so many further.
+pub class LeadLagGlobal : ValueGlobal {
+    pub let usesFrame: bool;
+    pub var rowTree: WindowTokenTree? = None;
+
+    pub func constructor(context: ClientContextBase, call: BoundWindowExpression, orderIndexes: list[int], count: int,
+        partitionMask: ValidityMask, orderMask: ValidityMask) {
+        super(context, call, orderIndexes, count, partitionMask, orderMask);
+        this.usesFrame = orderIndexes.length() > 0;
+        if (orderIndexes.length() > 0) {
+            if (needsOwnOrder(context, call)) {
+                let tree = WindowTokenTree(context, call.argOrders, orderIndexes, count, true);
+                this.rowTree = Some(tree);
+            } else {
+                this.forgetTree();
+            }
+        }
+    }
+}
+
+pub class LeadLagLocal : ValueLocal {
+    pub var rowTree: WindowMergeSortTreeLocal? = None;
+    pub let whole: SubFrames;
+    pub let counter: RunCounter;
+
+    pub func constructor(all: LeadLagGlobal, call: BoundWindowExpression) {
+        super(all, call);
+        this.whole = SubFrames(1);
+        this.counter = RunCounter();
+        match (all.rowTree) {
+            Some(tree) => {
+                let made = tree.makeLocal();
+                this.rowTree = Some(made);
+            }
+            None => {}
+        }
+    }
+}
+
+pub class WindowLeadLagExecutor : WindowValueExecutor {
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) { super(call, columns); }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int, partitionMask: ValidityMask,
+        orderMask: ValidityMask): WindowExecutorGlobal {
+        return LeadLagGlobal(context, this.call, this.orderIndexes, count, partitionMask, orderMask);
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowExecutorGlobal): WindowExecutorLocal {
+        let state: LeadLagGlobal = all as LeadLagGlobal;
+        return LeadLagLocal(state, this.call);
+    }
+
+    pub override func sink(sinkChunk: DataChunk, collected: DataChunk, row: int, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.sinkValues(sinkChunk, collected, row, local);
+        let mine: LeadLagLocal = local as LeadLagLocal;
+        match (mine.rowTree) {
+            Some(tree) => { tree.sink(sinkChunk, row, None, 0); }
+            None => {}
+        }
+    }
+
+    pub override func finish(collection: WindowCollection, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.finishRows(collection, all, local);
+    }
+
+    pub func finishRows(collection: WindowCollection, all: WindowExecutorGlobal, local: WindowExecutorLocal) {
+        this.finishValues(collection, all, local);
+        let mine: LeadLagLocal = local as LeadLagLocal;
+        match (mine.rowTree) {
+            Some(tree) => { tree.finish(); }
+            None => {}
+        }
+    }
+
+    ## Where the row moves to.
+    func moved(row: int, offset: int): int {
+        let op = if (this.call.exprType == EXPRESSION_TYPE_WINDOW_LEAD) { ARITHMETIC_ADD }
+            else { ARITHMETIC_SUBTRACT };
+        return checkedArithmetic(op, PHYSICAL_TYPE_INT64, row, offset);
+    }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: LeadLagGlobal = all as LeadLagGlobal;
+        let mine: LeadLagLocal = local as LeadLagLocal;
+        let offsets = WindowInput(arguments, this.offsetIndex);
+        let defaults = WindowInput(arguments, this.defaultIndex);
+        match (state.rowTree) {
+            Some(tree) => { this.moveInOrder(tree, state, mine, offsets, defaults, result, count, row); }
+            None => { this.moveInPlace(state, mine, offsets, defaults, result, count, row); }
+        }
+    }
+
+    func moveInOrder(rows: WindowTokenTree, state: LeadLagGlobal, mine: LeadLagLocal, offsets: WindowInput,
+        defaults: WindowInput, result: Vector, count: int, row: int) {
+        let cursor = mine.cursor();
+        for (i in 0..count) {
+            var offset = 1;
+            if (this.offsetIndex >= 0) {
+                if (offsets.cellIsNull(i)) {
+                    flatSetNull(result, i);
+                    continue;
+                }
+                offset = offsets.integer(i);
+            }
+            let begin = load64(mine.bounds.frameBegin + i * 8);
+            let end = load64(mine.bounds.frameEnd + i * 8);
+            mine.whole.set(0, begin, end);
+            let own = rows.rank(begin, end, row + i, mine.counter) - 1;
+            let wanted = this.moved(own, offset);
+            if (wanted >= 0 and wanted < end - begin) {
+                match (state.tree) {
+                    Some(tree) => { tree.selectNth(mine.whole, wanted, mine.found); }
+                    None => {}
+                }
+                if (mine.found.missing != 0) {
+                    flatSetNull(result, i);
+                } else {
+                    cursor.copyCell(mine.found.place, result, i);
+                }
+            } else if (this.defaultIndex >= 0) {
+                defaults.copyCell(result, i);
+            } else {
+                flatSetNull(result, i);
+            }
+        }
+    }
+
+    func moveInPlace(state: LeadLagGlobal, mine: LeadLagLocal, offsets: WindowInput, defaults: WindowInput,
+        result: Vector, count: int, firstRow: int) {
+        let begins = if (state.usesFrame) { mine.bounds.frameBegin } else { mine.bounds.partitionBegin };
+        let ends = if (state.usesFrame) { mine.bounds.frameEnd } else { mine.bounds.partitionEnd };
+        let cursor = mine.cursor();
+        let words = state.validWords;
+        # rows next to each other move alike: not if NULLs are left out, or if the frame is another one for each row
+        let canShift = words == 0 and not state.usesFrame and isSame(this.call.offsetExpr)
+            and isSame(this.call.defaultExpr);
+        let lastRow = firstRow + count;
+        var row = firstRow;
+        var i = 0;
+        while (i < count) {
+            var offset = 1;
+            if (this.offsetIndex >= 0) {
+                if (offsets.cellIsNull(i)) {
+                    flatSetNull(result, i);
+                    i = i + 1;
+                    row = row + 1;
+                    continue;
+                }
+                offset = offsets.integer(i);
+            }
+            let end = load64(ends + i * 8);
+            var place = this.moved(row, offset);
+            var left = 0;
+            if (place < row) {
+                place = mine.finder.previous(words, load64(begins + i * 8), row, subWrap(row, place));
+                left = mine.finder.left;
+            } else if (place > row) {
+                place = mine.finder.next(words, row + 1, end, place - row);
+                left = mine.finder.left;
+            }
+            if (canShift) {
+                let limit = (if (end < lastRow) { end } else { lastRow }) - row;
+                var width = 0;
+                if (left == 0) {
+                    width = if (end - place < limit) { end - place } else { limit };
+                    copyRows(cursor, place, result, i, width);
+                } else {
+                    width = if (left > 0 and left < limit) { left } else { limit };
+                    if (this.defaultIndex >= 0) {
+                        defaults.copyCell(result, i, width);
+                    } else {
+                        for (j in i..i + width) {
+                            flatSetNull(result, j);
+                        }
+                    }
+                }
+                i = i + width;
+                row = row + width;
+            } else {
+                if (left == 0) {
+                    cursor.copyCell(place, result, i);
+                } else if (this.defaultIndex >= 0) {
+                    defaults.copyCell(result, i);
+                } else {
+                    flatSetNull(result, i);
+                }
+                i = i + 1;
+                row = row + 1;
+            }
+        }
+    }
+}
+
+func isSame(expression: Expression?): bool {
+    match (expression) {
+        Some(given) => { return given.isFoldable(); }
+        None => { return true; }
+    }
+}
+
+## WindowFillCopy: `count` values from `row` on.
+pub func copyRows(cursor: WindowCursor, row: int, result: Vector, target: int, count: int) {
+    var from_ = row;
+    var to_ = target;
+    var left = count;
+    while (left > 0) {
+        let place = cursor.seek(from_);
+        let here = cursor.chunk.count - place;
+        let width = if (here < left) { here } else { left };
+        let column = cursor.chunk.data[0];
+        copyAll(column, result, place + width, place, to_);
+        from_ = from_ + width;
+        to_ = to_ + width;
+        left = left - width;
+    }
+}

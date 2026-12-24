@@ -1,0 +1,603 @@
+@mode(host.dual)
+
+# arg_min and arg_max: the value of one column where another one is the least or the greatest, also of n rows.
+# Upstream: extension/core_functions/aggregate/distributive/arg_min_max.cpp.
+#
+# Upstream has classes for the types that are used most and sort keys for all others; here ArgMinMaxKernel copies values
+# of any size, and ArgMinMaxKeyFunctions keeps the first column as a sort key. The overloads are upstream's.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_DATE,
+    LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_VARCHAR,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_LESSTHAN);
+from common.exception import (InternalException, ParameterNotResolvedException);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.logical_type import (listType, LogicalType, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_INT128,
+    PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.vector import (addStringT, Vector, vectorReferring);
+from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
+from common.vector_operations.binary_executor import (BinaryTest);
+from function.aggregate.minmax_n_helpers import (newRoom, AggregateHeap, ARG_MIN_MAX_HANDLE_ANY_NULL,
+    ARG_MIN_MAX_HANDLE_ARG_NULL, ARG_MIN_MAX_IGNORE_ANY_NULL, ArgMinMaxFunctionData, HEAP_STATE_SIZE, HeapFunctions,
+    HeapValue, newKeys);
+from function.aggregate.state_values import (copyValue, initializeStringState, STRING_STATE_SIZE, storeStateString);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction, UnboundAggregateBody);
+from function.aggregate_state import (KernelFunctions, StateFunctions);
+from function.cast_rules import (implicitCastCost);
+from function.function import (ArgumentList, FunctionData);
+from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
+from function.function_set import (AggregateFunctionSet);
+from function.scalar.create_sort_key import (createSortKey, createSortKeyWithValidity, decodeSortKey, OrderModifiers);
+from os.memory import (load64, load8, store8);
+
+func comparisonFor(isMax: bool): int {
+    return if (isMax) { EXPRESSION_TYPE_COMPARE_GREATERTHAN } else { EXPRESSION_TYPE_COMPARE_LESSTHAN };
+}
+
+# ---- one value
+
+# A state is the value of the first column, that of the second one, and three flags. A string has the room of
+# storeStateString.
+
+func roomOf(isText: bool, size: int): int { return if (isText) { STRING_STATE_SIZE } else { (size + 7) / 8 * 8 }; }
+
+## ArgMinMaxBase. A size of 0 is a string.
+class ArgMinMaxKernel : AggregateKernel {
+    let argSize: int;
+    let bySize: int;
+    let byPlace: int;
+    ## is_initialized, arg_null and val_null
+    let isSet: int;
+    let argIsNull: int;
+    let byIsNull: int;
+    let better: BinaryTest;
+    let nullHandling: int;
+
+    pub func constructor(argSize: int, byPhysical: int, isMax: bool, nullHandling: int) {
+        let bySize = if (byPhysical == PHYSICAL_TYPE_VARCHAR) { 0 } else { physicalTypeSize(byPhysical) };
+        super(stateSizeFor(argSize, bySize), if (argSize == 0) { 16 } else { argSize },
+            if (bySize == 0) { 16 } else { bySize }, false);
+        this.argSize = argSize;
+        this.bySize = bySize;
+        this.byPlace = roomOf(argSize == 0, argSize);
+        this.isSet = this.byPlace + roomOf(bySize == 0, bySize);
+        this.argIsNull = this.isSet + 1;
+        this.byIsNull = this.isSet + 2;
+        this.better = comparisonOf(comparisonFor(isMax), byPhysical);
+        this.nullHandling = nullHandling;
+    }
+
+    pub override func initialize(state: int) {
+        clearValue(state, this.argSize);
+        clearValue(state + this.byPlace, this.bySize);
+        store8(state + this.isSet, 0);
+        store8(state + this.argIsNull, 0);
+        store8(state + this.byIsNull, 0);
+    }
+
+    pub func hasValue(state: int): bool { return load8(state + this.isSet) != 0; }
+    pub func hasNullArg(state: int): bool { return load8(state + this.argIsNull) != 0; }
+    pub func hasNullBy(state: int): bool { return load8(state + this.byIsNull) != 0; }
+    pub func setHasValue(state: int) { store8(state + this.isSet, 1); }
+    pub func setNullArg(state: int, isNull: bool) { store8(state + this.argIsNull, if (isNull) { 1 } else { 0 }); }
+    pub func setNullBy(state: int, isNull: bool) { store8(state + this.byIsNull, if (isNull) { 1 } else { 0 }); }
+
+    pub func isBetter(state: int, by: int): bool { return this.better.test(by, state + this.byPlace); }
+
+    pub func putArg(state: int, arg: int, data: AggregateInput) { putValue(state, arg, this.argSize, data); }
+
+    pub func putBy(state: int, by: int, data: AggregateInput) {
+        putValue(state + this.byPlace, by, this.bySize, data);
+    }
+
+    ## Assign
+    func assignBoth(state: int, arg: int, by: int, argIsNull: bool, byIsNull: bool, data: AggregateInput) {
+        if (this.nullHandling != ARG_MIN_MAX_IGNORE_ANY_NULL) {
+            this.setNullArg(state, argIsNull);
+            this.setNullBy(state, byIsNull);
+        }
+        if (not argIsNull) {
+            this.putArg(state, arg, data);
+        }
+        if (not byIsNull) {
+            this.putBy(state, by, data);
+        }
+    }
+
+    ## Operation and Execute
+    pub override func updateTwo(state: int, a: int, aIsValid: bool, b: int, bIsValid: bool, data: AggregateInput) {
+        let handling = this.nullHandling;
+        if (not this.hasValue(state)) {
+            if (handling == ARG_MIN_MAX_HANDLE_ANY_NULL
+                or (bIsValid and (aIsValid or handling == ARG_MIN_MAX_HANDLE_ARG_NULL))) {
+                this.assignBoth(state, a, b, not aIsValid, not bIsValid, data);
+                this.setHasValue(state);
+            }
+            return;
+        }
+        if (bIsValid and (this.hasNullBy(state) or this.isBetter(state, b))
+            and (handling != ARG_MIN_MAX_IGNORE_ANY_NULL or aIsValid)) {
+            this.assignBoth(state, a, b, not aIsValid, false, data);
+        }
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (not this.hasValue(source)) {
+            return;
+        }
+        if (not this.hasValue(target) or this.hasNullBy(target)
+            or (not this.hasNullBy(source) and this.isBetter(target, source + this.byPlace))) {
+            this.assignBoth(target, source, source + this.byPlace, this.hasNullArg(source), false, data);
+            this.setHasValue(target);
+        }
+    }
+
+    pub override func writeResult(state: int, result: Vector, row: int, data: AggregateInput): bool {
+        if (not this.hasValue(state) or this.hasNullArg(state)) {
+            return false;
+        }
+        this.writeValue(state, result, row);
+        return true;
+    }
+
+    func writeValue(state: int, result: Vector, row: int) {
+        if (this.argSize == 0) {
+            addStringT(result, result.data + row * 16, state);
+        } else {
+            copyValue(result.data + row * this.argSize, state, this.argSize);
+        }
+    }
+}
+
+func clearValue(place: int, size: int) {
+    if (size == 0) {
+        initializeStringState(place);
+    } else {
+        for (i in 0..size) {
+            store8(place + i, 0);
+        }
+    }
+}
+
+func putValue(place: int, value: int, size: int, data: AggregateInput) {
+    if (size == 0) {
+        storeStateString(place, value, data);
+    } else {
+        copyValue(place, value, size);
+    }
+}
+
+func stateSizeFor(argSize: int, bySize: int): int {
+    return roomOf(argSize == 0, argSize) + roomOf(bySize == 0, bySize) + 8;
+}
+
+func keyModifiers(isMax: bool): OrderModifiers {
+    return OrderModifiers(if (isMax) { ORDER_TYPE_DESCENDING } else { ORDER_TYPE_ASCENDING },
+        ORDER_BY_NULL_TYPE_NULLS_LAST);
+}
+
+## What VectorArgMinMaxBase does with one state: the first column is a sort key.
+class ArgMinMaxKeyKernel : ArgMinMaxKernel {
+    let isDescending: bool;
+
+    pub func constructor(byPhysical: int, isMax: bool, isDescending: bool, nullHandling: int) {
+        super(0, byPhysical, isMax, nullHandling);
+        this.isDescending = isDescending;
+    }
+
+    pub override func combine(source: int, target: int, data: AggregateInput) {
+        if (not this.hasValue(source)) {
+            return;
+        }
+        if (not this.hasValue(target) or this.hasNullBy(target)
+            or (not this.hasNullBy(source) and this.isBetter(target, source + this.byPlace))) {
+            let byIsNull = this.hasNullBy(source);
+            this.setNullBy(target, byIsNull);
+            if (not byIsNull) {
+                this.putBy(target, source + this.byPlace, data);
+            }
+            let argIsNull = this.hasNullArg(source);
+            this.setNullArg(target, argIsNull);
+            if (not argIsNull) {
+                this.putArg(target, source, data);
+            }
+            this.setHasValue(target);
+        }
+    }
+
+    override func writeValue(state: int, result: Vector, row: int) {
+        let modifiers = keyModifiers(this.isDescending);
+        decodeSortKey(state, result, row, modifiers);
+    }
+}
+
+## VectorArgMinMaxBase; with `isGeneric` the second column is a sort key too (GenericArgMinMaxState).
+class ArgMinMaxKeyFunctions : KernelFunctions {
+    let states: ArgMinMaxKeyKernel;
+    let isDescending: bool;
+    let isGeneric: bool;
+    let nullHandling: int;
+
+    pub func constructor(kernel: ArgMinMaxKeyKernel, isDescending: bool, isGeneric: bool, nullHandling: int) {
+        super(kernel);
+        this.states = kernel;
+        this.isDescending = isDescending;
+        this.isGeneric = isGeneric;
+        this.nullHandling = nullHandling;
+    }
+
+    ## There is no simple_update.
+    pub override func updateOne(payload: list[Vector], first: int, inputCount: int, state: int, data: AggregateInput,
+        count: int) { throw InternalException("arg_min over sort keys has no simple update"); }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let arg = payload[first];
+        let args = arg.toUnifiedFormat(count);
+        let byKeys = newKeys();
+        let by = payload[first + 1];
+        let modifiers = keyModifiers(this.isDescending);
+        if (this.isGeneric) {
+            createSortKeyWithValidity(by, byKeys, modifiers, count);
+        }
+        let bys = if (this.isGeneric) { byKeys.toUnifiedFormat(count) } else { by.toUnifiedFormat(count) };
+        let targets = states.toUnifiedFormat(count);
+        let kernel = this.states;
+        let bySize = kernel.secondSize;
+        let chosen = selectionWithRoom(count);
+        var found = 0;
+        var last = 0;
+        for (i in 0..count) {
+            let state = load64(targets.data + targets.index(i) * 8);
+            let argIsNull = not args.isValid(i);
+            if (argIsNull and this.nullHandling == ARG_MIN_MAX_IGNORE_ANY_NULL) {
+                continue;
+            }
+            if (not bys.isValid(i)) {
+                if (this.nullHandling != ARG_MIN_MAX_HANDLE_ANY_NULL or kernel.hasValue(state)) {
+                    continue;
+                }
+                kernel.setNullBy(state, true);
+                if (argIsNull) {
+                    continue;
+                }
+            } else {
+                let value = bys.data + bys.index(i) * bySize;
+                if (kernel.hasValue(state) and not kernel.hasNullBy(state) and not kernel.isBetter(state, value)) {
+                    continue;
+                }
+                # as upstream, a state whose value was NULL still says so
+                kernel.putBy(state, value, data);
+                kernel.setNullArg(state, argIsNull);
+            }
+            kernel.setHasValue(state);
+            if (not argIsNull) {
+                # a row for the same state right after another one makes that one's sort key useless
+                if (state == last) {
+                    found = found - 1;
+                }
+                chosen.set(found, i);
+                found = found + 1;
+                last = state;
+            }
+        }
+        if (found == 0) {
+            return;
+        }
+        let some = vectorReferring(arg);
+        some.slice(chosen, found);
+        let keys = newKeys();
+        createSortKey(some, found, modifiers, keys);
+        let made = keys.toUnifiedFormat(found);
+        for (i in 0..found) {
+            let state = load64(targets.data + targets.index(chosen.get(i)) * 8);
+            kernel.putArg(state, made.data + made.index(i) * 16, data);
+        }
+    }
+}
+
+# How the first column is kept.
+const ARG_VALUE: int = 0;
+const ARG_KEY: int = 1;
+## The second one as well
+const BOTH_KEYS: int = 2;
+
+func nameFor(isMax: bool): string { return if (isMax) { "arg_max" } else { "arg_min" }; }
+
+class ArgMinMaxBody : AggregateBody {
+    let kind: int;
+    let argSize: int;
+    let byPhysical: int;
+    let isMax: bool;
+
+    pub func constructor(kind: int, argSize: int, byPhysical: int, isMax: bool) {
+        super(nameFor(isMax) + " " + kind.to_string() + " " + argSize.to_string() + " " + byPhysical.to_string(),
+            stateSizeFor(argSize, if (byPhysical == PHYSICAL_TYPE_VARCHAR) { 0 } else {
+                physicalTypeSize(byPhysical)
+            }));
+        this.kind = kind;
+        this.argSize = argSize;
+        this.byPhysical = byPhysical;
+        this.isMax = isMax;
+    }
+
+    pub override func hasSimpleUpdate(): bool { return this.kind == ARG_VALUE; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let info: ArgMinMaxFunctionData = bindInfo as ArgMinMaxFunctionData;
+        let handling = info.nullHandling;
+        if (this.kind == ARG_VALUE) {
+            let kernel = ArgMinMaxKernel(this.argSize, this.byPhysical, this.isMax, handling);
+            return KernelFunctions(kernel);
+        }
+        # a sort key for DESC is the least one for the greatest value
+        let isGeneric = this.kind == BOTH_KEYS;
+        let kernel = ArgMinMaxKeyKernel(this.byPhysical, this.isMax and not isGeneric, this.isMax, handling);
+        return ArgMinMaxKeyFunctions(kernel, this.isMax, isGeneric, handling);
+    }
+}
+
+## Bind
+class ArgMinMaxBinding : AggregateBinding {
+    let nullHandling: int;
+
+    pub func constructor(nullHandling: int) {
+        super("ArgMinMaxBind " + nullHandling.to_string());
+        this.nullHandling = nullHandling;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let by = arguments.at(1);
+        if (by.returnType.internalType() == PHYSICAL_TYPE_VARCHAR) {
+            let binder = FunctionBinder(context);
+            let collated = binder.pushCollation(by, by.returnType, COLLATION_TYPE_ALL_COLLATIONS);
+            let changed = arguments;
+            safe {
+                changed.set(1, collated);
+            }
+        }
+        let t = arguments.at(0).returnType;
+        let changed = function;
+        safe {
+            changed.setArgument(0, t);
+            changed.setReturnType(t);
+        }
+        return ArgMinMaxFunctionData(this.nullHandling);
+    }
+}
+
+## ArgMaxByTypes
+func byTypes(): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (id in [LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_DOUBLE,
+        LOGICAL_TYPE_ID_VARCHAR, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ,
+        LOGICAL_TYPE_ID_BLOB]) {
+        let t = LogicalType(id);
+        out.push(t);
+    }
+    return out;
+}
+
+## GetArgMinMaxFunctionBy
+func argMinMaxOf(t: LogicalType, by: LogicalType, kind: int, isMax: bool, nullHandling: int): AggregateFunction {
+    let byPhysical = by.internalType();
+    if (byPhysical != PHYSICAL_TYPE_INT32 and byPhysical != PHYSICAL_TYPE_INT64 and byPhysical != PHYSICAL_TYPE_INT128
+        and byPhysical != PHYSICAL_TYPE_DOUBLE and byPhysical != PHYSICAL_TYPE_VARCHAR) {
+        throw InternalException("Unimplemented arg_min/arg_max by aggregate");
+    }
+    let isText = kind != ARG_VALUE or t.internalType() == PHYSICAL_TYPE_VARCHAR;
+    let body = ArgMinMaxBody(kind, if (isText) { 0 } else { physicalTypeSize(t.internalType()) }, byPhysical, isMax);
+    let types: list[LogicalType] = [t, by];
+    let binding: AggregateBinding = ArgMinMaxBinding(nullHandling);
+    return AggregateFunction("", types, t, body, Some(binding));
+}
+
+## BindDecimalArgMinMax
+class DecimalArgMinMaxBinding : AggregateBinding {
+    let isMax: bool;
+    let nullHandling: int;
+
+    pub func constructor(isMax: bool, nullHandling: int) {
+        super("BindDecimalArgMinMax " + nullHandling.to_string());
+        this.isMax = isMax;
+        this.nullHandling = nullHandling;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        let t = arguments.at(0).returnType;
+        var by = arguments.at(1).returnType;
+        # without a type with the same physical type the second column is cast, as upstream to the last one that it can
+        # be cast to
+        let types = byTypes();
+        var chosen = -1;
+        for (i in 0..types.length()) {
+            if (types[i].internalType() == by.internalType()) {
+                chosen = -1;
+                break;
+            }
+            if (implicitCastCost(by, types[i]) >= 0) {
+                chosen = i;
+            }
+        }
+        if (chosen >= 0) {
+            by = types[chosen];
+        }
+        let made = argMinMaxOf(t, by, ARG_VALUE, this.isMax, this.nullHandling);
+        let changed = function;
+        let name = function.name;
+        safe {
+            changed.become(made);
+            changed.setName(name);
+            changed.setReturnType(t);
+        }
+        return ArgMinMaxFunctionData(this.nullHandling);
+    }
+}
+
+# ---- n values
+
+## ArgMinMaxNUpdate
+class ArgMinMaxNFunctions : HeapFunctions {
+    let nullHandling: int;
+
+    pub func constructor(heap: AggregateHeap, nullsLast: bool, nullHandling: int) {
+        super(heap, nullsLast);
+        this.nullHandling = nullHandling;
+    }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        let heap = this.heap;
+        let valueKeys = newKeys();
+        let values = heap.value.prepare(payload[first], count, this.nullsLast, valueKeys);
+        let byKeys = newKeys();
+        let bys = heap.key.prepare(payload[first + 1], count, this.nullsLast, byKeys);
+        let byRoom = newRoom();
+        let valueRoom = newRoom();
+        let numbers = payload[first + 2].toUnifiedFormat(count);
+        let targets = states.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (this.nullHandling == ARG_MIN_MAX_IGNORE_ANY_NULL and not (bys.isValid(i) and values.isValid(i))) {
+                continue;
+            }
+            let state = load64(targets.data + targets.index(i) * 8);
+            this.prepareState(state, numbers, i, "arg_min/arg_max", data);
+            let by = heap.key.valueAt(bys, i, byRoom);
+            let value = heap.value.valueAt(values, i, valueRoom);
+            heap.insert(state, by, value, data);
+        }
+    }
+}
+
+class ArgMinMaxNBody : AggregateBody {
+    let physical: int;
+    let byPhysical: int;
+    let isMax: bool;
+
+    pub func constructor(physical: int, byPhysical: int, isMax: bool) {
+        super(nameFor(isMax) + " n " + physical.to_string() + " " + byPhysical.to_string(), HEAP_STATE_SIZE);
+        this.physical = physical;
+        this.byPhysical = byPhysical;
+        this.isMax = isMax;
+    }
+
+    pub override func hasSimpleUpdate(): bool { return false; }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        let info: ArgMinMaxFunctionData = bindInfo as ArgMinMaxFunctionData;
+        let withNulls = info.nullHandling != ARG_MIN_MAX_IGNORE_ANY_NULL;
+        let value = HeapValue(this.physical, withNulls);
+        let key = HeapValue(this.byPhysical, withNulls);
+        let before = key.order(this.byPhysical, this.isMax, info.nullsLast);
+        let heap = AggregateHeap(key, value, true, before);
+        return ArgMinMaxNFunctions(heap, info.nullsLast, info.nullHandling);
+    }
+}
+
+## ArgMinMaxNBind
+class ArgMinMaxNBinding : AggregateBinding {
+    let isMax: bool;
+    let nullHandling: int;
+
+    pub func constructor(isMax: bool, nullHandling: int) {
+        super("ArgMinMaxNBind " + nullHandling.to_string());
+        this.isMax = isMax;
+        this.nullHandling = nullHandling;
+    }
+
+    pub override func bind(context: ClientContextBase, function: AggregateFunction,
+        arguments: ArgumentList): FunctionData {
+        for (i in 0..arguments.count()) {
+            if (arguments.at(i).returnType.id == LOGICAL_TYPE_ID_UNKNOWN) {
+                throw ParameterNotResolvedException();
+            }
+        }
+        let t = arguments.at(0).returnType;
+        let by = arguments.at(1).returnType;
+        let body = ArgMinMaxNBody(t.internalType(), by.internalType(), this.isMax);
+        let result = listType(t);
+        let changed = function;
+        safe {
+            changed.setBody(body);
+            changed.setReturnType(result);
+        }
+        return ArgMinMaxFunctionData(this.nullHandling, not this.isMax);
+    }
+}
+
+# ---- the functions
+
+## AddArgMinMaxFunctions, and AddArgMinMaxNFunction if `hasCount`
+func argMinMaxFunctions(name: string, isMax: bool, nullHandling: int, hasCount: bool): AggregateFunctionSet {
+    let out = AggregateFunctionSet(name);
+    let others = byTypes();
+    let any = LogicalType(LOGICAL_TYPE_ID_ANY);
+    var all: list[AggregateFunction] = [];
+    for (id in [LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_VARCHAR,
+        LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_BLOB]) {
+        let t = LogicalType(id);
+        for (by in others) {
+            let made = argMinMaxOf(t, by, ARG_VALUE, isMax, nullHandling);
+            all.push(made);
+        }
+    }
+    let decimal = LogicalType(LOGICAL_TYPE_ID_DECIMAL);
+    for (by in others) {
+        let types: list[LogicalType] = [decimal, by];
+        let binding: AggregateBinding = DecimalArgMinMaxBinding(isMax, nullHandling);
+        let made = AggregateFunction("", types, decimal, UnboundAggregateBody(), Some(binding));
+        all.push(made);
+    }
+    for (by in others) {
+        let made = argMinMaxOf(any, by, ARG_KEY, isMax, nullHandling);
+        all.push(made);
+    }
+    let anyTypes: list[LogicalType] = [any, any];
+    let binding: AggregateBinding = ArgMinMaxBinding(nullHandling);
+    let body = ArgMinMaxBody(BOTH_KEYS, 0, PHYSICAL_TYPE_VARCHAR, isMax);
+    let generic = AggregateFunction("", anyTypes, any, body, Some(binding));
+    all.push(generic);
+    if (hasCount) {
+        let types: list[LogicalType] = [any, any, LogicalType(LOGICAL_TYPE_ID_BIGINT)];
+        let several: AggregateBinding = ArgMinMaxNBinding(isMax, nullHandling);
+        let result = listType(any);
+        let made = AggregateFunction("", types, result, UnboundAggregateBody(), Some(several));
+        all.push(made);
+    }
+    for (i in 0..all.length()) {
+        let function = all[i];
+        safe {
+            out.addFunction(function);
+        }
+    }
+    return out;
+}
+
+pub func argMinFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_min", false, ARG_MIN_MAX_IGNORE_ANY_NULL, true);
+}
+
+pub func argMaxFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_max", true, ARG_MIN_MAX_IGNORE_ANY_NULL, true);
+}
+
+pub func argMinNullFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_min_null", false, ARG_MIN_MAX_HANDLE_ARG_NULL, false);
+}
+
+pub func argMaxNullFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_max_null", true, ARG_MIN_MAX_HANDLE_ARG_NULL, false);
+}
+
+pub func argMinNullsLastFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_min_nulls_last", false, ARG_MIN_MAX_HANDLE_ANY_NULL, true);
+}
+
+pub func argMaxNullsLastFunctions(): AggregateFunctionSet {
+    return argMinMaxFunctions("arg_max_nulls_last", true, ARG_MIN_MAX_HANDLE_ANY_NULL, true);
+}

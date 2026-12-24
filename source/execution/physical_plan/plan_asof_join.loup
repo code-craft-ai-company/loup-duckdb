@@ -1,0 +1,328 @@
+@mode(host.dual)
+
+# Upstream: src/execution/physical_plan/plan_asof_join.cpp.
+
+from catalog.catalog import (CatalogEntryRetriever, getCatalog, getEntryIn);
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.constants import (SYSTEM_CATALOG);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, CATALOG_TYPE_SCALAR_FUNCTION_ENTRY,
+    EXPRESSION_TYPE_BOUND_REF, EXPRESSION_TYPE_WINDOW_ROW_NUMBER, JOIN_TYPE_INNER, JOIN_TYPE_RIGHT,
+    ON_ENTRY_NOT_FOUND_RETURN_NULL, EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, EXPRESSION_TYPE_WINDOW_LEAD,
+    LOGICAL_TYPE_ID_BIGINT, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING,
+    WINDOW_BOUNDARY_CURRENT_ROW_ROWS, WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_EXCLUDE_MODE_NO_OTHER);
+from common.enums.expression_type import (flipComparison);
+from common.enums.join_type import (inverseJoinType);
+from common.exception import (InternalException);
+from execution.operator.aggregate.physical_hash_aggregate import (PhysicalHashAggregate);
+from execution.operator.aggregate.physical_streaming_window import (PhysicalStreamingWindow);
+from execution.operator.join.physical_nested_loop_join import (supportsNestedLoop, PhysicalNestedLoopJoin);
+from execution.operator.projection.physical_projection import (PhysicalProjection);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (infinityValue, integerValue);
+from execution.operator.aggregate.physical_window import (PhysicalWindow);
+from execution.operator.join.physical_asof_join import (PhysicalAsOfJoin);
+from execution.operator.join.physical_iejoin import (PhysicalIEJoin);
+from execution.physical_operator import (PhysicalOperator);
+from execution.physical_plan.plan_base import (planChild, PlanGeneratorBase);
+from function.aggregate.distributive.first_last_any import (firstFunctionOf);
+from function.function import (NoFunctionData);
+from function.function_binder import (FunctionBinder);
+from function.function_set import (AggregateFunctionSet);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from planner.expression_iterator import (ExpressionAction, enumerateExpression);
+from planner.joinside import (JoinCondition);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+
+## Moves the columns of a predicate to where they are when the sides are exchanged.
+class ColumnMover : ExpressionAction {
+    let places: list[int];
+
+    pub func constructor(places: list[int]) {
+        super();
+        this.places = places;
+    }
+
+    pub override modifier func apply(expression: Expression) {
+        if (expression.exprType == EXPRESSION_TYPE_BOUND_REF) {
+            let reference = expression as BoundReferenceExpression;
+            let place = this.places[reference.index];
+            safe {
+                reference.setIndex(place);
+            }
+        }
+    }
+}
+
+func projectionOr(given: list[int], count: int): list[int] {
+    if (given.length() > 0) {
+        return given;
+    }
+    var out: list[int] = [];
+    for (i in 0..count) {
+        out.push(i);
+    }
+    return out;
+}
+
+func columnAt(types: list[LogicalType], index: int): Expression {
+    let t = types[index];
+    return BoundReferenceExpression("", t, index);
+}
+
+## PlanAsOfLoopJoin: a nested loop join with the sides exchanged finds all matches of the left rows, which get a number;
+## then an aggregate for each of them takes the best match, and a projection drops the number. None if a part is
+## missing.
+func planAsOfLoopJoin(context: ClientContextBase, op: LogicalComparisonJoin, probe: PhysicalOperator,
+    build: PhysicalOperator, range: int, probeRows: int): PhysicalOperator? {
+    let buildTypes = op.children[1].types;
+    let probeTypes = op.children[0].types;
+    let buildWidth = buildTypes.length();
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    var joinTypes = buildTypes;
+    for (t in probeTypes) {
+        joinTypes.push(t);
+    }
+    joinTypes.push(bigint);
+    let buildProjection = projectionOr(op.rightProjectionMap, buildWidth);
+    let probeProjection = projectionOr(op.leftProjectionMap, probeTypes.length());
+
+    var predicate: Expression? = None;
+    match (op.predicate) {
+        Some(given) => {
+            var places: list[int] = [];
+            for (column in probeProjection) {
+                places.push(column + buildWidth);
+            }
+            for (column in buildProjection) {
+                places.push(column);
+            }
+            let moved = given.copy();
+            let mover = ColumnMover(places);
+            enumerateExpression(moved, mover);
+            predicate = Some(moved);
+        }
+        None => {}
+    }
+
+    var conditions: list[JoinCondition] = [];
+    for (condition in op.conditions) {
+        if (condition.comparison == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+            return None;
+        }
+        let left = condition.right.copy();
+        let right = condition.left.copy();
+        let swapped = JoinCondition(left, right, flipComparison(condition.comparison));
+        conditions.push(swapped);
+    }
+    let joinType = inverseJoinType(op.joinType);
+    # for a RIGHT join all build rows would be groups
+    if (joinType != JOIN_TYPE_INNER and joinType != JOIN_TYPE_RIGHT) {
+        return None;
+    }
+    if (not supportsNestedLoop(op.conditions, op.joinType)) {
+        return None;
+    }
+
+    let asOf = op.conditions[range];
+    let isGreater = asOf.comparison == EXPRESSION_TYPE_COMPARE_GREATERTHAN
+        or asOf.comparison == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO;
+    let retriever = CatalogEntryRetriever(context);
+    let system = getCatalog(context, SYSTEM_CATALOG);
+    let lookup = EntryLookupInfo(CATALOG_TYPE_SCALAR_FUNCTION_ENTRY,
+        if (isGreater) { "arg_max_null" } else { "arg_min_null" });
+    let found = getEntryIn(retriever, system, DEFAULT_SCHEMA, lookup, ON_ENTRY_NOT_FOUND_RETURN_NULL);
+    var bestMatch: AggregateFunctionSet = AggregateFunctionSet("");
+    match (found) {
+        Some(entry) => {
+            if (entry.entryType != CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY) {
+                return None;
+            }
+            bestMatch = (entry as AggregateFunctionCatalogEntry).functions;
+        }
+        None => { return None; }
+    }
+
+    # the inequality is a column of its own behind those of the join
+    var compared: list[Expression] = [];
+    for (i in 0..joinTypes.length()) {
+        let column = columnAt(joinTypes, i);
+        compared.push(column);
+    }
+    let key = asOf.right.copy();
+    let keyType = key.returnType;
+    var comparedTypes = joinTypes;
+    comparedTypes.push(keyType);
+    compared.push(key);
+
+    let binder = FunctionBinder(context);
+    var aggregates: list[Expression] = [];
+    var aggregateTypes: list[LogicalType] = [bigint];
+    for (column in probeProjection) {
+        let argument = columnAt(joinTypes, buildWidth + column);
+        let arguments: list[Expression] = [argument];
+        let first = firstFunctionOf(argument.returnType);
+        let call = binder.bindAggregateFunction(first, arguments);
+        aggregateTypes.push(argument.returnType);
+        aggregates.push(call);
+    }
+    let overloads = bestMatch.overloads();
+    for (column in buildProjection) {
+        let argument = columnAt(joinTypes, column);
+        let by = columnAt(comparedTypes, joinTypes.length());
+        let t = argument.returnType;
+        let argumentTypes: list[LogicalType] = [t, keyType];
+        let choice = binder.bindFunctionFromTypes(bestMatch.name, overloads, argumentTypes);
+        if (choice.error != None) {
+            return None;
+        }
+        let function = bestMatch.functionAt(choice.index);
+        let arguments: list[Expression] = [argument, by];
+        let call = binder.bindAggregateFunction(function, arguments);
+        aggregateTypes.push(t);
+        aggregates.push(call);
+    }
+
+    let number = BoundWindowExpression(EXPRESSION_TYPE_WINDOW_ROW_NUMBER, bigint, None, NoFunctionData());
+    safe {
+        number.setFrame(WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_BOUNDARY_CURRENT_ROW_ROWS,
+            WINDOW_EXCLUDE_MODE_NO_OTHER);
+        number.setAlias("row_number");
+    }
+    let numbers: list[Expression] = [number];
+    var windowTypes = probe.types;
+    windowTypes.push(bigint);
+    let window = PhysicalStreamingWindow(windowTypes, numbers, probeRows);
+    window.addChild(probe);
+
+    let join = PhysicalNestedLoopJoin(joinTypes, conditions, joinType, probeRows, None, predicate);
+    join.addChild(build);
+    join.addChild(window);
+
+    let withKey = PhysicalProjection(comparedTypes, compared, probeRows);
+    withKey.addChild(join);
+
+    let group = columnAt(joinTypes, joinTypes.length() - 1);
+    let groups: list[Expression] = [group];
+    let grouped = PhysicalHashAggregate(aggregateTypes, aggregates, groups, probeRows);
+    grouped.addChild(withKey);
+
+    var results: list[Expression] = [];
+    for (i in 1..aggregateTypes.length()) {
+        let column = columnAt(aggregateTypes, i);
+        results.push(column);
+    }
+    let out = PhysicalProjection(op.types, results, probeRows);
+    out.addChild(grouped);
+    return Some(out);
+}
+
+## PlanAsOfJoin
+pub func planAsOfJoin(generator: PlanGeneratorBase, op: LogicalComparisonJoin): PhysicalOperator {
+    let logicalLeft = op.children[0];
+    let logicalRight = op.children[1];
+    var leftRows = 0;
+    var rightRows = 0;
+    safe {
+        leftRows = logicalLeft.estimateCardinality();
+        rightRows = logicalRight.estimateCardinality();
+    }
+    let left = planChild(generator, op, 0);
+    let right = planChild(generator, op, 1);
+    var range = -1;
+    for (i in 0..op.conditions.length()) {
+        let kind = op.conditions[i].comparison;
+        if (kind == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO or kind == EXPRESSION_TYPE_COMPARE_GREATERTHAN
+            or kind == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO or kind == EXPRESSION_TYPE_COMPARE_LESSTHAN) {
+            range = i;
+        } else if (kind != EXPRESSION_TYPE_COMPARE_EQUAL and kind != EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+            throw InternalException("Invalid ASOF JOIN comparison");
+        }
+    }
+    let hasPredicate = op.predicate != None;
+    if (hasPredicate or not generator.context.debugAsofIejoin()) {
+        let threshold = generator.context.asofLoopJoinThreshold();
+        if (hasPredicate or (logicalLeft.hasEstimatedCardinality and leftRows < threshold)) {
+            match (planAsOfLoopJoin(generator.context, op, left, right, range, leftRows)) {
+                Some(made) => { return made; }
+                None => {}
+            }
+        }
+        # without such a plan upstream forgets the predicate too
+        return PhysicalAsOfJoin(op.types, left, right, op.conditions, op.joinType, op.rightProjectionMap,
+            op.estimatedCardinality);
+    }
+    return planAsOfIEJoin(op, left, right, range, leftRows, rightRows);
+}
+
+## A plan for tests: the right side gets the next value as the end of the range, and then it is a join with two ranges.
+func planAsOfIEJoin(op: LogicalComparisonJoin, left: PhysicalOperator, right: PhysicalOperator, range: int,
+    leftRows: int, rightRows: int): PhysicalOperator {
+    var rightProjection = op.rightProjectionMap;
+    if (rightProjection.length() == 0) {
+        for (i in 0..right.types.length()) {
+            rightProjection.push(i);
+        }
+    }
+    let asOf = op.conditions[range];
+    let kind = asOf.comparison;
+    let column = asOf.right;
+    let columnType = column.returnType;
+    let noData = NoFunctionData();
+    let next = BoundWindowExpression(EXPRESSION_TYPE_WINDOW_LEAD, columnType, None, noData);
+    var partitions: list[Expression] = [];
+    for (i in 0..op.conditions.length()) {
+        if (i != range) {
+            let partition = op.conditions[i].right.copy();
+            partitions.push(partition);
+        }
+    }
+    let isGreater = kind == EXPRESSION_TYPE_COMPARE_GREATERTHAN or kind == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO;
+    let direction = if (isGreater) { ORDER_TYPE_ASCENDING } else { ORDER_TYPE_DESCENDING };
+    let ordered = column.copy();
+    let order = BoundOrderByNode(direction, ORDER_BY_NULL_TYPE_NULLS_FIRST, ordered);
+    let orders: list[BoundOrderByNode] = [order];
+    let argument = column.copy();
+    let arguments: list[Expression] = [argument];
+    let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+    let one = integerValue(bigint, 1);
+    let offset: Expression = BoundConstantExpression(one);
+    let last = infinityValue(columnType, not isGreater);
+    let otherwise: Expression = BoundConstantExpression(last);
+    safe {
+        next.setChildren(arguments);
+        next.setKeys(partitions, orders);
+        next.setOffsetAndDefault(Some(offset), Some(otherwise));
+        next.setFrame(WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_BOUNDARY_CURRENT_ROW_ROWS,
+            WINDOW_EXCLUDE_MODE_NO_OTHER);
+    }
+    let selected: list[Expression] = [next];
+    var windowTypes = right.types;
+    let place = windowTypes.length();
+    windowTypes.push(columnType);
+    let window = PhysicalWindow(windowTypes, selected, rightRows);
+    window.addChild(right);
+    var opposite = EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO;
+    if (kind == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO) {
+        opposite = EXPRESSION_TYPE_COMPARE_LESSTHAN;
+    } else if (kind == EXPRESSION_TYPE_COMPARE_GREATERTHAN) {
+        opposite = EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO;
+    } else if (kind == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO) {
+        opposite = EXPRESSION_TYPE_COMPARE_GREATERTHAN;
+    }
+    let key = asOf.left.copy();
+    let end = BoundReferenceExpression("", columnType, place);
+    let upper = JoinCondition(key, end, opposite);
+    var conditions = op.conditions;
+    conditions.push(upper);
+    return PhysicalIEJoin(op.types, left, window, conditions, op.joinType, op.leftProjectionMap, rightProjection,
+        leftRows, None);
+}

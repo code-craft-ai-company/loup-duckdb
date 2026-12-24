@@ -1,0 +1,832 @@
+@mode(host.dual)
+
+# A join with the nearest row: both sides are in hash groups by the conditions with =, each of them sorted, and each row
+# of the left side gets the last one of the right side that is not behind it.
+# Upstream: src/execution/operator/join/physical_asof_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_asof_join.hpp. The groups are in asof_hash_group.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, PHYSICAL_OPERATOR_TYPE_ASOF_JOIN,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED,
+    SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_GREATERTHAN,
+    EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM, JOIN_TYPE_ANTI,
+    JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT, JOIN_TYPE_SEMI, ORDER_BY_NULL_TYPE_NULLS_LAST,
+    ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.enums.join_type import (isLeftOuterJoin, isRightOuterJoin);
+from common.exception import (NotImplementedException);
+from common.sort.sort_strategy import (SortStrategy, StrategyGlobalSource);
+from common.sort.sorted_run import (SortedRun);
+from common.sort.strategy_factory import (sortStrategyFor);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.block_iterator import (ScannedRows);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.memory_configuration import (threadsOf);
+from execution.operator.join.asof_hash_group import (AsOfHashGroup, AsOfPayloadScanner, AsOfSourceTask, groupsOf,
+    SortKeyPrefix, STAGE_GET, STAGE_LEFT, STAGE_MATERIALIZE, STAGE_RIGHT, STAGE_SORT);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (OuterJoinMarker, setColumnsNull);
+from execution.operator.join.physical_join import (PhysicalComparisonJoin, putMatchedRows);
+from execution.operator.join.physical_range_join import (isKeyBefore, isStrictComparison);
+from execution.operator.join.sorted_join_table import (repin, RowNumbers);
+from execution.physical_operator import (ExecutionContext, MetaPipeline, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState, LocalSinkState,
+    LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.joinside import (JoinCondition);
+from platform.thread import (AtomicWord);
+
+# ---- sink
+
+class AsOfGlobalSink : GlobalSinkState {
+    pub let context: ClientContextBase;
+    pub let left: SortStrategy;
+    pub let right: SortStrategy;
+    pub let leftSink: GlobalSinkState;
+    pub let rightSink: GlobalSinkState;
+    ## Whether the right side is what comes; it is the first.
+    pub var isRight: bool = true;
+
+    pub func constructor(context: ClientContextBase, left: SortStrategy, right: SortStrategy) {
+        super();
+        this.context = context;
+        this.left = left;
+        this.right = right;
+        let leftSink = left.makeGlobalSink(context);
+        this.leftSink = leftSink;
+        let rightSink = right.makeGlobalSink(context);
+        this.rightSink = rightSink;
+    }
+
+    pub func strategy(isLeft: bool): SortStrategy {
+        if (isLeft) {
+            return this.left;
+        }
+        return this.right;
+    }
+
+    pub func sinkOf(isLeft: bool): GlobalSinkState {
+        if (isLeft) {
+            return this.leftSink;
+        }
+        return this.rightSink;
+    }
+
+    pub safe func startLeft() {
+        let me = this;
+        me.isRight = false;
+    }
+}
+
+class AsOfLocalSink : LocalSinkState {
+    pub let rows: LocalSinkState;
+
+    pub func constructor(rows: LocalSinkState) {
+        super();
+        this.rows = rows;
+    }
+}
+
+# ---- source
+
+## A group and how many chunks there are to read of its bigger side.
+struct GroupSize {
+    pub chunks: int;
+    pub group: int;
+}
+
+func isBigger(a: GroupSize, b: GroupSize): int {
+    if (a.chunks != b.chunks) {
+        return if (a.chunks > b.chunks) { -1 } else { 1 };
+    }
+    return if (a.group > b.group) { -1 } else { 1 };
+}
+
+class AsOfGlobalSource : GlobalSourceState {
+    pub let op: PhysicalAsOfJoin;
+    pub let sink: AsOfGlobalSink;
+    let leftSource: StrategyGlobalSource;
+    let rightSource: StrategyGlobalSource;
+    pub let groups: list[AsOfHashGroup];
+    ## The groups, the biggest one first
+    var order: list[GroupSize] = [];
+    var active: list[int] = [];
+    var nextGroup: int = 0;
+    var totalTasks: int = 0;
+    let started: AtomicWord;
+    let finished: AtomicWord;
+    let stopped: AtomicWord;
+
+    pub func constructor(op: PhysicalAsOfJoin, sink: AsOfGlobalSink) {
+        super();
+        this.op = op;
+        this.sink = sink;
+        this.started = AtomicWord();
+        this.finished = AtomicWord();
+        this.stopped = AtomicWord();
+        let left = sink.left.makeGlobalSource(sink.leftSink);
+        this.leftSource = left;
+        let right = sink.right.makeGlobalSource(sink.rightSink);
+        this.rightSource = right;
+        let leftCount = left.groupCount();
+        let rightCount = right.groupCount();
+        var groups: list[AsOfHashGroup] = [];
+        for (i in 0..if (leftCount > rightCount) { leftCount } else { rightCount }) {
+            let leftChunks = if (i < leftCount) { left.chunkCounts[i] } else { 0 };
+            let rightChunks = if (i < rightCount) { right.chunkCounts[i] } else { 0 };
+            let rightRows = if (i < rightCount) { right.rowCounts[i] } else { 0 };
+            let group = AsOfHashGroup(i, isRightOuterJoin(op.joinType), leftChunks, rightChunks, rightRows);
+            groups.push(group);
+        }
+        this.groups = groups;
+        this.makeTasks();
+    }
+
+    ## CreateTaskList
+    safe func makeTasks() {
+        let me = this;
+        for (i in 0..me.groups.length()) {
+            let group = me.groups[i];
+            me.order.push(GroupSize(chunks = group.mostChunks(), group = i));
+        }
+        if (me.order.length() == 0) {
+            return;
+        }
+        me.order.sort(isBigger);
+        # the biggest group on as many threads as possible
+        let perThread = groupsOf(me.order[0].chunks, threadsOf(me.sink.context));
+        if (perThread == 0) {
+            return;
+        }
+        for (i in 0..me.groups.length()) {
+            let group = me.groups[i];
+            me.totalTasks = me.totalTasks + group.initializeTasks(perThread);
+        }
+    }
+
+    pub override func maxThreads(): int { return this.totalTasks; }
+
+    pub func hasMoreTasks(): bool { return this.stopped.load() == 0 and this.started.load() < this.totalTasks; }
+
+    pub func hasUnfinishedTasks(): bool {
+        return this.stopped.load() == 0 and this.finished.load() < this.totalTasks;
+    }
+
+    pub func stop() { this.stopped.store(1); }
+
+    pub func sourceOf(isLeft: bool): StrategyGlobalSource {
+        if (isLeft) {
+            return this.leftSource;
+        }
+        return this.rightSource;
+    }
+
+    ## FinishTask, with the lock
+    safe func finishTask(task: AsOfSourceTask) {
+        let me = this;
+        me.finished.add(1);
+        let group = me.groups[task.group];
+        if (group.finishTask(task.stage)) {
+            var rest: list[int] = [];
+            for (i in me.active) {
+                if (i != task.group) {
+                    rest.push(i);
+                }
+            }
+            me.active = rest;
+        }
+    }
+
+    ## TryNextTask: `last` is the task that the thread is done with.
+    pub safe func takeTask(last: AsOfSourceTask?): AsOfSourceTask? {
+        let me = this;
+        me.acquire();
+        try {
+            match (last) {
+                Some(task) => { me.finishTask(task); }
+                None => {}
+            }
+            if (not me.hasMoreTasks()) {
+                return None;
+            }
+            for (i in me.active) {
+                let task = me.taskOf(i);
+                if (task != None) {
+                    return task;
+                }
+            }
+            # all of them are busy, so the next ones start
+            while (me.nextGroup < me.order.length()) {
+                let i = me.order[me.nextGroup].group;
+                me.nextGroup = me.nextGroup + 1;
+                me.active.push(i);
+                let task = me.taskOf(i);
+                if (task != None) {
+                    return task;
+                }
+            }
+            return None;
+        } finally {
+            me.release();
+        }
+    }
+
+    safe func taskOf(index: int): AsOfSourceTask? {
+        let me = this;
+        let group = me.groups[index];
+        if (group.prepareNextStage()) {
+            me.unblockTasks();
+        }
+        let task = group.takeTask();
+        if (task != None) {
+            me.started.add(1);
+        }
+        return task;
+    }
+}
+
+## The left side of a group as a thread reads it (AsOfProbeBuffer).
+class AsOfProbe {
+    let op: PhysicalAsOfJoin;
+    let source: AsOfGlobalSource;
+    let task: AsOfSourceTask;
+    let strict: bool;
+    let sortKeyType: int;
+    let group: AsOfHashGroup;
+    # the left side
+    let leftOuter: OuterJoinMarker;
+    let leftRows: ScannedRows;
+    let leftScanner: AsOfPayloadScanner;
+    let leftPayload: DataChunk;
+    let leftExecutor: ExpressionExecutor;
+    let leftKeys: DataChunk;
+    let leftMatches: SelectionVector;
+    # the right side, if it has rows
+    var rightRun: SortedRun? = None;
+    var rightRows: ScannedRows? = None;
+    var rightScanner: AsOfPayloadScanner? = None;
+    ## The last row that was a match
+    var rightPosition: int = 0;
+    let rightPayload: DataChunk;
+    let rightInput: DataChunk;
+    let rightMatches: SelectionVector;
+    ## For each row of the left chunk the one of the right side
+    let matches: RowNumbers;
+    var matchCount: int = 0;
+    pub var fetchNextLeft: bool = true;
+    let prefix: SortKeyPrefix;
+
+    ## With BeginLeftScan
+    pub func constructor(source: AsOfGlobalSource, task: AsOfSourceTask) {
+        let op = source.op;
+        let sink = source.sink;
+        let context = sink.context;
+        this.op = op;
+        this.source = source;
+        this.task = task;
+        this.strict = isStrictComparison(op.comparison);
+        let group = source.groups[task.group];
+        this.group = group;
+        this.leftOuter = OuterJoinMarker(isLeftOuterJoin(op.joinType));
+        this.leftOuter.initialize(STANDARD_VECTOR_SIZE);
+        let run = group.left!;
+        this.sortKeyType = run.shape.keyLayout.sortKeyType;
+        this.leftRows = ScannedRows(run.keys, run.payload);
+        this.leftScanner = AsOfPayloadScanner(run, sink.left);
+        this.leftScanner.seekBlock(task.begin);
+        this.leftPayload = DataChunk();
+        this.leftPayload.initialize(op.children[0].types);
+        this.leftExecutor = sideExecutor(op.conditions, true, context);
+        let keyTypes = op.conditionTypes();
+        this.leftKeys = DataChunk();
+        this.leftKeys.initialize(keyTypes);
+        this.leftMatches = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        let rightTypes = op.children[1].types;
+        this.rightPayload = DataChunk();
+        this.rightPayload.initialize(rightTypes);
+        this.rightInput = DataChunk();
+        this.rightInput.initialize(rightTypes);
+        this.rightMatches = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.matches = RowNumbers();
+        var prefixTypes: list[LogicalType] = [];
+        for (i in 0..keyTypes.length() - 1) {
+            prefixTypes.push(keyTypes[i]);
+        }
+        this.prefix = SortKeyPrefix(prefixTypes, run.shape.keyLayout.rowWidth, this.sortKeyType);
+        match (group.right) {
+            Some(right) => {
+                if (right.count() > 0) {
+                    this.rightRun = Some(right);
+                    let rows = ScannedRows(right.keys, right.payload);
+                    this.rightRows = Some(rows);
+                    let scanner = AsOfPayloadScanner(right, sink.right);
+                    this.rightScanner = Some(scanner);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub func hasMoreData(): bool { return not this.fetchNextLeft or this.task.hasMore(); }
+
+    ## ScanLeft: the next chunk; the matches of rows with a NULL that needs a value are none.
+    safe func scanLeft() {
+        let me = this;
+        me.leftPayload.reset();
+        me.leftScanner.scanChunk(me.leftPayload);
+        me.task.advance();
+        me.leftKeys.reset();
+        me.leftExecutor.execute(me.leftPayload, me.leftKeys);
+        let count = me.leftPayload.count;
+        for (c in me.op.nullSensitive) {
+            let view = me.leftKeys.data[c].toUnifiedFormat(count);
+            if (view.validity.allValid()) {
+                continue;
+            }
+            var kept = 0;
+            for (i in 0..me.matchCount) {
+                let row = me.leftMatches.get(i);
+                if (view.isValid(row)) {
+                    me.leftMatches.set(kept, row);
+                    kept = kept + 1;
+                }
+            }
+            me.matchCount = kept;
+        }
+    }
+
+    ## ResolveJoin: looks for the last row of the right side that is before each of the next chunk of the left one.
+    safe func findMatches() {
+        let me = this;
+        me.matchCount = 0;
+        if (me.rightRows == None) {
+            return;
+        }
+        let right = me.rightRows!;
+        let left = me.leftRows;
+        repin(left);
+        repin(right);
+        let rightCount = me.rightRun!.count();
+        let first = me.leftScanner.next;
+        for (i in 0..me.leftScanner.nextSize()) {
+            let key = left.at(first + i);
+            if (not isKeyBefore(right.at(me.rightPosition), key, me.sortKeyType, me.strict)) {
+                continue;
+            }
+            # ever bigger steps, so that few blocks are read, and then a binary search
+            var bound = 1;
+            let begin = me.rightPosition;
+            while (begin + bound < rightCount
+                and isKeyBefore(right.at(begin + bound), key, me.sortKeyType, me.strict)) {
+                bound = bound * 2;
+            }
+            var low = begin + bound / 2;
+            var high = if (begin + bound < rightCount) { begin + bound } else { rightCount };
+            while (low < high) {
+                let middle = low + (high - low) / 2;
+                if (isKeyBefore(right.at(middle), key, me.sortKeyType, me.strict)) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            me.rightPosition = low - 1;
+            if (not me.prefix.isSame(key, right.at(me.rightPosition))) {
+                continue;
+            }
+            me.matches.set(i, me.rightPosition);
+            me.leftMatches.set(me.matchCount, i);
+            me.matchCount = me.matchCount + 1;
+        }
+    }
+
+    ## ResolveSimpleJoin
+    func resolveSimple(chunk: DataChunk) {
+        this.findMatches();
+        this.scanLeft();
+        let found = MatchFlags(STANDARD_VECTOR_SIZE);
+        found.clear();
+        for (i in 0..this.matchCount) {
+            found.set(this.leftMatches.get(i));
+        }
+        putMatchedRows(this.leftPayload, chunk, found, this.op.joinType == JOIN_TYPE_SEMI);
+    }
+
+    ## The rows of the right side for the matches.
+    func collectRight() {
+        this.rightInput.reset();
+        if (this.matchCount == 0) {
+            return;
+        }
+        let scanner = this.rightScanner!;
+        var count = 0;
+        for (i in 0..this.matchCount) {
+            let row = this.matches.get(this.leftMatches.get(i));
+            if (row >= scanner.next) {
+                if (count > 0) {
+                    this.rightInput.appendSelected(this.rightPayload, false, this.rightMatches, count);
+                    count = 0;
+                }
+                this.rightPayload.reset();
+                scanner.seekRow(row);
+                scanner.scanChunk(this.rightPayload);
+            }
+            this.rightMatches.set(count, row - scanner.base);
+            count = count + 1;
+        }
+        this.rightInput.appendSelected(this.rightPayload, false, this.rightMatches, count);
+    }
+
+    ## ResolveComplexJoin
+    safe func resolveComplex(chunk: DataChunk) {
+        let me = this;
+        me.findMatches();
+        me.scanLeft();
+        me.collectRight();
+        let count = me.matchCount;
+        chunk.sliceOf(me.leftPayload, me.leftMatches, count);
+        let width = me.leftPayload.columnCount();
+        for (i in 0..me.op.rightColumns.length()) {
+            let column = me.rightInput.data[me.op.rightColumns[i]];
+            chunk.data[width + i].reference(column);
+        }
+        chunk.setCardinality(count);
+        me.leftOuter.reset();
+        for (i in 0..count) {
+            let row = me.leftMatches.get(i);
+            me.leftOuter.setMatch(row);
+            me.group.rightOuter.setMatch(me.matches.get(row));
+        }
+        # those without a match come after
+        me.fetchNextLeft = not me.leftOuter.enabled;
+    }
+
+    pub safe func getData(chunk: DataChunk) {
+        let me = this;
+        if (not me.fetchNextLeft) {
+            me.fetchNextLeft = true;
+            me.leftOuter.putUnmatched(me.leftPayload, chunk);
+            me.leftOuter.reset();
+            return;
+        }
+        if (not me.task.hasMore()) {
+            return;
+        }
+        let kind = me.op.joinType;
+        if (kind == JOIN_TYPE_SEMI or kind == JOIN_TYPE_ANTI) {
+            me.resolveSimple(chunk);
+        } else if (kind == JOIN_TYPE_LEFT or kind == JOIN_TYPE_INNER or kind == JOIN_TYPE_RIGHT
+            or kind == JOIN_TYPE_OUTER) {
+            me.resolveComplex(chunk);
+        } else {
+            throw NotImplementedException("Unimplemented type for as-of join!");
+        }
+    }
+}
+
+class AsOfLocalSource : LocalSourceState {
+    let source: AsOfGlobalSource;
+    var task: AsOfSourceTask? = None;
+    var probe: AsOfProbe? = None;
+    ## For the rows of the right side without a match
+    var rightScanner: AsOfPayloadScanner? = None;
+    let rightChunk: DataChunk;
+
+    pub func constructor(source: AsOfGlobalSource) {
+        super();
+        this.source = source;
+        this.rightChunk = DataChunk();
+        this.rightChunk.initialize(source.op.children[1].types);
+    }
+
+    pub func taskFinished(): bool {
+        match (this.probe) {
+            Some(probe) => { return not probe.hasMoreData(); }
+            None => {}
+        }
+        match (this.task) {
+            Some(task) => { return not task.hasMore(); }
+            None => { return true; }
+        }
+    }
+
+    ## TryAssignTask. What comes after the join may still use the buffers, so a task is only done when the next one is
+    ## asked for.
+    pub safe func assignTask(): bool {
+        let me = this;
+        let last = me.task;
+        match (last) {
+            Some(task) => {
+                let group = me.source.groups[task.group];
+                group.completeTask(task.stage);
+            }
+            None => {}
+        }
+        me.probe = None;
+        me.rightScanner = None;
+        let next = me.source.takeTask(last);
+        me.task = next;
+        match (next) {
+            Some(task) => {
+                if (task.stage == STAGE_LEFT) {
+                    let probe = AsOfProbe(me.source, task);
+                    me.probe = Some(probe);
+                } else if (task.stage == STAGE_RIGHT) {
+                    let group = me.source.groups[task.group];
+                    let scanner = AsOfPayloadScanner(group.right!, me.source.sink.right);
+                    scanner.seekBlock(task.begin);
+                    me.rightScanner = Some(scanner);
+                }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub func executeTask(chunk: DataChunk) {
+        let task = this.task!;
+        let stage = task.stage;
+        if (stage == STAGE_LEFT) {
+            let probe = this.probe!;
+            while (probe.hasMoreData()) {
+                probe.getData(chunk);
+                if (chunk.count > 0) {
+                    return;
+                }
+            }
+            return;
+        }
+        if (stage == STAGE_RIGHT) {
+            this.putUnmatchedRight(task, chunk);
+            return;
+        }
+        let source = this.source;
+        let group = source.groups[task.group];
+        if (stage == STAGE_GET) {
+            if (group.rightChunks > 0) {
+                this.takeRun(group, task.group, false);
+            }
+            if (group.leftChunks > 0) {
+                this.takeRun(group, task.group, true);
+            }
+        } else {
+            let isLeft = task.begin < group.leftChunks;
+            let strategy = source.sink.strategy(isLeft);
+            if (stage == STAGE_SORT) {
+                let sink = source.sink.sinkOf(isLeft);
+                strategy.sortColumnData(task.group, sink);
+            } else if (stage == STAGE_MATERIALIZE) {
+                let rows = source.sourceOf(isLeft);
+                strategy.materializeSortedRun(task.group, rows);
+            }
+        }
+        task.close();
+    }
+
+    func takeRun(group: AsOfHashGroup, index: int, isLeft: bool) {
+        let strategy = this.source.sink.strategy(isLeft);
+        let rows = this.source.sourceOf(isLeft);
+        let run = strategy.sortedRun(index, rows);
+        group.setRun(isLeft, run);
+    }
+
+    ## ExecuteRightTask
+    func putUnmatchedRight(task: AsOfSourceTask, chunk: DataChunk) {
+        let op = this.source.op;
+        let scanner = this.rightScanner!;
+        let marker = this.source.groups[task.group].rightOuter;
+        let rows = this.rightChunk;
+        while (task.hasMore()) {
+            rows.reset();
+            scanner.scanChunk(rows);
+            task.advance();
+            let unmatched = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            var count = 0;
+            for (i in 0..rows.count) {
+                if (not marker.isMatch(scanner.base + i)) {
+                    unmatched.set(count, i);
+                    count = count + 1;
+                }
+            }
+            if (count == 0) {
+                continue;
+            }
+            let width = op.children[0].types.length();
+            setColumnsNull(chunk, 0, width);
+            for (i in 0..op.rightColumns.length()) {
+                let target = chunk.data[width + i];
+                target.reference(rows.data[op.rightColumns[i]]);
+                target.slice(unmatched, count);
+            }
+            chunk.setCardinality(count);
+            return;
+        }
+    }
+}
+
+# ---- the operator
+
+pub class PhysicalAsOfJoin : PhysicalComparisonJoin {
+    let leftPartitions: list[Expression];
+    let rightPartitions: list[Expression];
+    let leftOrders: list[BoundOrderByNode];
+    let rightOrders: list[BoundOrderByNode];
+    ## The one condition that is a range
+    pub let comparison: int;
+    ## The keys that make a row of the left side match nothing when they are NULL. As upstream, whose numbers are those
+    ## of the orders and not of the conditions: 0, and 1 for the equalities after the inequality.
+    pub let nullSensitive: list[int];
+    ## The columns of the right side in the result
+    pub let rightColumns: list[int];
+
+    pub func constructor(types: list[LogicalType], left: PhysicalOperator, right: PhysicalOperator,
+        conditions: list[JoinCondition], joinType: int, rightProjection: list[int], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_ASOF_JOIN, types, conditions, joinType, estimatedCardinality, None);
+        var leftPartitions: list[Expression] = [];
+        var rightPartitions: list[Expression] = [];
+        var leftOrders: list[BoundOrderByNode] = [];
+        var rightOrders: list[BoundOrderByNode] = [];
+        var nullSensitive: list[int] = [];
+        var comparison = 0;
+        for (i in 0..this.conditions.length()) {
+            let condition = this.conditions[i];
+            let kind = condition.comparison;
+            let leftKey = condition.left;
+            let rightKey = condition.right;
+            if (kind == EXPRESSION_TYPE_COMPARE_EQUAL or kind == EXPRESSION_TYPE_COMPARE_NOT_DISTINCT_FROM) {
+                if (kind == EXPRESSION_TYPE_COMPARE_EQUAL) {
+                    nullSensitive.push(leftOrders.length());
+                }
+                leftPartitions.push(leftKey);
+                rightPartitions.push(rightKey);
+                continue;
+            }
+            let isGreater = kind == EXPRESSION_TYPE_COMPARE_GREATERTHAN
+                or kind == EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO;
+            if (not isGreater and kind != EXPRESSION_TYPE_COMPARE_LESSTHAN
+                and kind != EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO) {
+                throw NotImplementedException("Unsupported join condition for ASOF join");
+            }
+            nullSensitive.push(leftOrders.length());
+            # NULLs are the last, so that they can be ignored
+            let order = if (isGreater) { ORDER_TYPE_ASCENDING } else { ORDER_TYPE_DESCENDING };
+            let leftOrder = BoundOrderByNode(order, ORDER_BY_NULL_TYPE_NULLS_LAST, leftKey);
+            let rightOrder = BoundOrderByNode(order, ORDER_BY_NULL_TYPE_NULLS_LAST, rightKey);
+            leftOrders.push(leftOrder);
+            rightOrders.push(rightOrder);
+            comparison = kind;
+        }
+        this.leftPartitions = leftPartitions;
+        this.rightPartitions = rightPartitions;
+        this.leftOrders = leftOrders;
+        this.rightOrders = rightOrders;
+        this.nullSensitive = nullSensitive;
+        this.comparison = comparison;
+        this.addChild(left);
+        this.addChild(right);
+        var rightColumns = rightProjection;
+        if (rightColumns.length() == 0) {
+            for (i in 0..right.types.length()) {
+                rightColumns.push(i);
+            }
+        }
+        this.rightColumns = rightColumns;
+    }
+
+    # ---- sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let left = this.children[0];
+        let right = this.children[1];
+        let leftSort = sortStrategyFor(context, this.leftPartitions, this.leftOrders, left.types, [],
+            left.estimatedCardinality, true);
+        let rightSort = sortStrategyFor(context, this.rightPartitions, this.rightOrders, right.types, [],
+            right.estimatedCardinality, true);
+        return AsOfGlobalSink(context, leftSort, rightSort);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let kept = this.sinkState();
+        let all: AsOfGlobalSink = kept as AsOfGlobalSink;
+        let strategy = all.strategy(not all.isRight);
+        let rows = strategy.makeLocalSink(context.client);
+        return AsOfLocalSink(rows);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: AsOfGlobalSink = input.globalState as AsOfGlobalSink;
+        let local: AsOfLocalSink = input.localState as AsOfLocalSink;
+        let strategy = all.strategy(not all.isRight);
+        let rows = all.sinkOf(not all.isRight);
+        strategy.sink(chunk, rows, local.rows);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: AsOfGlobalSink = input.globalState as AsOfGlobalSink;
+        let local: AsOfLocalSink = input.localState as AsOfLocalSink;
+        let strategy = all.strategy(not all.isRight);
+        let rows = all.sinkOf(not all.isRight);
+        strategy.combine(rows, local.rows);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: AsOfGlobalSink = state as AsOfGlobalSink;
+        let isRight = all.isRight;
+        let strategy = all.strategy(not isRight);
+        let rows = all.sinkOf(not isRight);
+        if (isRight) {
+            # the left side gets as many groups
+            strategy.synchronize(rows, all.leftSink);
+        }
+        all.startLeft();
+        return strategy.finishSink(rows);
+    }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int { return OPERATOR_RESULT_TYPE_FINISHED; }
+
+    # ---- source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: AsOfGlobalSink = kept as AsOfGlobalSink;
+        return AsOfGlobalSource(this, all);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let source: AsOfGlobalSource = globalState as AsOfGlobalSource;
+        return AsOfLocalSource(source);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let source: AsOfGlobalSource = input.globalState as AsOfGlobalSource;
+        let local: AsOfLocalSource = input.localState as AsOfLocalSource;
+        while (source.hasUnfinishedTasks() and chunk.count == 0) {
+            if (not local.taskFinished() or local.assignTask()) {
+                var isDone = false;
+                try {
+                    local.executeTask(chunk);
+                    isDone = true;
+                } finally {
+                    if (not isDone) {
+                        source.stop();
+                    }
+                }
+                continue;
+            }
+            source.acquire();
+            let hasMore = source.hasMoreTasks();
+            var blocked = 0;
+            if (hasMore) {
+                # there are more, but not yet
+                blocked = source.blockSource(input.interrupt);
+            } else {
+                source.unblockTasks();
+            }
+            source.release();
+            if (hasMore) {
+                return blocked;
+            }
+            break;
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func buildPipelines(current: Pipeline, metaPipeline: MetaPipeline) {
+        if (metaPipeline.isRecursiveCte) {
+            throw NotImplementedException("AsOf joins are not supported in recursive CTEs yet");
+        }
+        this.setOperatorState(None);
+        this.setSinkState(None);
+        current.setSource(this);
+        # both sides are pipelines of one meta-pipeline, the right one first, which the join planner expects
+        let below = metaPipeline.createChildMetaPipeline(current, this);
+        let rightPipeline = below.basePipeline();
+        let right = this.children[1];
+        right.buildPipelines(rightPipeline, below);
+        let leftPipeline = below.createPipeline();
+        let left = this.children[0];
+        left.buildPipelines(leftPipeline, below);
+        below.addFinishEvent(leftPipeline);
+    }
+}

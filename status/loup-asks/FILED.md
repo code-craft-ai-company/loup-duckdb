@@ -19,6 +19,7 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A11-native-processes.md | (not filed) | drafted 2026-12-20: native `io.proc` in Lite, processes on Helios; the lead files it |
 | A13-program-size.md | (not filed) | drafted 2026-12-22: a release with the fix of loup#2607 (large programs do not compile); the lead files it |
 | A14-atomic-collection-release.md | (not filed) | drafted 2026-12-24: releases of shared lists that lose counts between threads; the lead files it |
+| A15-field-called-as-function.md | (not filed) | drafted 2026-12-24: calling a field as a function passes the check and crashes natively; the lead files it |
 
 The user decided on 2026-12-20 that loup-duckdb does not contribute code to the loup repository: A6-A10 ask Loup
 to build what M-16-23 had left to us.

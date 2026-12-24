@@ -1,0 +1,189 @@
+@mode(host.dual)
+
+# ROW_NUMBER and NTILE.
+# Upstream: src/function/window/window_rownumber_function.cpp,
+# src/include/duckdb/function/window/window_rownumber_function.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (flatSetNull, Vector);
+from execution.merge_sort_tree import (RunCounter);
+from function.window.window_boundaries_state import (WindowInput);
+from function.window.window_collection import (WindowCollection);
+from function.window.window_executor import (WindowExecutor, WindowExecutorGlobal, WindowExecutorLocal);
+from function.window.window_merge_sort_tree import (WindowMergeSortTreeLocal);
+from function.window.window_shared_expressions import (WindowSharedExpressions);
+from function.window.window_token_tree import (WindowTokenTree);
+from os.memory import (load64, store64);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression.bound_window_expression import (BoundWindowExpression, sharedOrders);
+
+## Whether ORDER BY arguments need a sort of their own: not if the partitions are sorted like that.
+pub func needsOwnOrder(context: ClientContextBase, call: BoundWindowExpression): bool {
+    return not context.enableOptimizer() or sharedOrders(call.orders, call.argOrders) != call.argOrders.length();
+}
+
+## The columns with the values of ORDER BY arguments.
+pub func registerOrders(orders: list[BoundOrderByNode], columns: WindowSharedExpressions): list[int] {
+    var out: list[int] = [];
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        out.push(columns.registerSink(Some(order.expression)));
+    }
+    return out;
+}
+
+## WindowRowNumberGlobalState and WindowPeerGlobalState: functions whose ORDER BY arguments make a token tree.
+pub class TokenGlobal : WindowExecutorGlobal {
+    ## With ORDER BY arguments the frame counts, else the partition.
+    pub let usesFrame: bool;
+    pub var tree: WindowTokenTree? = None;
+
+    pub func constructor(context: ClientContextBase, call: BoundWindowExpression, orderIndexes: list[int], count: int,
+        partitionMask: ValidityMask, orderMask: ValidityMask, isUnique: bool) {
+        super(count, partitionMask, orderMask);
+        this.usesFrame = orderIndexes.length() > 0;
+        if (orderIndexes.length() > 0 and needsOwnOrder(context, call)) {
+            let tree = WindowTokenTree(context, call.argOrders, orderIndexes, count, isUnique);
+            this.tree = Some(tree);
+        }
+    }
+}
+
+pub class TokenLocal : WindowExecutorLocal {
+    pub var tree: WindowMergeSortTreeLocal? = None;
+    pub let counter: RunCounter;
+
+    pub func constructor(all: TokenGlobal, call: BoundWindowExpression) {
+        super(all, call);
+        this.counter = RunCounter();
+        match (all.tree) {
+            Some(tree) => {
+                let made = tree.makeLocal();
+                this.tree = Some(made);
+            }
+            None => {}
+        }
+    }
+}
+
+## A function with a token tree for its ORDER BY arguments.
+pub abstract class TokenExecutor : WindowExecutor {
+    pub let orderIndexes: list[int];
+
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) {
+        super(call, columns);
+        this.orderIndexes = registerOrders(call.argOrders, columns);
+    }
+
+    pub override func sink(sinkChunk: DataChunk, collected: DataChunk, row: int, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        let mine: TokenLocal = local as TokenLocal;
+        match (mine.tree) {
+            Some(tree) => { tree.sink(sinkChunk, row, None, 0); }
+            None => {}
+        }
+    }
+
+    pub override func finish(collection: WindowCollection, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.prepareRange(collection, local);
+        let mine: TokenLocal = local as TokenLocal;
+        match (mine.tree) {
+            Some(tree) => { tree.finish(); }
+            None => {}
+        }
+    }
+}
+
+pub class WindowRowNumberExecutor : TokenExecutor {
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) { super(call, columns); }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int, partitionMask: ValidityMask,
+        orderMask: ValidityMask): WindowExecutorGlobal {
+        # rows that compare equal have different numbers
+        return TokenGlobal(context, this.call, this.orderIndexes, count, partitionMask, orderMask, true);
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowExecutorGlobal): WindowExecutorLocal {
+        let mine: TokenGlobal = all as TokenGlobal;
+        return TokenLocal(mine, this.call);
+    }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: TokenGlobal = all as TokenGlobal;
+        let mine: TokenLocal = local as TokenLocal;
+        let bounds = local.bounds;
+        let out = result.data;
+        match (state.tree) {
+            Some(tree) => {
+                for (i in 0..count) {
+                    let begin = load64(bounds.frameBegin + i * 8);
+                    let end = load64(bounds.frameEnd + i * 8);
+                    store64(out + i * 8, tree.rank(begin, end, row + i, mine.counter));
+                }
+            }
+            None => {
+                let begins = if (state.usesFrame) { bounds.frameBegin } else { bounds.partitionBegin };
+                for (i in 0..count) {
+                    store64(out + i * 8, row + i - load64(begins + i * 8) + 1);
+                }
+            }
+        }
+    }
+}
+
+pub class WindowNtileExecutor : WindowRowNumberExecutor {
+    let numberIndex: int;
+
+    pub func constructor(call: BoundWindowExpression, columns: WindowSharedExpressions) {
+        super(call, columns);
+        let number = call.children[0];
+        this.numberIndex = columns.registerEvaluate(Some(number));
+    }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let state: TokenGlobal = all as TokenGlobal;
+        let mine: TokenLocal = local as TokenLocal;
+        let bounds = local.bounds;
+        let begins = if (state.usesFrame) { bounds.frameBegin } else { bounds.partitionBegin };
+        let ends = if (state.usesFrame) { bounds.frameEnd } else { bounds.partitionEnd };
+        let numbers = WindowInput(arguments, this.numberIndex);
+        let out = result.data;
+        for (i in 0..count) {
+            if (numbers.cellIsNull(i)) {
+                flatSetNull(result, i);
+                continue;
+            }
+            var tiles = numbers.integer(i);
+            if (tiles < 1) {
+                throw InvalidInputException("Argument for ntile must be greater than zero");
+            }
+            let begin = load64(begins + i * 8);
+            let end = load64(ends + i * 8);
+            let total = end - begin;
+            if (tiles > total) {
+                # every row is a tile
+                tiles = total;
+            }
+            if (tiles == 0) {
+                throw InternalException("NTILE for a row outside of its frame");
+            }
+            let size = total / tiles;
+            var place = row + i - begin;
+            match (state.tree) {
+                Some(tree) => { place = tree.rank(begin, end, row + i, mine.counter) - 1; }
+                None => {}
+            }
+            # the first tiles are one row larger
+            let large = total - tiles * size;
+            let small = large * (size + 1);
+            store64(out + i * 8, if (place < small) { 1 + place / (size + 1) }
+                else { 1 + large + (place - small) / size });
+        }
+    }
+}

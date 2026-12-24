@@ -1,0 +1,680 @@
+@mode(host.dual)
+
+# Window functions that need no more than the rows so far, and a few of the next ones.
+# Upstream: src/execution/operator/aggregate/physical_streaming_window.cpp,
+# src/include/duckdb/execution/operator/aggregate/physical_streaming_window.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (ORDER_PRESERVATION_TYPE_FIXED_ORDER, PHYSICAL_OPERATOR_TYPE_STREAMING_WINDOW,
+    OPERATOR_FINALIZE_RESULT_TYPE_FINISHED, OPERATOR_FINALIZE_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT, OPERATOR_RESULT_TYPE_NEED_MORE_INPUT);
+from common.enum_util import (EXPRESSION_TYPE_WINDOW_AGGREGATE,
+    EXPRESSION_TYPE_WINDOW_FIRST_VALUE, EXPRESSION_TYPE_WINDOW_LAG, EXPRESSION_TYPE_WINDOW_LAST_VALUE,
+    EXPRESSION_TYPE_WINDOW_LEAD, EXPRESSION_TYPE_WINDOW_PERCENT_RANK, EXPRESSION_TYPE_WINDOW_RANK,
+    EXPRESSION_TYPE_WINDOW_RANK_DENSE, EXPRESSION_TYPE_WINDOW_ROW_NUMBER, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_POINTER, WINDOW_BOUNDARY_CURRENT_ROW_ROWS,
+    WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_EXCLUDE_MODE_NO_OTHER);
+from common.enums.vector_type import (VECTOR_TYPE_FLAT_VECTOR);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.value import (integerValue, realValue, nullValue, Value);
+from common.types.vector import (constantIsNull, copyAll, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.aggregate_hashtable import (GroupedAggregateHashTable);
+from execution.expression_executor import (evaluateScalar, executorOf, ExpressionExecutor);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from execution.operator.aggregate.physical_window import (windowCallAt, windowNames);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator);
+from execution.physical_operator_states import (GlobalOperatorState, OperatorState);
+from function.aggregate_state import (constantState, StateFunctions);
+from function.cast.value_cast import (tryCastValue);
+from function.window.window_aggregator import (windowAggregateOf);
+from os.memory import (store64);
+from planner.expression import (Expression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from storage.arena_allocator import (ArenaAllocator);
+
+## AggregateState: a running total.
+class StreamingAggregate {
+    let call: BoundWindowExpression;
+    let functions: StateFunctions;
+    let arena: ArenaAllocator;
+    let memory: AllocatedData;
+    let states: Vector;
+    let arguments: ExpressionExecutor;
+    let filter: ExpressionExecutor;
+    let passed: SelectionVector;
+    let rest: SelectionVector;
+    let chunk: DataChunk;
+    ## One row of the arguments.
+    let row: DataChunk;
+    ## The rows so far, for COUNT(*).
+    var rowCount: int = 0;
+    let distinct: GroupedAggregateHashTable?;
+    let distinctRows: DataChunk;
+    let addresses: Vector;
+    let fresh: SelectionVector;
+
+    pub func constructor(context: ClientContextBase, call: BoundWindowExpression) {
+        this.call = call;
+        let function = windowAggregateOf(call);
+        let body = function.body;
+        this.functions = body.functions(call.bindInfo);
+        this.arena = ArenaAllocator(defaultAllocator());
+        this.memory = defaultAllocator().newData(body.stateSize + 8);
+        this.functions.initialize(this.memory.address);
+        this.states = constantState(this.memory.address);
+        # a constant vector of states would give a constant result
+        this.states.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        this.arguments = executorOf(call.children, Some(context));
+        let filter = ExpressionExecutor(Some(context));
+        match (call.filterExpr) {
+            Some(expression) => { filter.addExpression(expression); }
+            None => {}
+        }
+        this.filter = filter;
+        this.passed = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.rest = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        var types: list[LogicalType] = [];
+        for (i in 0..call.children.length()) {
+            let child = call.children[i];
+            types.push(child.returnType);
+        }
+        this.chunk = DataChunk();
+        this.row = DataChunk();
+        this.distinctRows = DataChunk();
+        if (types.length() > 0) {
+            this.chunk.initialize(types);
+            this.row.initializeEmpty(types);
+            this.distinctRows.initializeEmpty(types);
+        }
+        var distinct: GroupedAggregateHashTable? = None;
+        if (call.distinct) {
+            let noTypes: list[LogicalType] = [];
+            let noAggregates: list[AggregateObject] = [];
+            let table = GroupedAggregateHashTable(context, types, noTypes, noAggregates);
+            distinct = Some(table);
+        }
+        this.distinct = distinct;
+        this.addresses = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        this.fresh = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    pub safe func execute(input: DataChunk, result: Vector) {
+        let me = this;
+        let count = input.count;
+        let mask = ValidityMask();
+        let hasFilter = me.call.filterExpr != None;
+        var passedCount = count;
+        if (hasFilter) {
+            let all = SelectionVector();
+            passedCount = me.filter.selectExpression(input, me.passed, me.rest, all, count);
+            if (passedCount < count) {
+                mask.initialize(count);
+                mask.setAllInvalid(count);
+                for (i in 0..passedCount) {
+                    mask.setValid(me.passed.get(i));
+                }
+            }
+        }
+        if (me.call.children.length() == 0) {
+            # COUNT(*)
+            for (i in 0..count) {
+                if (mask.rowIsValid(i)) {
+                    me.rowCount = me.rowCount + 1;
+                }
+                store64(result.data + i * 8, me.rowCount);
+            }
+            return;
+        }
+        me.chunk.reset();
+        me.arguments.execute(input, me.chunk);
+        me.chunk.flatten();
+        let distinctMask = ValidityMask();
+        match (me.distinct) {
+            Some(table) => { me.findDistinct(table, distinctMask, hasFilter, passedCount, count); }
+            None => {}
+        }
+        let data = AggregateInput(me.arena);
+        let columns = me.row.data;
+        for (i in 0..count) {
+            if (mask.rowIsValid(i) and distinctMask.rowIsValid(i)) {
+                for (c in 0..columns.length()) {
+                    let column = me.chunk.data[c];
+                    columns[c].sliceRange(column, i, i + 1);
+                }
+                me.functions.update(columns, 0, columns.length(), me.states, data, 1);
+            }
+            me.functions.finish(me.states, data, result, 1, i);
+        }
+    }
+
+    ## Which rows have values that were not there before.
+    safe func findDistinct(table: GroupedAggregateHashTable, target: ValidityMask, hasFilter: bool, passedCount: int,
+        count: int) {
+        let me = this;
+        me.distinctRows.reference(me.chunk);
+        if (hasFilter) {
+            me.distinctRows.slice(me.passed, passedCount);
+            me.distinctRows.setCardinality(passedCount);
+        }
+        var found = 0;
+        if (passedCount > 0) {
+            found = table.findOrCreateGroups(me.distinctRows, me.addresses, me.fresh);
+        }
+        if (found < passedCount) {
+            let mask = target;
+            mask.initialize(count);
+            mask.setAllInvalid(count);
+            for (i in 0..found) {
+                let place = me.fresh.get(i);
+                mask.setValid(if (hasFilter) { me.passed.get(place) } else { place });
+            }
+        }
+    }
+}
+
+const MAX_BUFFER: int = 2048;
+
+func isConstantExpression(expression: Expression): bool {
+    return not expression.hasParameter() and expression.isFoldable();
+}
+
+## ComputeOffset: how many rows back, negative for LEAD; None if this is not known or too many.
+func offsetOf(context: ClientContextBase, call: BoundWindowExpression): int? {
+    var offset = 1;
+    match (call.offsetExpr) {
+        Some(expression) => {
+            if (not isConstantExpression(expression)) {
+                return None;
+            }
+            let value = evaluateScalar(expression, Some(context));
+            if (value.isNull) {
+                return None;
+            }
+            match (tryCastValue(value, LogicalType(LOGICAL_TYPE_ID_BIGINT))) {
+                Some(number) => { offset = number.number; }
+                None => { return None; }
+            }
+        }
+        None => {}
+    }
+    if (offset <= -MAX_BUFFER or offset >= MAX_BUFFER) {
+        return None;
+    }
+    return Some(if (call.exprType == EXPRESSION_TYPE_WINDOW_LEAD) { -offset } else { offset });
+}
+
+## ComputeDefault
+func leadLagDefault(context: ClientContextBase, call: BoundWindowExpression): Value? {
+    match (call.defaultExpr) {
+        Some(expression) => {
+            if (not isConstantExpression(expression)) {
+                return None;
+            }
+            let value = evaluateScalar(expression, Some(context));
+            return tryCastValue(value, call.returnType);
+        }
+        None => {
+            let nothing = nullValue(call.returnType);
+            return Some(nothing);
+        }
+    }
+}
+
+## LeadLagState
+class StreamingLeadLag {
+    let executor: ExpressionExecutor;
+    pub let offset: int;
+    let buffered: int;
+    ## For LAG the last values, for LEAD the default.
+    let previous: Vector;
+    let spare: Vector;
+    let current: DataChunk;
+
+    pub func constructor(context: ClientContextBase, call: BoundWindowExpression) {
+        let argument = call.children[0];
+        let arguments: list[Expression] = [argument];
+        this.executor = executorOf(arguments, Some(context));
+        var offset = 1;
+        match (offsetOf(context, call)) {
+            Some(known) => { offset = known; }
+            None => {}
+        }
+        this.offset = offset;
+        let buffered = if (offset < 0) { -offset } else { offset };
+        this.buffered = buffered;
+        let previous = Vector(call.returnType);
+        match (leadLagDefault(context, call)) {
+            Some(value) => {
+                previous.referenceValue(value);
+                previous.flatten(buffered);
+            }
+            None => {}
+        }
+        this.previous = previous;
+        this.spare = Vector(call.returnType);
+        this.current = DataChunk();
+        let types: list[LogicalType] = [call.returnType];
+        # as many as may be delayed
+        this.current.initialize(types, buffered + STANDARD_VECTOR_SIZE);
+    }
+
+    pub func execute(input: DataChunk, delayed: DataChunk, result: Vector) {
+        if (this.offset >= 0) {
+            this.executeLag(input, result);
+        } else {
+            this.executeLead(input, delayed, result);
+        }
+    }
+
+    func executeLag(input: DataChunk, result: Vector) {
+        this.current.reset();
+        this.executor.execute(input, this.current);
+        let current = this.current.data[0];
+        let count = input.count;
+        let buffered = this.buffered;
+        copyAll(this.previous, result, if (buffered < count) { buffered } else { count }, 0, 0);
+        if (count < buffered) {
+            # what is kept moves down
+            let kept = buffered - count;
+            clearValidity(this.spare);
+            copyAll(this.previous, this.spare, buffered, count, 0);
+            clearValidity(this.previous);
+            copyAll(this.spare, this.previous, kept, 0, 0);
+            copyAll(current, this.previous, count, 0, kept);
+        } else {
+            copyAll(current, result, count - buffered, 0, buffered);
+            clearValidity(this.previous);
+            copyAll(current, this.previous, count, count - buffered, 0);
+        }
+    }
+
+    ## The input and then what is delayed are the rows whose values are asked for.
+    func executeLead(input: DataChunk, delayed: DataChunk, result: Vector) {
+        let count = input.count;
+        var filled = 0;
+        var from_ = this.buffered;
+        if (from_ < count) {
+            this.current.reset();
+            this.executor.execute(input, this.current);
+            let current = this.current.data[0];
+            copyAll(current, result, count, from_, 0);
+            filled = count - from_;
+            from_ = count;
+        }
+        if (from_ < count + delayed.count) {
+            this.current.reset();
+            this.executor.execute(delayed, this.current);
+            let current = this.current.data[0];
+            let first = from_ - count;
+            var end = first + (count - filled);
+            if (end > delayed.count) {
+                end = delayed.count;
+            }
+            copyAll(current, result, end, first, filled);
+            filled = filled + end - first;
+        }
+        if (filled < count) {
+            copyAll(this.previous, result, count - filled, 0, filled);
+        }
+    }
+}
+
+func clearValidity(v: Vector) {
+    let mask = v.validity;
+    safe {
+        mask.reset(STANDARD_VECTOR_SIZE);
+    }
+}
+
+## StreamingWindowGlobalState and StreamingWindowState: one thread has all rows.
+class StreamingWindowState : GlobalOperatorState {
+    pub var rowNumber: int = 1;
+    pub var isInitialized: bool = false;
+    ## The values that the first row determines.
+    pub var constants: list[Vector?] = [];
+    pub var aggregates: list[StreamingAggregate?] = [];
+    pub var leadLags: list[StreamingLeadLag?] = [];
+    ## How many rows LEAD looks ahead.
+    pub var leadCount: int = 0;
+    pub let delayed: DataChunk;
+    pub let shifted: DataChunk;
+
+    pub func constructor() {
+        super();
+        this.delayed = DataChunk();
+        this.shifted = DataChunk();
+    }
+
+    pub safe func initialize(context: ClientContextBase, input: DataChunk, selectList: list[Expression]) {
+        let me = this;
+        for (i in 0..selectList.length()) {
+            let call = windowCallAt(selectList, i);
+            let kind = call.exprType;
+            var constant: Vector? = None;
+            var aggregate: StreamingAggregate? = None;
+            var leadLag: StreamingLeadLag? = None;
+            if (kind == EXPRESSION_TYPE_WINDOW_AGGREGATE) {
+                let made = StreamingAggregate(context, call);
+                aggregate = Some(made);
+            } else if (kind == EXPRESSION_TYPE_WINDOW_FIRST_VALUE or kind == EXPRESSION_TYPE_WINDOW_LAST_VALUE) {
+                let value = firstValueOf(context, input, call);
+                constant = Some(constantVector(value));
+            } else if (kind == EXPRESSION_TYPE_WINDOW_PERCENT_RANK) {
+                constant = Some(constantVector(realValue(LogicalType(LOGICAL_TYPE_ID_DOUBLE), 0.0)));
+            } else if (kind == EXPRESSION_TYPE_WINDOW_RANK or kind == EXPRESSION_TYPE_WINDOW_RANK_DENSE) {
+                constant = Some(constantVector(integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), 1)));
+            } else if (kind == EXPRESSION_TYPE_WINDOW_LEAD or kind == EXPRESSION_TYPE_WINDOW_LAG) {
+                let made = StreamingLeadLag(context, call);
+                leadLag = Some(made);
+                if (-made.offset > me.leadCount) {
+                    me.leadCount = -made.offset;
+                }
+            }
+            me.constants.push(constant);
+            me.aggregates.push(aggregate);
+            me.leadLags.push(leadLag);
+        }
+        if (me.leadCount > 0) {
+            let types = input.getTypes();
+            me.delayed.initialize(types, me.leadCount + STANDARD_VECTOR_SIZE);
+            me.shifted.initialize(types, me.leadCount + STANDARD_VECTOR_SIZE);
+        }
+        me.isInitialized = true;
+    }
+
+    pub func constantAt(i: int): Vector {
+        match (this.constants[i]) {
+            Some(v) => { return v; }
+            None => { throw InternalException("A streaming window has no value of the first row"); }
+        }
+    }
+
+    pub safe func setConstant(i: int, value: Value) {
+        let me = this;
+        let made = constantVector(value);
+        me.constants[i] = Some(made);
+    }
+
+    pub safe func addRows(count: int) {
+        let me = this;
+        me.rowNumber = me.rowNumber + count;
+    }
+}
+
+func constantVector(value: Value): Vector {
+    let out = Vector(value.valueType);
+    out.referenceValue(value);
+    return out;
+}
+
+## GetFirstValue
+func firstValueOf(context: ClientContextBase, input: DataChunk, call: BoundWindowExpression): Value {
+    let values = argumentOf(context, input, call);
+    return values.getValue(0);
+}
+
+func argumentOf(context: ClientContextBase, input: DataChunk, call: BoundWindowExpression): Vector {
+    let argument = call.children[0];
+    let arguments: list[Expression] = [argument];
+    let executor = executorOf(arguments, Some(context));
+    let types: list[LogicalType] = [argument.returnType];
+    let out = DataChunk();
+    out.initialize(types, input.capacity);
+    executor.execute(input, out);
+    let values = out.data[0];
+    return values;
+}
+
+## PhysicalStreamingWindow::IsStreamingFunction
+pub func isStreamingFunction(context: ClientContextBase, call: BoundWindowExpression): bool {
+    if (call.partitions.length() > 0 or call.orders.length() > 0 or call.argOrders.length() > 0
+        or call.excludeClause != WINDOW_EXCLUDE_MODE_NO_OTHER) {
+        return false;
+    }
+    let kind = call.exprType;
+    let isRunning = call.start == WINDOW_BOUNDARY_UNBOUNDED_PRECEDING and call.end == WINDOW_BOUNDARY_CURRENT_ROW_ROWS;
+    if (kind == EXPRESSION_TYPE_WINDOW_AGGREGATE) {
+        # those with destructors, as quantile, are too slow for this
+        let function = windowAggregateOf(call);
+        return isRunning and not function.body.hasDestructor();
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_PERCENT_RANK or kind == EXPRESSION_TYPE_WINDOW_RANK
+        or kind == EXPRESSION_TYPE_WINDOW_RANK_DENSE or kind == EXPRESSION_TYPE_WINDOW_ROW_NUMBER) {
+        return true;
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_FIRST_VALUE) {
+        return not call.ignoreNulls or isRunning;
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_LAST_VALUE) {
+        return isRunning;
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_LAG or kind == EXPRESSION_TYPE_WINDOW_LEAD) {
+        return not call.ignoreNulls and leadLagDefault(context, call) != None and offsetOf(context, call) != None;
+    }
+    return false;
+}
+
+pub class PhysicalStreamingWindow : PhysicalOperator {
+    pub let selectList: list[Expression];
+
+    pub func constructor(types: list[LogicalType], selectList: list[Expression], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_STREAMING_WINDOW, types, estimatedCardinality);
+        this.selectList = selectList;
+    }
+
+    pub override func requiresFinalExecute(): bool { return true; }
+
+    pub override func operatorOrder(): int { return ORDER_PRESERVATION_TYPE_FIXED_ORDER; }
+
+    pub override func makeGlobalOperatorState(context: ClientContextBase): GlobalOperatorState {
+        return StreamingWindowState();
+    }
+
+    ## ExecuteFunctions
+    func computeFunctions(context: ClientContextBase, output: DataChunk, delayed: DataChunk,
+        state: StreamingWindowState) {
+        let count = output.count;
+        let width = output.columnCount() - this.selectList.length();
+        for (i in 0..this.selectList.length()) {
+            let call = windowCallAt(this.selectList, i);
+            let kind = call.exprType;
+            let result = output.data[width + i];
+            if (kind == EXPRESSION_TYPE_WINDOW_AGGREGATE) {
+                match (state.aggregates[i]) {
+                    Some(aggregate) => { aggregate.execute(output, result); }
+                    None => {}
+                }
+            } else if (kind == EXPRESSION_TYPE_WINDOW_FIRST_VALUE) {
+                this.computeFirst(context, call, output, result, state, i);
+            } else if (kind == EXPRESSION_TYPE_WINDOW_LAST_VALUE) {
+                this.computeLast(context, call, output, result, state, i);
+            } else if (kind == EXPRESSION_TYPE_WINDOW_ROW_NUMBER) {
+                for (k in 0..count) {
+                    store64(result.data + k * 8, state.rowNumber + k);
+                }
+            } else if (kind == EXPRESSION_TYPE_WINDOW_LAG or kind == EXPRESSION_TYPE_WINDOW_LEAD) {
+                match (state.leadLags[i]) {
+                    Some(leadLag) => { leadLag.execute(output, delayed, result); }
+                    None => {}
+                }
+            } else {
+                let constant = state.constantAt(i);
+                result.reference(constant);
+            }
+        }
+        state.addRows(count);
+    }
+
+    func computeFirst(context: ClientContextBase, call: BoundWindowExpression, output: DataChunk, result: Vector,
+        state: StreamingWindowState, i: int) {
+        let known = state.constantAt(i);
+        if (not call.ignoreNulls or not constantIsNull(known)) {
+            result.reference(known);
+            return;
+        }
+        # looks for the first value that is not NULL
+        let values = argumentOf(context, output, call);
+        let format = values.toUnifiedFormat(output.count);
+        var first = 0;
+        while (first < output.count and not format.isValid(first)) {
+            first = first + 1;
+        }
+        if (first == output.count) {
+            result.reference(known);
+            return;
+        }
+        state.setConstant(i, values.getValue(first));
+        let split = Vector(call.returnType);
+        let before = known.getValue(0);
+        split.setValue(0, before);
+        let found = values.getValue(first);
+        split.setValue(1, found);
+        let places = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        for (k in 0..output.count) {
+            places.set(k, if (k < first) { 0 } else { 1 });
+        }
+        result.reference(split);
+        result.slice(places, output.count);
+    }
+
+    func computeLast(context: ClientContextBase, call: BoundWindowExpression, output: DataChunk, result: Vector,
+        state: StreamingWindowState, i: int) {
+        let count = output.count;
+        let values = argumentOf(context, output, call);
+        if (not call.ignoreNulls) {
+            result.reference(values);
+            return;
+        }
+        if (count == 0) {
+            return;
+        }
+        let format = values.toUnifiedFormat(count);
+        if (format.validity.allValid()) {
+            copyAll(values, result, count, 0, 0);
+        } else {
+            let copied = Vector(call.returnType);
+            copyAll(values, copied, count, 0, 0);
+            if (not format.isValid(0)) {
+                let before = state.constantAt(i);
+                copyAll(before, copied, 1, 0, 0);
+            }
+            let places = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            var last = 0;
+            for (k in 0..count) {
+                if (format.isValid(k)) {
+                    last = k;
+                }
+                places.set(k, last);
+            }
+            result.reference(copied);
+            result.slice(places, count);
+        }
+        state.setConstant(i, result.getValue(count - 1));
+    }
+
+    ## ExecuteInput: gives the rows that LEAD knows enough about, and keeps the others.
+    func computeInput(context: ClientContextBase, input: DataChunk, output: DataChunk, state: StreamingWindowState) {
+        for (c in 0..input.columnCount()) {
+            let column = input.data[c];
+            output.data[c].reference(column);
+        }
+        let count = input.count - state.leadCount;
+        if (state.leadCount > 0) {
+            input.copyTo(state.delayed, count);
+        }
+        output.setCardinality(count);
+        this.computeFunctions(context, output, state.delayed, state);
+    }
+
+    ## ExecuteShifted: gives as many of the delayed rows as `output` has room for, and keeps the input.
+    func computeShifted(context: ClientContextBase, input: DataChunk, output: DataChunk, state: StreamingWindowState) {
+        let delayed = state.delayed;
+        let shifted = state.shifted;
+        let given = output.count;
+        let added = input.count;
+        let before = delayed.count;
+        shifted.reset();
+        delayed.copyTo(shifted);
+        delayed.reset();
+        for (c in 0..delayed.columnCount()) {
+            let column = shifted.data[c];
+            output.data[c].reference(column);
+            copyAll(column, delayed.data[c], before, given, 0);
+            let next = input.data[c];
+            copyAll(next, delayed.data[c], added, 0, before - given);
+        }
+        delayed.setCardinality(before - given + added);
+        this.computeFunctions(context, output, delayed, state);
+    }
+
+    ## ExecuteDelayed: gives all delayed rows.
+    func computeDelayed(context: ClientContextBase, input: DataChunk, output: DataChunk, state: StreamingWindowState) {
+        for (c in 0..state.delayed.columnCount()) {
+            let column = state.delayed.data[c];
+            output.data[c].reference(column);
+        }
+        output.setCardinality(state.delayed.count);
+        this.computeFunctions(context, output, input, state);
+    }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: StreamingWindowState = globalState as StreamingWindowState;
+        if (not own.isInitialized) {
+            own.initialize(context.client, input, this.selectList);
+        }
+        let delayed = own.delayed;
+        if (delayed.count == 0) {
+            # nobody refers to it any more
+            delayed.reset();
+        }
+        if (delayed.count < own.leadCount) {
+            # not enough for one row
+            delayed.append(input);
+            chunk.setCardinality(0);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (input.count < delayed.count) {
+            chunk.setCardinality(input.count);
+            this.computeShifted(context.client, input, chunk, own);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (delayed.count > 0) {
+            this.computeDelayed(context.client, input, chunk, own);
+            delayed.setCardinality(0);
+            return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+        }
+        this.computeInput(context.client, input, chunk, own);
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func finalExecute(context: ExecutionContext, chunk: DataChunk, globalState: GlobalOperatorState,
+        state: OperatorState): int {
+        let own: StreamingWindowState = globalState as StreamingWindowState;
+        if (own.isInitialized and own.leadCount > 0) {
+            let nothing = own.shifted;
+            nothing.reset();
+            if (chunk.capacity < own.delayed.count) {
+                chunk.setCardinality(chunk.capacity);
+                this.computeShifted(context.client, nothing, chunk, own);
+                return OPERATOR_FINALIZE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+            this.computeDelayed(context.client, nothing, chunk, own);
+        }
+        return OPERATOR_FINALIZE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Projections", windowNames(this.selectList));
+        return out;
+    }
+}

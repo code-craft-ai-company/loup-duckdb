@@ -95,6 +95,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   `return [];`), and no name returns a string in one class and something else in another. Abstract methods that return
   objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like
   `xs.slice(1, n).join(", ")` leak too: bind the result first (`status/loup-asks/repro-native-leaks.loup`).
+- `thing.kind()` where `kind` is a field and not a method passes `loup check` and crashes natively
+  (`status/loup-asks/A15-field-called-as-function.md`).
 - `import io.fs` in a native program makes others leak in the same way: each buffer manager that wrote temporary files
   leaves three objects (measured; without the import none). The engine uses `source/platform/` and never imports it;
   a test that spills reads its files with `textOfFile` of `tests/harness/row_samples.loup`.
@@ -152,6 +154,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.
   In `CTEInlining` the object was freed too early instead, and the next one took its place in the memory.
+- So does a `var` of an object that a loop or an arm of a `match` assigns again (`low = value;`), and a method called on
+  a list that a call returns (`plan.sources().length()`): both kept whole plans alive. Bind the list with `let`; return
+  the choice from a function.
 - `out = f(out);`, where `f` returns its parameter on one path and on another a `let` of an inner block, leaks the
   object natively, once for each call: `let next = f(out); out = next;` (small program, E08.3).
 - `let current = found ?? Thing(x);` with an object that is made there ends the program natively once `current` goes

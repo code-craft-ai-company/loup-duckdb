@@ -1,0 +1,1147 @@
+@mode(host.dual)
+
+# The first rows of each partition, found with row_number() and a filter on it, come from an aggregate instead: min,
+# max, arg_min or arg_max, with the number of rows if there are several.
+# Upstream: src/optimizer/topn_window_elimination.cpp, src/include/duckdb/optimizer/topn_window_elimination.hpp.
+# The question whether the extension core_functions is loaded is not asked: it always is.
+
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN, LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_GET,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE, LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, EXPRESSION_CLASS_BOUND_COLUMN_REF,
+    EXPRESSION_TYPE_BOUND_COLUMN_REF, EXPRESSION_TYPE_COMPARE_EQUAL, EXPRESSION_TYPE_COMPARE_LESSTHAN,
+    EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO, EXPRESSION_TYPE_VALUE_CONSTANT, EXPRESSION_TYPE_WINDOW_ROW_NUMBER,
+    JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_SEMI, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_INTEGER,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.exception import (InternalException);
+from common.types.logical_type import (LogicalType, nestedChildType, structInfo);
+from common.types.value import (booleanValue, integerValue, varcharValue);
+from function.aggregate.minmax_n_helpers import (MIN_MAX_N_MAX_VALUE);
+from function.function_binder import (FunctionBinder);
+from optimizer.base_column_pruner import (BaseColumnPruner, ExpressionSlot);
+from optimizer.column_binding_replacer import (ColumnBindingReplacer);
+from optimizer.late_materialization import (bindingsAt, placesOfRowIds, rowIdReferences, rowIdsOf);
+from optimizer.optimizer_state import (OptimizerState);
+from optimizer.remove_unused_columns import (removeUnusedColumns);
+from planner.binder_base import (BinderBase);
+from planner.column_binding import (ColumnBinding);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
+from planner.expression.bound_comparison_expression import (BoundComparisonExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_unnest_expression import (BoundUnnestExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from planner.expression_nullability import (NotNullExpressionAnalyzer);
+from planner.joinside import (JoinCondition);
+from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_aggregate import (LogicalAggregate);
+from planner.operator.logical_comparison_join import (LogicalComparisonJoin);
+from planner.operator.logical_cte import (LogicalCTE);
+from planner.operator.logical_cteref import (LogicalCTERef);
+from planner.operator.logical_get import (LogicalGet);
+from planner.operator.logical_projection import (LogicalProjection);
+from planner.operator.logical_unnest import (LogicalUnnest);
+from planner.operator.logical_window import (LogicalWindow);
+from storage.statistics.base_statistics import (BaseStatistics);
+
+## TopNWindowEliminationParameters
+class TopNParameters {
+    pub let orderType: int;
+    ## How many rows of each partition.
+    pub let limit: int;
+    ## Whether the rows are packed into a struct (TopNPayloadType::STRUCT_PACK) or one column.
+    pub var packsRows: bool;
+    pub let hasRowNumber: bool;
+    ## Whether the column that is ordered by, or the one that is fetched, can have a NULL.
+    pub let canBeNull: bool;
+    pub let partitionCount: int;
+    ## Whether the operators below the window can repeat a row of the table.
+    pub var repeatsRows: bool = false;
+
+    pub func constructor(orderType: int, limit: int, packsRows: bool, hasRowNumber: bool, canBeNull: bool,
+        partitionCount: int) {
+        this.orderType = orderType;
+        this.limit = limit;
+        this.packsRows = packsRows;
+        this.hasRowNumber = hasRowNumber;
+        this.canBeNull = canBeNull;
+        this.partitionCount = partitionCount;
+    }
+
+    pub safe func setPacksRows(packs: bool) { let me = this; me.packsRows = packs; }
+    pub safe func setRepeatsRows() { let me = this; me.repeatsRows = true; }
+}
+
+## Which of the result's columns are partitions: the column `places[i]` is the partition `groups[i]`.
+class ProjectedGroups {
+    pub var places: list[int] = [];
+    pub var groups: list[int] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(place: int, group: int) {
+        let me = this;
+        me.places.push(place);
+        me.groups.push(group);
+    }
+
+    pub func has(place: int): bool { return this.places.contains(place); }
+
+    ## The partitions that are needed, each once and in their order.
+    pub func inOrder(): list[int] {
+        var out: list[int] = [];
+        for (group in this.groups) {
+            if (not out.contains(group)) {
+                out.push(group);
+            }
+        }
+        out.sort(func(a: int, b: int): int { return a - b; });
+        return out;
+    }
+}
+
+# ---- what the plan has
+
+## The column that the expression is computed of if it is a single one.
+func singleColumn(expression: Expression): ColumnBinding? {
+    let pruner = BaseColumnPruner();
+    let slot = ExpressionSlot(expression);
+    pruner.visitSlot(slot);
+    let bindings = pruner.references.allBindings();
+    if (bindings.length() != 1) {
+        return None;
+    }
+    let only = bindings[0];
+    return Some(only);
+}
+
+## ExtractSingleBinding of a column itself.
+func directColumn(expression: Expression): ColumnBinding? {
+    if (expression.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+        return None;
+    }
+    return singleColumn(expression);
+}
+
+func rowNumberOf(op: LogicalOperator): BoundWindowExpression {
+    let first = op.expressions[0];
+    return first as BoundWindowExpression;
+}
+
+## GatherLocalCTEInfo
+func collectCtes(op: LogicalOperator, definitions: dict[int, bool], references: dict[int, bool]):
+    (dict[int, bool], dict[int, bool]) {
+    var defined = definitions;
+    var used = references;
+    let kind = op.operatorType;
+    if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_MATERIALIZED_CTE or kind == LOGICAL_OPERATOR_TYPE_LOGICAL_RECURSIVE_CTE) {
+        let cte: LogicalCTE = op as LogicalCTE;
+        defined[cte.tableIndex] = true;
+    } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_CTE_REF) {
+        let reference: LogicalCTERef = op as LogicalCTERef;
+        used[reference.cteIndex] = true;
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        let next = collectCtes(child, defined, used);
+        defined = next.0;
+        used = next.1;
+    }
+    return (defined, used);
+}
+
+func hasExternalCteReferences(op: LogicalOperator): bool {
+    let known = collectCtes(op, {}, {});
+    for (cte in known.1.keys()) {
+        if (not known.0.containsKey(cte)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func hasProjectionMaps(op: LogicalOperator): bool {
+    if (op.hasProjectionMap()) {
+        return true;
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        if (hasProjectionMaps(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## The filter's number of rows; 0 when it is no filter for the first rows.
+func limitOf(op: LogicalOperator): int {
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER or op.expressions.length() != 1) {
+        return 0;
+    }
+    let filter = op.expressions[0];
+    let kind = filter.exprType;
+    if (kind != EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO and kind != EXPRESSION_TYPE_COMPARE_LESSTHAN
+        and kind != EXPRESSION_TYPE_COMPARE_EQUAL) {
+        return 0;
+    }
+    let comparison: BoundComparisonExpression = filter as BoundComparisonExpression;
+    let right = comparison.right;
+    if (right.exprType != EXPRESSION_TYPE_VALUE_CONSTANT) {
+        return 0;
+    }
+    let constant: BoundConstantExpression = right as BoundConstantExpression;
+    let value = constant.value;
+    if (value.valueType.id != LOGICAL_TYPE_ID_BIGINT or value.isNull) {
+        return 0;
+    }
+    let number = value.number;
+    if (kind == EXPRESSION_TYPE_COMPARE_EQUAL) {
+        return if (number == 1) { 1 } else { 0 };
+    }
+    if (number < 1 or number > MIN_MAX_N_MAX_VALUE) {
+        return 0;
+    }
+    let limit = if (kind == EXPRESSION_TYPE_COMPARE_LESSTHAN) { number - 1 } else { number };
+    # the aggregates take no more rows
+    return if (limit < MIN_MAX_N_MAX_VALUE) { limit } else { 0 };
+}
+
+## The window below the filter and projections, if the filter is on its row number.
+func windowBelow(filter: LogicalOperator): LogicalWindow? {
+    let comparison = filter.expressions[0];
+    let left = comparison.childAt(0);
+    var column = directColumn(left);
+    var op = filter.children[0];
+    while (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        match (column) {
+            Some(known) => {
+                let expression = op.expressions[known.columnIndex];
+                let below = singleColumn(expression);
+                column = below;
+            }
+            None => { return None; }
+        }
+        let next = op.children[0];
+        op = next;
+    }
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_WINDOW) {
+        return None;
+    }
+    let window: LogicalWindow = op as LogicalWindow;
+    match (column) {
+        Some(known) => {
+            if (known.tableIndex != window.windowIndex) {
+                return None;
+            }
+        }
+        None => { return None; }
+    }
+    return Some(window);
+}
+
+## Whether the window is row_number() over columns, with one order and the NULLs last.
+func isRowNumber(window: LogicalWindow): bool {
+    let first = rowNumberOf(window);
+    for (i in 0..first.partitions.length()) {
+        let partition = first.partitions[i];
+        if (partition.exprClass != EXPRESSION_CLASS_BOUND_COLUMN_REF) {
+            return false;
+        }
+    }
+    for (i in 1..window.expressions.length()) {
+        let other = window.expressions[i];
+        if (not other.equals(first)) {
+            return false;
+        }
+    }
+    if (first.exprType != EXPRESSION_TYPE_WINDOW_ROW_NUMBER or first.orders.length() != 1) {
+        return false;
+    }
+    let order = first.orders[0];
+    return (order.orderType == ORDER_TYPE_DESCENDING or order.orderType == ORDER_TYPE_ASCENDING)
+        and order.nullOrder == ORDER_BY_NULL_TYPE_NULLS_LAST;
+}
+
+## CanOptimize: the window, if the operator is the filter of a grouped Top-N.
+func groupedTopN(op: LogicalOperator): LogicalWindow? {
+    if (limitOf(op) < 1) {
+        return None;
+    }
+    match (windowBelow(op)) {
+        Some(window) => {
+            if (isRowNumber(window)) {
+                return Some(window);
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+## TraverseProjectionBindings: the columns as they leave the window; empty when one is computed of several.
+func columnsOfWindow(filter: LogicalOperator, topmost: list[ColumnBinding]): list[ColumnBinding] {
+    var out = topmost;
+    var op = filter.children[0];
+    while (op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+        var below: list[ColumnBinding] = [];
+        for (i in 0..out.length()) {
+            let expression = op.expressions[out[i].columnIndex];
+            match (singleColumn(expression)) {
+                Some(column) => { below.push(column); }
+                None => { return []; }
+            }
+        }
+        out = below;
+        let next = op.children[0];
+        op = next;
+    }
+    return out;
+}
+
+func placeOfBinding(bindings: list[ColumnBinding], wanted: ColumnBinding): int {
+    for (i in 0..bindings.length()) {
+        if (bindings[i].equals(wanted)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## ColumnBindingTyper: the types of the columns wherever in the plan they come from.
+func typesOfColumns(op: LogicalOperator, bindings: list[ColumnBinding], known: list[LogicalType]): list[LogicalType] {
+    var out = known;
+    let tables = op.tableIndexes();
+    for (i in 0..bindings.length()) {
+        let binding = bindings[i];
+        if (tables.contains(binding.tableIndex)) {
+            out[i] = op.types[binding.columnIndex];
+        }
+    }
+    for (i in 0..op.children.length()) {
+        let child = op.children[i];
+        out = typesOfColumns(child, bindings, out);
+    }
+    return out;
+}
+
+## GetGroupIdx and GetAggregateIdx, which are the same table for the projection and the join that the new plan ends
+## with.
+func newTableOf(op: LogicalOperator): int {
+    let tables = op.tableIndexes();
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+        return tables[0];
+    }
+    let left = op.children[0];
+    let ofLeft = left.tableIndexes();
+    return ofLeft[0];
+}
+
+## GetRowNumberColumnBinding
+func rowNumberColumn(op: LogicalOperator): ColumnBinding {
+    let bindings = op.columnBindings();
+    return bindings[bindings.length() - 1];
+}
+
+# ---- the new plan
+
+## The scan of a table, with the operators above it up to the window, and the columns of the scan that the result needs.
+class ScanBelow {
+    ## From the top.
+    pub let path: list[LogicalOperator];
+    pub let columns: list[int];
+
+    pub func constructor(path: list[LogicalOperator], columns: list[int]) {
+        this.path = path;
+        this.columns = columns;
+    }
+
+    pub func scan(): LogicalGet {
+        let last = this.path[this.path.length() - 1];
+        return last as LogicalGet;
+    }
+}
+
+pub class TopNWindowElimination {
+    let state: OptimizerState;
+    let binder: BinderBase;
+    let context: ClientContextBase;
+
+    pub func constructor(state: OptimizerState) {
+        this.state = state;
+        this.binder = state.binder;
+        this.context = state.context;
+    }
+
+    ## Optimize
+    pub func optimized(plan: LogicalOperator): LogicalOperator {
+        let replacer = ColumnBindingReplacer();
+        let out = this.rewritten(plan, replacer);
+        if (replacer.replacements.length() > 0) {
+            safe {
+                replacer.visitOperator(out);
+            }
+        }
+        return out;
+    }
+
+    ## OptimizeInternal
+    func rewritten(op: LogicalOperator, replacer: ColumnBindingReplacer): LogicalOperator {
+        match (groupedTopN(op)) {
+            Some(window) => { return this.withoutWindow(op, window, replacer); }
+            None => {}
+        }
+        let changed = op;
+        let all = replacer;
+        if (op.children.length() == 1) {
+            let child = op.children[0];
+            let better = this.rewritten(child, replacer);
+            safe {
+                changed.setChildAt(0, better);
+            }
+            return op;
+        }
+        # one child must not take the place where the replacements of the other one end
+        for (i in 0..op.children.length()) {
+            let ofChild = ColumnBindingReplacer();
+            let child = op.children[i];
+            let better = this.rewritten(child, ofChild);
+            safe {
+                changed.setChildAt(i, better);
+                if (ofChild.replacements.length() > 0) {
+                    ofChild.visitOperator(op);
+                    for (k in 0..ofChild.replacements.length()) {
+                        let one = ofChild.replacements[k];
+                        all.add(one.old, one.replacement, one.newType);
+                    }
+                    all.stopAt(op);
+                }
+            }
+        }
+        return op;
+    }
+
+    func withoutWindow(filter: LogicalOperator, window: LogicalWindow, replacer: ColumnBindingReplacer):
+        LogicalOperator {
+        let topmost = filter.columnBindings();
+        let columns = columnsOfWindow(filter, topmost);
+        if (columns.length() != topmost.length()) {
+            return filter;
+        }
+        let groups = ProjectedGroups();
+        var payload = this.payloadOf(columns, window, groups);
+        let parameters = this.parametersOf(window, filter, columns, payload);
+        var rows: LogicalOperator? = None;
+        if (parameters.packsRows) {
+            # the numbers of the rows may do instead of the rows
+            match (this.scanOf(window, payload, parameters)) {
+                Some(below) => {
+                    let get = below.scan();
+                    let rowIds = rowIdsOf(get);
+                    if (rowIds.length() < payload.length()) {
+                        let made = this.wholeRows(get, below.columns);
+                        rows = Some(made);
+                        payload = this.passRowIds(below, get);
+                        if (payload.length() == 1) {
+                            parameters.setPacksRows(false);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        let below = window.children[0];
+        let input = this.optimized(below);
+        let aggregate = this.aggregateOver(window, input, payload, parameters);
+        let unpacked = this.unnested(aggregate, parameters);
+        var out = this.projected(unpacked, parameters, groups);
+        match (rows) {
+            Some(whole) => {
+                let count = groups.places.length();
+                let join = this.joined(whole, out, count, parameters);
+                out = join;
+            }
+            None => {}
+        }
+        let plan = this.withOldColumns(out, window.windowIndex, filter.types, groups, topmost, columns, replacer,
+            parameters);
+        let all = replacer;
+        safe {
+            all.stopAt(plan);
+        }
+        if (rows == None and not hasExternalCteReferences(plan) and not hasProjectionMaps(plan)) {
+            removeUnusedColumns(this.binder, plan);
+        }
+        return plan;
+    }
+
+    ## GenerateAggregatePayload: the columns that are fetched for the rows. None of them if it is only the one that is
+    ## ordered by.
+    func payloadOf(columns: list[ColumnBinding], window: LogicalWindow, groups: ProjectedGroups): list[Expression] {
+        let below = window.children[0];
+        safe {
+            below.resolveOperatorTypes();
+        }
+        let call = rowNumberOf(window);
+        let known = below.columnBindings();
+        var out: list[Expression] = [];
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            var group = -1;
+            for (k in 0..call.partitions.length()) {
+                let partition: BoundColumnRefExpression = call.partitions[k] as BoundColumnRefExpression;
+                if (partition.binding.equals(column)) {
+                    group = k;
+                }
+            }
+            if (group >= 0) {
+                groups.add(i, group);
+                continue;
+            }
+            if (column.tableIndex == window.windowIndex) {
+                continue;
+            }
+            # a projection has its columns in order; the types stay when an operator has none of its own
+            let place = if (below.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) { column.columnIndex }
+                else { placeOfBinding(known, column) };
+            let expression = BoundColumnRefExpression(column.toString(), below.types[place], column);
+            out.push(expression);
+        }
+        if (out.length() == 1) {
+            let order = call.orders[0];
+            let value = order.expression;
+            match (directColumn(value)) {
+                Some(ordered) => {
+                    let only: BoundColumnRefExpression = out[0] as BoundColumnRefExpression;
+                    if (only.binding.equals(ordered)) {
+                        return [];
+                    }
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    ## ExtractOptimizerParameters
+    func parametersOf(window: LogicalWindow, filter: LogicalOperator, columns: list[ColumnBinding],
+        payload: list[Expression]): TopNParameters {
+        var hasRowNumber = false;
+        for (column in columns) {
+            if (column.tableIndex == window.windowIndex) {
+                hasRowNumber = true;
+            }
+        }
+        let packsRows = payload.length() > 1;
+        let call = rowNumberOf(window);
+        let order = call.orders[0];
+        let below = window.children[0];
+        let nulls = NotNullExpressionAnalyzer(this.context);
+        let value = order.expression;
+        var canBeNull = not nulls.isNotNull(below, value);
+        if (not canBeNull and payload.length() == 1) {
+            let only = payload[0];
+            canBeNull = not nulls.isNotNull(below, only);
+        }
+        return TopNParameters(order.orderType, limitOf(filter), packsRows, hasRowNumber, canBeNull,
+            call.partitions.length());
+    }
+
+    ## CreateAggregateExpression
+    func aggregateCall(arguments: list[Expression], hasPayload: bool, parameters: TopNParameters): Expression {
+        var children = arguments;
+        var name = if (parameters.orderType == ORDER_TYPE_ASCENDING) { "min" } else { "max" };
+        # min and max of several rows leave NULLs out
+        let fetchesValue = not hasPayload and parameters.canBeNull and parameters.limit > 1;
+        if (fetchesValue) {
+            let value = arguments[0];
+            children = [value, value.copy()];
+            for (i in 1..arguments.length()) {
+                children.push(arguments[i]);
+            }
+        }
+        if (hasPayload or fetchesValue) {
+            name = "arg_" + name + if (parameters.canBeNull) { "_nulls_last" } else { "" };
+        }
+        let binder = FunctionBinder(this.context);
+        let entry: AggregateFunctionCatalogEntry = binder.systemEntry(CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY,
+            name) as AggregateFunctionCatalogEntry;
+        var types: list[LogicalType] = [];
+        for (i in 0..children.length()) {
+            types.push(children[i].returnType);
+        }
+        let function = binder.aggregateByArguments(entry.functions, types);
+        return binder.bindAggregateFunction(function, children);
+    }
+
+    ## CreateAggregateOperator
+    func aggregateOver(window: LogicalWindow, input: LogicalOperator, payload: list[Expression],
+        parameters: TopNParameters): LogicalAggregate {
+        let call = rowNumberOf(window);
+        var arguments: list[Expression] = [];
+        if (payload.length() == 1) {
+            let only = payload[0];
+            arguments.push(only);
+        } else if (payload.length() > 1) {
+            let binder = FunctionBinder(this.context);
+            let packed = binder.bindSystemFunction("main", "struct_pack", payload);
+            arguments.push(packed);
+        }
+        let order = call.orders[0];
+        arguments.push(order.expression);
+        if (parameters.limit > 1) {
+            let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+            let limit = BoundConstantExpression(integerValue(bigint, parameters.limit));
+            arguments.push(limit);
+        }
+        let aggregate = this.aggregateCall(arguments, payload.length() > 0, parameters);
+        let selected: list[Expression] = [aggregate];
+        let groupIndex = this.binder.generateTableIndex();
+        let out = LogicalAggregate(groupIndex, this.binder.generateTableIndex(), selected);
+        var groups = call.partitions;
+        if (groups.length() == 0 and parameters.limit == 1) {
+            # without rows there is no row then
+            let one = BoundConstantExpression(booleanValue(true));
+            groups = [one];
+        }
+        var stats: list[BaseStatistics?] = [];
+        for (i in 0..groups.length()) {
+            let group = groups[i];
+            let known = this.statisticsOf(group);
+            stats.push(known);
+        }
+        safe {
+            out.setGroupings(this.binder.generateTableIndex(), [], []);
+            out.setGroups(groups);
+            out.addChild(input);
+            out.resolveOperatorTypes();
+            out.setGroupStatistics(stats);
+        }
+        return out;
+    }
+
+    func statisticsOf(group: Expression): BaseStatistics? {
+        if (group.exprType != EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+            return None;
+        }
+        let column: BoundColumnRefExpression = group as BoundColumnRefExpression;
+        let statistics = this.state.statistics;
+        match (statistics.of(column.binding)) {
+            Some(known) => {
+                let copied = known.copy();
+                return Some(copied);
+            }
+            None => { return None; }
+        }
+    }
+
+    ## CreateRowNumberGenerator: unnest(generate_series(1, array_length(column, 1)))
+    func rowNumbers(column: Expression): Expression {
+        let binder = FunctionBinder(this.context);
+        let integer = LogicalType(LOGICAL_TYPE_ID_INTEGER);
+        let dimension = BoundConstantExpression(integerValue(integer, 1));
+        let measured: list[Expression] = [column, dimension];
+        let length = binder.bindSystemFunction("main", "array_length", measured);
+        let first = BoundConstantExpression(integerValue(integer, 1));
+        let bounds: list[Expression] = [first, length];
+        let series = binder.bindSystemFunction("main", "generate_series", bounds);
+        let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+        let out = BoundUnnestExpression(bigint, series);
+        safe {
+            out.setAlias("row_number");
+        }
+        return out;
+    }
+
+    ## TryCreateUnnestOperator: a row for each element of the lists that the aggregate gives for several rows.
+    func unnested(aggregate: LogicalAggregate, parameters: TopNParameters): LogicalOperator {
+        if (parameters.limit <= 1) {
+            return aggregate;
+        }
+        let place = aggregate.groups.length();
+        let listed = aggregate.types[place];
+        let bindings = aggregate.columnBindings();
+        let binding = bindings[place];
+        let column = BoundColumnRefExpression("", listed, binding);
+        let child = column.copy();
+        let elements = BoundUnnestExpression(nestedChildType(listed, 0), child);
+        var expressions: list[Expression] = [elements];
+        if (parameters.hasRowNumber) {
+            let numbers = this.rowNumbers(column);
+            expressions.push(numbers);
+        }
+        let out = LogicalUnnest(this.binder.generateTableIndex(), expressions);
+        safe {
+            out.addChild(aggregate);
+            out.resolveOperatorTypes();
+        }
+        return out;
+    }
+
+    ## CreateProjectionOperator: the partitions that are needed, the fetched columns, and the number of the row.
+    func projected(op: LogicalOperator, parameters: TopNParameters, groups: ProjectedGroups): LogicalOperator {
+        let isUnnest = op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_UNNEST;
+        let bindings = op.columnBindings();
+        var expressions: list[Expression] = [];
+        for (group in groups.inOrder()) {
+            let binding = bindings[group];
+            let expression = BoundColumnRefExpression("", op.types[group], binding);
+            expressions.push(expression);
+        }
+        # GetAggregateType
+        var place = op.types.length() - 1;
+        if (isUnnest and parameters.hasRowNumber) {
+            place = place - 1;
+        }
+        let valueType = op.types[place];
+        let binding = bindings[place];
+        let value = BoundColumnRefExpression("", valueType, binding);
+        if (parameters.packsRows) {
+            # AddStructExtractExprs
+            let binder = FunctionBinder(this.context);
+            let fields = structInfo(valueType);
+            for (field in fields.childNames) {
+                let packed = value.copy();
+                let name = BoundConstantExpression(varcharValue(field));
+                let arguments: list[Expression] = [packed, name];
+                let extracted = binder.bindSystemFunction("main", "struct_extract", arguments);
+                safe {
+                    extracted.setAlias(field);
+                }
+                expressions.push(extracted);
+            }
+        } else {
+            expressions.push(value);
+        }
+        if (parameters.hasRowNumber) {
+            let bigint = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+            if (isUnnest) {
+                let binding = rowNumberColumn(op);
+                let number = BoundColumnRefExpression("row_number", bigint, binding);
+                expressions.push(number);
+            } else {
+                let number = BoundConstantExpression(integerValue(bigint, 1));
+                expressions.push(number);
+            }
+        }
+        let out = LogicalProjection(this.binder.generateTableIndex(), expressions);
+        safe {
+            out.addChild(op);
+            out.resolveOperatorTypes();
+        }
+        return out;
+    }
+
+    ## UpdateTopmostBindings. The new plan has first the partitions, then the fetched columns, then the number of the
+    ## row; a projection above it gives them the order and the types that they had, for the sake of set operations.
+    func withOldColumns(op: LogicalOperator, windowIndex: int, types: list[LogicalType], groups: ProjectedGroups,
+        topmost: list[ColumnBinding], columns: list[ColumnBinding], replacer: ColumnBindingReplacer,
+        parameters: TopNParameters): LogicalOperator {
+        let table = newTableOf(op);
+        let isJoin = op.operatorType == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN;
+        let kept = groups.inOrder();
+        # the rows of a join have all partitions
+        var next = if (isJoin) { parameters.partitionCount } else { groups.places.length() };
+        var moved: list[ColumnBinding] = [];
+        var known: list[LogicalType] = [];
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            known.push(types[i]);
+            if (groups.has(i)) {
+                var group = 0;
+                for (k in 0..groups.places.length()) {
+                    if (groups.places[k] == i) {
+                        group = groups.groups[k];
+                    }
+                }
+                if (not isJoin) {
+                    group = placeOfNumber(kept, group);
+                }
+                let binding = ColumnBinding(table, group);
+                moved.push(binding);
+            } else if (column.tableIndex == windowIndex) {
+                let binding = rowNumberColumn(op);
+                moved.push(binding);
+            } else {
+                let binding = ColumnBinding(table, next);
+                moved.push(binding);
+                next = next + 1;
+            }
+        }
+        let found = typesOfColumns(op, moved, known);
+        let own = this.binder.generateTableIndex();
+        let casts = this.context.castFunctions();
+        let all = replacer;
+        var expressions: list[Expression] = [];
+        for (i in 0..topmost.length()) {
+            let binding = moved[i];
+            let column = BoundColumnRefExpression("", found[i], binding);
+            let expression = addCastToType(casts, column, types[i]);
+            expressions.push(expression);
+            let old = topmost[i];
+            let replacement = ColumnBinding(own, i);
+            safe {
+                all.add(old, replacement);
+            }
+        }
+        let out = LogicalProjection(own, expressions);
+        safe {
+            out.addChild(op);
+            out.resolveOperatorTypes();
+        }
+        return out;
+    }
+
+    # ---- late materialization
+
+    ## CanUseLateMaterialization: the scan if all columns of the result are of one table, straight or through the keys
+    ## of joins.
+    func scanOf(window: LogicalWindow, payload: list[Expression], parameters: TopNParameters): ScanBelow? {
+        let call = rowNumberOf(window);
+        var columns: list[ColumnBinding] = [];
+        for (i in 0..call.partitions.length() + payload.length()) {
+            let first = call.partitions.length();
+            let expression = if (i < first) { call.partitions[i] } else { payload[i - first] };
+            match (singleColumn(expression)) {
+                Some(column) => { columns.push(column); }
+                None => { return None; }
+            }
+        }
+        var path: list[LogicalOperator] = [];
+        var op = window.children[0];
+        while (op.children.length() > 0) {
+            path.push(op);
+            let kind = op.operatorType;
+            var side = 0;
+            if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+                columns = columnsBelow(op as LogicalProjection, columns);
+            } else if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_COMPARISON_JOIN) {
+                let through = JoinColumns(op as LogicalComparisonJoin);
+                if (not through.follow(columns)) {
+                    return None;
+                }
+                if (through.join.joinType == JOIN_TYPE_INNER) {
+                    # the same row can come several times
+                    parameters.setRepeatsRows();
+                }
+                columns = through.columns;
+                side = through.side;
+            } else if (kind != LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER) {
+                return None;
+            }
+            if (columns.length() == 0) {
+                return None;
+            }
+            let next = op.children[side];
+            op = next;
+        }
+        path.push(op);
+        if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+            return None;
+        }
+        let get: LogicalGet = op as LogicalGet;
+        if (not hasRowIds(get)) {
+            return None;
+        }
+        # no projection is needed when the scan has the columns in order
+        var isInOrder = true;
+        var places: list[int] = [];
+        for (i in 0..columns.length()) {
+            let place = columns[i].columnIndex;
+            places.push(place);
+            if (place != i) {
+                isInOrder = false;
+            }
+        }
+        return Some(ScanBelow(path, if (isInOrder) { [] } else { places }));
+    }
+
+    ## ConstructLHS: a scan of the whole rows, with their numbers last.
+    func wholeRows(rows: LogicalGet, columns: list[int]): LogicalOperator {
+        let get = rows.anotherScan(this.binder.generateTableIndex());
+        let rowIds = rowIdsOf(rows);
+        let added = placesOfRowIds(get, rowIds);
+        if (columns.length() == 0) {
+            return get;
+        }
+        var places = columns;
+        for (place in added) {
+            places.push(place);
+        }
+        safe {
+            get.resolveOperatorTypes();
+        }
+        let ids = get.columnIds.ids;
+        var expressions: list[Expression] = [];
+        for (place in places) {
+            let id = ids[place];
+            let binding = ColumnBinding(get.tableIndex, place);
+            let expression = BoundColumnRefExpression("", get.columnTypeOf(id), binding);
+            expressions.push(expression);
+        }
+        let out = LogicalProjection(this.binder.generateTableIndex(), expressions);
+        safe {
+            out.addChild(get);
+        }
+        return out;
+    }
+
+    ## The other half of TryPrepareLateMaterialization: the operators below the window pass the numbers of the rows up.
+    ## Gives them as the window gets them.
+    func passRowIds(below: ScanBelow, get: LogicalGet): list[Expression] {
+        let rowIds = rowIdsOf(get);
+        var places = placesOfRowIds(get, rowIds);
+        var table = get.tableIndex;
+        for (i in 1..below.path.length()) {
+            let at = below.path.length() - 1 - i;
+            let op = below.path[at];
+            let kind = op.operatorType;
+            if (kind == LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION) {
+                let expressions = rowIdReferences(rowIds, bindingsAt(table, places));
+                var moved: list[int] = [];
+                for (expression in expressions) {
+                    moved.push(op.expressions.length());
+                    safe {
+                        op.addExpression(expression);
+                    }
+                }
+                places = moved;
+                let projection: LogicalProjection = op as LogicalProjection;
+                table = projection.tableIndex;
+            } else if (op.hasProjectionMap()) {
+                # a filter has one map; an empty one of a join passes everything on
+                let child = below.path[at + 1];
+                let first = op.children[0];
+                let side = if (child == first) { 0 } else { 1 };
+                var map = op.projectionMapOf(side);
+                if (map.length() > 0) {
+                    let isFilter = kind == LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER;
+                    for (place in places) {
+                        let isScanned = isFilter and table == get.tableIndex;
+                        map.push(if (isScanned) { placeOfScanned(get, place) } else { place });
+                    }
+                    safe {
+                        op.setProjectionMap(side, map);
+                    }
+                }
+            }
+        }
+        return rowIdReferences(rowIds, bindingsAt(table, places));
+    }
+
+    ## ConstructJoin: the whole rows of the numbers that are left. `offset` is how many partitions come before them.
+    func joined(left: LogicalOperator, right: LogicalOperator, offset: int, parameters: TopNParameters):
+        LogicalOperator {
+        let whole = left;
+        let rows = right;
+        safe {
+            whole.resolveOperatorTypes();
+            rows.resolveOperatorTypes();
+            if (not hasExternalCteReferences(rows)) {
+                removeUnusedColumns(this.binder, rows);
+                rows.resolveOperatorTypes();
+            }
+        }
+        let count = rows.types.length() - offset - if (parameters.hasRowNumber) { 1 } else { 0 };
+        let isInner = parameters.repeatsRows or parameters.hasRowNumber;
+        let join = LogicalComparisonJoin(if (isInner) { JOIN_TYPE_INNER } else { JOIN_TYPE_SEMI });
+        let ofWhole = whole.columnBindings();
+        let ofRows = rows.columnBindings();
+        let width = whole.types.length() - count;
+        for (i in 0..count) {
+            let leftBinding = ofWhole[width + i];
+            let rightBinding = ofRows[offset + i];
+            let name = nameOfColumn(whole, width + i);
+            let ofLeft = BoundColumnRefExpression(name, whole.types[width + i], leftBinding);
+            let ofRight = BoundColumnRefExpression(name, rows.types[offset + i], rightBinding);
+            let condition = JoinCondition(ofLeft, ofRight, EXPRESSION_TYPE_COMPARE_EQUAL);
+            safe {
+                join.addCondition(condition);
+            }
+        }
+        var kept: list[int] = [];
+        for (i in 0..width) {
+            kept.push(i);
+        }
+        safe {
+            if (parameters.hasRowNumber) {
+                join.setProjectionMap(1, [rows.types.length() - 1]);
+            } else if (isInner) {
+                # an empty map would pass all columns on
+                join.setProjectionMap(1, [offset]);
+            }
+            join.setProjectionMap(0, kept);
+            join.addChild(whole);
+            join.addChild(rows);
+        }
+        return join;
+    }
+}
+
+func placeOfNumber(numbers: list[int], wanted: int): int {
+    for (i in 0..numbers.length()) {
+        if (numbers[i] == wanted) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+## The place of a column of the scan among those that the scan gives.
+func placeOfScanned(get: LogicalGet, place: int): int {
+    if (get.projectionIds.length() == 0) {
+        return place;
+    }
+    let found = placeOfNumber(get.projectionIds, place);
+    return if (found < 0) { get.projectionIds.length() } else { found };
+}
+
+func hasRowIds(get: LogicalGet): bool {
+    if (not get.function.lateMaterialization) {
+        return false;
+    }
+    match (get.getTable()) {
+        Some(table) => {
+            for (id in table.getRowIdColumns()) {
+                if (not get.virtualColumns.has(id)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+## GetLHSColumnInfo: the name of the column in its table.
+func nameOfColumn(op: LogicalOperator, column: int): string {
+    let bindings = op.columnBindings();
+    var binding = bindings[column];
+    var scan = op;
+    if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_GET) {
+        let reference: BoundColumnRefExpression = op.expressions[column] as BoundColumnRefExpression;
+        binding = reference.binding;
+        let below = op.children[0];
+        scan = below;
+    }
+    let get: LogicalGet = scan as LogicalGet;
+    let id = get.columnIds.ids[binding.columnIndex];
+    return get.columnNameOf(id);
+}
+
+## The columns below a projection; none when one of them is not just passed on.
+func columnsBelow(projection: LogicalProjection, columns: list[ColumnBinding]): list[ColumnBinding] {
+    var out: list[ColumnBinding] = [];
+    for (i in 0..columns.length()) {
+        let column = columns[i];
+        if (column.tableIndex != projection.tableIndex or column.columnIndex >= projection.expressions.length()) {
+            return [];
+        }
+        let expression = projection.expressions[column.columnIndex];
+        match (directColumn(expression)) {
+            Some(below) => { out.push(below); }
+            None => { return []; }
+        }
+    }
+    return out;
+}
+
+## Follows columns below a join whose keys are the same on both sides.
+class JoinColumns {
+    pub let join: LogicalComparisonJoin;
+    ## The columns below the join, and which side has them all.
+    pub var columns: list[ColumnBinding] = [];
+    pub var side: int = 0;
+    ## replaceable_bindings: the key of the other side.
+    var others: dict[int, ColumnBinding] = {};
+
+    pub func constructor(join: LogicalComparisonJoin) { this.join = join; }
+
+    safe func addKeys(): bool {
+        let me = this;
+        for (i in 0..me.join.conditions.length()) {
+            let condition = me.join.conditions[i];
+            if (condition.comparison != EXPRESSION_TYPE_COMPARE_EQUAL) {
+                return false;
+            }
+            let left = directColumn(condition.left);
+            let right = directColumn(condition.right);
+            match (left) {
+                Some(ofLeft) => {
+                    match (right) {
+                        Some(ofRight) => {
+                            me.others[ofLeft.number()] = ofRight;
+                            me.others[ofRight.number()] = ofLeft;
+                        }
+                        None => { return false; }
+                    }
+                }
+                None => { return false; }
+            }
+        }
+        return true;
+    }
+
+    ## False when no single side has all columns.
+    pub safe func follow(columns: list[ColumnBinding]): bool {
+        let me = this;
+        let join = me.join;
+        if (join.joinType != JOIN_TYPE_INNER and join.joinType != JOIN_TYPE_SEMI and join.joinType != JOIN_TYPE_ANTI
+            or not me.addKeys()) {
+            return false;
+        }
+        let left = join.children[0];
+        let right = join.children[1];
+        let leftTables = left.tableIndexes();
+        let rightTables = right.tableIndexes();
+        if (leftTables.length() != 1 or rightTables.length() != 1) {
+            return false;
+        }
+        let leftBindings = left.columnBindings();
+        let rightBindings = right.columnBindings();
+        var found: list[ColumnBinding] = [];
+        var leftIsReplaceable = true;
+        var rightIsReplaceable = true;
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            let isLeft = column.tableIndex == leftTables[0];
+            if (not isLeft and column.tableIndex != rightTables[0]) {
+                return false;
+            }
+            let count = if (isLeft) { leftBindings.length() } else { rightBindings.length() };
+            if (column.columnIndex >= count) {
+                return false;
+            }
+            let binding = if (isLeft) { leftBindings[column.columnIndex] } else { rightBindings[column.columnIndex] };
+            found.push(binding);
+            if (not me.others.containsKey(binding.number())) {
+                if (binding.tableIndex == leftTables[0]) {
+                    leftIsReplaceable = false;
+                } else {
+                    rightIsReplaceable = false;
+                }
+            }
+        }
+        if (not leftIsReplaceable and not rightIsReplaceable) {
+            return false;
+        }
+        me.side = if (rightIsReplaceable) { 0 } else { 1 };
+        let replaced = if (rightIsReplaceable) { rightTables[0] } else { leftTables[0] };
+        for (i in 0..columns.length()) {
+            let binding = found[i];
+            # the others stay as they were, not as the child has them
+            if (binding.tableIndex == replaced) {
+                let other = me.others[binding.number()];
+                me.columns.push(other);
+            } else {
+                let column = columns[i];
+                me.columns.push(column);
+            }
+        }
+        return true;
+    }
+}

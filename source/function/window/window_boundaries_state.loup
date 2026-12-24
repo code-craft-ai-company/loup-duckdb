@@ -1,0 +1,793 @@
+@mode(host.dual)
+
+# Where the partition, the peers and the frame of each row begin and end.
+# Upstream: src/function/window/window_boundaries_state.cpp,
+# src/include/duckdb/function/window/window_boundaries_state.hpp.
+#
+# The bounds that upstream has in a chunk of eight UBIGINT columns are memory here: `WindowBounds` has the address of
+# each column, and where upstream lets one column refer to another, both have the same address.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_VARCHAR);
+from common.enum_util import (WINDOW_BOUNDARY_CURRENT_ROW_GROUPS, WINDOW_BOUNDARY_CURRENT_ROW_RANGE,
+    WINDOW_BOUNDARY_CURRENT_ROW_ROWS, WINDOW_BOUNDARY_EXPR_FOLLOWING_GROUPS, WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE,
+    WINDOW_BOUNDARY_EXPR_FOLLOWING_ROWS, WINDOW_BOUNDARY_EXPR_PRECEDING_GROUPS, WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE,
+    WINDOW_BOUNDARY_EXPR_PRECEDING_ROWS, WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING, WINDOW_BOUNDARY_UNBOUNDED_PRECEDING,
+    EXPRESSION_TYPE_COMPARE_GREATERTHAN, EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_WINDOW_AGGREGATE,
+    EXPRESSION_TYPE_WINDOW_CUME_DIST, EXPRESSION_TYPE_WINDOW_FILL, EXPRESSION_TYPE_WINDOW_FIRST_VALUE,
+    EXPRESSION_TYPE_WINDOW_LAG, EXPRESSION_TYPE_WINDOW_LAST_VALUE, EXPRESSION_TYPE_WINDOW_LEAD,
+    EXPRESSION_TYPE_WINDOW_NTH_VALUE, EXPRESSION_TYPE_WINDOW_NTILE, EXPRESSION_TYPE_WINDOW_PERCENT_RANK,
+    EXPRESSION_TYPE_WINDOW_RANK, EXPRESSION_TYPE_WINDOW_RANK_DENSE, EXPRESSION_TYPE_WINDOW_ROW_NUMBER,
+    WINDOW_EXCLUDE_MODE_NO_OTHER, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING, ORDER_TYPE_INVALID);
+from common.enums.expression_type import (expressionTypeToString);
+from common.exception import (InternalException, OutOfRangeException);
+from common.numeric import (addWrap, subWrap);
+from common.operator.comparison_operators import (comparisonOf);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (physicalTypeSize);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (copyAll, flatIsNull, Vector);
+from common.vector_operations.binary_executor import (BinaryTest);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.window.window_collection import (WindowCursor);
+from os.memory import (load64, store64);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+
+# ---- the arguments of a row
+
+## WindowInputExpression: a column of the chunk that is computed for the results; it may be a constant.
+pub class WindowInput {
+    let column: Vector?;
+    let isConstant: bool;
+    let size: int;
+    pub let physical: int;
+
+    pub func constructor(chunk: DataChunk, index: int) {
+        if (index >= 0 and index < chunk.columnCount()) {
+            let column = chunk.data[index];
+            if (not column.isConstant() and not column.isFlat()) {
+                column.flatten(chunk.count);
+            }
+            this.column = Some(column);
+            this.isConstant = column.isConstant();
+            this.physical = column.valueType.internalType();
+            this.size = physicalTypeSize(this.physical);
+        } else {
+            this.column = None;
+            this.isConstant = true;
+            this.physical = -1;
+            this.size = 0;
+        }
+    }
+
+    func values(): Vector {
+        match (this.column) {
+            Some(column) => { return column; }
+            None => { throw InternalException("A window argument that is not there"); }
+        }
+    }
+
+    ## GetCell: the address of the value.
+    pub func cell(row: int): int {
+        let column = this.values();
+        return column.data + (if (this.isConstant) { 0 } else { row * this.size });
+    }
+
+    pub func integer(row: int): int { return load64(this.cell(row)); }
+
+    ## 0 for a NULL. Upstream reads what its vector has there, which is 0 in memory that nothing used before.
+    pub func distance(row: int): int { return if (this.cellIsNull(row)) { 0 } else { load64(this.cell(row)) }; }
+
+    pub func cellIsNull(row: int): bool {
+        let column = this.values();
+        return flatIsNull(column, if (this.isConstant) { 0 } else { row });
+    }
+
+    ## CopyCell: to `width` rows of the result; for more than one row it is a constant.
+    pub func copyCell(target: Vector, targetRow: int, width: int = 1) {
+        let column = this.values();
+        let source = if (this.isConstant) { 0 } else { targetRow };
+        copyAll(column, target, source + width, source, targetRow);
+    }
+}
+
+# ---- the search for a start
+
+## FindNextStart and FindPrevStart. `left` is what is left of `n` after a search: 0 if it was found.
+pub class StartFinder {
+    pub var left: int = 0;
+
+    pub func constructor() {}
+
+    ## The n-th valid row from `l` on, before `r`; `r` if there is none.
+    pub safe func next(words: int, l: int, r: int, n: int): int {
+        let me = this;
+        if (words == 0) {
+            if (l > r) {
+                # upstream's subtraction wraps around
+                me.left = 0;
+                return r;
+            }
+            let room = r - l;
+            me.left = if (n > room) { n - room } else { 0 };
+            return if (n - 1 >= room) { r } else { l + n - 1 };
+        }
+        var at = l;
+        var wanted = n;
+        while (at < r) {
+            var shift = at & 63;
+            let entry = load64(words + (at >> 6) * 8);
+            if (entry == 0 and shift == 0) {
+                at = at + 64;
+                continue;
+            }
+            while (shift < 64 and at < r) {
+                if (((entry >> shift) & 1) != 0) {
+                    wanted = wanted - 1;
+                    if (wanted == 0) {
+                        me.left = 0;
+                        return at;
+                    }
+                }
+                shift = shift + 1;
+                at = at + 1;
+            }
+        }
+        me.left = wanted;
+        return r;
+    }
+
+    ## The n-th valid row before `r`, not before `l`; `l` if there is none.
+    pub safe func previous(words: int, l: int, r: int, n: int): int {
+        let me = this;
+        if (words == 0) {
+            let start = if (r - l <= n) { l } else { r - n };
+            me.left = n - (r - start);
+            return start;
+        }
+        var at = r;
+        var wanted = n;
+        while (l < at) {
+            var shift = (at - 1) & 63;
+            let entry = load64(words + ((at - 1) >> 6) * 8);
+            if (entry == 0 and shift == 63) {
+                at = at - 64;
+                continue;
+            }
+            while (shift >= 0 and l < at) {
+                if (((entry >> shift) & 1) != 0) {
+                    wanted = wanted - 1;
+                    if (wanted == 0) {
+                        me.left = 0;
+                        return at - 1;
+                    }
+                }
+                shift = shift - 1;
+                at = at - 1;
+            }
+        }
+        me.left = wanted;
+        return l;
+    }
+}
+
+# ---- what is computed
+
+const PARTITION_BEGIN: int = 1;
+const PARTITION_END: int = 2;
+const PEER_BEGIN: int = 4;
+const PEER_END: int = 8;
+const VALID_BEGIN: int = 16;
+const VALID_END: int = 32;
+const FRAME_BEGIN: int = 64;
+const FRAME_END: int = 128;
+
+const COLUMN_SIZE: int = STANDARD_VECTOR_SIZE * 8;
+
+## The bounds of the rows of a chunk: the address of the integers of each.
+pub class WindowBounds {
+    let memory: AllocatedData;
+    pub var partitionBegin: int = 0;
+    pub var partitionEnd: int = 0;
+    pub var peerBegin: int = 0;
+    pub var peerEnd: int = 0;
+    pub var validBegin: int = 0;
+    pub var validEnd: int = 0;
+    pub var frameBegin: int = 0;
+    pub var frameEnd: int = 0;
+
+    pub func constructor() {
+        this.memory = defaultAllocator().newData(COLUMN_SIZE * 8);
+        this.reset();
+    }
+
+    pub safe func reset() {
+        let me = this;
+        let a = this.memory.address;
+        me.partitionBegin = a;
+        me.partitionEnd = a + COLUMN_SIZE;
+        me.peerBegin = a + COLUMN_SIZE * 2;
+        me.peerEnd = a + COLUMN_SIZE * 3;
+        me.validBegin = a + COLUMN_SIZE * 4;
+        me.validEnd = a + COLUMN_SIZE * 5;
+        me.frameBegin = a + COLUMN_SIZE * 6;
+        me.frameEnd = a + COLUMN_SIZE * 7;
+    }
+
+    pub safe func setPeerEnd(address: int) { let me = this; me.peerEnd = address; }
+    pub safe func setFrameBegin(address: int) { let me = this; me.frameBegin = address; }
+    pub safe func setFrameEnd(address: int) { let me = this; me.frameEnd = address; }
+}
+
+pub func hasPrecedingRange(call: BoundWindowExpression): bool {
+    return call.start == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE or call.end == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE;
+}
+
+pub func hasFollowingRange(call: BoundWindowExpression): bool {
+    return call.start == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE or call.end == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE;
+}
+
+## What the function itself asks for.
+func boundsOfFunction(call: BoundWindowExpression): int {
+    let kind = call.exprType;
+    let hasOrders = call.argOrders.length() > 0;
+    # secondary orders need to know where the frame is
+    let frame = FRAME_BEGIN | FRAME_END;
+    if (kind == EXPRESSION_TYPE_WINDOW_ROW_NUMBER) {
+        return if (hasOrders) { frame } else { PARTITION_BEGIN };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_NTILE or kind == EXPRESSION_TYPE_WINDOW_LEAD
+        or kind == EXPRESSION_TYPE_WINDOW_LAG) {
+        return if (hasOrders) { frame } else { PARTITION_BEGIN | PARTITION_END };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_RANK) {
+        return if (hasOrders) { frame | PEER_BEGIN } else { PARTITION_BEGIN | PEER_BEGIN };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_RANK_DENSE) {
+        return PARTITION_BEGIN | PEER_BEGIN;
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_PERCENT_RANK) {
+        return if (hasOrders) { frame | PEER_BEGIN } else { PARTITION_BEGIN | PARTITION_END | PEER_BEGIN };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_CUME_DIST) {
+        return if (hasOrders) { frame | PEER_END } else { PARTITION_BEGIN | PARTITION_END | PEER_END };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_FILL) {
+        # FILL finds with the valid range what cannot be interpolated, but not for secondary orders
+        return if (hasOrders) { frame } else { frame | VALID_BEGIN | VALID_END };
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_FIRST_VALUE or kind == EXPRESSION_TYPE_WINDOW_LAST_VALUE
+        or kind == EXPRESSION_TYPE_WINDOW_NTH_VALUE or kind == EXPRESSION_TYPE_WINDOW_AGGREGATE) {
+        return frame;
+    }
+    throw InternalException("Window expression type " + expressionTypeToString(kind));
+}
+
+## GetWindowBounds
+func windowBoundsOf(call: BoundWindowExpression): int {
+    let orderCount = call.orders.length();
+    var out = boundsOfFunction(call);
+    if ((out & (FRAME_BEGIN | FRAME_END)) != 0) {
+        out = out | PARTITION_BEGIN | PARTITION_END;
+        if (call.excludeClause != WINDOW_EXCLUDE_MODE_NO_OTHER) {
+            out = out | PEER_BEGIN | PEER_END;
+        }
+        let start = call.start;
+        if (start == WINDOW_BOUNDARY_CURRENT_ROW_RANGE or start == WINDOW_BOUNDARY_CURRENT_ROW_GROUPS
+            or start == WINDOW_BOUNDARY_EXPR_PRECEDING_GROUPS or start == WINDOW_BOUNDARY_EXPR_FOLLOWING_GROUPS) {
+            out = out | PEER_BEGIN;
+        } else if (start == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE) {
+            out = out | PEER_BEGIN | VALID_BEGIN | VALID_END;
+        } else if (start == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE) {
+            out = out | PEER_BEGIN | VALID_END;
+        }
+        let end = call.end;
+        if (end == WINDOW_BOUNDARY_CURRENT_ROW_RANGE or end == WINDOW_BOUNDARY_CURRENT_ROW_GROUPS
+            or end == WINDOW_BOUNDARY_EXPR_PRECEDING_GROUPS or end == WINDOW_BOUNDARY_EXPR_FOLLOWING_GROUPS) {
+            out = out | PEER_END;
+        } else if (end == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE) {
+            out = out | PEER_END | VALID_BEGIN;
+        } else if (end == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE) {
+            out = out | PEER_END | VALID_BEGIN | VALID_END;
+        }
+    }
+    if ((out & VALID_END) != 0) {
+        out = out | PARTITION_END;
+        if (hasFollowingRange(call)) {
+            out = out | VALID_BEGIN;
+        }
+    }
+    if ((out & VALID_BEGIN) != 0) {
+        out = out | PARTITION_BEGIN | PARTITION_END;
+    }
+    if ((out & PEER_END) != 0) {
+        out = out | PARTITION_END;
+        if (orderCount > 0) {
+            out = out | PEER_BEGIN;
+        }
+    }
+    if ((out & PARTITION_END) != 0 and call.partitions.length() + orderCount > 0) {
+        out = out | PARTITION_BEGIN;
+    }
+    return out;
+}
+
+func fill(a: int, value: int, count: int) {
+    for (i in 0..count) {
+        store64(a + i * 8, value);
+    }
+}
+
+func isStart(words: int, row: int): bool { return ((load64(words + (row >> 6) * 8) >> (row & 63)) & 1) != 0; }
+
+## ClampFrame
+func clampFrame(count: int, values: int, begins: int, ends: int) {
+    for (i in 0..count) {
+        let value = load64(values + i * 8);
+        let begin = load64(begins + i * 8);
+        let end = load64(ends + i * 8);
+        let low = if (value > begin) { value } else { begin };
+        store64(values + i * 8, if (low < end) { low } else { end });
+    }
+}
+
+## a - b and a + b as positions of rows: `other` if that does not fit, and not before the first row.
+func rowsBefore(row: int, by: int, other: int): int {
+    let out = subWrap(row, by);
+    if (((row ^ by) & (row ^ out)) < 0) {
+        return other;
+    }
+    return if (out > 0) { out } else { 0 };
+}
+
+func rowsAfter(row: int, by: int, other: int): int {
+    let out = addWrap(row, by);
+    if (((row ^ out) & (by ^ out)) < 0) {
+        return other;
+    }
+    return if (out > 0) { out } else { 0 };
+}
+
+pub class WindowBoundariesState {
+    ## A bit for each of the bounds that are computed.
+    var required: int;
+    let inputSize: int;
+    let start: int;
+    let end: int;
+    let partitionCount: int;
+    let orderCount: int;
+    let rangeSense: int;
+    let hasRange: bool;
+    let finder: StartFinder;
+
+    # carried between chunks
+    var nextPosition: int = 0;
+    var partitionStart: int = 0;
+    var partitionEnd: int = 0;
+    var peerStart: int = 0;
+    var validStart: int = 0;
+    var validEnd: int = 0;
+    ## The frame of the row before.
+    var previousStart: int = 0;
+    var previousEnd: int = 0;
+
+    ## The comparison of RANGE, and a second cursor for the end of what is searched.
+    var order: BinaryTest? = None;
+    var rangeHigh: WindowCursor? = None;
+
+    pub func constructor(call: BoundWindowExpression, inputSize: int) {
+        this.required = windowBoundsOf(call);
+        this.inputSize = inputSize;
+        this.start = call.start;
+        this.end = call.end;
+        this.partitionCount = call.partitions.length();
+        this.orderCount = call.orders.length();
+        this.rangeSense = if (call.orders.length() == 0) { ORDER_TYPE_INVALID } else { call.orders[0].orderType };
+        this.hasRange = hasPrecedingRange(call) or hasFollowingRange(call);
+        this.finder = StartFinder();
+    }
+
+    ## Asks for VALID_BEGIN and VALID_END too, for FILL.
+    pub safe func requireValidRange() {
+        let me = this;
+        me.required = me.required | VALID_BEGIN | VALID_END;
+    }
+
+    func needs(bound: int): bool { return (this.required & bound) != 0; }
+
+    ## Bounds: those of `count` rows from `row` on. `range` reads the column of RANGE with an offset.
+    pub safe func compute(bounds: WindowBounds, row: int, range: WindowCursor?, count: int, boundaryStart: WindowInput,
+        boundaryEnd: WindowInput, partitionMask: ValidityMask, orderMask: ValidityMask) {
+        let me = this;
+        bounds.reset();
+        let isJump = me.nextPosition != row;
+        if (isJump) {
+            me.nextPosition = row;
+        }
+        let partitions = partitionMask.words;
+        let orders = orderMask.words;
+        if (me.needs(PARTITION_BEGIN)) {
+            me.findPartitionBegin(bounds.partitionBegin, row, count, isJump, partitions);
+        }
+        if (me.needs(PARTITION_END)) {
+            me.findPartitionEnd(bounds, row, count, isJump, partitions);
+        }
+        if (me.needs(PEER_BEGIN)) {
+            me.findPeerBegin(bounds.peerBegin, row, count, isJump, partitions, orders);
+        }
+        if (me.needs(PEER_END)) {
+            me.findPeerEnd(bounds, count, orders);
+        }
+        if (me.needs(VALID_BEGIN)) {
+            me.findValidBegin(bounds, row, count, isJump, partitions, orders, cursorIn(range));
+        }
+        if (me.needs(VALID_END)) {
+            me.findValidEnd(bounds, row, count, isJump, partitions, orders, cursorIn(range));
+        }
+        if (me.needs(FRAME_BEGIN)) {
+            me.findFrameBegin(bounds, row, count, boundaryStart, orders, range);
+        }
+        if (me.needs(FRAME_END)) {
+            me.findFrameEnd(bounds, row, count, boundaryEnd, orders, range);
+        }
+        me.nextPosition = me.nextPosition + count;
+    }
+
+    # ---- the partition
+
+    modifier func findPartitionBegin(out: int, row: int, count: int, isJump: bool, partitions: int) {
+        # OVER ()
+        if (this.partitionCount + this.orderCount == 0) {
+            fill(out, 0, count);
+            return;
+        }
+        var jumps = isJump;
+        for (i in 0..count) {
+            if (jumps) {
+                this.partitionStart = this.finder.previous(partitions, 0, row + i + 1, 1);
+                jumps = false;
+            } else if (isStart(partitions, row + i)) {
+                this.partitionStart = row + i;
+            }
+            store64(out + i * 8, this.partitionStart);
+        }
+    }
+
+    modifier func findPartitionEnd(bounds: WindowBounds, row: int, count: int, isJump: bool, partitions: int) {
+        let out = bounds.partitionEnd;
+        if (this.partitionCount + this.orderCount == 0) {
+            fill(out, this.inputSize, count);
+            return;
+        }
+        var jumps = isJump;
+        for (i in 0..count) {
+            if (jumps or isStart(partitions, row + i)) {
+                this.partitionEnd = this.inputSize;
+                if (this.partitionCount > 0) {
+                    let begin = load64(bounds.partitionBegin + i * 8);
+                    this.partitionEnd = this.finder.next(partitions, begin + 1, this.inputSize, 1);
+                }
+                jumps = false;
+            }
+            store64(out + i * 8, this.partitionEnd);
+        }
+    }
+
+    # ---- the peers
+
+    modifier func findPeerBegin(out: int, row: int, count: int, isJump: bool, partitions: int, orders: int) {
+        if (this.partitionCount + this.orderCount == 0) {
+            fill(out, 0, count);
+            return;
+        }
+        var jumps = isJump;
+        for (i in 0..count) {
+            if (jumps) {
+                this.peerStart = this.finder.previous(orders, 0, row + i + 1, 1);
+                jumps = false;
+            } else if (isStart(partitions, row + i) or isStart(orders, row + i)) {
+                this.peerStart = row + i;
+            }
+            store64(out + i * 8, this.peerStart);
+        }
+    }
+
+    func findPeerEnd(bounds: WindowBounds, count: int, orders: int) {
+        if (this.orderCount == 0) {
+            bounds.setPeerEnd(bounds.partitionEnd);
+            return;
+        }
+        var end = load64(bounds.peerBegin);
+        for (i in 0..count) {
+            let start = load64(bounds.peerBegin + i * 8);
+            if (start >= end) {
+                end = this.finder.next(orders, start + 1, load64(bounds.partitionEnd + i * 8), 1);
+            }
+            store64(bounds.peerEnd + i * 8, end);
+        }
+    }
+
+    # ---- the rows of the partition without the NULLs that are sorted first or last
+
+    modifier func findValidBegin(bounds: WindowBounds, row: int, count: int, isJump: bool, partitions: int, orders: int,
+        range: WindowCursor) {
+        for (i in 0..count) {
+            if (isJump or isStart(partitions, row + i)) {
+                this.validStart = load64(bounds.partitionBegin + i * 8);
+                let end = load64(bounds.partitionEnd + i * 8);
+                if (this.validStart < end and range.cellIsNull(this.validStart)) {
+                    this.validStart = this.finder.next(orders, this.validStart + 1, end, 1);
+                }
+            }
+            store64(bounds.validBegin + i * 8, this.validStart);
+        }
+    }
+
+    modifier func findValidEnd(bounds: WindowBounds, row: int, count: int, isJump: bool, partitions: int, orders: int,
+        range: WindowCursor) {
+        for (i in 0..count) {
+            if (isJump or isStart(partitions, row + i)) {
+                let begin = load64(bounds.validBegin + i * 8);
+                this.validEnd = load64(bounds.partitionEnd + i * 8);
+                if (begin < this.validEnd and range.cellIsNull(this.validEnd - 1)) {
+                    this.validEnd = this.finder.previous(orders, begin, this.validEnd, 1);
+                }
+            }
+            store64(bounds.validEnd + i * 8, this.validEnd);
+        }
+    }
+
+    # ---- the frame
+
+    ## What a new chunk starts with.
+    modifier func resetRange(bounds: WindowBounds, range: WindowCursor?) {
+        this.previousStart = load64(bounds.validBegin);
+        this.previousEnd = load64(bounds.validEnd);
+        if (this.hasRange and this.rangeHigh == None) {
+            let low = cursorIn(range);
+            let high = low.copy();
+            this.rangeHigh = Some(high);
+        }
+    }
+
+    modifier func findFrameBegin(bounds: WindowBounds, row: int, count: int, boundary: WindowInput, orders: int,
+        range: WindowCursor?) {
+        this.resetRange(bounds, range);
+        let start = this.start;
+        let out = bounds.frameBegin;
+        let begins = bounds.partitionBegin;
+        let peers = bounds.peerBegin;
+        if (start == WINDOW_BOUNDARY_UNBOUNDED_PRECEDING) {
+            bounds.setFrameBegin(begins);
+            return;
+        } else if (start == WINDOW_BOUNDARY_CURRENT_ROW_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, row + i);
+            }
+        } else if (start == WINDOW_BOUNDARY_CURRENT_ROW_RANGE or start == WINDOW_BOUNDARY_CURRENT_ROW_GROUPS) {
+            bounds.setFrameBegin(peers);
+        } else if (start == WINDOW_BOUNDARY_EXPR_PRECEDING_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, rowsBefore(row + i, boundary.distance(i), load64(begins + i * 8)));
+            }
+        } else if (start == WINDOW_BOUNDARY_EXPR_FOLLOWING_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, rowsAfter(row + i, boundary.distance(i), load64(begins + i * 8)));
+            }
+        } else if (start == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE or start == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE) {
+            let isPreceding = start == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE;
+            let low = cursorIn(range);
+            var partition = load64(begins);
+            for (i in 0..count) {
+                let peer = load64(peers + i * 8);
+                if (boundary.cellIsNull(i)) {
+                    store64(out + i * 8, peer);
+                    continue;
+                }
+                let validStart = load64(bounds.validBegin + i * 8);
+                let validEnd = load64(bounds.validEnd + i * 8);
+                this.previousEnd = validEnd;
+                let current = load64(begins + i * 8);
+                if (current != partition) {
+                    this.previousStart = validStart;
+                    partition = current;
+                }
+                let found = if (isPreceding) {
+                    this.findBound(low, validStart, row + i + 1, true, boundary, i, true)
+                } else {
+                    this.findBound(low, peer, validEnd, false, boundary, i, true)
+                };
+                this.previousStart = found;
+                store64(out + i * 8, found);
+            }
+        } else if (start == WINDOW_BOUNDARY_EXPR_PRECEDING_GROUPS) {
+            for (i in 0..count) {
+                store64(out + i * 8, this.groupsBefore(boundary, i, load64(peers + i * 8), load64(begins + i * 8),
+                    orders));
+            }
+        } else if (start == WINDOW_BOUNDARY_EXPR_FOLLOWING_GROUPS) {
+            for (i in 0..count) {
+                store64(out + i * 8, this.groupsAfter(boundary, i, load64(peers + i * 8),
+                    load64(bounds.partitionEnd + i * 8), orders));
+            }
+        } else {
+            throw InternalException("Unsupported window start boundary");
+        }
+        clampFrame(count, bounds.frameBegin, begins, bounds.partitionEnd);
+    }
+
+    modifier func findFrameEnd(bounds: WindowBounds, row: int, count: int, boundary: WindowInput, orders: int,
+        range: WindowCursor?) {
+        this.resetRange(bounds, range);
+        let end = this.end;
+        let out = bounds.frameEnd;
+        let begins = bounds.partitionBegin;
+        let ends = bounds.partitionEnd;
+        let peers = bounds.peerEnd;
+        if (end == WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING) {
+            bounds.setFrameEnd(ends);
+            return;
+        } else if (end == WINDOW_BOUNDARY_CURRENT_ROW_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, row + i + 1);
+            }
+        } else if (end == WINDOW_BOUNDARY_CURRENT_ROW_RANGE or end == WINDOW_BOUNDARY_CURRENT_ROW_GROUPS) {
+            bounds.setFrameEnd(peers);
+        } else if (end == WINDOW_BOUNDARY_EXPR_PRECEDING_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, rowsBefore(row + i + 1, boundary.distance(i), load64(ends + i * 8)));
+            }
+        } else if (end == WINDOW_BOUNDARY_EXPR_FOLLOWING_ROWS) {
+            for (i in 0..count) {
+                store64(out + i * 8, rowsAfter(row + i + 1, boundary.distance(i), load64(ends + i * 8)));
+            }
+        } else if (end == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE or end == WINDOW_BOUNDARY_EXPR_FOLLOWING_RANGE) {
+            let isPreceding = end == WINDOW_BOUNDARY_EXPR_PRECEDING_RANGE;
+            let low = cursorIn(range);
+            var partition = load64(begins);
+            for (i in 0..count) {
+                let peer = load64(peers + i * 8);
+                if (boundary.cellIsNull(i)) {
+                    store64(out + i * 8, peer);
+                    continue;
+                }
+                let validStart = load64(bounds.validBegin + i * 8);
+                let validEnd = load64(bounds.validEnd + i * 8);
+                this.previousStart = validStart;
+                let current = load64(begins + i * 8);
+                if (current != partition) {
+                    # the member for a preceding end, as upstream has it
+                    this.previousEnd = if (isPreceding) { this.validEnd } else { validEnd };
+                    partition = current;
+                }
+                let found = if (isPreceding) {
+                    this.findBound(low, validStart, peer, true, boundary, i, false)
+                } else {
+                    this.findBound(low, row + i, validEnd, false, boundary, i, false)
+                };
+                this.previousEnd = found;
+                store64(out + i * 8, found);
+            }
+        } else if (end == WINDOW_BOUNDARY_EXPR_PRECEDING_GROUPS) {
+            for (i in 0..count) {
+                store64(out + i * 8, this.groupsBefore(boundary, i, load64(peers + i * 8), load64(begins + i * 8),
+                    orders));
+            }
+        } else if (end == WINDOW_BOUNDARY_EXPR_FOLLOWING_GROUPS) {
+            for (i in 0..count) {
+                store64(out + i * 8, this.groupsAfter(boundary, i, load64(peers + i * 8), load64(ends + i * 8),
+                    orders));
+            }
+        } else {
+            throw InternalException("Unsupported window end boundary");
+        }
+        clampFrame(count, bounds.frameEnd, begins, ends);
+    }
+
+    ## GROUPS: so many groups of peers before `peer`.
+    func groupsBefore(boundary: WindowInput, i: int, peer: int, partitionBegin: int, orders: int): int {
+        if (boundary.cellIsNull(i)) {
+            return peer;
+        }
+        let n = boundary.distance(i);
+        if (n < 0) {
+            throw OutOfRangeException("Invalid GROUPS PRECEDING value");
+        }
+        return if (n == 0) { peer } else { this.finder.previous(orders, partitionBegin, peer, n) };
+    }
+
+    func groupsAfter(boundary: WindowInput, i: int, peer: int, partitionEnd: int, orders: int): int {
+        if (boundary.cellIsNull(i)) {
+            return peer;
+        }
+        let n = boundary.distance(i);
+        if (n < 0) {
+            throw OutOfRangeException("Invalid GROUPS FOLLOWING value");
+        }
+        return if (n == 0) { peer } else { this.finder.next(orders, peer + 1, partitionEnd, n) };
+    }
+
+    # ---- RANGE
+
+    ## Whether a value comes before another.
+    modifier func rangeOrder(physical: int): BinaryTest {
+        match (this.order) {
+            Some(order) => { return order; }
+            None => {}
+        }
+        var operation = EXPRESSION_TYPE_COMPARE_LESSTHAN;
+        if (this.rangeSense == ORDER_TYPE_DESCENDING) {
+            operation = EXPRESSION_TYPE_COMPARE_GREATERTHAN;
+        } else if (this.rangeSense != ORDER_TYPE_ASCENDING) {
+            throw InternalException("Unsupported ORDER BY sense for RANGE");
+        }
+        if (physical == PHYSICAL_TYPE_VARCHAR or physical == PHYSICAL_TYPE_BOOL) {
+            throw InternalException("Unsupported column type for RANGE");
+        }
+        let made = comparisonOf(operation, physical);
+        this.order = Some(made);
+        return made;
+    }
+
+    ## FindOrderedRangeBound: the first row from `begin` to `end` that is not before the value (`isStart`), or the first
+    ## one that is after it.
+    modifier func findBound(low: WindowCursor, begin: int, end: int, isPreceding: bool, boundary: WindowInput, i: int,
+        isStart: bool): int {
+        let order = this.rangeOrder(boundary.physical);
+        let high = cursorIn(this.rangeHigh);
+        let size = order.size;
+        let value = boundary.cell(i);
+        if (isPreceding) {
+            if (order.test(high.cell(end - 1, size), value)) {
+                throw OutOfRangeException("Invalid RANGE PRECEDING value");
+            }
+        } else if (order.test(value, low.cell(begin, size))) {
+            throw OutOfRangeException("Invalid RANGE FOLLOWING value");
+        }
+        # the frame of the row before makes the search shorter
+        var first = begin;
+        var last = end;
+        if (this.previousStart < this.previousEnd) {
+            if (begin <= this.previousStart and this.previousStart < end) {
+                let known = low.cell(this.previousStart, size);
+                if (isStart and not order.test(value, known)) {
+                    if (not order.test(known, value)) {
+                        return this.previousStart;
+                    }
+                    first = this.previousStart;
+                }
+            }
+            if (begin < this.previousEnd and this.previousEnd < end) {
+                let known = high.cell(this.previousEnd - 1, size);
+                if (not order.test(known, value)) {
+                    if (not isStart and not order.test(value, known)) {
+                        return this.previousEnd;
+                    }
+                    last = this.previousEnd + 1;
+                }
+            }
+        }
+        # std::lower_bound and std::upper_bound
+        var length = last - first;
+        while (length > 0) {
+            let half = length >> 1;
+            let middle = first + half;
+            let cell = low.cell(middle, size);
+            let isBefore = if (isStart) { order.test(cell, value) } else { not order.test(value, cell) };
+            if (isBefore) {
+                first = middle + 1;
+                length = length - half - 1;
+            } else {
+                length = half;
+            }
+        }
+        return first;
+    }
+}
+
+func cursorIn(cursor: WindowCursor?): WindowCursor {
+    match (cursor) {
+        Some(found) => { return found; }
+        None => { throw InternalException("A window with RANGE has no cursor"); }
+    }
+}

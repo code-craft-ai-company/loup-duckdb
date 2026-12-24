@@ -1,0 +1,583 @@
+@mode(host.dual)
+
+# A merge sort tree: the elements of a sequence, and above them levels with ever longer sorted runs of them. It counts
+# the elements of a range that are less than one, and finds the n-th of a range.
+# Upstream: src/include/duckdb/execution/merge_sort_tree.hpp (from work of salesforce.com, MIT license).
+#
+# The element types of upstream are integers of 4 and 8 bytes and pairs of two integers; a pair is one integer here,
+# with the first one in the upper bits (`pairOf`).
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.numeric import (INT64_MAX);
+from common.vector_operations.aggregate_executor import (SubFrames);
+from os.memory import (load32, load64, store32, store64);
+from parallel.task_scheduler import (yieldThread);
+from platform.thread import (AtomicWord, Lock);
+
+pub const FANOUT: int = 32;
+const CASCADING: int = 32;
+## LowestCascadingLevel: the first level whose runs are longer than CASCADING, and its width.
+const LOWEST_CASCADING_LEVEL: int = 2;
+## The tournament tree of FANOUT players has a game less.
+const GAMES: int = 31;
+
+const PAIR_BITS: int = 31;
+## The most rows whose numbers fit in a pair.
+pub const PAIR_LIMIT: int = 2147483647;
+
+pub func pairOf(first: int, second: int): int { return (first << PAIR_BITS) | second; }
+pub func firstOfPair(pair: int): int { return pair >> PAIR_BITS; }
+pub func secondOfPair(pair: int): int { return pair & PAIR_LIMIT; }
+
+## A level: the elements, and pointers into the runs of the level below them.
+pub class MergeSortLevel {
+    let memory: AllocatedData;
+    let width: int;
+    ## 0 for one without pointers. They are integers of 8 bytes.
+    var cascadeMemory: AllocatedData?;
+    pub let count: int;
+
+    pub func constructor(count: int, width: int, cascades: int) {
+        this.memory = defaultAllocator().newData(count * width + 8);
+        this.width = width;
+        this.count = count;
+        if (cascades > 0) {
+            this.cascadeMemory = Some(defaultAllocator().newData(cascades * 8));
+        } else {
+            this.cascadeMemory = None;
+        }
+    }
+
+    pub func address(): int { return this.memory.address; }
+
+    pub func at(i: int): int {
+        if (this.width == 4) {
+            return load32(this.memory.address + i * 4);
+        }
+        return load64(this.memory.address + i * 8);
+    }
+
+    pub func set(i: int, value: int) {
+        if (this.width == 4) {
+            store32(this.memory.address + i * 4, value);
+        } else {
+            store64(this.memory.address + i * 8, value);
+        }
+    }
+
+    ## The address of the pointers; 0 for none.
+    pub func cascades(): int {
+        match (this.cascadeMemory) {
+            Some(memory) => { return memory.address; }
+            None => { return 0; }
+        }
+    }
+
+    pub safe func takeCascades(other: MergeSortLevel) {
+        let me = this;
+        let taken = other.cascadeMemory;
+        me.cascadeMemory = taken;
+    }
+
+    ## std::lower_bound
+    pub func lowerBound(begin: int, end: int, needle: int): int {
+        var first = begin;
+        var length = end - begin;
+        while (length > 0) {
+            let half = length >> 1;
+            if (this.at(first + half) < needle) {
+                first = first + half + 1;
+                length = length - half - 1;
+            } else {
+                length = half;
+            }
+        }
+        return first;
+    }
+}
+
+## What is done with the part of a sorted run that is less than an element: the elements from `begin` to `end`.
+pub abstract class RunVisitor {
+    pub func constructor() {}
+
+    pub abstract func visit(level: int, begin: int, end: int): void;
+}
+
+## Counts them.
+pub class RunCounter : RunVisitor {
+    pub var total: int = 0;
+
+    pub func constructor() { super(); }
+
+    pub safe func startFrom(total: int) {
+        let me = this;
+        me.total = total;
+    }
+
+    pub override safe func visit(level: int, begin: int, end: int): void {
+        let me = this;
+        me.total = me.total + end - begin;
+    }
+}
+
+pub func atLeast(a: int, b: int): int { return (a + b - 1) / b; }
+
+## What a thread builds: a run of a level.
+class NextRun {
+    pub var level: int = 0;
+    pub var run: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func set(level: int, run: int) {
+        let me = this;
+        me.level = level;
+        me.run = run;
+    }
+}
+
+pub class MergeSortTree {
+    ## The first level has the elements in their order, and the others sorted runs of 32, 1024 and so on.
+    pub var levels: list[MergeSortLevel] = [];
+    let width: int;
+    let lock: Lock;
+    pub let buildLevel: AtomicWord;
+    let buildComplete: AtomicWord;
+    var buildRun: int = 0;
+    var buildRunLength: int = FANOUT;
+    var buildRunCount: int = 0;
+
+    ## Allocate: room for `count` elements of `width` bytes. Without cascades, somebody gives it those of another tree.
+    pub func constructor(count: int, width: int, hasCascades: bool = true) {
+        this.width = width;
+        this.lock = Lock();
+        this.buildLevel = AtomicWord(1);
+        this.buildComplete = AtomicWord();
+        let lowest = MergeSortLevel(count, width, 0);
+        this.levels.push(lowest);
+        var childLength = 1;
+        while (childLength < count) {
+            let runLength = childLength * FANOUT;
+            var cascades = 0;
+            if (hasCascades and runLength > CASCADING) {
+                cascades = FANOUT * atLeast(count, runLength) * (runLength / CASCADING + 2);
+            }
+            let level = MergeSortLevel(count, width, cascades);
+            this.levels.push(level);
+            childLength = runLength;
+        }
+        this.buildRunCount = atLeast(count, FANOUT);
+    }
+
+    pub func lowestLevel(): MergeSortLevel { return this.levels[0]; }
+
+    # ---- building it, by any number of threads
+
+    pub func build() {
+        let next = NextRun();
+        while (this.buildLevel.load() < this.levels.length()) {
+            if (this.tryNextRun(next)) {
+                this.buildOne(next.level, next.run);
+            } else {
+                yieldThread();
+            }
+        }
+    }
+
+    safe func tryNextRun(next: NextRun): bool {
+        let me = this;
+        me.lock.acquire();
+        let found = me.nextRun(next);
+        me.lock.release();
+        return found;
+    }
+
+    safe func nextRun(next: NextRun): bool {
+        let me = this;
+        if (me.buildComplete.load() >= me.buildRunCount) {
+            me.buildLevel.add(1);
+            if (me.buildLevel.load() >= me.levels.length()) {
+                return false;
+            }
+            let count = me.levels[0].count;
+            me.buildRunLength = me.buildRunLength * FANOUT;
+            me.buildRunCount = atLeast(count, me.buildRunLength);
+            me.buildRun = 0;
+            me.buildComplete.store(0);
+        }
+        if (me.buildRun >= me.buildRunCount) {
+            return false;
+        }
+        next.set(me.buildLevel.load(), me.buildRun);
+        me.buildRun = me.buildRun + 1;
+        return true;
+    }
+
+    ## BuildRun: merges the runs of the level below with a tournament tree.
+    func buildOne(levelNumber: int, run: int) {
+        let level = this.levels[levelNumber];
+        let child = this.levels[levelNumber - 1];
+        let count = level.count;
+        var childLength = 1;
+        var runLength = FANOUT;
+        for (_ in 1..levelNumber) {
+            childLength = runLength;
+            runLength = runLength * FANOUT;
+        }
+        # for each child where it is and where it ends
+        let bounds = defaultAllocator().newData(FANOUT * 16);
+        let games = Tournament();
+        let base = run * runLength;
+        for (i in 0..FANOUT) {
+            let start = base + i * childLength;
+            let begin = if (start < count) { start } else { count };
+            let end = if (start + childLength < count) { start + childLength } else { count };
+            store64(bounds.address + i * 16, begin);
+            store64(bounds.address + i * 16 + 8, end);
+            if (begin != end) {
+                games.enter(i, child.at(begin));
+            }
+        }
+        games.start();
+        let cascades = level.cascades();
+        var element = base;
+        var cascade = FANOUT * run * (runLength / CASCADING + 2);
+        while (games.winner >= 0) {
+            if (cascades != 0 and (element & 31) == 0) {
+                copyBegins(bounds.address, cascades + cascade * 8);
+                cascade = cascade + FANOUT;
+            }
+            level.set(element, games.winnerKey);
+            element = element + 1;
+            let winner = games.winner;
+            let next = load64(bounds.address + winner * 16) + 1;
+            store64(bounds.address + winner * 16, next);
+            if (next < load64(bounds.address + winner * 16 + 8)) {
+                games.replay(winner, child.at(next), winner);
+            } else {
+                games.replay(winner, INT64_MAX, NOBODY);
+            }
+        }
+        if (cascades != 0) {
+            copyBegins(bounds.address, cascades + cascade * 8);
+            copyBegins(bounds.address, cascades + (cascade + FANOUT) * 8);
+        }
+        this.buildComplete.add(1);
+    }
+
+    # ---- asking it
+
+    ## AggregateLowerBound: gives the visitor all runs in the range from `lower` to `upper`, up to the first element
+    ## that is not less than the needle.
+    pub func visitLess(lower: int, upper: int, needle: int, visitor: RunVisitor) {
+        if (lower >= upper) {
+            return;
+        }
+        var runBegin = lower;
+        var runEnd = upper - 1;
+        var levelWidth = 1;
+        var level = 0;
+        var previousEnd = 0;
+        var left = runBegin;
+        if (runBegin != runEnd) {
+            while (runBegin != runEnd) {
+                previousEnd = runEnd;
+                runBegin = runBegin / FANOUT;
+                runEnd = runEnd / FANOUT;
+                levelWidth = levelWidth * FANOUT;
+                level = level + 1;
+            }
+            left = previousEnd * levelWidth / FANOUT;
+        }
+        var right = left;
+
+        # the levels with pointers
+        if (level > LOWEST_CASCADING_LEVEL) {
+            let entryLevel = this.levels[level];
+            let entryBegin = runBegin * levelWidth;
+            let all = this.levels[0].count;
+            let entryEnd = if (entryBegin + levelWidth < all) { entryBegin + levelWidth } else { all };
+            let entry = entryLevel.lowerBound(entryBegin, entryEnd, needle);
+            let start = (entry / CASCADING + 2 * runBegin) * FANOUT;
+            let correction = previousEnd - runEnd * FANOUT;
+            var leftCascade = start - (FANOUT - correction);
+            var rightCascade = start + correction;
+            var continues = true;
+            while (continues) {
+                level = level - 1;
+                levelWidth = levelWidth / FANOUT;
+                let data = this.levels[level];
+                let pointers = this.levels[level + 1].cascades();
+                leftCascade = leftCascade + FANOUT - 1;
+                while (left - lower >= levelWidth) {
+                    let found = searchCascade(data, pointers, leftCascade, needle);
+                    visitor.visit(level, left - levelWidth, found);
+                    left = left - levelWidth;
+                    leftCascade = leftCascade - 1;
+                }
+                if (left != lower) {
+                    let found = searchCascade(data, pointers, leftCascade, needle);
+                    leftCascade = (found / CASCADING + 2 * (lower / levelWidth)) * FANOUT;
+                }
+                while (upper - right >= levelWidth) {
+                    let found = searchCascade(data, pointers, rightCascade, needle);
+                    visitor.visit(level, right, found);
+                    right = right + levelWidth;
+                    rightCascade = rightCascade + 1;
+                }
+                if (right != upper) {
+                    let found = searchCascade(data, pointers, rightCascade, needle);
+                    rightCascade = (found / CASCADING + 2 * (upper / levelWidth)) * FANOUT;
+                }
+                continues = level >= LOWEST_CASCADING_LEVEL;
+            }
+        }
+
+        # those without
+        while (level > 1) {
+            level = level - 1;
+            levelWidth = levelWidth / FANOUT;
+            let data = this.levels[level];
+            while (left - lower >= levelWidth) {
+                let found = data.lowerBound(left - levelWidth, left, needle);
+                visitor.visit(level, left - levelWidth, found);
+                left = left - levelWidth;
+            }
+            while (upper - right >= levelWidth) {
+                let found = data.lowerBound(right, right + levelWidth, needle);
+                visitor.visit(level, right, found);
+                right = right + levelWidth;
+            }
+        }
+
+        # and the elements themselves
+        let lowest = this.levels[0];
+        for (i in lower..left) {
+            visitor.visit(0, i, i + (if (lowest.at(i) < needle) { 1 } else { 0 }));
+        }
+        for (i in right..upper) {
+            visitor.visit(0, i, i + (if (lowest.at(i) < needle) { 1 } else { 0 }));
+        }
+    }
+
+    ## SelectNth: finds in the order of the elements the n-th (from 0) whose value is in one of the frames. `found` gets
+    ## the place and how many are missing if there are not so many.
+    pub func selectNth(frames: SubFrames, nth: int, found: NthElement) {
+        var n = nth;
+        var result = 0;
+        if (this.levels.length() < 2) {
+            n = n + 1;
+            let only = this.levels[0];
+            if (only.count == 0) {
+                found.set(result, n);
+                return;
+            }
+            found.set(result, n - framesWith(frames, only.at(0)));
+            return;
+        }
+        var level = this.levels.length() - 2;
+        var levelWidth = 1;
+        for (_ in 0..level) {
+            levelWidth = levelWidth * FANOUT;
+        }
+        if (level > LOWEST_CASCADING_LEVEL) {
+            let top = this.levels[level + 1];
+            # the pointers for the start and the end of each frame, and what they lead to
+            let work = defaultAllocator().newData(frames.count * 32);
+            for (f in 0..frames.count) {
+                let low = top.lowerBound(0, top.count, frames.start(f));
+                let high = top.lowerBound(0, top.count, frames.end(f));
+                store64(work.address + f * 32, low / CASCADING * FANOUT);
+                store64(work.address + f * 32 + 8, high / CASCADING * FANOUT);
+            }
+            while (level >= LOWEST_CASCADING_LEVEL) {
+                let data = this.levels[level];
+                let pointers = this.levels[level + 1].cascades();
+                while (true) {
+                    var matched = 0;
+                    for (f in 0..frames.count) {
+                        let a = work.address + f * 32;
+                        let low = searchCascade(data, pointers, load64(a), frames.start(f));
+                        let high = searchCascade(data, pointers, load64(a + 8), frames.end(f));
+                        store64(a + 16, low);
+                        store64(a + 24, high);
+                        matched = matched + high - low;
+                    }
+                    if (matched > n) {
+                        for (f in 0..frames.count) {
+                            let a = work.address + f * 32;
+                            store64(a, (load64(a + 16) / CASCADING + 2 * result) * FANOUT);
+                            store64(a + 8, (load64(a + 24) / CASCADING + 2 * result) * FANOUT);
+                        }
+                        break;
+                    }
+                    for (f in 0..frames.count) {
+                        let a = work.address + f * 32;
+                        store64(a, load64(a) + 1);
+                        store64(a + 8, load64(a + 8) + 1);
+                    }
+                    result = result + 1;
+                    n = n - matched;
+                }
+                result = result * FANOUT;
+                levelWidth = levelWidth / FANOUT;
+                level = level - 1;
+            }
+        }
+        while (level > 0) {
+            let data = this.levels[level];
+            var begin = result * levelWidth;
+            var end = begin + levelWidth;
+            while (end < data.count) {
+                var matched = 0;
+                for (f in 0..frames.count) {
+                    let low = data.lowerBound(begin, end, frames.start(f));
+                    let high = data.lowerBound(low, end, frames.end(f));
+                    matched = matched + high - low;
+                }
+                if (matched > n) {
+                    break;
+                }
+                begin = end;
+                end = end + levelWidth;
+                result = result + 1;
+                n = n - matched;
+            }
+            result = result * FANOUT;
+            levelWidth = levelWidth / FANOUT;
+            level = level - 1;
+        }
+        let lowest = this.levels[0];
+        n = n + 1;
+        let limit = if (result + FANOUT < lowest.count) { result + FANOUT } else { lowest.count };
+        while (result < limit) {
+            n = n - framesWith(frames, lowest.at(result));
+            if (n == 0) {
+                break;
+            }
+            result = result + 1;
+        }
+        found.set(result, n);
+    }
+}
+
+## What `selectNth` gives.
+pub class NthElement {
+    pub var place: int = 0;
+    ## 0 if it was found.
+    pub var missing: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func set(place: int, missing: int) {
+        let me = this;
+        me.place = place;
+        me.missing = missing;
+    }
+}
+
+func searchCascade(data: MergeSortLevel, pointers: int, cascade: int, needle: int): int {
+    return data.lowerBound(load64(pointers + cascade * 8), load64(pointers + (cascade + FANOUT) * 8), needle);
+}
+
+func framesWith(frames: SubFrames, value: int): int {
+    var out = 0;
+    for (f in 0..frames.count) {
+        if (value >= frames.start(f) and value < frames.end(f)) {
+            out = out + 1;
+        }
+    }
+    return out;
+}
+
+func copyBegins(bounds: int, target: int) {
+    for (i in 0..FANOUT) {
+        store64(target + i * 8, load64(bounds + i * 16));
+    }
+}
+
+## The number of a player that is not there; it comes after all others.
+const NOBODY: int = INT64_MAX;
+
+## StartGames and ReplayGames: who of 32 players has the smallest key, the first of those who have the same.
+class Tournament {
+    ## Pairs of key and player: the losers of the 31 games, the 32 players, and the winners while it starts.
+    let memory: AllocatedData;
+    let losers: int;
+    let players: int;
+    let winners: int;
+    pub var winnerKey: int = 0;
+    ## -1 when all players are done.
+    pub var winner: int = -1;
+
+    pub func constructor() {
+        this.memory = defaultAllocator().newData((GAMES + FANOUT + GAMES) * 16);
+        this.losers = this.memory.address;
+        this.players = this.memory.address + GAMES * 16;
+        this.winners = this.memory.address + (GAMES + FANOUT) * 16;
+        for (i in 0..FANOUT) {
+            store64(this.players + i * 16, INT64_MAX);
+            store64(this.players + i * 16 + 8, NOBODY);
+        }
+    }
+
+    pub func enter(player: int, key: int) {
+        store64(this.players + player * 16, key);
+        store64(this.players + player * 16 + 8, player);
+    }
+
+    func play(game: int, a: int, b: int) {
+        let aWins = comesBefore(load64(a), load64(a + 8), load64(b), load64(b + 8));
+        copyPair(if (aWins) { a } else { b }, this.winners + game * 16);
+        copyPair(if (aWins) { b } else { a }, this.losers + game * 16);
+    }
+
+    pub safe func start() {
+        let me = this;
+        let first = GAMES / 2;
+        for (i in 0..FANOUT / 2) {
+            me.play(first + i, me.players + i * 32, me.players + i * 32 + 16);
+        }
+        var game = first;
+        while (game > 0) {
+            game = game - 1;
+            me.play(game, me.winners + (game * 2 + 1) * 16, me.winners + (game * 2 + 2) * 16);
+        }
+        me.setWinner(load64(this.winners), load64(this.winners + 8));
+    }
+
+    modifier func setWinner(key: int, player: int) {
+        this.winnerKey = key;
+        this.winner = if (player == NOBODY) { -1 } else { player };
+    }
+
+    ## The player `slot` comes with a new key, or not any more.
+    pub safe func replay(slot: int, key: int, player: int) {
+        let me = this;
+        var bestKey = key;
+        var bestPlayer = player;
+        var game = slot + GAMES;
+        while (game > 0) {
+            game = (game - 1) / 2;
+            let a = me.losers + game * 16;
+            let otherKey = load64(a);
+            let otherPlayer = load64(a + 8);
+            if (comesBefore(otherKey, otherPlayer, bestKey, bestPlayer)) {
+                store64(a, bestKey);
+                store64(a + 8, bestPlayer);
+                bestKey = otherKey;
+                bestPlayer = otherPlayer;
+            }
+        }
+        me.setWinner(bestKey, bestPlayer);
+    }
+}
+
+func comesBefore(keyA: int, playerA: int, keyB: int, playerB: int): bool {
+    return if (keyA != keyB) { keyA < keyB } else { playerA < playerB };
+}
+
+func copyPair(source: int, target: int) {
+    store64(target, load64(source));
+    store64(target + 8, load64(source + 8));
+}

@@ -80,14 +80,19 @@ are bound in the query itself, and only when that fails in the queries around it
 function or an aggregate over a window. Both are serialized as upstream does it, functions by name and types
 (`docs/design/functions.md`).
 
-`ORDER BY` in an aggregate that does not depend on the order is dropped when the call is bound. Running the others is
-upstream's `SortedAggregateFunction`, which is not ported yet.
+`ORDER BY` in an aggregate that does not depend on the order is dropped when the call is bound. The others are wrapped
+by `source/function/aggregate/sorted_aggregate_function.loup`: a state keeps its rows, and sorts them when it is
+finalized. `first`, `last` and `any_value` with an order become `arg_min`, `arg_max` of a sort key in the optimizer.
+
+## arg_min, arg_max
+
+Upstream has a class per pair of types. Here one kernel copies values of any size, and one keeps the best key: numbers
+as they are, everything else as a sort key (`arg_min_max.loup`). With a count, a state is a heap of keys and values
+(`minmax_n_helpers.loup`), as for `min(x, n)`.
 
 ## Not there yet
 
-The callbacks for the frames of windows (`window`, `window_init`: E12), statistics (E08), exported states
-(`EXPORT_STATE`: E19.3), ordered aggregates at run time (E10.9, E19.2), the aggregate over partitions that the
-source already has (E10.11).
+Exported states (`EXPORT_STATE`: E19.3), the aggregate over partitions that the source already has (E10.11).
 
 ## Tests
 

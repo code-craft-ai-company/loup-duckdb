@@ -1,0 +1,550 @@
+@mode(host.dual)
+
+# A join whose first condition is a range: the right side is sorted, each chunk of the left side too, and then merged.
+# Upstream: src/execution/operator/join/physical_piecewise_merge_join.cpp,
+# src/include/duckdb/execution/operator/join/physical_piecewise_merge_join.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_PIECEWISE_MERGE_JOIN,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED, SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_LESSTHAN, EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO,
+    JOIN_TYPE_ANTI, JOIN_TYPE_INNER, JOIN_TYPE_LEFT, JOIN_TYPE_MARK, JOIN_TYPE_OUTER, JOIN_TYPE_RIGHT, JOIN_TYPE_SEMI,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING, ORDER_TYPE_DESCENDING);
+from common.enums.join_type import (isLeftOuterJoin, propagatesBuildSide);
+from common.exception import (InternalException, NotImplementedException);
+from common.sort.sorted_run import (SortedRunScan);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.block_iterator import (ScannedRows);
+from common.types.row.tuple_data_collection import (TupleDataCollection);
+from common.types.row.tuple_data_states import (TupleDataScanState);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.vector import (vectorReferring);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.expression_executor.execute_comparison import (selectComparison);
+from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedStates);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownInfo);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.operator.join.outer_join_marker import (OuterJoinMarker, setColumnsNull);
+from execution.operator.join.physical_join import (putMarks, putMatchedRows, putWithoutRight);
+from execution.operator.join.physical_range_join import (isKeyBefore, isStrictComparison, PhysicalRangeJoin);
+from execution.operator.join.sorted_join_table import (LocalSortedTable, repin, RowNumbers, SortedJoinTable,
+    sliceSortedPayload);
+from execution.physical_operator import (CachingOperatorState, ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState, LocalSinkState,
+    LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.joinside import (JoinCondition);
+
+# ---- states
+
+class MergeJoinGlobalState : GlobalSinkState {
+    pub let table: SortedJoinTable;
+    pub let filterStates: GlobalUngroupedStates?;
+
+    pub func constructor(table: SortedJoinTable, filterStates: GlobalUngroupedStates?) {
+        super();
+        this.table = table;
+        this.filterStates = filterStates;
+    }
+}
+
+class MergeJoinLocalState : LocalSinkState {
+    pub let table: LocalSortedTable;
+    pub let filterStates: UngroupedStates?;
+
+    pub func constructor(table: LocalSortedTable, filterStates: UngroupedStates?) {
+        super();
+        this.table = table;
+        this.filterStates = filterStates;
+    }
+}
+
+class PiecewiseMergeJoinState : CachingOperatorState {
+    let context: ClientContextBase;
+    let conditions: list[JoinCondition];
+    let leftOrders: list[BoundOrderByNode];
+    let leftTypes: list[LogicalType];
+    ## The chunk of the left side, sorted.
+    pub let leftRows: DataChunk;
+    pub let outer: OuterJoinMarker;
+    pub var leftTable: SortedJoinTable;
+    pub var leftKeys: DataChunk;
+    ## It has the blocks pinned that `leftRows` has its strings in.
+    var leftScan: TupleDataScanState;
+    pub var leftIterator: ScannedRows;
+    pub let rightIterator: ScannedRows;
+    pub let rightScan: SortedRunScan;
+    pub let rightRows: DataChunk;
+    pub let rightKeys: DataChunk;
+    pub let rightExecutor: ExpressionExecutor;
+    pub let rightNumbers: RowNumbers;
+    pub let places: RowNumbers;
+    # where the merge is
+    pub var firstFetch: bool = true;
+    pub var isFinished: bool = true;
+    pub var leftPosition: int = 0;
+    pub var rightPosition: int = 0;
+    pub var rightBlock: int = 0;
+    ## How many left rows are known to match the right row that is looked at.
+    pub var knownMatches: int = 0;
+
+    pub func constructor(context: ClientContextBase, conditions: list[JoinCondition],
+        leftOrders: list[BoundOrderByNode], leftTypes: list[LogicalType], right: SortedJoinTable, isOuter: bool) {
+        super();
+        this.context = context;
+        this.conditions = conditions;
+        this.leftOrders = leftOrders;
+        this.leftTypes = leftTypes;
+        this.leftRows = DataChunk();
+        this.leftRows.initialize(leftTypes);
+        this.outer = OuterJoinMarker(isOuter);
+        this.outer.initialize(STANDARD_VECTOR_SIZE);
+        # there is no left table before the first chunk
+        this.leftTable = right;
+        this.leftKeys = DataChunk();
+        this.leftScan = TupleDataScanState();
+        let iterator = right.makeIterator();
+        this.leftIterator = iterator;
+        this.rightIterator = iterator;
+        this.rightScan = right.makeScan();
+        this.rightRows = DataChunk();
+        this.rightRows.initialize(right.payloadTypes);
+        this.rightExecutor = sideExecutor(conditions, false, context);
+        var keyTypes: list[LogicalType] = [];
+        for (i in 0..conditions.length()) {
+            let t = conditions[i].right.returnType;
+            keyTypes.push(t);
+        }
+        this.rightKeys = DataChunk();
+        this.rightKeys.initialize(keyTypes);
+        this.rightNumbers = RowNumbers();
+        this.places = RowNumbers();
+    }
+
+    ## ResolveJoinKeys: sorts a chunk of the left side.
+    pub safe func sortLeft(input: DataChunk) {
+        let me = this;
+        let table = SortedJoinTable(me.context, me.leftOrders, me.leftTypes, me.conditions);
+        let local = LocalSortedTable(table, true);
+        local.sinkChunk(input);
+        table.combine(local);
+        table.finish();
+        table.materialize();
+        let rows = table.payload();
+        let scan = TupleDataScanState();
+        rows.initializeScan(scan);
+        me.leftRows.reset();
+        rows.scan(scan, me.leftRows);
+        # the keys again, in the order of the rows
+        let keys = local.keys;
+        keys.reset();
+        local.executor.execute(me.leftRows, keys);
+        let iterator = table.makeIterator();
+        me.leftTable = table;
+        me.leftKeys = keys;
+        me.leftScan = scan;
+        me.leftIterator = iterator;
+    }
+
+    pub safe func start() {
+        let me = this;
+        me.rightBlock = 0;
+        me.leftPosition = 0;
+        me.rightPosition = 0;
+        me.knownMatches = 0;
+        me.firstFetch = false;
+        me.isFinished = false;
+    }
+
+    pub safe func finishChunk() {
+        let me = this;
+        me.firstFetch = true;
+        me.isFinished = false;
+    }
+
+    pub safe func nextBlock(blocks: int) {
+        let me = this;
+        me.leftPosition = 0;
+        me.rightPosition = 0;
+        me.rightBlock = me.rightBlock + 1;
+        if (me.rightBlock >= blocks) {
+            me.isFinished = true;
+        }
+    }
+
+    ## MergeJoinComplexBlocks: the next pairs of the left chunk and a block of the right side. `strict` as in
+    ## `isKeyBefore`. A left row that matches a right one matches all that come after it.
+    pub safe func nextPairs(left: SelectionVector, rightNotNull: int, strict: bool): int {
+        let me = this;
+        var count = 0;
+        me.rightNumbers.setCount(0);
+        if (me.rightPosition >= rightNotNull) {
+            return 0;
+        }
+        let kind = me.leftTable.sortKeyType();
+        let leftNotNull = me.leftTable.notNullCount();
+        var l = me.leftPosition;
+        var r = me.rightPosition;
+        var known = me.knownMatches;
+        var rightKey = me.rightIterator.inBlock(me.rightBlock, r);
+        while (true) {
+            if (l < known or (l < leftNotNull and isKeyBefore(me.leftIterator.at(l), rightKey, kind, strict))) {
+                left.set(count, l);
+                me.rightNumbers.set(count, r);
+                count = count + 1;
+                l = l + 1;
+                if (count == STANDARD_VECTOR_SIZE) {
+                    break;
+                }
+                continue;
+            }
+            known = l;
+            r = r + 1;
+            if (r >= rightNotNull) {
+                break;
+            }
+            rightKey = me.rightIterator.inBlock(me.rightBlock, r);
+            l = 0;
+        }
+        me.leftPosition = l;
+        me.rightPosition = r;
+        me.knownMatches = known;
+        me.rightNumbers.setCount(count);
+        return count;
+    }
+}
+
+## PiecewiseJoinGlobalScanState
+class PiecewiseGlobalScanState : GlobalSourceState {
+    pub let rows: TupleDataCollection;
+    let all: TupleDataScanState;
+    var position: int = 0;
+
+    pub func constructor(rows: TupleDataCollection) {
+        super();
+        this.rows = rows;
+        this.all = TupleDataScanState();
+        rows.initializeScan(this.all);
+    }
+
+    pub override func maxThreads(): int { return this.rows.chunkCount(); }
+
+    ## The number of the next chunk.
+    pub safe func takeChunk(): int {
+        let me = this;
+        me.acquire();
+        let out = me.position;
+        me.position = out + 1;
+        me.release();
+        return out;
+    }
+}
+
+class PiecewiseLocalScanState : LocalSourceState {
+    pub let scan: TupleDataScanState;
+    pub let chunk: DataChunk;
+
+    pub func constructor(all: PiecewiseGlobalScanState) {
+        super();
+        this.scan = TupleDataScanState();
+        all.rows.initializeScan(this.scan);
+        this.chunk = DataChunk();
+        all.rows.initializeScanChunk(this.scan, this.chunk);
+    }
+}
+
+# ---- the operator
+
+## SortedChunkNotNull: how many rows of a block have values.
+func notNullInBlock(block: int, table: SortedJoinTable): int {
+    let first = block * STANDARD_VECTOR_SIZE;
+    let left = table.notNullCount() - first;
+    if (left <= 0) {
+        return 0;
+    }
+    return if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+}
+
+pub class PhysicalPiecewiseMergeJoin : PhysicalRangeJoin {
+    let leftOrders: list[BoundOrderByNode];
+    let rightOrders: list[BoundOrderByNode];
+
+    pub func constructor(types: list[LogicalType], left: PhysicalOperator, right: PhysicalOperator,
+        conditions: list[JoinCondition], joinType: int, leftProjection: list[int], rightProjection: list[int],
+        estimatedCardinality: int, filterPushdown: JoinFilterPushdownInfo?) {
+        super(PHYSICAL_OPERATOR_TYPE_PIECEWISE_MERGE_JOIN, types, left, right, conditions, joinType, leftProjection,
+            rightProjection, estimatedCardinality, filterPushdown);
+        # only the first condition sorts; the others are looked at for each pair
+        let first = this.conditions[0];
+        let kind = first.comparison;
+        let isAscending = kind == EXPRESSION_TYPE_COMPARE_LESSTHAN
+            or kind == EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO;
+        let order = if (isAscending) { ORDER_TYPE_ASCENDING } else { ORDER_TYPE_DESCENDING };
+        let leftOrder = BoundOrderByNode(order, ORDER_BY_NULL_TYPE_NULLS_LAST, first.left);
+        let rightOrder = BoundOrderByNode(order, ORDER_BY_NULL_TYPE_NULLS_LAST, first.right);
+        this.leftOrders = [leftOrder];
+        this.rightOrders = [rightOrder];
+    }
+
+    # ---- sink
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let right = this.children[1];
+        let table = SortedJoinTable(context, this.rightOrders, right.types, this.conditions);
+        let filterStates = this.makeGlobalFilterStates();
+        return MergeJoinGlobalState(table, filterStates);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let kept = this.sinkState();
+        let all: MergeJoinGlobalState = kept as MergeJoinGlobalState;
+        let table = LocalSortedTable(all.table, false);
+        let filterStates = this.makeLocalFilterStates(all.filterStates);
+        return MergeJoinLocalState(table, filterStates);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: MergeJoinLocalState = input.localState as MergeJoinLocalState;
+        local.table.sinkChunk(chunk);
+        this.sinkFilters(local.table.keys, local.filterStates);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: MergeJoinGlobalState = input.globalState as MergeJoinGlobalState;
+        let local: MergeJoinLocalState = input.localState as MergeJoinLocalState;
+        all.table.combine(local.table);
+        this.combineFilters(all.filterStates, local.filterStates);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: MergeJoinGlobalState = state as MergeJoinGlobalState;
+        this.pushFilters(all.filterStates);
+        all.table.finish();
+        if (propagatesBuildSide(this.joinType)) {
+            all.table.initializeMatches();
+        }
+        if (all.table.count() == 0 and this.isEmptyWithoutRight()) {
+            all.table.materializeEmpty();
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        all.table.scheduleMaterialization(pipeline, event);
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- operator
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState {
+        let kept = this.sinkState();
+        let all: MergeJoinGlobalState = kept as MergeJoinGlobalState;
+        let left = this.children[0];
+        return PiecewiseMergeJoinState(context.client, this.conditions, this.leftOrders, left.types, all.table,
+            isLeftOuterJoin(this.joinType));
+    }
+
+    pub override func executeInternal(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: PiecewiseMergeJoinState = state as PiecewiseMergeJoinState;
+        let kept = this.sinkState();
+        let all: MergeJoinGlobalState = kept as MergeJoinGlobalState;
+        if (all.table.count() == 0) {
+            if (this.isEmptyWithoutRight()) {
+                return OPERATOR_RESULT_TYPE_FINISHED;
+            }
+            putWithoutRight(this.joinType, all.table.nullCount() > 0, input, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        let kind = this.joinType;
+        if (kind == JOIN_TYPE_SEMI or kind == JOIN_TYPE_ANTI or kind == JOIN_TYPE_MARK) {
+            this.resolveSimple(own, all, input, chunk);
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        if (kind != JOIN_TYPE_LEFT and kind != JOIN_TYPE_INNER and kind != JOIN_TYPE_OUTER
+            and kind != JOIN_TYPE_RIGHT) {
+            throw NotImplementedException("Unimplemented type for piecewise merge loop join!");
+        }
+        return this.resolvePairs(own, all, input, chunk);
+    }
+
+    ## ResolveSimpleJoin: at most one row for each left row.
+    func resolveSimple(own: PiecewiseMergeJoinState, all: MergeJoinGlobalState, input: DataChunk, chunk: DataChunk) {
+        own.sortLeft(input);
+        let found = MatchFlags(STANDARD_VECTOR_SIZE);
+        this.markMatches(own, all.table, found);
+        if (this.joinType == JOIN_TYPE_MARK) {
+            # with one condition the keys without a value are those at the end
+            putMarks(own.leftKeys, own.leftRows, chunk, found, all.table.nullCount() > 0);
+        } else {
+            putMatchedRows(own.leftRows, chunk, found, this.joinType == JOIN_TYPE_SEMI);
+        }
+    }
+
+    ## MergeJoinSimpleBlocks: whether a left row is before any right one, for which the last row of a block will do.
+    func markMatches(own: PiecewiseMergeJoinState, right: SortedJoinTable, found: MatchFlags) {
+        let strict = isStrictComparison(this.conditions[0].comparison);
+        let kind = right.sortKeyType();
+        let leftCount = own.leftTable.notNullCount();
+        let rightCount = right.notNullCount();
+        let leftRows = own.leftIterator;
+        let rightRows = own.rightIterator;
+        var l = 0;
+        var first = 0;
+        while (first < rightCount and l < leftCount) {
+            # only left rows are given out
+            repin(rightRows);
+            let end = first + STANDARD_VECTOR_SIZE;
+            let last = rightRows.at((if (end < rightCount) { end } else { rightCount }) - 1);
+            while (l < leftCount and isKeyBefore(leftRows.at(l), last, kind, strict)) {
+                found.set(l);
+                l = l + 1;
+            }
+            first = end;
+        }
+    }
+
+    ## ResolveComplexJoin: any number of pairs.
+    func resolvePairs(own: PiecewiseMergeJoinState, all: MergeJoinGlobalState, input: DataChunk,
+        chunk: DataChunk): int {
+        let strict = isStrictComparison(this.conditions[0].comparison);
+        while (true) {
+            if (own.firstFetch) {
+                own.sortLeft(input);
+                own.start();
+            }
+            if (own.isFinished) {
+                # the left rows without a match, and on to the next chunk
+                own.outer.putUnmatched(own.leftRows, chunk);
+                own.outer.reset();
+                own.finishChunk();
+                return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+            }
+            repin(own.rightIterator);
+            let left = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            let count = own.nextPairs(left, notNullInBlock(own.rightBlock, all.table), strict);
+            if (count == 0) {
+                own.nextBlock(all.table.blockCount());
+                continue;
+            }
+            if (this.putPairs(own, all.table, left, count, chunk) > 0) {
+                return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+        }
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+
+    ## Those of the pairs for which the other conditions are true too.
+    func putPairs(own: PiecewiseMergeJoinState, right: SortedJoinTable, left: SelectionVector, count: int,
+        chunk: DataChunk): int {
+        let block = own.rightBlock;
+        sliceSortedPayload(own.rightRows, right, own.rightIterator, block, own.rightNumbers, own.rightScan,
+            own.places);
+        chunk.reset();
+        chunk.sliceOf(own.leftRows, left, count);
+        let width = own.leftRows.columnCount();
+        for (i in 0..own.rightRows.columnCount()) {
+            chunk.data[width + i].reference(own.rightRows.data[i]);
+        }
+        chunk.setCardinality(count);
+        var passed = SelectionVector();
+        var passedCount = count;
+        if (this.conditions.length() > 1) {
+            own.rightExecutor.setChunk(own.rightRows);
+            own.rightKeys.reset();
+        }
+        for (c in 1..this.conditions.length()) {
+            let a = vectorReferring(own.leftKeys.data[c]);
+            a.slice(left, count);
+            let b = own.rightKeys.data[c];
+            own.rightExecutor.executeExpression(c, count, b);
+            if (passedCount < count) {
+                a.slice(passed, passedCount);
+                b.slice(passed, passedCount);
+            }
+            let next = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            passedCount = selectComparison(this.conditions[c].comparison, a, b, passed, passedCount, next,
+                SelectionVector());
+            passed = next;
+        }
+        if (passedCount < count) {
+            if (passedCount == 0) {
+                chunk.reset();
+            } else {
+                chunk.slice(passed, passedCount);
+            }
+        }
+        for (i in 0..passedCount) {
+            own.outer.setMatch(left.get(passed.get(i)));
+        }
+        match (right.found) {
+            Some(found) => {
+                let first = block * STANDARD_VECTOR_SIZE;
+                for (i in 0..passedCount) {
+                    found.set(first + own.rightNumbers.get(passed.get(i)));
+                }
+            }
+            None => {}
+        }
+        return passedCount;
+    }
+
+    # ---- source: the rows of the right side without a match
+
+    pub override func isSource(): bool { return propagatesBuildSide(this.joinType); }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: MergeJoinGlobalState = kept as MergeJoinGlobalState;
+        let rows = all.table.payload();
+        return PiecewiseGlobalScanState(rows);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let all: PiecewiseGlobalScanState = globalState as PiecewiseGlobalScanState;
+        return PiecewiseLocalScanState(all);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let kept = this.sinkState();
+        let sink: MergeJoinGlobalState = kept as MergeJoinGlobalState;
+        let all: PiecewiseGlobalScanState = input.globalState as PiecewiseGlobalScanState;
+        let local: PiecewiseLocalScanState = input.localState as PiecewiseLocalScanState;
+        let found: MatchFlags = match (sink.table.found) {
+            Some(flags) => { flags }
+            None => { throw InternalException("A merge join without flags has no rows of its own"); }
+        };
+        while (true) {
+            let number = all.takeChunk();
+            if (number >= all.rows.chunkCount()) {
+                return SOURCE_RESULT_TYPE_FINISHED;
+            }
+            let first = all.rows.seek(local.scan, number);
+            local.chunk.reset();
+            all.rows.scan(local.scan, local.chunk);
+            let unmatched = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            var count = 0;
+            for (i in 0..local.chunk.count) {
+                if (not found.isSet(first + i)) {
+                    unmatched.set(count, i);
+                    count = count + 1;
+                }
+            }
+            if (count > 0) {
+                let width = this.children[0].types.length();
+                chunk.sliceOf(local.chunk, unmatched, count, width);
+                setColumnsNull(chunk, 0, width);
+                return SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT;
+            }
+        }
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+}

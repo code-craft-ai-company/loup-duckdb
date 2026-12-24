@@ -1,0 +1,403 @@
+@mode(host.dual)
+
+# The rows of one group of a window, for what the functions read more than once: the columns that several threads
+# fill, a cursor that reads single cells of them, and the scan that finds where values change.
+# Upstream: src/function/window/window_collection.cpp, src/include/duckdb/function/window/window_collection.hpp.
+#
+# A cursor for no columns, for COUNT(*), has a chunk with as many rows as the group.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.types.column.column_data_collection import (ColumnDataCollection, managedCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState, ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (structType, LogicalType);
+from common.types.selection_vector import (consecutiveRows, SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (copyAll, flatIsNull, Vector, vectorReferring, VectorStructBuffer);
+from common.vector_operations.is_distinct_from import (DISTINCT_FROM, selectDistinct);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from os.memory import (fillMemory, load8, store8);
+from platform.thread import (Lock);
+from storage.buffer.block_handle import (BufferManager);
+
+## Rows that one thread adds, one after the other.
+class CollectionRange {
+    pub let firstRow: int;
+    pub let number: int;
+    pub let rows: ColumnDataCollection;
+
+    pub func constructor(firstRow: int, number: int, rows: ColumnDataCollection) {
+        this.firstRow = firstRow;
+        this.number = number;
+        this.rows = rows;
+    }
+}
+
+func rangesInOrder(a: CollectionRange, b: CollectionRange): int {
+    if (a.firstRow != b.firstRow) {
+        return if (a.firstRow < b.firstRow) { -1 } else { 1 };
+    }
+    return if (a.number < b.number) { -1 } else { 1 };
+}
+
+pub class WindowCollection {
+    pub let types: list[LogicalType];
+    ## How many rows it has once it is filled.
+    pub let count: int;
+    ## Nothing is in it if there are no columns.
+    pub let inputs: ColumnDataCollection;
+    ## all_valids: a byte for each column, 0 once it has a NULL.
+    let validColumns: AllocatedData;
+    ## Where a column has NULLs, for the columns that `combine` was asked for.
+    pub let validities: list[ValidityMask];
+    let manager: BufferManager;
+    let lock: Lock;
+    var ranges: list[CollectionRange] = [];
+
+    pub func constructor(manager: BufferManager, count: int, types: list[LogicalType]) {
+        let columns = types.length();
+        this.types = types;
+        this.count = count;
+        this.inputs = managedCollection(manager, types);
+        this.validColumns = defaultAllocator().newData(columns + 1);
+        fillMemory(this.validColumns.address, 1, columns + 1);
+        var validities: list[ValidityMask] = [];
+        for (_ in 0..columns) {
+            let mask = ValidityMask();
+            validities.push(mask);
+        }
+        this.validities = validities;
+        this.manager = manager;
+        this.lock = Lock();
+    }
+
+    pub func isAllValid(column: int): bool { return load8(this.validColumns.address + column) != 0; }
+
+    pub func setHasNulls(column: int) { store8(this.validColumns.address + column, 0); }
+
+    ## GetCollection: a new collection for the rows from `row` on.
+    pub safe func newRange(row: int): ColumnDataCollection {
+        let me = this;
+        let rows = managedCollection(me.manager, me.types);
+        me.lock.acquire();
+        let range = CollectionRange(row, me.ranges.length(), rows);
+        me.ranges.push(range);
+        me.lock.release();
+        return rows;
+    }
+
+    ## Combine: puts together what the threads added. The first thread does it, the others find it done.
+    pub func combine(validityColumns: list[int]) {
+        if (this.types.length() == 0) {
+            return;
+        }
+        this.lock.acquire();
+        try {
+            if (this.inputs.count == 0) {
+                this.combineRanges(validityColumns);
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    safe func combineRanges(validityColumns: list[int]) {
+        let me = this;
+        var ranges: list[CollectionRange] = me.ranges;
+        ranges.sort(rangesInOrder);
+        me.ranges = [];
+        for (i in 0..ranges.length()) {
+            let range = ranges[i];
+            me.inputs.combine(range.rows);
+        }
+        var columns: list[int] = [];
+        for (column in validityColumns) {
+            if (not me.isAllValid(column)) {
+                columns.push(column);
+                let mask = me.validities[column];
+                safe {
+                    mask.initialize(me.inputs.count);
+                }
+            }
+        }
+        if (columns.length() == 0) {
+            return;
+        }
+        let cursor = WindowCursor(me, columns);
+        var row = 0;
+        while (cursor.scan()) {
+            let count = cursor.chunk.count;
+            for (i in 0..columns.length()) {
+                let mask = me.validities[columns[i]];
+                let read = cursor.chunk.data[i];
+                safe {
+                    mask.sliceInPlace(read.validity, row, 0, count);
+                }
+            }
+            row = row + count;
+        }
+    }
+}
+
+## What a thread adds rows with.
+pub class WindowBuilder {
+    pub let collection: WindowCollection;
+    var rows: ColumnDataCollection? = None;
+    var firstRow: int = 0;
+    var append: ColumnDataAppendState;
+
+    pub func constructor(collection: WindowCollection) {
+        this.collection = collection;
+        this.append = ColumnDataAppendState();
+    }
+
+    safe func rowsFrom(row: int): ColumnDataCollection {
+        let me = this;
+        match (me.rows) {
+            Some(rows) => {
+                if (row >= me.firstRow and row <= me.firstRow + rows.count) {
+                    return rows;
+                }
+            }
+            None => {}
+        }
+        let made = me.collection.newRange(row);
+        me.append = ColumnDataAppendState();
+        made.initializeAppend(me.append);
+        me.firstRow = row;
+        me.rows = Some(made);
+        return made;
+    }
+
+    ## Sink: the rows of the group from `row` on.
+    pub func sink(chunk: DataChunk, row: int) {
+        let rows = this.rowsFrom(row);
+        rows.appendTo(this.append, chunk);
+        for (column in 0..chunk.columnCount()) {
+            if (this.collection.isAllValid(column)) {
+                let added = chunk.data[column];
+                let format = added.toUnifiedFormat(chunk.count);
+                if (not format.validity.allValid()) {
+                    this.collection.setHasNulls(column);
+                }
+            }
+        }
+    }
+}
+
+## Reads a collection that is complete.
+pub class WindowCursor {
+    pub let paged: WindowCollection;
+    pub let state: ColumnDataScanState;
+    pub let chunk: DataChunk;
+
+    pub func constructor(paged: WindowCollection, columns: list[int]) {
+        this.paged = paged;
+        this.state = ColumnDataScanState();
+        this.chunk = DataChunk();
+        if (columns.length() == 0) {
+            this.state.setRows(0, paged.count);
+            this.chunk.setCapacity(paged.count);
+            this.chunk.setCardinality(paged.count);
+        } else {
+            paged.inputs.initializeScanOf(this.state, columns);
+            paged.inputs.initializeScanChunk(this.state, this.chunk);
+        }
+    }
+
+    pub func count(): int { return this.paged.count; }
+
+    pub func rowIsVisible(row: int): bool {
+        return row < this.state.nextRowIndex and this.state.currentRowIndex <= row;
+    }
+
+    ## RowOffset: the place of a visible row in the chunk.
+    pub func rowOffset(row: int): int { return row - this.state.currentRowIndex; }
+
+    pub func scan(): bool { return this.paged.inputs.scan(this.state, this.chunk); }
+
+    ## Reads the chunk with the row and gives the place in it.
+    pub func seek(row: int): int {
+        if (not this.rowIsVisible(row)) {
+            this.paged.inputs.seek(row, this.state, this.chunk);
+        }
+        return row - this.state.currentRowIndex;
+    }
+
+    pub func cellIsNull(row: int): bool {
+        let place = this.seek(row);
+        let column = this.chunk.data[0];
+        return flatIsNull(column, place);
+    }
+
+    ## GetCell: the address of the value in the first column, good until the cursor moves.
+    pub func cell(row: int, size: int): int {
+        let place = this.seek(row);
+        let column = this.chunk.data[0];
+        return column.data + place * size;
+    }
+
+    ## CopyCell, of the first column.
+    pub func copyCell(row: int, target: Vector, targetRow: int) {
+        let place = this.seek(row);
+        let column = this.chunk.data[0];
+        copyAll(column, target, place + 1, place, targetRow);
+    }
+
+    pub func copy(): WindowCursor { return WindowCursor(this.paged, this.state.columnIds); }
+}
+
+pub func cursorOf(paged: WindowCollection, column: int): WindowCursor {
+    let columns: list[int] = [column];
+    return WindowCursor(paged, columns);
+}
+
+## Goes through the chunks of some columns.
+pub class WindowCollectionChunkScanner {
+    pub let collection: ColumnDataCollection;
+    pub let state: ColumnDataScanState;
+    pub let chunk: DataChunk;
+    var current: int = 0;
+
+    pub func constructor(collection: ColumnDataCollection, columns: list[int], firstChunk: int) {
+        this.collection = collection;
+        this.state = ColumnDataScanState();
+        this.chunk = DataChunk();
+        collection.initializeScanOf(this.state, columns);
+        collection.initializeScanChunk(this.state, this.chunk);
+        while (this.current < firstChunk) {
+            collection.nextScanIndex(this.state);
+            this.current = this.current + 1;
+        }
+    }
+
+    pub safe func seek(chunk: int) {
+        let me = this;
+        while (me.current > chunk) {
+            me.collection.previousScanIndex(me.state);
+            me.current = me.current - 1;
+        }
+        while (me.current < chunk) {
+            me.collection.nextScanIndex(me.state);
+            me.current = me.current + 1;
+        }
+    }
+
+    pub safe func scan(): bool {
+        let me = this;
+        let found = me.collection.scan(me.state, me.chunk);
+        me.current = me.current + 1;
+        return found;
+    }
+
+    ## Scanned: the first row of the next chunk.
+    pub func scanned(): int { return this.state.nextRowIndex; }
+}
+
+## PrefixStructType and ReferenceStructColumns: the columns from `begin` to `end` as one, to compare them together. A
+## single one stays as it is.
+pub func columnsAsOne(chunk: DataChunk, end: int, begin: int = 0): Vector {
+    if (end - begin == 1) {
+        let only = chunk.data[begin];
+        return vectorReferring(only);
+    }
+    var children: list[Vector] = [];
+    for (i in begin..end) {
+        let column = chunk.data[i];
+        let child = vectorReferring(column);
+        children.push(child);
+    }
+    let structure = prefixType(chunk, end, begin);
+    let out = Vector(structure, false);
+    let buffer = VectorStructBuffer(children);
+    out.setAuxiliary(buffer);
+    return out;
+}
+
+func prefixType(chunk: DataChunk, end: int, begin: int): LogicalType {
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (i in begin..end) {
+        let column = chunk.data[i];
+        names.push(i.to_string());
+        types.push(column.valueType);
+    }
+    return structType(names, types);
+}
+
+## What is done with the rows that WindowDeltaScanner compared: row `row + i` with the one before it. `previous` and
+## `current` have the columns; `distinct` has the i of the `distinctCount` rows that begin a new value, and `matching`
+## the others.
+pub abstract class DeltaVisitor {
+    pub func constructor() {}
+
+    pub abstract func visit(row: int, previous: DataChunk, current: DataChunk, count: int, distinctCount: int,
+        distinct: SelectionVector, matching: SelectionVector): void;
+}
+
+## WindowDeltaScanner: compares each row of some chunks with the one before it, by the first `keyCount` columns.
+pub func scanDeltas(collection: ColumnDataCollection, firstChunk: int, endChunk: int, columns: list[int], keyCount: int,
+    visitor: DeltaVisitor) {
+    if (collection.count == 0) {
+        return;
+    }
+    # one back for the overlap
+    var chunk = if (firstChunk > 0) { firstChunk - 1 } else { 0 };
+    let scanner = WindowCollectionChunkScanner(collection, columns, chunk);
+    let scanned = scanner.chunk;
+    let next = DataChunk();
+    collection.initializeScanChunk(scanner.state, next);
+    let delayed = DataChunk();
+    collection.initializeScanChunk(scanner.state, delayed);
+    var atBoundary = firstChunk > 0;
+    var row = 1;
+    if (not scanner.scan()) {
+        return;
+    }
+    let nextRows = consecutiveRows(1, STANDARD_VECTOR_SIZE);
+    let distinct = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    let matching = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    let last = selectionWithRoom(1);
+    # in turn the last row of a chunk with the first one of the next, and the rows of a chunk with each other
+    while (chunk < endChunk) {
+        var count = 1;
+        if (atBoundary) {
+            last.set(0, scanned.count - 1);
+            delayed.reset();
+            scanned.copySelected(delayed, last, 1);
+            chunk = chunk + 1;
+            row = scanner.scanned();
+            if (chunk >= endChunk or not scanner.scan()) {
+                break;
+            }
+            compareRows(delayed, scanned, row, count, keyCount, distinct, matching, visitor);
+        } else {
+            count = scanned.count - 1;
+            if (count == 0) {
+                atBoundary = true;
+                continue;
+            }
+            next.sliceOf(scanned, nextRows, count);
+            compareRows(scanned, next, row, count, keyCount, distinct, matching, visitor);
+        }
+        atBoundary = not atBoundary;
+        row = row + count;
+    }
+}
+
+func compareRows(previous: DataChunk, current: DataChunk, row: int, count: int, keyCount: int,
+    distinct: SelectionVector, matching: SelectionVector, visitor: DeltaVisitor) {
+    let all = SelectionVector();
+    # without columns all rows are the same
+    var found = 0;
+    if (keyCount > 0) {
+        let a = columnsAsOne(current, keyCount);
+        let b = columnsAsOne(previous, keyCount);
+        found = selectDistinct(DISTINCT_FROM, a, b, all, count, distinct, matching);
+    }
+    if (found == 0) {
+        visitor.visit(row, previous, current, count, found, distinct, all);
+    } else {
+        visitor.visit(row, previous, current, count, found, distinct, matching);
+    }
+}

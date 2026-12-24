@@ -1,0 +1,443 @@
+@mode(host.dual)
+
+# The rows in groups by the hash of the columns of PARTITION BY, each sorted by itself.
+# Upstream: src/common/sort/hashed_sort.cpp, src/include/duckdb/common/sorting/hashed_sort.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_TYPE_ASCENDING);
+from common.enums.memory_tag import (MEMORY_TAG_WINDOW);
+from common.exception import (InternalException);
+from common.numeric import (previousPowerOfTwo);
+from common.radix_partitioning import (RadixPartitionedTupleData);
+from common.sort.sort import (Sort);
+from common.sort.sort_strategy import (chunksOf, halfOf, PayloadMaker, SortedPayload, SortGroup, SortStrategy,
+    StrategyGlobalSource);
+from common.sort.sorted_run import (SortedRun);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.partitioned_tuple_data import (PartitionedTupleDataAppendState);
+from common.types.row.tuple_data_layout import (tupleDataLayout, TupleDataLayout);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_UNPIN_AFTER_DONE, TupleDataParallelScanState,
+    TupleDataScanState);
+from common.types.vector import (Vector);
+from common.vector_operations.vector_hash import (combineHashVector, hashVector);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from execution.memory_configuration import (managerOf, threadsOf);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState);
+from execution.progress_data import (ProgressData);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from platform.thread import (AtomicWord, Lock);
+from storage.buffer.block_handle import (BufferManager);
+from storage.statistics.base_statistics import (BaseStatistics, copyOfStatistics);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+
+## GenerateOrderings: first by PARTITION BY and then by ORDER BY.
+pub func hashedSortOrders(partitions: list[Expression], orders: list[BoundOrderByNode],
+    stats: list[BaseStatistics?]): list[BoundOrderByNode] {
+    var out: list[BoundOrderByNode] = [];
+    for (i in 0..partitions.length()) {
+        let expression = partitions[i];
+        let order = BoundOrderByNode(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_FIRST, expression);
+        if (i < stats.length()) {
+            let known = stats[i];
+            let copied = copyOfStatistics(known);
+            safe {
+                order.setStatistics(copied);
+            }
+        }
+        out.push(order);
+    }
+    for (i in 0..orders.length()) {
+        out.push(orders[i]);
+    }
+    return out;
+}
+
+class HashedSortGroup {
+    pub let group: SortGroup;
+    pub let scan: TupleDataParallelScanState;
+    pub let guard: Lock;
+
+    pub func constructor(sort: Sort) {
+        this.group = SortGroup(sort);
+        this.scan = TupleDataParallelScanState();
+        this.guard = Lock();
+    }
+}
+
+class HashedSortGlobalSink : GlobalSinkState {
+    let sort: HashedSort;
+    let manager: BufferManager;
+    let layout: TupleDataLayout;
+    pub var grouping: RadixPartitionedTupleData;
+    ## Not 0 once the number of groups has to stay.
+    var fixedBits: int = 0;
+    let maxBits: int;
+    pub let count: AtomicWord;
+    ## None for one without rows.
+    pub var groups: list[HashedSortGroup?] = [];
+
+    pub func constructor(context: ClientContextBase, sort: HashedSort) {
+        super();
+        let manager = managerOf(context);
+        # GetMaxThreadMemory
+        let memory = manager.queryMaxMemory() / threadsOf(context) / 4;
+        let pages = previousPowerOfTwo(memory / (4 * manager.usualBlockAllocSize()));
+        var maxBits = 1;
+        while (maxBits < 8 and (pages >> maxBits) > 1) {
+            maxBits = maxBits + 1;
+        }
+        var types: list[LogicalType] = sort.payloadTypes;
+        let hashType = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        types.push(hashType);
+        let layout = tupleDataLayout(types);
+        this.sort = sort;
+        this.manager = manager;
+        this.layout = layout;
+        this.maxBits = maxBits;
+        this.count = AtomicWord();
+        let bits = betterBits(4, maxBits, sort.estimatedCardinality);
+        this.grouping = RadixPartitionedTupleData(manager, layout, MEMORY_TAG_WINDOW, bits, types.length() - 1);
+    }
+
+    ## CreatePartition
+    func newGrouping(bits: int): RadixPartitionedTupleData {
+        return RadixPartitionedTupleData(this.manager, this.layout, MEMORY_TAG_WINDOW, bits,
+            this.sort.payloadTypes.length());
+    }
+
+    ## Rehash: more groups if they get too large.
+    safe func rehash(count: int) {
+        let me = this;
+        # once threads combine their rows it is too late
+        if (me.fixedBits != 0) {
+            return;
+        }
+        let before = me.grouping.radixBits;
+        let bits = betterBits(before, me.maxBits, count);
+        if (bits != before) {
+            me.grouping = me.newGrouping(bits);
+        }
+    }
+
+    ## SyncLocalPartition
+    func synchronizeLocal(local: HashedSortLocalSink) {
+        let bits = this.grouping.radixBits;
+        match (local.grouping) {
+            Some(rows) => {
+                if (rows.radixBits == bits) {
+                    return;
+                }
+                let changed = this.newGrouping(bits);
+                rows.flushAppendState(local.append);
+                rows.repartition(changed);
+                local.setGrouping(changed);
+            }
+            None => {}
+        }
+    }
+
+    ## UpdateLocalPartition
+    pub func updateLocal(local: HashedSortLocalSink) {
+        this.acquire();
+        try {
+            if (local.grouping == None) {
+                local.setGrouping(this.newGrouping(this.grouping.radixBits));
+            } else {
+                this.rehash(this.count.load());
+                this.synchronizeLocal(local);
+            }
+        } finally {
+            this.release();
+        }
+    }
+
+    ## SyncPartitioning
+    pub safe func synchronizeWith(other: HashedSortGlobalSink) {
+        let me = this;
+        me.fixedBits = other.grouping.radixBits;
+        if (me.fixedBits != me.grouping.radixBits) {
+            me.grouping = me.newGrouping(me.fixedBits);
+        }
+    }
+
+    ## CombineLocalPartition
+    pub safe func combine(local: HashedSortLocalSink) {
+        let me = this;
+        match (local.grouping) {
+            Some(rows) => { rows.flushAppendState(local.append); }
+            None => { return; }
+        }
+        me.acquire();
+        try {
+            me.synchronizeLocal(local);
+            me.fixedBits = 1;
+            match (local.grouping) {
+                Some(rows) => { me.addRows(rows); }
+                None => {}
+            }
+        } finally {
+            me.release();
+        }
+    }
+
+    safe func addRows(rows: RadixPartitionedTupleData) {
+        let me = this;
+        let partitions = rows.partitionCount();
+        if (me.groups.length() == 0) {
+            var groups: list[HashedSortGroup?] = [];
+            for (_ in 0..partitions) {
+                groups.push(None);
+            }
+            me.groups = groups;
+        }
+        for (i in 0..partitions) {
+            if (me.groups[i] == None and rows.partitions[i].count > 0) {
+                let made = HashedSortGroup(me.sort.sort);
+                me.groups[i] = Some(made);
+            }
+        }
+        me.grouping.combine(rows);
+    }
+}
+
+func betterBits(before: int, most: int, count: int): int {
+    var bits = before;
+    while (bits < most and (count >> bits) > DEFAULT_ROW_GROUP_SIZE) {
+        bits = bits + 1;
+    }
+    return bits;
+}
+
+class HashedSortLocalSink : LocalSinkState {
+    pub let maker: PayloadMaker;
+    let hasher: ExpressionExecutor;
+    let keys: DataChunk;
+    pub var grouping: RadixPartitionedTupleData? = None;
+    pub var append: PartitionedTupleDataAppendState;
+
+    pub func constructor(context: ClientContextBase, sort: HashedSort) {
+        super();
+        let hashType = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        let extra: list[LogicalType] = [hashType];
+        this.maker = PayloadMaker(context, sort.payload, extra);
+        this.hasher = executorOf(sort.partitions, Some(context));
+        var types: list[LogicalType] = [];
+        for (i in 0..sort.partitions.length()) {
+            let expression = sort.partitions[i];
+            types.push(expression.returnType);
+        }
+        this.keys = DataChunk();
+        this.keys.initialize(types);
+        this.append = PartitionedTupleDataAppendState();
+    }
+
+    pub safe func setGrouping(rows: RadixPartitionedTupleData) {
+        let me = this;
+        me.append = PartitionedTupleDataAppendState();
+        rows.initializeAppend(me.append);
+        me.grouping = Some(rows);
+    }
+
+    pub func hash(input: DataChunk, hashes: Vector) {
+        this.keys.reset();
+        this.hasher.execute(input, this.keys);
+        for (i in 0..this.keys.columnCount()) {
+            let key = this.keys.data[i];
+            if (i == 0) {
+                hashVector(key, hashes, input.count);
+            } else {
+                combineHashVector(hashes, key, input.count);
+            }
+        }
+    }
+
+    pub func appendChunk() {
+        match (this.grouping) {
+            Some(rows) => { rows.append(this.append, this.maker.chunk); }
+            None => {}
+        }
+    }
+}
+
+pub class HashedSort : SortStrategy {
+    pub let estimatedCardinality: int;
+    pub let partitions: list[Expression];
+    pub let payload: SortedPayload;
+    pub let sort: Sort;
+
+    pub func constructor(context: ClientContextBase, partitions: list[Expression], orders: list[BoundOrderByNode],
+        inputTypes: list[LogicalType], stats: list[BaseStatistics?], estimatedCardinality: int,
+        requiresPayload: bool = false) {
+        let all = hashedSortOrders(partitions, orders, stats);
+        let payload = SortedPayload(all, inputTypes, requiresPayload);
+        super(inputTypes.length(), payload.types, payload.sortIds);
+        this.estimatedCardinality = estimatedCardinality;
+        this.partitions = partitions;
+        this.payload = payload;
+        this.sort = Sort(context, payload.orders, payload.types, []);
+    }
+
+    pub override func makeGlobalSink(context: ClientContextBase): GlobalSinkState {
+        return HashedSortGlobalSink(context, this);
+    }
+
+    pub override func makeLocalSink(context: ClientContextBase): LocalSinkState {
+        return HashedSortLocalSink(context, this);
+    }
+
+    pub override func synchronize(source: GlobalSinkState, target: GlobalSinkState): void {
+        let from_: HashedSortGlobalSink = source as HashedSortGlobalSink;
+        let to: HashedSortGlobalSink = target as HashedSortGlobalSink;
+        to.synchronizeWith(from_);
+    }
+
+    pub override func sink(chunk: DataChunk, globalState: GlobalSinkState, localState: LocalSinkState): void {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        let local: HashedSortLocalSink = localState as HashedSortLocalSink;
+        all.count.add(chunk.count);
+        local.maker.fill(chunk);
+        let hashes = local.maker.chunk.data[this.payloadTypes.length()];
+        local.hash(chunk, hashes);
+        all.updateLocal(local);
+        local.appendChunk();
+    }
+
+    pub override func combine(globalState: GlobalSinkState, localState: LocalSinkState): void {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        let local: HashedSortLocalSink = localState as HashedSortLocalSink;
+        all.combine(local);
+    }
+
+    pub override func finishSink(globalState: GlobalSinkState): int {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        if (all.count.load() == 0) {
+            return SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE;
+        }
+        # partition_ids: all but the hash
+        var columns: list[int] = [];
+        for (i in 0..this.payloadTypes.length()) {
+            columns.push(i);
+        }
+        for (i in 0..all.groups.length()) {
+            match (all.groups[i]) {
+                Some(group) => {
+                    let partition = all.grouping.partitions[i];
+                    partition.initializeScan(group.scan.scanState, PIN_PROPERTIES_UNPIN_AFTER_DONE, columns);
+                }
+                None => {}
+            }
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func sinkProgress(globalState: GlobalSinkState, source: ProgressData): ProgressData {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        let out = halfOf(source);
+        let nothing = ProgressData();
+        all.acquire();
+        for (i in 0..all.groups.length()) {
+            match (all.groups[i]) {
+                Some(group) => {
+                    let sorted = this.sort.sinkProgress(group.group.sink, nothing);
+                    out.add(sorted);
+                }
+                None => {}
+            }
+        }
+        all.release();
+        return out;
+    }
+
+    pub override func sortColumnData(group: int, globalState: GlobalSinkState): void {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        if (group >= all.groups.length()) {
+            return;
+        }
+        let partition = all.grouping.partitions[group];
+        if (partition.count == 0) {
+            return;
+        }
+        match (all.groups[group]) {
+            Some(target) => {
+                let chunk = DataChunk();
+                partition.initializeScanChunk(target.scan.scanState, chunk);
+                let scan = TupleDataScanState();
+                partition.initializeLocalScan(target.scan, scan);
+                let local = this.sort.makeLocalSink();
+                var combined = 0;
+                while (partition.scanParallel(target.scan, scan, chunk)) {
+                    this.sort.sink(chunk, target.group.sink, local);
+                    combined = combined + chunk.count;
+                }
+                this.sort.combine(target.group.sink, local);
+                target.group.count.add(combined);
+                # the last thread
+                target.guard.acquire();
+                try {
+                    if (target.group.count.load() == partition.count and target.group.source == None) {
+                        target.group.finish();
+                    }
+                } finally {
+                    target.guard.release();
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- the source
+
+    pub override func makeGlobalSource(globalState: GlobalSinkState): StrategyGlobalSource {
+        let all: HashedSortGlobalSink = globalState as HashedSortGlobalSink;
+        let out = StrategyGlobalSource(globalState);
+        if (all.count.load() > 0) {
+            for (i in 0..all.groups.length()) {
+                let rows = if (all.groups[i] == None) { 0 } else { all.grouping.partitions[i].count };
+                out.addGroup(rows, chunksOf(rows));
+            }
+        }
+        return out;
+    }
+
+    ## MaterializeHashGroupData
+    func materialize(group: int, source: StrategyGlobalSource, asRun: bool): int {
+        let all: HashedSortGlobalSink = source.sink as HashedSortGlobalSink;
+        let target = groupOf(all, group);
+        # the unsorted rows are not needed any more
+        target.guard.acquire();
+        all.grouping.partitions[group].reset();
+        target.guard.release();
+        return target.group.materialize(asRun);
+    }
+
+    pub override func materializeColumnData(group: int, source: StrategyGlobalSource): int {
+        return this.materialize(group, source, false);
+    }
+
+    pub override func columnData(group: int, source: StrategyGlobalSource): ColumnDataCollection? {
+        let all: HashedSortGlobalSink = source.sink as HashedSortGlobalSink;
+        let target = groupOf(all, group);
+        return target.group.columnData();
+    }
+
+    pub override func materializeSortedRun(group: int, source: StrategyGlobalSource): int {
+        return this.materialize(group, source, true);
+    }
+
+    pub override func sortedRun(group: int, source: StrategyGlobalSource): SortedRun {
+        let all: HashedSortGlobalSink = source.sink as HashedSortGlobalSink;
+        let target = groupOf(all, group);
+        return target.group.sortedRun();
+    }
+}
+
+func groupOf(all: HashedSortGlobalSink, index: int): HashedSortGroup {
+    match (all.groups[index]) {
+        Some(group) => { return group; }
+        None => { throw InternalException("Hash group " + index.to_string() + " has no rows"); }
+    }
+}

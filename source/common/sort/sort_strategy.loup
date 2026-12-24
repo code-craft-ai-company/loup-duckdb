@@ -1,0 +1,294 @@
+@mode(host.dual)
+
+# How the rows of a window operator or a merge join are kept and sorted: in hash groups by PARTITION BY
+# (hashed_sort.loup), all together (full_sort.loup) or as they come (natural_sort.loup). strategy_factory.loup chooses.
+# Upstream: src/include/duckdb/common/sorting/sort_strategy.hpp, src/common/sort/sort_strategy.cpp, and what FullSort
+# and HashedSort of src/common/sort/{full_sort,hashed_sort}.cpp have in common.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (SOURCE_RESULT_TYPE_FINISHED);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, VECTOR_TYPE_CONSTANT_VECTOR);
+from common.sort.sort import (Sort, SortGlobalSink, SortGlobalSource);
+from common.sort.sorted_run import (SortedRun);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (constantSetNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor, executorOf);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState);
+from execution.progress_data import (ProgressData);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from platform.thread import (AtomicWord);
+
+## What there is to read: the numbers of chunks and rows of each hash group (GetHashGroups).
+pub class StrategyGlobalSource : GlobalSourceState {
+    pub let sink: GlobalSinkState;
+    pub var chunkCounts: list[int] = [];
+    pub var rowCounts: list[int] = [];
+
+    pub func constructor(sink: GlobalSinkState) {
+        super();
+        this.sink = sink;
+    }
+
+    pub safe func addGroup(rows: int, chunks: int) {
+        let me = this;
+        me.rowCounts.push(rows);
+        me.chunkCounts.push(chunks);
+    }
+
+    pub func groupCount(): int { return this.rowCounts.length(); }
+}
+
+pub func chunksOf(rows: int): int { return (rows + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE; }
+
+pub abstract class SortStrategy {
+    ## The columns that are kept: those of the input, and then what more there is to sort by.
+    pub let payloadTypes: list[LogicalType];
+    ## The columns of the input in the result.
+    pub let scanIds: list[int];
+    ## The columns of the result that it is sorted by, PARTITION BY first.
+    pub let sortIds: list[int];
+
+    pub func constructor(inputColumns: int, payloadTypes: list[LogicalType], sortIds: list[int]) {
+        var scanIds: list[int] = [];
+        for (i in 0..inputColumns) {
+            scanIds.push(i);
+        }
+        this.scanIds = scanIds;
+        this.payloadTypes = payloadTypes;
+        this.sortIds = sortIds;
+    }
+
+    # ---- the sink
+
+    pub abstract func makeGlobalSink(context: ClientContextBase): GlobalSinkState;
+    pub abstract func makeLocalSink(context: ClientContextBase): LocalSinkState;
+    pub abstract func sink(chunk: DataChunk, globalState: GlobalSinkState, localState: LocalSinkState): void;
+    pub abstract func combine(globalState: GlobalSinkState, localState: LocalSinkState): void;
+    ## Finalize: SINK_FINALIZE_TYPE_*
+    pub abstract func finishSink(globalState: GlobalSinkState): int;
+
+    ## GetSinkProgress
+    pub func sinkProgress(globalState: GlobalSinkState, source: ProgressData): ProgressData {
+        return halfOf(source);
+    }
+
+    ## Synchronize: `target` gets as many hash groups as `source`, the other side of a join.
+    pub func synchronize(source: GlobalSinkState, target: GlobalSinkState): void {}
+
+    # ---- the source
+
+    pub abstract func makeGlobalSource(globalState: GlobalSinkState): StrategyGlobalSource;
+
+    ## SortColumnData: a thread's part of sorting a hash group.
+    pub func sortColumnData(group: int, globalState: GlobalSinkState): void {}
+
+    ## MaterializeColumnData, then GetColumnData: the rows of a hash group; None where another thread gets them.
+    pub abstract func materializeColumnData(group: int, source: StrategyGlobalSource): int;
+    pub abstract func columnData(group: int, source: StrategyGlobalSource): ColumnDataCollection?;
+
+    ## MaterializeSortedRun, then GetSortedRun: the same as one sorted run.
+    pub abstract func materializeSortedRun(group: int, source: StrategyGlobalSource): int;
+    pub abstract func sortedRun(group: int, source: StrategyGlobalSource): SortedRun;
+}
+
+pub func halfOf(source: ProgressData): ProgressData {
+    let out = ProgressData(source.done / 2.0, source.total);
+    if (source.invalid) {
+        out.setInvalid();
+    }
+    return out;
+}
+
+# ---- the columns to sort by
+
+## The orders by the columns that are kept: an expression becomes a column of its own.
+pub class SortedPayload {
+    pub let orders: list[BoundOrderByNode];
+    pub let types: list[LogicalType];
+    pub let sortIds: list[int];
+    ## What each column after those of the input is.
+    pub let expressions: list[Expression];
+    ## Whether there is a last column with NULLs, so that not all columns are in the key.
+    pub let hasFiller: bool;
+
+    pub func constructor(orders: list[BoundOrderByNode], inputTypes: list[LogicalType], requiresPayload: bool) {
+        var types: list[LogicalType] = inputTypes;
+        var sortIds: list[int] = [];
+        var expressions: list[Expression] = [];
+        var known: list[BoundOrderByNode] = [];
+        for (i in 0..orders.length()) {
+            let order = orders[i];
+            let expression = order.expression;
+            if (expression instanceof BoundReferenceExpression) {
+                let reference: BoundReferenceExpression = expression as BoundReferenceExpression;
+                sortIds.push(reference.index);
+                known.push(order);
+                continue;
+            }
+            let place = types.length();
+            let columnType = expression.returnType;
+            let column = BoundReferenceExpression("", columnType, place);
+            let changed = BoundOrderByNode(order.orderType, order.nullOrder, column);
+            let stats = order.stats;
+            safe {
+                changed.setStatistics(stats);
+            }
+            known.push(changed);
+            sortIds.push(place);
+            types.push(columnType);
+            expressions.push(expression);
+        }
+        var hasFiller = false;
+        if (requiresPayload) {
+            var seen: dict[int, bool] = {};
+            var distinct = 0;
+            for (id in sortIds) {
+                if (not seen.containsKey(id)) {
+                    seen[id] = true;
+                    distinct = distinct + 1;
+                }
+            }
+            hasFiller = distinct >= types.length();
+            if (hasFiller) {
+                let filler = LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+                types.push(filler);
+            }
+        }
+        this.orders = known;
+        this.types = types;
+        this.sortIds = sortIds;
+        this.expressions = expressions;
+        this.hasFiller = hasFiller;
+    }
+}
+
+## A thread's chunk with the columns that are kept, and room for one with hashes if `extra` says so.
+pub class PayloadMaker {
+    let payload: SortedPayload;
+    let executor: ExpressionExecutor;
+    let sortChunk: DataChunk;
+    pub let chunk: DataChunk;
+
+    pub func constructor(context: ClientContextBase, payload: SortedPayload, extra: list[LogicalType] = []) {
+        this.payload = payload;
+        this.executor = executorOf(payload.expressions, Some(context));
+        var sortTypes: list[LogicalType] = [];
+        for (i in 0..payload.expressions.length()) {
+            let expression = payload.expressions[i];
+            sortTypes.push(expression.returnType);
+        }
+        this.sortChunk = DataChunk();
+        if (sortTypes.length() > 0) {
+            this.sortChunk.initialize(sortTypes);
+        }
+        var types: list[LogicalType] = payload.types;
+        for (i in 0..extra.length()) {
+            types.push(extra[i]);
+        }
+        this.chunk = DataChunk();
+        this.chunk.initialize(types);
+    }
+
+    pub func fill(input: DataChunk) {
+        let chunk = this.chunk;
+        chunk.reset();
+        let columns = input.columnCount();
+        for (i in 0..columns) {
+            let target = chunk.data[i];
+            let source = input.data[i];
+            target.reference(source);
+        }
+        let added = this.payload.expressions.length();
+        if (added > 0) {
+            this.sortChunk.reset();
+            this.executor.execute(input, this.sortChunk);
+            for (i in 0..added) {
+                let target = chunk.data[columns + i];
+                let source = this.sortChunk.data[i];
+                target.reference(source);
+            }
+        }
+        if (this.payload.hasFiller) {
+            let filler = chunk.data[columns + added];
+            filler.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            constantSetNull(filler);
+        }
+        chunk.setCardinality(input.count);
+    }
+}
+
+# ---- one sorted group
+
+## FullSortGroup, HashedSortGroup: the rows of a group in a sort of their own.
+pub class SortGroup {
+    pub let count: AtomicWord;
+    pub let sink: SortGlobalSink;
+    pub var source: SortGlobalSource? = None;
+
+    pub func constructor(sort: Sort) {
+        this.count = AtomicWord();
+        this.sink = sort.makeGlobalSink();
+    }
+
+    pub safe func finish(): int {
+        let me = this;
+        let sort = me.sink.sort;
+        let result = sort.finishSink(me.sink);
+        let source = sort.makeGlobalSource(me.sink);
+        me.source = Some(source);
+        return result;
+    }
+
+    safe func forgetSource() {
+        let me = this;
+        me.source = None;
+    }
+
+    pub func materialize(asRun: bool): int {
+        match (this.source) {
+            Some(source) => {
+                let sort = this.sink.sort;
+                let local = sort.makeLocalSource(source);
+                if (asRun) {
+                    return sort.materializeSortedRun(source, local);
+                }
+                return sort.materializeColumnData(source, local);
+            }
+            None => { return SOURCE_RESULT_TYPE_FINISHED; }
+        }
+    }
+
+    pub func columnData(): ColumnDataCollection? {
+        match (this.source) {
+            Some(source) => {
+                let rows = this.sink.sort.columnData(source);
+                this.forgetSource();
+                # FINISHED may have come to another thread than the one with the rows
+                if (rows.count == this.count.load()) {
+                    return Some(rows);
+                }
+                return None;
+            }
+            None => { return None; }
+        }
+    }
+
+    pub func sortedRun(): SortedRun {
+        let sort = this.sink.sort;
+        var out: SortedRun? = None;
+        match (this.source) {
+            Some(source) => { out = sort.sortedRun(source); }
+            None => {}
+        }
+        this.forgetSource();
+        match (out) {
+            Some(run) => { return run; }
+            None => { return SortedRun(sort.context, sort.shape, false); }
+        }
+    }
+}

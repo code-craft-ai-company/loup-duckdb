@@ -1,0 +1,413 @@
+@mode(host.dual)
+
+# The rows of one side of a range join, sorted by the first condition; those with a NULL in a key are the last.
+# Upstream: PhysicalRangeJoin::LocalSortedTable, PhysicalRangeJoin::GlobalSortedTable, RangeJoinMaterializeEvent and
+# RangeJoinMaterializeTask of src/execution/operator/join/physical_range_join.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_DISTINCT_FROM);
+from common.sort.sort import (Sort, SortGlobalSink, SortGlobalSource, SortLocalSink);
+from common.sort.sorted_run import (SortedRun, SortedRunScan);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.block_iterator import (ScannedRows);
+from common.types.row.tuple_data_collection import (TupleDataCollection);
+from common.types.vector import (constantIsNull, constantSetNull, Vector, vectorReferring);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.memory_configuration import (threadsOf);
+from execution.operator.join.comparison_conditions import (sideExecutor);
+from execution.operator.join.match_flags import (MatchFlags);
+from execution.physical_operator import (Pipeline);
+from os.memory import (load64, store64);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.pipeline_event import (BasePipelineEvent);
+from parallel.task import (EngineTask);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.joinside import (JoinCondition);
+from platform.thread import (AtomicWord);
+
+## Numbers of rows, up to a vector of them.
+pub class RowNumbers {
+    let words: AllocatedData;
+    pub var count: int = 0;
+
+    pub func constructor() { this.words = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 8); }
+
+    pub func get(i: int): int { return load64(this.words.address + i * 8); }
+
+    pub func set(i: int, row: int) { store64(this.words.address + i * 8, row); }
+
+    pub func address(): int { return this.words.address; }
+
+    pub safe func setCount(count: int) {
+        let me = this;
+        me.count = count;
+    }
+}
+
+# ---- a thread's rows
+
+func allKeysConstant(keys: DataChunk): bool {
+    for (i in 0..keys.columnCount()) {
+        if (not keys.data[i].isConstant()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub class LocalSortedTable {
+    let table: SortedJoinTable;
+    let sink: SortLocalSink;
+    pub let executor: ExpressionExecutor;
+    ## The keys of the chunk that came last.
+    pub let keys: DataChunk;
+    ## The first key and the columns of the side.
+    let sortChunk: DataChunk;
+    pub var nullCount: int = 0;
+    pub var count: int = 0;
+
+    pub func constructor(table: SortedJoinTable, isLeft: bool) {
+        this.table = table;
+        let conditions = table.conditions;
+        this.executor = sideExecutor(conditions, isLeft, table.context);
+        var types: list[LogicalType] = [];
+        for (i in 0..conditions.length()) {
+            let condition = conditions[i];
+            let t = if (isLeft) { condition.left.returnType } else { condition.right.returnType };
+            types.push(t);
+        }
+        this.keys = DataChunk();
+        this.keys.initialize(types);
+        this.sink = table.sort.makeLocalSink();
+        # only the first one is sorted by
+        var columns: list[LogicalType] = [types[0]];
+        for (t in table.payloadTypes) {
+            columns.push(t);
+        }
+        this.sortChunk = DataChunk();
+        this.sortChunk.initializeEmpty(columns);
+    }
+
+    pub safe func sinkChunk(chunk: DataChunk) {
+        let me = this;
+        me.keys.reset();
+        me.executor.execute(chunk, me.keys);
+        let primary = vectorReferring(me.keys.data[0]);
+        me.nullCount = me.nullCount + me.mergeNulls(primary);
+        me.count = me.count + chunk.count;
+        me.sortChunk.data[0].reference(primary);
+        for (i in 0..chunk.columnCount()) {
+            me.sortChunk.data[i + 1].reference(chunk.data[i]);
+        }
+        me.sortChunk.setCardinality(chunk.count);
+        me.table.sort.sink(me.sortChunk, me.table.sink, me.sink);
+    }
+
+    pub func combineRows() { this.table.sort.combine(this.table.sink, this.sink); }
+
+    ## Whether a condition is false for NULL.
+    func rejectsNull(column: int): bool {
+        return this.table.conditions[column].comparison != EXPRESSION_TYPE_COMPARE_DISTINCT_FROM;
+    }
+
+    ## MergeNulls: the first key is NULL where another one is that has to have a value, so that these rows are the last.
+    ## Gives how many there are.
+    func mergeNulls(primary: Vector): int {
+        let count = this.keys.count;
+        let columns = this.keys.columnCount();
+        if (allKeysConstant(this.keys)) {
+            if (constantIsNull(primary)) {
+                return count;
+            }
+            for (c in 1..columns) {
+                if (this.rejectsNull(c) and constantIsNull(this.keys.data[c])) {
+                    constantSetNull(primary, true);
+                    return count;
+                }
+            }
+            return 0;
+        }
+        if (columns == 1) {
+            let view = primary.toUnifiedFormat(count);
+            if (view.validity.allValid()) {
+                return 0;
+            }
+            var nulls = 0;
+            for (i in 0..count) {
+                if (not view.isValid(i)) {
+                    nulls = nulls + 1;
+                }
+            }
+            return nulls;
+        }
+        primary.flatten(count);
+        let mask = primary.validity;
+        this.copyFirstValidity(primary, count);
+        for (c in 1..columns) {
+            if (not this.rejectsNull(c)) {
+                continue;
+            }
+            let view = this.keys.data[c].toUnifiedFormat(count);
+            if (view.validity.allValid()) {
+                continue;
+            }
+            for (i in 0..count) {
+                if (not view.isValid(i)) {
+                    safe {
+                        mask.setInvalid(i);
+                    }
+                }
+            }
+        }
+        return count - mask.countValid(count);
+    }
+
+    ## The flat vector gets a mask of its own.
+    func copyFirstValidity(primary: Vector, count: int) {
+        let mask = primary.validity;
+        let view = this.keys.data[0].toUnifiedFormat(count);
+        safe {
+            mask.initialize(count);
+        }
+        if (view.validity.allValid()) {
+            return;
+        }
+        for (i in 0..count) {
+            if (not view.isValid(i)) {
+                safe {
+                    mask.setInvalid(i);
+                }
+            }
+        }
+    }
+}
+
+# ---- all rows
+
+pub class SortedJoinTable {
+    pub let context: ClientContextBase;
+    pub let conditions: list[JoinCondition];
+    pub let payloadTypes: list[LogicalType];
+    pub let sort: Sort;
+    pub let sink: SortGlobalSink;
+    let nulls: AtomicWord;
+    let rows: AtomicWord;
+    let tasksCompleted: AtomicWord;
+    var source: SortGlobalSource? = None;
+    ## The sorted rows, once they were materialized.
+    var sorted: SortedRun? = None;
+    ## Which rows have a match, for the side of an outer join whose rows all have to come.
+    pub var found: MatchFlags? = None;
+
+    ## The input has the columns of the orders, whose expressions do not matter any more, and then those of the payload.
+    pub func constructor(context: ClientContextBase, orders: list[BoundOrderByNode], payloadTypes: list[LogicalType],
+        conditions: list[JoinCondition]) {
+        this.context = context;
+        this.conditions = conditions;
+        this.payloadTypes = payloadTypes;
+        this.nulls = AtomicWord();
+        this.rows = AtomicWord();
+        this.tasksCompleted = AtomicWord();
+        var references: list[BoundOrderByNode] = [];
+        var types: list[LogicalType] = [];
+        for (i in 0..orders.length()) {
+            let order = orders[i];
+            let t = order.expression.returnType;
+            let reference = BoundReferenceExpression("", t, i);
+            let sorted = BoundOrderByNode(order.orderType, order.nullOrder, reference);
+            references.push(sorted);
+            types.push(t);
+        }
+        var projections: list[int] = [];
+        for (t in payloadTypes) {
+            projections.push(types.length());
+            types.push(t);
+        }
+        let sort = Sort(context, references, types, projections);
+        this.sort = sort;
+        this.sink = sort.makeGlobalSink();
+    }
+
+    pub func count(): int { return this.rows.load(); }
+
+    pub func nullCount(): int { return this.nulls.load(); }
+
+    ## How many rows have a value in all keys that need one. They are the first.
+    pub func notNullCount(): int { return this.rows.load() - this.nulls.load(); }
+
+    pub func addRows(count: int) { this.rows.add(count); }
+
+    pub func sortedRun(): SortedRun { return this.sorted!; }
+
+    pub func payload(): TupleDataCollection {
+        let run = this.sortedRun();
+        return run.payload!;
+    }
+
+    pub func sortKeyType(): int { return this.sort.shape.keyLayout.sortKeyType; }
+
+    pub func blockCount(): int {
+        let run = this.sortedRun();
+        return run.keys.chunkCount();
+    }
+
+    pub func blockStart(block: int): int {
+        let start = block * STANDARD_VECTOR_SIZE;
+        let count = this.count();
+        return if (start < count) { start } else { count };
+    }
+
+    pub func blockSize(block: int): int {
+        if (block >= this.blockCount()) {
+            return 0;
+        }
+        return this.blockStart(block + 1) - this.blockStart(block);
+    }
+
+    ## IntializeMatches
+    pub safe func initializeMatches() {
+        let me = this;
+        let flags = MatchFlags(me.count());
+        me.found = Some(flags);
+    }
+
+    ## Combine
+    pub func combine(local: LocalSortedTable) {
+        local.combineRows();
+        this.nulls.add(local.nullCount);
+        this.rows.add(local.count);
+    }
+
+    ## Finalize
+    pub safe func finish() {
+        let me = this;
+        me.sort.finishSink(me.sink);
+        let source = me.sort.makeGlobalSource(me.sink);
+        me.source = Some(source);
+    }
+
+    pub func maxThreads(): int {
+        let source = this.source!;
+        return source.maxThreads();
+    }
+
+    ## Materialize, by tasks of an event.
+    pub func scheduleMaterialization(pipeline: Pipeline, event: Event) {
+        let next = RangeJoinMaterializeEvent(pipeline, this);
+        event.insertEvent(next);
+    }
+
+    ## Materialize, by one thread.
+    pub func materialize() {
+        this.materializeSortedRun();
+        this.takeSortedRun();
+    }
+
+    ## MaterializeSortedRun: one thread's part.
+    pub func materializeSortedRun() {
+        let source = this.source!;
+        let local = this.sort.makeLocalSource(source);
+        this.sort.materializeSortedRun(source, local);
+    }
+
+    ## GetSortedRun
+    pub safe func takeSortedRun() {
+        let me = this;
+        let source = me.source!;
+        match (me.sort.sortedRun(source)) {
+            Some(run) => { me.sorted = Some(run); }
+            None => { me.materializeEmpty(); }
+        }
+        me.source = None;
+    }
+
+    pub safe func materializeEmpty() {
+        let me = this;
+        let run = SortedRun(me.context, me.sort.shape, false);
+        me.sorted = Some(run);
+    }
+
+    ## Whether that was the last of `scheduled` tasks.
+    pub func completeTask(scheduled: int): bool { return this.tasksCompleted.add(1) + 1 == scheduled; }
+
+    ## CreateIteratorState
+    pub func makeIterator(): ScannedRows {
+        let run = this.sortedRun();
+        let out = ScannedRows(run.keys, run.payload);
+        repin(out);
+        return out;
+    }
+
+    ## CreateScanState
+    pub func makeScan(): SortedRunScan { return SortedRunScan(this.sort.shape); }
+}
+
+## Repin: forgets the blocks that an iterator has pinned, so that their memory can be used for something else.
+pub func repin(rows: ScannedRows) {
+    rows.setKeepPinned(true);
+    rows.setPinPayload(true);
+}
+
+## SliceSortedPayload: the payload of rows, whose numbers count from the start of a block.
+pub func sliceSortedPayload(chunk: DataChunk, table: SortedJoinTable, rows: ScannedRows, block: int,
+    numbers: RowNumbers, scan: SortedRunScan, places: RowNumbers) {
+    let first = block * STANDARD_VECTOR_SIZE;
+    for (i in 0..numbers.count) {
+        places.set(i, rows.at(first + numbers.get(i)));
+    }
+    chunk.reset();
+    let run = table.sortedRun();
+    scan.scan(run, places.address(), numbers.count, chunk);
+}
+
+# ---- the event
+
+class RangeJoinMaterializeEvent : BasePipelineEvent {
+    let table: SortedJoinTable;
+
+    pub func constructor(pipeline: Pipeline, table: SortedJoinTable) {
+        super(pipeline);
+        this.table = table;
+    }
+
+    ## As many tasks as the sort allows
+    pub override func schedule(): void {
+        let threads = threadsOf(this.table.context);
+        let most = this.table.maxThreads();
+        let scheduled = if (threads < most) { threads } else { most };
+        var tasks: list[EngineTask] = [];
+        for (_ in 0..scheduled) {
+            let task = RangeJoinMaterializeTask(this, this.table, scheduled);
+            tasks.push(task);
+        }
+        this.setTasks(tasks);
+    }
+}
+
+class RangeJoinMaterializeTask : EventTask {
+    let table: SortedJoinTable;
+    let scheduled: int;
+
+    pub func constructor(event: Event, table: SortedJoinTable, scheduled: int) {
+        super(event, true);
+        this.table = table;
+        this.scheduled = scheduled;
+    }
+
+    pub override func taskType(): string { return "RangeJoinMaterializeTask"; }
+
+    pub override func executeTask(mode: int): int {
+        this.table.materializeSortedRun();
+        if (this.table.completeTask(this.scheduled)) {
+            this.table.takeSortedRun();
+        }
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}

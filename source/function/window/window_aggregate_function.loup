@@ -1,0 +1,261 @@
+@mode(host.dual)
+
+# Aggregates as window functions: chooses the way to compute them.
+# Upstream: src/function/window/window_aggregate_function.cpp,
+# src/include/duckdb/function/window/window_aggregate_function.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (AGGREGATE_DISTINCT_DEPENDENT_DISTINCT_DEPENDENT,
+    AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT, STATISTICS_TYPE_NUMERIC_STATS, WINDOW_AGGREGATION_MODE_SEPARATE);
+from common.enum_util import (WINDOW_BOUNDARY_CURRENT_ROW_ROWS, WINDOW_BOUNDARY_EXPR_FOLLOWING_ROWS,
+    WINDOW_BOUNDARY_EXPR_PRECEDING_ROWS, WINDOW_BOUNDARY_INVALID, WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING,
+    WINDOW_BOUNDARY_UNBOUNDED_PRECEDING);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from function.aggregate_state import (FrameStats);
+from function.window.window_aggregator import (windowAggregateOf, childColumnsOf, WindowAggregator,
+    WindowAggregatorGlobal, WindowAggregatorLocal);
+from function.window.window_collection import (WindowCollection);
+from function.window.window_constant_aggregator import (constantAggregatorOf, isConstantAggregate);
+from function.window.window_custom_aggregator import (isCustomAggregate, WindowCustomAggregator);
+from function.window.window_distinct_aggregator import (isDistinctAggregate, WindowDistinctAggregator);
+from function.window.window_executor import (WindowExecutor, WindowExecutorGlobal, WindowExecutorLocal);
+from function.window.window_naive_aggregator import (naiveAggregatorOf);
+from function.window.window_segment_tree import (isSegmentAggregate, WindowSegmentTree);
+from function.window.window_shared_expressions import (WindowSharedExpressions);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression.bound_window_expression import (BoundWindowExpression, sharedOrders);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.numeric_stats import (hasMinMax);
+
+## SimplifyWindowedAggregate: drops what makes no difference, but is slow.
+func simplify(context: ClientContextBase, call: BoundWindowExpression) {
+    if (not context.enableOptimizer()) {
+        return;
+    }
+    let function = windowAggregateOf(call);
+    let changed = call;
+    let none: list[BoundOrderByNode] = [];
+    safe {
+        if (function.distinctDependent != AGGREGATE_DISTINCT_DEPENDENT_DISTINCT_DEPENDENT) {
+            changed.setFlags(call.ignoreNulls, false);
+        }
+        if (function.orderDependent != AGGREGATE_ORDER_DEPENDENT_ORDER_DEPENDENT
+            or sharedOrders(call.orders, call.argOrders) == call.argOrders.length()) {
+            changed.setArgOrders(none);
+        }
+    }
+}
+
+func canAggregateNaively(call: BoundWindowExpression): bool {
+    let function = windowAggregateOf(call);
+    return function.body.canAggregate();
+}
+
+func aggregatorFor(call: BoundWindowExpression, context: ClientContextBase, columns: WindowSharedExpressions,
+    mode: int): WindowAggregator {
+    if (not context.enableOptimizer() or mode == WINDOW_AGGREGATION_MODE_SEPARATE) {
+        if (not canAggregateNaively(call)) {
+            throw InvalidInputException("Cannot use non-aggregate window function with naive window executor!");
+        }
+        let children = childColumnsOf(call, columns);
+        return naiveAggregatorOf(call, children, columns);
+    }
+    if (isDistinctAggregate(call)) {
+        let children = childColumnsOf(call, columns);
+        return WindowDistinctAggregator(call, children);
+    }
+    if (isConstantAggregate(call)) {
+        return constantAggregatorOf(call, columns, context);
+    }
+    if (isCustomAggregate(call, mode)) {
+        let children = childColumnsOf(call, columns);
+        return WindowCustomAggregator(call, children);
+    }
+    if (isSegmentAggregate(call)) {
+        let children = childColumnsOf(call, columns);
+        return WindowSegmentTree(call, children);
+    }
+    if (canAggregateNaively(call)) {
+        let children = childColumnsOf(call, columns);
+        return naiveAggregatorOf(call, children, columns);
+    }
+    throw InternalException("Could not create a window aggregator with the given parameters!");
+}
+
+class AggregateGlobal : WindowExecutorGlobal {
+    pub let states: WindowAggregatorGlobal;
+
+    pub func constructor(states: WindowAggregatorGlobal, count: int, partitionMask: ValidityMask,
+        orderMask: ValidityMask) {
+        super(count, partitionMask, orderMask);
+        this.states = states;
+    }
+}
+
+class AggregateLocal : WindowExecutorLocal {
+    pub let states: WindowAggregatorLocal;
+    pub let filter: ExpressionExecutor;
+    pub let passed: SelectionVector;
+    pub let rest: SelectionVector;
+
+    pub func constructor(all: AggregateGlobal, call: BoundWindowExpression, states: WindowAggregatorLocal,
+        filter: ExpressionExecutor) {
+        super(all, call);
+        this.states = states;
+        this.filter = filter;
+        this.passed = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.rest = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+}
+
+pub class WindowAggregateExecutor : WindowExecutor {
+    let aggregator: WindowAggregator;
+    ## The FILTER clause as a column of the sink.
+    let filter: Expression?;
+
+    pub func constructor(call: BoundWindowExpression, context: ClientContextBase, columns: WindowSharedExpressions,
+        mode: int) {
+        simplify(context, call);
+        super(call, columns);
+        this.aggregator = aggregatorFor(call, context, columns, mode);
+        this.filter = filterColumn(call, columns);
+    }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int, partitionMask: ValidityMask,
+        orderMask: ValidityMask): WindowExecutorGlobal {
+        let states = this.aggregator.makeGlobal(context, count, partitionMask);
+        return AggregateGlobal(states, count, partitionMask, orderMask);
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowExecutorGlobal): WindowExecutorLocal {
+        let shown: AggregateGlobal = all as AggregateGlobal;
+        let states = this.aggregator.makeLocal(context, shown.states);
+        let executor = ExpressionExecutor(Some(context));
+        match (this.filter) {
+            Some(filter) => { executor.addExpression(filter); }
+            None => {}
+        }
+        return AggregateLocal(shown, this.call, states, executor);
+    }
+
+    pub override func sink(sinkChunk: DataChunk, collected: DataChunk, row: int, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        let shown: AggregateGlobal = all as AggregateGlobal;
+        let mine: AggregateLocal = local as AggregateLocal;
+        if (this.filter == None) {
+            this.aggregator.sink(sinkChunk, collected, row, None, 0, shown.states, mine.states);
+            return;
+        }
+        let everybody = SelectionVector();
+        let passed = mine.passed;
+        let count = mine.filter.selectExpression(sinkChunk, passed, mine.rest, everybody, sinkChunk.count);
+        this.aggregator.sink(sinkChunk, collected, row, Some(passed), count, shown.states, mine.states);
+    }
+
+    pub override func finish(collection: WindowCollection, all: WindowExecutorGlobal,
+        local: WindowExecutorLocal): void {
+        this.prepareRange(collection, local);
+        let shown: AggregateGlobal = all as AggregateGlobal;
+        let mine: AggregateLocal = local as AggregateLocal;
+        let stats = frameStatsOf(this.call, all.count);
+        this.aggregator.finish(collection, stats, shown.states, mine.states);
+    }
+
+    pub override func evaluateInternal(arguments: DataChunk, result: Vector, count: int, row: int,
+        all: WindowExecutorGlobal, local: WindowExecutorLocal): void {
+        let shown: AggregateGlobal = all as AggregateGlobal;
+        let mine: AggregateLocal = local as AggregateLocal;
+        this.aggregator.evaluate(local.bounds, result, count, row, shown.states, mine.states);
+    }
+}
+
+func filterColumn(call: BoundWindowExpression, columns: WindowSharedExpressions): Expression? {
+    match (call.filterExpr) {
+        Some(filter) => {
+            let index = columns.registerSink(call.filterExpr);
+            let reference: Expression = BoundReferenceExpression("", filter.returnType, index);
+            return Some(reference);
+        }
+        None => { return None; }
+    }
+}
+
+## The least and the greatest distance of one side of a frame from its row.
+struct FrameDelta {
+    pub begin: int;
+    pub end: int;
+}
+
+func frameStatsOf(call: BoundWindowExpression, count: int): FrameStats {
+    var startStats: BaseStatistics? = None;
+    var endStats: BaseStatistics? = None;
+    if (call.exprStats.length() > 1) {
+        startStats = call.exprStats[0];
+        endStats = call.exprStats[1];
+    }
+    let start = boundaryDelta(call.start, count, startStats, true);
+    let end = boundaryDelta(call.end, count, endStats, false);
+    return FrameStats(start.begin, start.end, end.begin, end.end);
+}
+
+func statsNumbers(stats: BaseStatistics?): FrameDelta? {
+    match (stats) {
+        Some(known) => {
+            if (known.kind == STATISTICS_TYPE_NUMERIC_STATS and hasMinMax(known)) {
+                return Some(FrameDelta(begin = known.least.lower, end = known.largest.lower));
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+## ApplyWindowStats
+func boundaryDelta(boundary: int, count: int, stats: BaseStatistics?, isStart: bool): FrameDelta {
+    var begin = -count;
+    var end = count;
+    if (boundary == WINDOW_BOUNDARY_UNBOUNDED_PRECEDING and isStart) {
+        end = 0;
+    } else if (boundary == WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING and not isStart) {
+        begin = 0;
+    } else if (boundary == WINDOW_BOUNDARY_CURRENT_ROW_ROWS) {
+        begin = 0;
+        end = 0;
+    } else if (boundary == WINDOW_BOUNDARY_EXPR_PRECEDING_ROWS) {
+        match (statsNumbers(stats)) {
+            Some(numbers) => {
+                if (begin < numbers.end and numbers.end < end) {
+                    begin = -numbers.end;
+                }
+                if (begin < numbers.begin and numbers.begin < end) {
+                    end = 1 - numbers.begin;
+                }
+            }
+            None => {}
+        }
+    } else if (boundary == WINDOW_BOUNDARY_EXPR_FOLLOWING_ROWS) {
+        match (statsNumbers(stats)) {
+            Some(numbers) => {
+                if (numbers.end < end) {
+                    end = numbers.end + 1;
+                }
+            }
+            None => {}
+        }
+    } else if (boundary == WINDOW_BOUNDARY_INVALID) {
+        throw InternalException(if (isStart) { "Unknown window start boundary" }
+            else { "Unknown window end boundary" });
+    } else if (boundary == WINDOW_BOUNDARY_UNBOUNDED_PRECEDING or boundary == WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING) {
+        throw InternalException(if (isStart) { "Unsupported window start boundary" }
+            else { "Unsupported window end boundary" });
+    }
+    return FrameDelta(begin = begin, end = end);
+}

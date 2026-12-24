@@ -1,0 +1,341 @@
+@mode(host.dual)
+
+# The rows of both sides of an ASOF join with the same hash of the equality keys: what tasks there are to join them, how
+# their rows are read, and whether two of them have the same equality keys.
+# Upstream: AsOfPayloadScanner, AsOfHashGroup, AsOfSourceTask and SortKeyPrefixComparison of
+# src/execution/operator/join/physical_asof_join.cpp.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_STRUCT,
+    LOGICAL_TYPE_ID_VARCHAR, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_TYPE_ASCENDING);
+from common.fast_mem import (compareMemory);
+from common.sort.sort_strategy import (SortStrategy);
+from common.sort.sorted_run import (SortedRun, SortedRunScan);
+from common.sorting.sort_key import (deconstructSortKey);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, physicalTypeSize);
+from common.types.row.block_iterator import (ScannedRows);
+from common.types.string_type import (stringData);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.join.outer_join_marker import (OuterJoinMarker);
+from execution.operator.join.sorted_join_table import (repin, RowNumbers);
+from function.scalar.create_sort_key import (decodeSortKeyAt, OrderModifiers);
+from os.memory import (copyMemory, load8);
+from platform.thread import (AtomicWord);
+
+## AsOfJoinSourceStage
+pub const STAGE_INIT: int = 0;
+pub const STAGE_SORT: int = 1;
+pub const STAGE_MATERIALIZE: int = 2;
+pub const STAGE_GET: int = 3;
+pub const STAGE_LEFT: int = 4;
+pub const STAGE_RIGHT: int = 5;
+pub const STAGE_DONE: int = 6;
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+## BinValue: how many groups of `size` there are.
+pub func groupsOf(n: int, size: int): int { return (n + size - 1) / size; }
+
+pub class AsOfSourceTask {
+    pub let stage: int;
+    pub let group: int;
+    ## The next chunk and the one behind the last.
+    pub var begin: int;
+    pub let end: int;
+
+    pub func constructor(stage: int, group: int, begin: int, end: int) {
+        this.stage = stage;
+        this.group = group;
+        this.begin = begin;
+        this.end = end;
+    }
+
+    pub func hasMore(): bool { return this.begin < this.end; }
+
+    pub safe func advance() {
+        let me = this;
+        me.begin = me.begin + 1;
+    }
+
+    pub safe func close() {
+        let me = this;
+        me.begin = me.end;
+    }
+}
+
+# ---- the rows of a side
+
+## AsOfPayloadScanner
+pub class AsOfPayloadScanner {
+    let run: SortedRun;
+    let rows: ScannedRows;
+    let places: RowNumbers;
+    let scan: SortedRunScan;
+    let scanned: DataChunk;
+    let scanIds: list[int];
+    let count: int;
+    ## The number of the first row of the chunk that came last, and of the next one.
+    pub var base: int = 0;
+    pub var next: int = 0;
+
+    pub func constructor(run: SortedRun, strategy: SortStrategy) {
+        this.run = run;
+        this.rows = ScannedRows(run.keys, run.payload);
+        this.places = RowNumbers();
+        this.scan = SortedRunScan(run.shape);
+        this.scanned = DataChunk();
+        this.scanned.initialize(strategy.payloadTypes);
+        this.scanIds = strategy.scanIds;
+        this.count = run.count();
+    }
+
+    pub func nextSize(): int { return smaller(this.count - this.next, STANDARD_VECTOR_SIZE); }
+
+    pub safe func seekBlock(block: int) {
+        let me = this;
+        me.base = smaller(block * STANDARD_VECTOR_SIZE, me.count);
+        me.next = me.base;
+    }
+
+    pub func seekRow(row: int) { this.seekBlock(row / STANDARD_VECTOR_SIZE); }
+
+    pub safe func scanChunk(chunk: DataChunk) {
+        let me = this;
+        repin(me.rows);
+        me.base = me.next;
+        let size = me.nextSize();
+        for (i in 0..size) {
+            me.places.set(i, me.rows.at(me.base + i));
+        }
+        me.scanned.reset();
+        me.scan.scan(me.run, me.places.address(), size, me.scanned);
+        chunk.referenceColumns(me.scanned, me.scanIds);
+        chunk.setCardinality(size);
+        me.next = me.base + size;
+    }
+}
+
+# ---- the equality keys
+
+const PREFIX_FIXED: int = 0;
+const PREFIX_TEXT: int = 1;
+const PREFIX_NESTED: int = 2;
+
+struct PrefixColumn {
+    pub kind: int;
+    ## For the ones of fixed size, with the byte for NULL
+    pub size: int;
+}
+
+## SortKeyPrefixComparison: the first columns of two sort keys. It only says whether they are the same.
+pub class SortKeyPrefix {
+    var columns: list[PrefixColumn] = [];
+    let keyWidth: int;
+    let sortKeyType: int;
+    let left: AllocatedData;
+    let right: AllocatedData;
+    ## The only way to know the width of a nested value is to read it.
+    let decoded: DataChunk;
+
+    pub func constructor(types: list[LogicalType], keyWidth: int, sortKeyType: int) {
+        this.keyWidth = keyWidth;
+        this.sortKeyType = sortKeyType;
+        this.left = defaultAllocator().newData(keyWidth + 16);
+        this.right = defaultAllocator().newData(keyWidth + 16);
+        for (t in types) {
+            let id = t.id;
+            if (id == LOGICAL_TYPE_ID_VARCHAR or id == LOGICAL_TYPE_ID_BLOB) {
+                this.columns.push(PrefixColumn(kind = PREFIX_TEXT, size = 0));
+            } else if (id == LOGICAL_TYPE_ID_STRUCT or id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_ARRAY) {
+                this.columns.push(PrefixColumn(kind = PREFIX_NESTED, size = 0));
+            } else {
+                this.columns.push(PrefixColumn(kind = PREFIX_FIXED, size = 1 + physicalTypeSize(t.internalType())));
+            }
+        }
+        this.decoded = DataChunk();
+        if (types.length() > 0) {
+            this.decoded.initialize(types, 2);
+        }
+    }
+
+    ## The bytes of a key as a string_t at the start of `room`.
+    func bytesOf(key: int, room: AllocatedData): int {
+        let copied = room.address + 16;
+        copyMemory(copied, key, this.keyWidth);
+        deconstructSortKey(copied, this.sortKeyType, room.address);
+        return stringData(room.address);
+    }
+
+    pub func isSame(leftKey: int, rightKey: int): bool {
+        if (this.columns.length() == 0) {
+            return true;
+        }
+        var a = this.bytesOf(leftKey, this.left);
+        var b = this.bytesOf(rightKey, this.right);
+        for (i in 0..this.columns.length()) {
+            let column = this.columns[i];
+            var width = column.size;
+            var other = column.size;
+            if (column.kind == PREFIX_TEXT) {
+                # with the byte 0 at the end
+                width = textWidth(a);
+                other = textWidth(b);
+            } else if (column.kind == PREFIX_NESTED) {
+                this.decoded.reset();
+                width = this.nestedWidth(i, a, 0);
+                other = this.nestedWidth(i, b, 1);
+            }
+            if (compareMemory(a, b, smaller(width, other)) != 0 or width != other) {
+                return false;
+            }
+            a = a + width;
+            b = b + other;
+        }
+        return true;
+    }
+
+    func nestedWidth(column: int, place: int, row: int): int {
+        # partition keys are always sorted this way
+        let modifiers = OrderModifiers(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_FIRST);
+        let target = this.decoded.data[column];
+        return decodeSortKeyAt(place, target, row, modifiers);
+    }
+}
+
+func textWidth(place: int): int {
+    var end = place;
+    while (load8(end) != 0) {
+        end = end + 1;
+    }
+    return end + 1 - place;
+}
+
+# ---- a group
+
+pub class AsOfHashGroup {
+    let index: int;
+    pub let leftChunks: int;
+    pub let rightChunks: int;
+    pub var left: SortedRun? = None;
+    pub var right: SortedRun? = None;
+    ## Which rows of the right side have a match, if that matters.
+    pub let rightOuter: OuterJoinMarker;
+    var stage: int = STAGE_INIT;
+    var perThread: int = 1;
+    ## How many tasks each stage has, and how many there are before it.
+    var stageTasks: list[int] = [];
+    var stageBegin: list[int] = [];
+    var nextTask: int = 0;
+    ## How many tasks of each stage are done.
+    let completed: list[AtomicWord];
+
+    pub func constructor(index: int, isRightOuter: bool, leftChunks: int, rightChunks: int, rightRows: int) {
+        this.index = index;
+        this.leftChunks = leftChunks;
+        this.rightChunks = rightChunks;
+        this.rightOuter = OuterJoinMarker(isRightOuter);
+        this.rightOuter.initialize(rightRows);
+        var completed: list[AtomicWord] = [];
+        for (_ in 0..STAGE_DONE + 1) {
+            let word = AtomicWord();
+            completed.push(word);
+        }
+        this.completed = completed;
+    }
+
+    pub func taskCount(): int { return this.stageBegin[STAGE_DONE]; }
+
+    ## MaximumChunks
+    pub func mostChunks(): int {
+        return if (this.leftChunks > this.rightChunks) { this.leftChunks } else { this.rightChunks };
+    }
+
+    ## InitTasks
+    pub safe func initializeTasks(perThread: int): int {
+        let me = this;
+        me.perThread = perThread;
+        let leftTasks = groupsOf(me.leftChunks, perThread);
+        let sortTasks = leftTasks + groupsOf(me.rightChunks, perThread);
+        let rightTasks = if (me.rightOuter.enabled) { groupsOf(me.rightChunks, perThread) } else { 0 };
+        me.stageTasks = [0, sortTasks, sortTasks, if (sortTasks > 0) { 1 } else { 0 }, leftTasks, rightTasks, 0];
+        var begin = 0;
+        for (tasks in me.stageTasks) {
+            me.stageBegin.push(begin);
+            begin = begin + tasks;
+        }
+        me.stage = STAGE_SORT;
+        return begin;
+    }
+
+    pub func completeTask(stage: int) { this.completed[stage].add(1); }
+
+    ## TryPrepareNextStage, with the lock. A stage without tasks is passed over.
+    pub safe func prepareNextStage(): bool {
+        let me = this;
+        var changed = false;
+        while (me.stage < STAGE_DONE and me.completed[me.stage].load() >= me.stageTasks[me.stage]) {
+            me.stage = me.stage + 1;
+            changed = true;
+        }
+        return changed;
+    }
+
+    ## TryNextTask, with the lock
+    pub safe func takeTask(): AsOfSourceTask? {
+        let me = this;
+        if (me.nextTask >= me.taskCount()) {
+            return None;
+        }
+        var stage = STAGE_INIT;
+        while (me.nextTask >= me.stageBegin[stage + 1]) {
+            stage = stage + 1;
+        }
+        if (stage != me.stage) {
+            return None;
+        }
+        let thread = me.nextTask - me.stageBegin[stage];
+        var most = 1;
+        if (stage == STAGE_SORT or stage == STAGE_MATERIALIZE) {
+            most = me.leftChunks + me.rightChunks;
+        } else if (stage == STAGE_LEFT) {
+            most = me.leftChunks;
+        } else if (stage == STAGE_RIGHT) {
+            most = me.rightChunks;
+        }
+        let begin = thread * me.perThread;
+        let end = smaller(begin + me.perThread, most);
+        let task = AsOfSourceTask(stage, me.index, begin, end);
+        me.nextTask = me.nextTask + 1;
+        return Some(task);
+    }
+
+    ## FinishTask, with the lock: whether that was the last one. Rows that nobody reads any more are let go.
+    pub safe func finishTask(stage: int): bool {
+        let me = this;
+        if (me.completed[stage].load() >= me.stageTasks[stage]) {
+            if (stage == STAGE_LEFT) {
+                me.left = None;
+                if (not me.rightOuter.enabled) {
+                    me.right = None;
+                }
+            } else if (stage == STAGE_RIGHT) {
+                me.right = None;
+            }
+        }
+        var done = 0;
+        for (word in me.completed) {
+            done = done + word.load();
+        }
+        return done >= me.taskCount();
+    }
+
+    pub safe func setRun(isLeft: bool, run: SortedRun) {
+        let me = this;
+        if (isLeft) {
+            me.left = Some(run);
+        } else {
+            me.right = Some(run);
+        }
+    }
+}

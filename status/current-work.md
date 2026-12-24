@@ -806,8 +806,14 @@
   for the scans of the probe side), nested loop, blockwise, positional, cross product, delim joins, EXCEPT, INTERSECT.
   `docs/design/joins.md`. `join_queries.tsv`: 344 queries with the rows of the reference in its order, natively the same
   with and without the optimizer and with every hash table in parts.
-- E12: `source/common/sort/` (sorted runs, their merger, the sort), the operators for ORDER BY and Top-N.
-  `order_queries.tsv` has 280 queries. Not run natively yet.
-- Open in E11: the merge joins (E11.15 to E11.20: range, piecewise merge, IE, ASOF), which need the sort. Conditions
-  without an equality go through the nested loop until then.
-- Next: the sort strategies of windows (E12.5, E12.6), the window operators (E12.10 and later).
+- Joins with ranges and ASOF joins (E11.15 to E11.20): merge join, IE join, ASOF join, and the ASOF join as a nested loop
+  with `arg_min` (E19.6). 681 queries of the reference.
+- E12: `source/common/sort/` (sorted runs, their merger, the sort, the sort strategies), ORDER BY and Top-N, window
+  operators with all functions of upstream (E12.10 to E12.20), aggregates with ORDER BY (E10.9). `docs/design/sort.md`.
+  `order_queries.tsv`, `window_queries.tsv`, `big_window_queries.tsv`: about 610 queries.
+- E08.38: `topn_window_elimination.loup` makes `arg_min` or `arg_max` of `row_number() ... <= n`. 245 plans, each twice.
+- Functions on the way: `list_sort` and its kin, `range` and `generate_series` as lists, `create_sort_key`, `epoch` and
+  its kin, `to_days` and its kin; casts of BLOB, BIT, UUID and GEOMETRY (`function_queries.tsv`).
+- Open: runs that do not fit into memory (E12.9), unit tests of the sort's parts (E12.22), EXCEPT ALL and INTERSECT ALL
+  on windows, partitioned aggregates (E10.11), leaks of the statistics propagator in joins.
+- Next: storage (E13).

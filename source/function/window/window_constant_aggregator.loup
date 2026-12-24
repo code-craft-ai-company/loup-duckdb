@@ -1,0 +1,279 @@
+@mode(host.dual)
+
+# Aggregates whose frame is the partition: one value for all its rows.
+# Upstream: src/function/window/window_constant_aggregator.cpp,
+# src/include/duckdb/function/window/window_constant_aggregator.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (VECTOR_TYPE_CONSTANT_VECTOR, WINDOW_BOUNDARY_CURRENT_ROW_RANGE,
+    WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING, WINDOW_BOUNDARY_UNBOUNDED_PRECEDING, WINDOW_EXCLUDE_MODE_NO_OTHER);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.vector import (copyVector, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.aggregate.aggregate_object import (AggregateObject);
+from function.aggregate.sorted_aggregate_function import (bindSortedWindowAggregate);
+from function.aggregate_state import (FrameStats);
+from function.window.window_aggregate_states import (WindowAggregateStates);
+from function.window.window_aggregator import (windowAggregateOf, WindowAggregator, WindowAggregatorGlobal,
+    WindowAggregatorLocal);
+from function.window.window_boundaries_state import (WindowBounds);
+from function.window.window_collection import (WindowCollection);
+from function.window.window_shared_expressions import (WindowSharedExpressions);
+from os.memory import (load64);
+from platform.thread import (Lock);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+
+## CanAggregate
+pub func isConstantAggregate(call: BoundWindowExpression): bool {
+    let function = windowAggregateOf(call);
+    if (not function.body.canAggregate() or call.excludeClause != WINDOW_EXCLUDE_MODE_NO_OTHER or call.distinct) {
+        return false;
+    }
+    # COUNT(*) is computed from the frames
+    if (call.children.length() == 0) {
+        return false;
+    }
+    # without ORDER BY all rows of a partition are peers
+    let hasOrders = call.orders.length() > 0;
+    if (call.start != WINDOW_BOUNDARY_UNBOUNDED_PRECEDING
+        and (call.start != WINDOW_BOUNDARY_CURRENT_ROW_RANGE or hasOrders)) {
+        return false;
+    }
+    return call.end == WINDOW_BOUNDARY_UNBOUNDED_FOLLOWING
+        or (call.end == WINDOW_BOUNDARY_CURRENT_ROW_RANGE and not hasOrders);
+}
+
+class ConstantGlobal : WindowAggregatorGlobal {
+    ## Where partitions start, and the end of the last one.
+    pub let offsets: list[int];
+    pub let states: WindowAggregateStates;
+    pub let results: Vector;
+    ## States whose memory these took over.
+    var taken: list[WindowAggregateStates] = [];
+    let lock: Lock;
+    ## How many threads are not done.
+    var locals: int = 0;
+
+    pub func constructor(object: AggregateObject, resultType: LogicalType, count: int, partitionMask: ValidityMask) {
+        super(count, false);
+        var offsets: list[int] = [];
+        let words = partitionMask.words;
+        if (words == 0) {
+            offsets.push(0);
+        } else {
+            var row = 0;
+            while (row < count) {
+                if ((row & 63) == 0 and load64(words + (row >> 6) * 8) == 0) {
+                    row = row + 64;
+                    continue;
+                }
+                if (partitionMask.rowIsValid(row)) {
+                    offsets.push(row);
+                }
+                row = row + 1;
+            }
+        }
+        let partitions = offsets.length();
+        this.results = Vector(resultType, true, false, partitions);
+        this.states = WindowAggregateStates(object);
+        this.states.initialize(partitions);
+        offsets.push(count);
+        this.offsets = offsets;
+        this.lock = Lock();
+    }
+
+    pub safe func addLocal() {
+        let me = this;
+        me.lock.acquire();
+        me.locals = me.locals + 1;
+        me.lock.release();
+    }
+
+    pub safe func combine(states: WindowAggregateStates) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            states.combineInto(me.states);
+            states.destroy();
+            me.taken.push(states);
+            me.locals = me.locals - 1;
+            if (me.locals == 0) {
+                me.states.finish(me.results);
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## The partition of a row.
+    pub func partitionOf(row: int): int {
+        var first = 0;
+        var length = this.offsets.length();
+        while (length > 0) {
+            let half = length >> 1;
+            if (this.offsets[first + half] <= row) {
+                first = first + half + 1;
+                length = length - half - 1;
+            } else {
+                length = half;
+            }
+        }
+        return first - 1;
+    }
+}
+
+class ConstantLocal : WindowAggregatorLocal {
+    pub let states: WindowAggregateStates;
+    pub let inputs: DataChunk;
+    pub let payload: DataChunk;
+    pub let matches: SelectionVector;
+    ## The partition that is read.
+    pub var partition: int = 0;
+
+    pub func constructor(object: AggregateObject, types: list[LogicalType], partitions: int) {
+        super();
+        this.states = WindowAggregateStates(object);
+        this.states.initialize(partitions);
+        this.inputs = DataChunk();
+        this.inputs.initializeEmpty(types);
+        this.payload = DataChunk();
+        this.payload.initializeEmpty(types);
+        this.matches = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    pub safe func nextPartition() {
+        let me = this;
+        me.partition = me.partition + 1;
+    }
+}
+
+func sinkColumnsOf(call: BoundWindowExpression, columns: WindowSharedExpressions): list[int] {
+    var out: list[int] = [];
+    for (i in 0..call.children.length()) {
+        let child = call.children[i];
+        out.push(columns.registerSink(Some(child)));
+    }
+    return out;
+}
+
+## The aggregate as this one needs it: rows that have to be aggregated in an order are sorted by the aggregate.
+pub func constantAggregatorOf(call: BoundWindowExpression, columns: WindowSharedExpressions,
+    context: ClientContextBase): WindowAggregator {
+    bindSortedWindowAggregate(context, call);
+    let children = sinkColumnsOf(call, columns);
+    return WindowConstantAggregator(call, children);
+}
+
+pub class WindowConstantAggregator : WindowAggregator {
+    pub func constructor(call: BoundWindowExpression, childColumns: list[int]) { super(call, childColumns); }
+
+    pub override func makeGlobal(context: ClientContextBase, count: int,
+        partitionMask: ValidityMask): WindowAggregatorGlobal {
+        return ConstantGlobal(this.object, this.call.returnType, count, partitionMask);
+    }
+
+    pub override func makeLocal(context: ClientContextBase, all: WindowAggregatorGlobal): WindowAggregatorLocal {
+        let state: ConstantGlobal = all as ConstantGlobal;
+        state.addLocal();
+        return ConstantLocal(this.object, this.argumentTypes, state.states.count);
+    }
+
+    pub override func sink(sinkChunk: DataChunk, collected: DataChunk, row: int, passed: SelectionVector?,
+        passedCount: int, all: WindowAggregatorGlobal, local: WindowAggregatorLocal): void {
+        let state: ConstantGlobal = all as ConstantGlobal;
+        let mine: ConstantLocal = local as ConstantLocal;
+        for (c in 0..this.childColumns.length()) {
+            let column = sinkChunk.data[this.childColumns[c]];
+            mine.payload.data[c].reference(column);
+        }
+        mine.payload.setCardinality(sinkChunk.count);
+        let end = row + sinkChunk.count;
+        var partition = state.partitionOf(row);
+        var at = row;
+        var used = 0;
+        while (at < end) {
+            var stop = state.offsets[partition + 1];
+            if (stop > end) {
+                stop = end;
+            }
+            # the rows of this partition that pass
+            let picked = SelectionVector();
+            var count = stop - at;
+            var isWhole = at == row and stop == end;
+            match (passed) {
+                Some(selection) => {
+                    let first = used;
+                    while (used < passedCount and selection.get(used) < stop - row) {
+                        used = used + 1;
+                    }
+                    count = used - first;
+                    isWhole = false;
+                    if (count > 0) {
+                        let some = selectionWithRoom(count);
+                        for (i in 0..count) {
+                            some.set(i, selection.get(first + i));
+                        }
+                        mine.inputs.sliceOf(mine.payload, some, count);
+                    }
+                }
+                None => {}
+            }
+            if (isWhole) {
+                mine.inputs.reference(mine.payload);
+            } else if (passed == None) {
+                for (c in 0..mine.payload.columnCount()) {
+                    let column = mine.payload.data[c];
+                    mine.inputs.data[c].sliceRange(column, at - row, stop - row);
+                }
+            }
+            mine.inputs.setCardinality(count);
+            if (count > 0) {
+                let data = AggregateInput(mine.states.arena);
+                let columns = mine.inputs.data;
+                this.functions.updateOne(columns, 0, columns.length(), mine.states.at(partition), data, count);
+            }
+            at = stop;
+            partition = partition + 1;
+        }
+    }
+
+    pub override func finish(collection: WindowCollection, stats: FrameStats, all: WindowAggregatorGlobal,
+        local: WindowAggregatorLocal): void {
+        let state: ConstantGlobal = all as ConstantGlobal;
+        let mine: ConstantLocal = local as ConstantLocal;
+        state.combine(mine.states);
+    }
+
+    pub override func evaluate(bounds: WindowBounds, result: Vector, count: int, row: int, all: WindowAggregatorGlobal,
+        local: WindowAggregatorLocal): void {
+        let state: ConstantGlobal = all as ConstantGlobal;
+        let mine: ConstantLocal = local as ConstantLocal;
+        var matched = 0;
+        var target = 0;
+        for (i in 0..count) {
+            let begin = load64(bounds.frameBegin + i * 8);
+            while (state.offsets[mine.partition + 1] <= begin) {
+                if (matched > 0) {
+                    copyVector(state.results, result, mine.matches, matched, 0, target, matched);
+                    target = target + matched;
+                    matched = 0;
+                }
+                mine.nextPartition();
+            }
+            mine.matches.set(matched, mine.partition);
+            matched = matched + 1;
+        }
+        if (matched > 0) {
+            if (target == 0 and matched == count) {
+                copyVector(state.results, result, mine.matches, 1, 0, 0, 1);
+                result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            } else {
+                copyVector(state.results, result, mine.matches, matched, 0, target, matched);
+            }
+        }
+    }
+}

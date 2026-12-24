@@ -6,10 +6,11 @@ How joins run, and where the Loup modules differ from upstream (E11.1). Upstream
 ## Which operator
 
 `physical_plan/plan_join.loup` chooses as upstream's `PlanComparisonJoin`: without a condition a cross product, with `=`
-or `IS NOT DISTINCT FROM` a hash join, else nested loops, and nested loops over blocks for any other condition. Upstream
-takes a merge join or an IE join for ranges when both sides have at least `nested_loop_join_threshold` rows. These need
-the sort of E12; until then nested loops do their work, and **the rows come in another order** than upstream's. The
-answers in `tests/unit/execution/join_queries.tsv` were made with that threshold at 100000000.
+or `IS NOT DISTINCT FROM` a hash join, else nested loops, and nested loops over blocks for any other condition. With at
+least `nested_loop_join_threshold` rows on both sides ranges get a merge join, two ranges from `merge_join_threshold`
+rows on an IE join. The operators give their rows in different orders, so the files with answers in
+`tests/unit/execution/` say with which thresholds the reference made them. ASOF joins are planned in
+`plan_asof_join.loup`; upstream's plan for a small left side, a nested loop with `arg_max_null`, waits for E19.
 
 ## The hash table
 
@@ -55,3 +56,28 @@ gives.
 correlated columns. Both have the state of their sink at themselves, although the delim join fills them; the scans of
 the distinct values read the aggregate (`delimSource`). `PipelineBuildState.putDelimJoin` says which pipeline they wait
 for.
+
+## Joins with ranges
+
+`PhysicalRangeJoin` is the base of the merge join and the IE join: both have the ranges first among their conditions
+and read sorted sides. A side is a `SortedJoinTable` (upstream's `GlobalSortedTable`), sorted by the first condition
+with NULLs last; the first key is NULL where another key that needs a value is NULL, so that these rows are not looked
+  at.
+
+- **One function per kind of sort key** upstream; here `isKeyBefore` takes the kind as an argument.
+- **Numbers of rows** in a block are a `RowNumbers`, eight bytes each. `sliceSortedPayload` fetches such rows.
+- **The merge join** sorts each chunk of the left side and merges it with the blocks of the right side. SEMI, ANTI and
+  MARK joins only come here with a single condition.
+- **The IE join** is a source with stages: L1 has the rows of both sides in the order of the first condition, L2 the
+  rows of L1 in the order of the second one, and `IEJoinUnion` goes over L2 with a bit for each row of L1. Threads take
+  tasks of the current stage; the last one of a stage starts the next.
+
+## ASOF joins
+
+Both sides go through a `SortStrategy` (`docs/design/sort.md`): hash groups by the equality keys, each sorted by them
+and then by the range. A group's tasks are in `AsOfHashGroup`, the search for the last row that is not behind the left
+one in `AsOfProbe`. The rows of a group can have different equality keys, so `SortKeyPrefix` compares the first columns
+of the two sort keys.
+
+A stage without tasks is passed over at once. Upstream waits for it, and so `ASOF RIGHT JOIN` and `ASOF FULL JOIN` with
+an empty left side never end in the reference; here they give the rows of the right side.

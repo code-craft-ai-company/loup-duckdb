@@ -1,0 +1,335 @@
+@mode(host.dual)
+
+# Merge sort trees of rows of the window that are sorted by something else than its own order.
+# Upstream: src/function/window/window_merge_sort_tree.cpp,
+# src/include/duckdb/function/window/window_merge_sort_tree.hpp.
+#
+# The stages in which the threads sort together are `SortStages` here; WindowDistinctAggregator, which has them a
+# second time in upstream, uses them too.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (defaultAllocator);
+from common.enum_util import (ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT);
+from common.exception import (InternalException);
+from common.numeric import (INT32_MAX);
+from common.sort.sort import (Sort, SortGlobalSink, SortLocalSink);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector);
+from execution.merge_sort_tree import (MergeSortTree);
+from parallel.task_scheduler import (yieldThread);
+from platform.thread import (AtomicWord, Lock);
+from planner.bound_result_modifier import (BoundOrderByNode);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+
+## WindowMergeSortStage
+const STAGE_INIT: int = 0;
+const STAGE_COMBINE: int = 1;
+const STAGE_FINALIZE: int = 2;
+const STAGE_SORTED: int = 3;
+const STAGE_FINISHED: int = 4;
+
+## The part of the work that a thread does.
+class StageTask {
+    pub var stage: int = STAGE_INIT;
+    pub var number: int = 0;
+
+    pub func constructor() {}
+
+    pub safe func set(stage: int, number: int) {
+        let me = this;
+        me.stage = stage;
+        me.number = number;
+    }
+}
+
+## A sort that any number of threads do together, with something that they make of the sorted rows afterwards.
+pub abstract class SortStages {
+    let sort: Sort;
+    let lock: Lock;
+    let stage: AtomicWord;
+    let completed: AtomicWord;
+    var assigned: int = 0;
+    var total: int = 0;
+    var all: SortGlobalSink?;
+    var locals: list[SortLocalSink] = [];
+    var rows: ColumnDataCollection? = None;
+
+    pub func constructor(context: ClientContextBase, orders: list[BoundOrderByNode], types: list[LogicalType]) {
+        let everything: list[int] = [];
+        let sort = Sort(context, orders, types, everything);
+        this.sort = sort;
+        this.lock = Lock();
+        this.stage = AtomicWord(STAGE_INIT);
+        this.completed = AtomicWord();
+        let sink = sort.makeGlobalSink();
+        this.all = Some(sink);
+    }
+
+    ## InitializeLocalSort
+    pub safe func newLocal(): SortLocalSink {
+        let me = this;
+        let made = me.sort.makeLocalSink();
+        me.lock.acquire();
+        me.locals.push(made);
+        me.lock.release();
+        return made;
+    }
+
+    func sinkState(): SortGlobalSink {
+        match (this.all) {
+            Some(all) => { return all; }
+            None => { throw InternalException("The sort of a window tree is over"); }
+        }
+    }
+
+    pub func sink(chunk: DataChunk, local: SortLocalSink) {
+        let all = this.sinkState();
+        this.sort.sink(chunk, all, local);
+    }
+
+    pub func sortedRows(): ColumnDataCollection {
+        match (this.rows) {
+            Some(rows) => { return rows; }
+            None => { throw InternalException("A window tree is not sorted"); }
+        }
+    }
+
+    ## Room for so many rows, before the leaves are made.
+    pub abstract func measure(count: int): void;
+
+    ## Makes the leaves of the sorted rows from one chunk to another.
+    pub abstract func buildLeaves(sorted: ColumnDataCollection, firstChunk: int, endChunk: int): void;
+
+    ## By one thread, when all leaves are there.
+    pub abstract func finishLeaves(sorted: ColumnDataCollection): void;
+
+    ## Finalize: every thread calls it, and it returns when all is done.
+    pub func work() {
+        let task = StageTask();
+        while (this.stage.load() != STAGE_FINISHED) {
+            if (this.tryPrepare(task)) {
+                try {
+                    this.execute(task);
+                } finally {
+                    this.completed.add(1);
+                }
+            } else {
+                yieldThread();
+            }
+        }
+    }
+
+    func execute(task: StageTask) {
+        if (task.stage == STAGE_COMBINE) {
+            if (task.number < this.locals.length()) {
+                let all = this.sinkState();
+                let local = this.locals[task.number];
+                this.sort.combine(all, local);
+            }
+        } else if (task.stage == STAGE_FINALIZE) {
+            this.finishSort();
+        } else if (task.stage == STAGE_SORTED) {
+            let rows = this.sortedRows();
+            let chunks = rows.chunkCount();
+            let first = task.number * chunks / this.total;
+            let end = (task.number + 1) * chunks / this.total;
+            this.buildLeaves(rows, first, end);
+        }
+    }
+
+    safe func finishSort() {
+        let me = this;
+        let all = me.sinkState();
+        me.sort.finishSink(all);
+        let source = me.sort.makeGlobalSource(all);
+        let local = me.sort.makeLocalSource(source);
+        me.sort.materializeColumnData(source, local);
+        let rows = me.sort.columnData(source);
+        me.rows = Some(rows);
+        source.destroy();
+    }
+
+    ## TryPrepareSortStage
+    safe func tryPrepare(task: StageTask): bool {
+        let me = this;
+        me.lock.acquire();
+        try {
+            return me.nextTask(task);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    safe func nextTask(task: StageTask): bool {
+        let me = this;
+        let stage = me.stage.load();
+        if (stage == STAGE_INIT) {
+            me.startStage(STAGE_COMBINE, me.locals.length(), task);
+            return true;
+        }
+        if (stage == STAGE_COMBINE or stage == STAGE_SORTED) {
+            if (me.assigned < me.total) {
+                task.set(stage, me.assigned);
+                me.assigned = me.assigned + 1;
+                return true;
+            }
+        }
+        if (stage != STAGE_FINISHED and me.completed.load() < me.assigned) {
+            return false;
+        }
+        if (stage == STAGE_COMBINE) {
+            me.startStage(STAGE_FINALIZE, 1, task);
+            return true;
+        }
+        if (stage == STAGE_FINALIZE) {
+            let rows = me.sortedRows();
+            me.measure(rows.count);
+            let count = me.locals.length();
+            me.startStage(STAGE_SORTED, if (count > 0) { count } else { 1 }, task);
+            return true;
+        }
+        if (stage == STAGE_SORTED) {
+            let rows = me.sortedRows();
+            me.finishLeaves(rows);
+            me.all = None;
+            me.locals = [];
+            me.rows = None;
+        }
+        me.stage.store(STAGE_FINISHED);
+        task.set(STAGE_FINISHED, 0);
+        return true;
+    }
+
+    safe func startStage(stage: int, tasks: int, task: StageTask) {
+        let me = this;
+        me.total = tasks;
+        me.completed.store(0);
+        me.assigned = 1;
+        me.stage.store(stage);
+        task.set(stage, 0);
+    }
+}
+
+pub func referencesOf(orders: list[BoundOrderByNode], isUnique: bool): list[BoundOrderByNode] {
+    var out: list[BoundOrderByNode] = [];
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        let expression: Expression = BoundReferenceExpression("", order.expression.returnType, i);
+        let node = BoundOrderByNode(order.orderType, order.nullOrder, expression);
+        out.push(node);
+    }
+    if (isUnique) {
+        # equal rows are told apart by their place
+        let place: Expression = BoundReferenceExpression("", LogicalType(LOGICAL_TYPE_ID_BIGINT), orders.length());
+        let node = BoundOrderByNode(ORDER_TYPE_ASCENDING, ORDER_BY_NULL_TYPE_NULLS_LAST, place);
+        out.push(node);
+    }
+    return out;
+}
+
+func typesOf(orders: list[BoundOrderByNode]): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (i in 0..orders.length()) {
+        let order = orders[i];
+        out.push(order.expression.returnType);
+    }
+    out.push(LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    return out;
+}
+
+## The rows are sorted by the orders, whose values are in the columns `orderIndexes` of what is sunk. The last sorted
+## column is the number of the row.
+pub abstract class WindowMergeSortTree : SortStages {
+    let orderIndexes: list[int];
+    ## 4 or 8 bytes for a leaf.
+    let leafSize: int;
+    pub let keyCount: int;
+    pub let numberColumn: int;
+    let types: list[LogicalType];
+    var made: MergeSortTree? = None;
+
+    pub func constructor(context: ClientContextBase, orders: list[BoundOrderByNode], orderIndexes: list[int],
+        count: int, isUnique: bool) {
+        let types = typesOf(orders);
+        let references = referencesOf(orders, isUnique);
+        super(context, references, types);
+        this.types = types;
+        this.orderIndexes = orderIndexes;
+        this.leafSize = if (count < INT32_MAX and not context.forceExternal()) { 4 } else { 8 };
+        this.keyCount = references.length();
+        this.numberColumn = orders.length();
+    }
+
+    pub func makeLocal(): WindowMergeSortTreeLocal { return WindowMergeSortTreeLocal(this, this.types); }
+
+    pub func tree(): MergeSortTree {
+        match (this.made) {
+            Some(tree) => { return tree; }
+            None => { throw InternalException("A window tree is not built"); }
+        }
+    }
+
+    pub override safe func measure(count: int): void {
+        let me = this;
+        let tree = MergeSortTree(count, me.leafSize);
+        me.made = Some(tree);
+        me.measureMore(count);
+    }
+
+    pub func measureMore(count: int) {}
+
+    ## Build, by all threads after `work`.
+    pub func build() {
+        let tree = this.tree();
+        tree.build();
+    }
+
+    ## Which columns of a chunk are sorted.
+    pub func reference(chunk: DataChunk, target: DataChunk) {
+        for (c in 0..this.orderIndexes.length()) {
+            let from_ = chunk.data[this.orderIndexes[c]];
+            target.data[c].reference(from_);
+        }
+    }
+}
+
+pub class WindowMergeSortTreeLocal {
+    pub let tree: WindowMergeSortTree;
+    let rows: DataChunk;
+    let sorted: SortLocalSink;
+
+    pub func constructor(tree: WindowMergeSortTree, types: list[LogicalType]) {
+        this.tree = tree;
+        this.rows = DataChunk();
+        this.rows.initialize(types);
+        this.sorted = tree.newLocal();
+    }
+
+    ## `passed` are the `count` rows that a filter lets through; None for all.
+    pub func sink(chunk: DataChunk, row: int, passed: SelectionVector?, count: int) {
+        let rows = this.rows;
+        rows.reset();
+        let numbers = rows.data[this.tree.numberColumn];
+        numbers.sequence(row, 1, chunk.count);
+        this.tree.reference(chunk, rows);
+        rows.setCardinality(chunk.count);
+        match (passed) {
+            Some(selection) => {
+                rows.slice(selection, count);
+                rows.setCardinality(count);
+            }
+            None => {}
+        }
+        this.tree.sink(rows, this.sorted);
+    }
+
+    ## Finalize, and building the tree.
+    pub func finish() {
+        this.tree.work();
+        this.tree.build();
+    }
+}

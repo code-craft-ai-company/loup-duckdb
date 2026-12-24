@@ -1,0 +1,261 @@
+@mode(host.dual)
+
+# The loop of the IE join over the rows of both sides in the orders of two conditions.
+# Upstream: IEJoinUnion of src/execution/operator/join/physical_iejoin.cpp.
+#
+# L1 has the rows of both sides in the order of the first condition, L2 in that of the second one. `li` has the number
+# of each row of L1: from 1 on for the left side and from -1 down for the right one. `p` says for each row of L2 where
+# it is in L1.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.numeric import (trailingZeros);
+from common.sort.sort import (SortLocalSink);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.row.block_iterator import (ScannedRows);
+from common.types.row.tuple_data_states import (PIN_PROPERTIES_UNPIN_AFTER_DONE, TupleDataScanState);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from execution.operator.join.physical_range_join import (isKeyBefore);
+from execution.operator.join.sorted_join_table import (repin, RowNumbers, SortedJoinTable);
+from os.memory import (copyMemory, fillMemory, load64, store64);
+
+const BLOOM_CHUNK_BITS: int = 1024;
+
+## Numbers, one for each row of a table (ExtractColumn).
+pub class RowColumn {
+    let words: AllocatedData;
+
+    pub func constructor(table: SortedJoinTable, column: int) {
+        this.words = defaultAllocator().newData(table.count() * 8 + 8);
+        let rows = table.payload();
+        let scan = TupleDataScanState();
+        let columns: list[int] = [column];
+        rows.initializeScan(scan, PIN_PROPERTIES_UNPIN_AFTER_DONE, columns);
+        let chunk = DataChunk();
+        rows.initializeScanChunk(scan, chunk);
+        var place = this.words.address;
+        while (rows.scan(scan, chunk)) {
+            copyMemory(place, chunk.data[0].data, chunk.count * 8);
+            place = place + chunk.count * 8;
+        }
+    }
+
+    pub func get(row: int): int { return load64(this.words.address + row * 8); }
+}
+
+## AppendKey: puts what `executor` gives for the chunks from `begin` to before `end` of a table, and as the last column
+## numbers from `first` on by steps of `increment`, into another table. Rows without a value in a key are left out.
+pub func appendKeys(table: SortedJoinTable, executor: ExpressionExecutor, types: list[LogicalType],
+    marked: SortedJoinTable, increment: int, first: int, begin: int, end: int) {
+    if (begin >= end) {
+        return;
+    }
+    let valid = table.notNullCount();
+    let rows = table.payload();
+    let scan = TupleDataScanState();
+    rows.initializeScan(scan);
+    let scanned = DataChunk();
+    rows.initializeScanChunk(scan, scanned);
+    var row = rows.seek(scan, begin);
+    let local: SortLocalSink = marked.sort.makeLocalSink();
+    let keys = DataChunk();
+    keys.initialize(types);
+    var number = first;
+    var inserted = 0;
+    for (_ in begin..end) {
+        rows.scan(scan, scanned);
+        var count = scanned.count;
+        if (row + count > valid) {
+            count = if (row >= valid) { 0 } else { valid - row };
+            scanned.setCardinality(count);
+        }
+        if (count == 0) {
+            break;
+        }
+        row = row + count;
+        keys.reset();
+        executor.execute(scanned, keys);
+        let numbers = keys.data[types.length() - 1].data;
+        for (i in 0..count) {
+            store64(numbers + i * 8, number + i * increment);
+        }
+        number = number + increment * count;
+        marked.sort.sink(keys, marked.sink, local);
+        inserted = inserted + count;
+    }
+    marked.sort.combine(marked.sink, local);
+    marked.addRows(inserted);
+}
+
+## A set of numbers from 0 to before `count`.
+class BitArray {
+    let words: AllocatedData;
+    let size: int;
+
+    pub func constructor(count: int) {
+        this.size = (count + 63) / 64;
+        this.words = defaultAllocator().newData(this.size * 8 + 8);
+        fillMemory(this.words.address, 0, this.size * 8 + 8);
+    }
+
+    pub func add(n: int) {
+        let place = this.words.address + (n >> 6) * 8;
+        store64(place, load64(place) | (1 << (n & 63)));
+    }
+
+    ## NextValid: the next one from `n` on, or `end` if there is none before it.
+    pub func next(n: int, end: int): int {
+        if (n >= end) {
+            return end;
+        }
+        var word = n >> 6;
+        let entry = load64(this.words.address + word * 8) & (-1 << (n & 63));
+        if (entry != 0) {
+            return smaller(word * 64 + trailingZeros(entry), end);
+        }
+        word = word + 1;
+        let words = (end + 63) / 64;
+        while (word < words) {
+            let bits = load64(this.words.address + word * 8);
+            if (bits != 0) {
+                return smaller(word * 64 + trailingZeros(bits), end);
+            }
+            word = word + 1;
+        }
+        return end;
+    }
+}
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+pub class IEJoinUnion {
+    let li: RowColumn;
+    let p: RowColumn;
+    let sortKeyType: int;
+    let strict: bool;
+    ## B: which rows of L1 are of the right side and match the second condition for the row of L2 that is looked at.
+    let bits: BitArray;
+    ## Which chunks of B have any
+    let bloom: BitArray;
+    let bloomCount: int;
+    ## Where the rows of the task end in L2, and the row that is looked at.
+    let end: int;
+    var i: int;
+    let count: int;
+    ## Where the scan of B is.
+    var j: int;
+    ## The number of the left row
+    var leftRow: int = 0;
+    ## The iterator for the row that is looked at, and the one for the first row that does not match it.
+    let current: ScannedRows;
+    let ahead: ScannedRows;
+    var aheadIndex: int = 0;
+
+    ## For the blocks from `begin` to before `end` of L2; `strict` is about the second condition.
+    pub func constructor(l2: SortedJoinTable, li: RowColumn, p: RowColumn, strict: bool, begin: int, end: int) {
+        this.li = li;
+        this.p = p;
+        this.sortKeyType = l2.sortKeyType();
+        this.strict = strict;
+        this.count = l2.count();
+        this.bits = BitArray(this.count);
+        this.bloomCount = (this.count + BLOOM_CHUNK_BITS - 1) / BLOOM_CHUNK_BITS;
+        this.bloom = BitArray(this.bloomCount);
+        this.current = l2.makeIterator();
+        this.ahead = l2.makeIterator();
+        this.end = l2.blockStart(end);
+        this.i = l2.blockStart(begin);
+        this.j = this.i;
+        this.nextRow();
+    }
+
+    ## NextRow: goes on to the next row of the left side; false if there is none.
+    safe func nextRow(): bool {
+        let me = this;
+        var pinned = me.aheadIndex / STANDARD_VECTOR_SIZE;
+        while (me.i < me.end) {
+            # 12. pos <- P[i]
+            let position = me.p.get(me.i);
+            me.leftRow = me.li.get(position);
+            if (me.leftRow < 0) {
+                me.i = me.i + 1;
+                continue;
+            }
+            # 16. B[pos] <- 1
+            let key = me.current.at(me.i);
+            var at = me.aheadIndex;
+            while (at < me.count) {
+                let chunk = at / STANDARD_VECTOR_SIZE;
+                if (chunk != pinned) {
+                    repin(me.ahead);
+                    pinned = chunk;
+                }
+                if (not isKeyBefore(me.ahead.at(at), key, me.sortKeyType, me.strict)) {
+                    break;
+                }
+                let other = me.p.get(at);
+                if (me.li.get(other) < 0) {
+                    me.bits.add(other);
+                    me.bloom.add(other / BLOOM_CHUNK_BITS);
+                }
+                at = at + 1;
+            }
+            me.aheadIndex = at;
+            # the rows behind it in L1 match the first condition
+            me.j = position;
+            return true;
+        }
+        return false;
+    }
+
+    ## The next row of B from `j` on.
+    func nextMatch(first: int): int {
+        var j = first;
+        while (j < this.count) {
+            let begin = this.bloom.next(j / BLOOM_CHUNK_BITS, this.bloomCount) * BLOOM_CHUNK_BITS;
+            let end = smaller(this.count, begin + BLOOM_CHUNK_BITS);
+            if (j < begin) {
+                j = begin;
+            }
+            j = this.bits.next(j, end);
+            if (j < end) {
+                break;
+            }
+        }
+        return j;
+    }
+
+    ## JoinComplexBlocks: the next pairs of rows of the two sides.
+    pub safe func nextPairs(left: RowNumbers, right: RowNumbers): int {
+        let me = this;
+        repin(me.current);
+        repin(me.ahead);
+        var count = 0;
+        while (me.i < me.end) {
+            while (true) {
+                me.j = me.nextMatch(me.j);
+                if (me.j >= me.count) {
+                    break;
+                }
+                let rightRow = me.li.get(me.j);
+                me.j = me.j + 1;
+                left.set(count, me.leftRow - 1);
+                right.set(count, 0 - rightRow - 1);
+                count = count + 1;
+                if (count == STANDARD_VECTOR_SIZE) {
+                    left.setCount(count);
+                    right.setCount(count);
+                    return count;
+                }
+            }
+            me.i = me.i + 1;
+            if (not me.nextRow()) {
+                break;
+            }
+        }
+        left.setCount(count);
+        right.setCount(count);
+        return count;
+    }
+}

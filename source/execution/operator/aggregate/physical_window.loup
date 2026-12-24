@@ -1,0 +1,1013 @@
+@mode(host.dual)
+
+# Window functions over sorted partitions.
+# Upstream: src/execution/operator/aggregate/physical_window.cpp,
+# src/include/duckdb/execution/operator/aggregate/physical_window.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (ORDER_PRESERVATION_TYPE_FIXED_ORDER, ORDER_PRESERVATION_TYPE_INSERTION_ORDER,
+    ORDER_PRESERVATION_TYPE_NO_ORDER, PHYSICAL_OPERATOR_TYPE_WINDOW, SOURCE_RESULT_TYPE_FINISHED,
+    SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT, SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.enum_util import (EXPRESSION_TYPE_WINDOW_AGGREGATE, EXPRESSION_TYPE_WINDOW_CUME_DIST,
+    EXPRESSION_TYPE_WINDOW_FILL, EXPRESSION_TYPE_WINDOW_FIRST_VALUE, EXPRESSION_TYPE_WINDOW_LAG,
+    EXPRESSION_TYPE_WINDOW_LAST_VALUE, EXPRESSION_TYPE_WINDOW_LEAD, EXPRESSION_TYPE_WINDOW_NTH_VALUE,
+    EXPRESSION_TYPE_WINDOW_NTILE, EXPRESSION_TYPE_WINDOW_PERCENT_RANK, EXPRESSION_TYPE_WINDOW_RANK,
+    EXPRESSION_TYPE_WINDOW_RANK_DENSE, EXPRESSION_TYPE_WINDOW_ROW_NUMBER);
+from common.enums.expression_type import (expressionTypeToString);
+from common.exception import (InternalException);
+from common.insertion_order_preserving_map import (TextMap);
+from common.sort.sort_strategy import (SortStrategy, StrategyGlobalSource);
+from common.sort.strategy_factory import (sortStrategyFor);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (entryCount, ValidityMask);
+from common.vector_operations.is_distinct_from import (DISTINCT_FROM, selectDistinct);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.memory_configuration import (managerOf, threadsOf);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState, LocalSourceState,
+    OperatorPartitionData, OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput);
+from execution.progress_data import (ProgressData);
+from function.window.window_aggregate_function import (WindowAggregateExecutor);
+from function.window.window_collection import (columnsAsOne, DeltaVisitor, scanDeltas, WindowBuilder, WindowCollection,
+    WindowCollectionChunkScanner);
+from function.window.window_executor import (WindowExecutor, WindowExecutorGlobal, WindowExecutorLocal);
+from function.window.window_fill_function import (WindowFillExecutor);
+from function.window.window_rank_function import (WindowCumeDistExecutor, WindowDenseRankExecutor,
+    WindowPercentRankExecutor, WindowRankExecutor);
+from function.window.window_rownumber_function import (WindowNtileExecutor, WindowRowNumberExecutor);
+from function.window.window_shared_expressions import (SharedEvaluation, WindowSharedExpressions);
+from function.window.window_value_function import (WindowFirstValueExecutor, WindowLastValueExecutor,
+    WindowLeadLagExecutor, WindowNthValueExecutor);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.expression import (Expression);
+from planner.expression.bound_window_expression import (BoundWindowExpression);
+from platform.thread import (AtomicWord, Lock);
+
+## WindowGroupStage: what is done with a hash group, one after the other.
+const STAGE_SORT: int = 0;
+const STAGE_MATERIALIZE: int = 1;
+const STAGE_MASK: int = 2;
+const STAGE_SINK: int = 3;
+const STAGE_FINALIZE: int = 4;
+const STAGE_GETDATA: int = 5;
+const STAGE_DONE: int = 6;
+
+## WindowSourceTask: a stage for some chunks of a hash group.
+class WindowSourceTask {
+    pub let stage: int;
+    pub let group: int;
+    ## The number among those that work on the group.
+    pub let thread: int;
+    pub var begin: int;
+    pub let end: int;
+
+    pub func constructor(stage: int, group: int, thread: int, begin: int, end: int) {
+        this.stage = stage;
+        this.group = group;
+        this.thread = thread;
+        this.begin = begin;
+        this.end = end;
+    }
+
+    pub func isFinished(): bool { return this.begin == this.end; }
+
+    pub safe func advance() {
+        let me = this;
+        me.begin = me.begin + 1;
+    }
+
+    ## How many chunks it is done with.
+    pub safe func finish(): int {
+        let me = this;
+        let out = me.end - me.begin;
+        me.begin = me.end;
+        return out;
+    }
+}
+
+## WindowExecutorFactory
+func windowExecutorFor(call: BoundWindowExpression, context: ClientContextBase, columns: WindowSharedExpressions,
+    mode: int): WindowExecutor {
+    let kind = call.exprType;
+    if (kind == EXPRESSION_TYPE_WINDOW_AGGREGATE) {
+        return WindowAggregateExecutor(call, context, columns, mode);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_ROW_NUMBER) {
+        return WindowRowNumberExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_RANK_DENSE) {
+        return WindowDenseRankExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_RANK) {
+        return WindowRankExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_PERCENT_RANK) {
+        return WindowPercentRankExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_CUME_DIST) {
+        return WindowCumeDistExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_NTILE) {
+        return WindowNtileExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_LEAD or kind == EXPRESSION_TYPE_WINDOW_LAG) {
+        return WindowLeadLagExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_FILL) {
+        return WindowFillExecutor(call, context, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_FIRST_VALUE) {
+        return WindowFirstValueExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_LAST_VALUE) {
+        return WindowLastValueExecutor(call, columns);
+    }
+    if (kind == EXPRESSION_TYPE_WINDOW_NTH_VALUE) {
+        return WindowNthValueExecutor(call, columns);
+    }
+    throw InternalException("Window aggregate type " + expressionTypeToString(kind));
+}
+
+pub func windowCallAt(expressions: list[Expression], i: int): BoundWindowExpression {
+    let expression = expressions[i];
+    return expression as BoundWindowExpression;
+}
+
+## A mask of where the orders of functions have other values than in the row before.
+class OrderMask {
+    ## How many columns of the sorted rows the partitions and these orders are.
+    pub let columns: int;
+    pub let mask: ValidityMask;
+
+    pub func constructor(columns: int, count: int) {
+        this.columns = columns;
+        this.mask = ValidityMask();
+        safe {
+            this.mask.initialize(count);
+        }
+    }
+}
+
+class BoundaryWriter : DeltaVisitor {
+    let partitionMask: ValidityMask;
+    let orderMasks: list[OrderMask];
+    let partitionCount: int;
+    let changed: SelectionVector;
+    let others: SelectionVector;
+
+    pub func constructor(partitionMask: ValidityMask, orderMasks: list[OrderMask], partitionCount: int) {
+        super();
+        this.partitionMask = partitionMask;
+        this.orderMasks = orderMasks;
+        this.partitionCount = partitionCount;
+        this.changed = selectionWithRoom(STANDARD_VECTOR_SIZE);
+        this.others = selectionWithRoom(STANDARD_VECTOR_SIZE);
+    }
+
+    pub override func visit(row: int, previous: DataChunk, current: DataChunk, count: int, distinctCount: int,
+        distinct: SelectionVector, matching: SelectionVector): void {
+        let partitions = this.partitionMask;
+        for (i in 0..distinctCount) {
+            let at = row + distinct.get(i);
+            safe {
+                partitions.setValid(at);
+            }
+            for (m in 0..this.orderMasks.length()) {
+                let mask = this.orderMasks[m].mask;
+                safe {
+                    mask.setValid(at);
+                }
+            }
+        }
+        let same = count - distinctCount;
+        if (same == 0) {
+            return;
+        }
+        let all = SelectionVector();
+        for (m in 0..this.orderMasks.length()) {
+            let orders = this.orderMasks[m];
+            if (orders.columns == this.partitionCount) {
+                continue;
+            }
+            let a = columnsAsOne(current, orders.columns, this.partitionCount);
+            let b = columnsAsOne(previous, orders.columns, this.partitionCount);
+            if (distinctCount > 0) {
+                a.slice(matching, same);
+                b.slice(matching, same);
+            }
+            let found = selectDistinct(DISTINCT_FROM, a, b, all, same, this.changed, this.others);
+            let mask = orders.mask;
+            for (i in 0..found) {
+                let at = row + matching.get(this.changed.get(i));
+                safe {
+                    mask.setValid(at);
+                }
+            }
+        }
+    }
+}
+
+class WindowHashGroup {
+    let sink: WindowGlobalSink;
+    let number: int;
+    pub let count: int;
+    pub let blocks: int;
+    ## The place of its first chunk in the result.
+    pub let batchBase: int;
+    pub var rows: ColumnDataCollection? = None;
+    pub let partitionMask: ValidityMask;
+    pub var orderMasks: list[OrderMask] = [];
+    pub let collection: WindowCollection;
+    pub var stage: int = STAGE_SORT;
+    pub var globals: list[WindowExecutorGlobal] = [];
+    ## For each thread the states of all functions.
+    var locals: list[WindowThreadStates] = [];
+    pub let lock: Lock;
+    pub var perThread: int = 0;
+    var threads: int = 0;
+    var nextTask: int = 0;
+    ## How many chunks each stage is done with.
+    let done: list[AtomicWord];
+    pub var completed: int = 0;
+
+    pub func constructor(sink: WindowGlobalSink, count: int, blocks: int, number: int, batchBase: int) {
+        this.sink = sink;
+        this.number = number;
+        this.count = count;
+        this.blocks = blocks;
+        this.batchBase = batchBase;
+        this.partitionMask = ValidityMask();
+        let types = sink.columns.collection.types();
+        this.collection = WindowCollection(managerOf(sink.context), count, types);
+        this.lock = Lock();
+        var done: list[AtomicWord] = [];
+        for (_ in 0..STAGE_DONE) {
+            let word = AtomicWord();
+            done.push(word);
+        }
+        this.done = done;
+    }
+
+    pub func taskCount(): int { return this.threads * STAGE_DONE; }
+
+    ## InitTasks
+    pub safe func initializeTasks(perThread: int): int {
+        let me = this;
+        me.perThread = perThread;
+        me.threads = (me.blocks + perThread - 1) / perThread;
+        for (_ in 0..me.threads) {
+            let states = WindowThreadStates();
+            me.locals.push(states);
+        }
+        return me.taskCount();
+    }
+
+    pub func statesOf(thread: int): WindowThreadStates { return this.locals[thread]; }
+
+    pub func addDone(stage: int, chunks: int): int { return this.done[stage].add(chunks) + chunks; }
+
+    ## TryPrepareNextStage: whether the tasks of a stage can be given out.
+    pub safe func prepareNextStage(): bool {
+        let me = this;
+        me.lock.acquire();
+        var isReady = me.stage >= STAGE_GETDATA;
+        if (not isReady and me.done[me.stage].load() == me.blocks
+            and (me.stage != STAGE_MATERIALIZE or me.rows != None)) {
+            me.stage = me.stage + 1;
+            isReady = true;
+        }
+        me.lock.release();
+        return isReady;
+    }
+
+    ## TryNextTask
+    pub safe func takeTask(): WindowSourceTask? {
+        let me = this;
+        if (me.nextTask >= me.taskCount()) {
+            return None;
+        }
+        if (me.nextTask / me.threads != me.stage) {
+            return None;
+        }
+        let thread = me.nextTask % me.threads;
+        let begin = thread * me.perThread;
+        let end = if (begin + me.perThread < me.blocks) { begin + me.perThread } else { me.blocks };
+        let task = WindowSourceTask(me.stage, me.number, thread, begin, end);
+        me.nextTask = me.nextTask + 1;
+        return Some(task);
+    }
+
+    ## Whether that was the last task.
+    pub safe func complete(): bool {
+        let me = this;
+        me.completed = me.completed + 1;
+        return me.completed >= me.taskCount();
+    }
+
+    pub safe func setRows(rows: ColumnDataCollection) {
+        let me = this;
+        me.rows = Some(rows);
+    }
+
+    ## GetScanner: the rows with the columns of the input.
+    pub func scanner(firstChunk: int): WindowCollectionChunkScanner? {
+        match (this.rows) {
+            Some(rows) => {
+                let columns = this.sink.strategy.scanIds;
+                let made = WindowCollectionChunkScanner(rows, columns, firstChunk);
+                return Some(made);
+            }
+            None => { return None; }
+        }
+    }
+
+    safe func allocateMasks() {
+        let me = this;
+        me.lock.acquire();
+        if (me.partitionMask.words == 0) {
+            for (i in 0..me.sink.executors.length()) {
+                let columns = keyCountOf(me.sink.executors[i]);
+                var isKnown = false;
+                for (m in 0..me.orderMasks.length()) {
+                    isKnown = isKnown or me.orderMasks[m].columns == columns;
+                }
+                if (not isKnown) {
+                    let mask = OrderMask(columns, me.count);
+                    me.orderMasks.push(mask);
+                }
+            }
+            me.partitionMask.initialize(me.count);
+        }
+        me.lock.release();
+    }
+
+    pub func orderMaskFor(executor: WindowExecutor): ValidityMask {
+        let columns = keyCountOf(executor);
+        for (m in 0..this.orderMasks.length()) {
+            let found = this.orderMasks[m];
+            if (found.columns == columns) {
+                return found.mask;
+            }
+        }
+        throw InternalException("A window has no mask for its orders");
+    }
+
+    ## ComputeMasks
+    pub safe func computeMasks(firstChunk: int, endChunk: int) {
+        let me = this;
+        me.allocateMasks();
+        let last = endChunk * STANDARD_VECTOR_SIZE;
+        let begin = entryCount(firstChunk * STANDARD_VECTOR_SIZE);
+        let end = entryCount(if (last < me.count) { last } else { me.count });
+        # without sorting chunks may have fewer rows
+        if (begin >= end) {
+            return;
+        }
+        me.partitionMask.setRangeInvalid(me.count, begin, end);
+        if (firstChunk == 0) {
+            me.partitionMask.setValid(0);
+        }
+        for (m in 0..me.orderMasks.length()) {
+            let mask = me.orderMasks[m].mask;
+            mask.setRangeInvalid(me.count, begin, end);
+            if (firstChunk == 0) {
+                mask.setValid(0);
+            }
+        }
+        let call = me.sink.longestOrder();
+        let partitions = call.partitions.length();
+        if (partitions == 0 and call.orders.length() == 0) {
+            return;
+        }
+        match (me.rows) {
+            Some(rows) => {
+                let writer = BoundaryWriter(me.partitionMask, me.orderMasks, partitions);
+                let columns = me.sink.strategy.sortIds;
+                scanDeltas(rows, firstChunk, endChunk, columns, partitions, writer);
+            }
+            None => {}
+        }
+    }
+
+    ## GetGlobalStates
+    pub safe func prepareGlobals() {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.globals.length() == 0) {
+                for (i in 0..me.sink.executors.length()) {
+                    let executor = me.sink.executors[i];
+                    let orders = me.orderMaskFor(executor);
+                    let state = executor.makeGlobal(me.sink.context, me.count, me.partitionMask, orders);
+                    me.globals.push(state);
+                }
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+}
+
+func keyCountOf(executor: WindowExecutor): int {
+    return executor.call.partitions.length() + executor.call.orders.length();
+}
+
+class WindowThreadStates {
+    pub var states: list[WindowExecutorLocal] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(state: WindowExecutorLocal) {
+        let me = this;
+        me.states.push(state);
+    }
+}
+
+class WindowGlobalSink : GlobalSinkState {
+    pub let context: ClientContextBase;
+    pub let selectList: list[Expression];
+    let orderIndex: int;
+    pub let strategy: SortStrategy;
+    pub let sorted: GlobalSinkState;
+    pub let count: AtomicWord;
+    pub let executors: list[WindowExecutor];
+    pub let columns: WindowSharedExpressions;
+
+    pub func constructor(context: ClientContextBase, selectList: list[Expression], orderIndex: int,
+        inputTypes: list[LogicalType], estimatedCardinality: int) {
+        super();
+        this.context = context;
+        this.selectList = selectList;
+        this.orderIndex = orderIndex;
+        let columns = WindowSharedExpressions();
+        let mode = context.debugWindowMode();
+        var executors: list[WindowExecutor] = [];
+        for (i in 0..selectList.length()) {
+            let call = windowCallAt(selectList, i);
+            let executor = windowExecutorFor(call, context, columns, mode);
+            executors.push(executor);
+        }
+        this.executors = executors;
+        this.columns = columns;
+        let call = windowCallAt(selectList, orderIndex);
+        let strategy = sortStrategyFor(context, call.partitions, call.orders, inputTypes, call.partitionsStats,
+            estimatedCardinality);
+        this.strategy = strategy;
+        this.sorted = strategy.makeGlobalSink(context);
+        this.count = AtomicWord();
+    }
+
+    pub func longestOrder(): BoundWindowExpression { return windowCallAt(this.selectList, this.orderIndex); }
+}
+
+class WindowLocalSink : LocalSinkState {
+    pub let sorted: LocalSinkState;
+
+    pub func constructor(sorted: LocalSinkState) {
+        super();
+        this.sorted = sorted;
+    }
+}
+
+class WindowGlobalSource : GlobalSourceState {
+    pub let sink: WindowGlobalSink;
+    pub let sorted: StrategyGlobalSource;
+    var groups: list[WindowHashGroup?] = [];
+    pub var totalBlocks: int = 0;
+    ## The groups, largest first.
+    var waiting: list[int] = [];
+    var active: list[int] = [];
+    var nextGroup: int = 0;
+    pub var totalTasks: int = 0;
+    let started: AtomicWord;
+    pub let finished: AtomicWord;
+    let stopped: AtomicWord;
+    pub let completed: AtomicWord;
+
+    pub func constructor(sink: WindowGlobalSink) {
+        super();
+        this.sink = sink;
+        let sorted = sink.strategy.makeGlobalSource(sink.sorted);
+        this.sorted = sorted;
+        this.started = AtomicWord();
+        this.finished = AtomicWord();
+        this.stopped = AtomicWord();
+        this.completed = AtomicWord();
+        for (i in 0..sorted.groupCount()) {
+            let blocks = sorted.chunkCounts[i];
+            if (blocks == 0) {
+                this.groups.push(None);
+                continue;
+            }
+            let group = WindowHashGroup(sink, sorted.rowCounts[i], blocks, i, this.totalBlocks);
+            this.groups.push(Some(group));
+            this.totalBlocks = this.totalBlocks + blocks;
+            this.waiting.push(i);
+        }
+        this.createTasks();
+    }
+
+    pub func groupAt(i: int): WindowHashGroup {
+        match (this.groups[i]) {
+            Some(group) => { return group; }
+            None => { throw InternalException("A window works on a hash group that is done"); }
+        }
+    }
+
+    ## CreateTaskList
+    safe func createTasks() {
+        let me = this;
+        if (me.waiting.length() == 0) {
+            return;
+        }
+        let sizes = me.sorted.chunkCounts;
+        me.waiting.sort(func(a: int, b: int): int {
+            return if (sizes[a] != sizes[b]) { sizes[b] - sizes[a] } else { b - a };
+        });
+        let threads = threadsOf(me.sink.context);
+        # the largest group is for all threads; masks are written by words, so that chunks must have a multiple of 64
+        # rows, which they have
+        let most = sizes[me.waiting[0]];
+        let perThread = (most + threads - 1) / threads;
+        for (i in me.waiting) {
+            let group = me.groupAt(i);
+            me.totalTasks = me.totalTasks + group.initializeTasks(perThread);
+        }
+    }
+
+    pub override func maxThreads(): int { return this.totalBlocks; }
+
+    pub func hasMoreTasks(): bool { return this.stopped.load() == 0 and this.started.load() < this.totalTasks; }
+
+    pub func hasUnfinishedTasks(): bool { return this.stopped.load() == 0 and this.finished.load() < this.totalTasks; }
+
+    pub func stop() { this.stopped.store(1); }
+
+    ## TryNextTask, after the task before is finished.
+    pub safe func nextTask(before: WindowSourceTask?): WindowSourceTask? {
+        let me = this;
+        me.acquire();
+        try {
+            match (before) {
+                Some(task) => { me.finishTask(task); }
+                None => {}
+            }
+            return me.findTask();
+        } finally {
+            me.release();
+        }
+        return None;
+    }
+
+    safe func findTask(): WindowSourceTask? {
+        let me = this;
+        if (not me.hasMoreTasks()) {
+            return None;
+        }
+        for (i in me.active) {
+            let task = me.taskOf(i);
+            if (task != None) {
+                return task;
+            }
+        }
+        # all groups that are begun are busy
+        while (me.nextGroup < me.waiting.length()) {
+            let i = me.waiting[me.nextGroup];
+            me.nextGroup = me.nextGroup + 1;
+            me.active.push(i);
+            let task = me.taskOf(i);
+            if (task != None) {
+                return task;
+            }
+        }
+        return None;
+    }
+
+    func taskOf(i: int): WindowSourceTask? {
+        let group = this.groupAt(i);
+        if (group.prepareNextStage()) {
+            this.unblockTasks();
+        }
+        let task = group.takeTask();
+        if (task != None) {
+            this.started.add(1);
+        }
+        return task;
+    }
+
+    safe func finishTask(task: WindowSourceTask) {
+        let me = this;
+        let group = me.groupAt(task.group);
+        if (group.complete()) {
+            me.groups[task.group] = None;
+            var active: list[int] = [];
+            for (i in me.active) {
+                if (i != task.group) {
+                    active.push(i);
+                }
+            }
+            me.active = active;
+        }
+        me.completed.add(1);
+    }
+}
+
+class WindowLocalSource : LocalSourceState {
+    let source: WindowGlobalSource;
+    ## The place of the last chunk in the result.
+    pub var batchIndex: int = 0;
+    var task: WindowSourceTask? = None;
+    var scanner: WindowCollectionChunkScanner? = None;
+    let output: DataChunk;
+    let collected: SharedEvaluation;
+    let sunk: SharedEvaluation;
+    let evaluated: SharedEvaluation;
+    var builder: WindowBuilder? = None;
+
+    pub func constructor(source: WindowGlobalSource) {
+        super();
+        this.source = source;
+        let sink = source.sink;
+        let context = sink.context;
+        var types: list[LogicalType] = [];
+        for (i in 0..sink.selectList.length()) {
+            let call = sink.selectList[i];
+            types.push(call.returnType);
+        }
+        this.output = DataChunk();
+        this.output.initialize(types);
+        this.collected = sink.columns.collection.evaluation(context);
+        this.sunk = sink.columns.sink.evaluation(context);
+        this.evaluated = sink.columns.evaluate.evaluation(context);
+    }
+
+    pub func taskFinished(): bool {
+        match (this.task) {
+            Some(task) => { return task.isFinished(); }
+            None => { return true; }
+        }
+    }
+
+    ## TryAssignTask. What comes after the window may still read the memory of the task before, so that it ends only
+    ## now.
+    pub safe func assignTask(): bool {
+        let me = this;
+        me.scanner = None;
+        let before = me.task;
+        me.task = me.source.nextTask(before);
+        return me.task != None;
+    }
+
+    pub func executeTask(result: DataChunk) {
+        match (this.task) {
+            Some(task) => {
+                let group = this.source.groupAt(task.group);
+                this.runStage(task, group, result);
+                if (task.isFinished()) {
+                    this.source.finished.add(1);
+                }
+            }
+            None => {}
+        }
+    }
+
+    func runStage(task: WindowSourceTask, group: WindowHashGroup, result: DataChunk) {
+        let sink = this.source.sink;
+        if (task.stage == STAGE_SORT) {
+            sink.strategy.sortColumnData(task.group, sink.sorted);
+            group.addDone(STAGE_SORT, task.finish());
+        } else if (task.stage == STAGE_MATERIALIZE) {
+            this.materialize(task, group);
+        } else if (task.stage == STAGE_MASK) {
+            group.computeMasks(task.begin, task.end);
+            group.addDone(STAGE_MASK, task.finish());
+        } else if (task.stage == STAGE_SINK) {
+            this.sinkRows(task, group);
+        } else if (task.stage == STAGE_FINALIZE) {
+            this.finishGroup(task, group);
+        } else {
+            this.computeRows(task, group, result);
+        }
+    }
+
+    func materialize(task: WindowSourceTask, group: WindowHashGroup) {
+        let strategy = this.source.sink.strategy;
+        strategy.materializeColumnData(task.group, this.source.sorted);
+        if (group.addDone(STAGE_MATERIALIZE, task.finish()) >= group.blocks) {
+            group.lock.acquire();
+            try {
+                if (group.rows == None) {
+                    match (strategy.columnData(task.group, this.source.sorted)) {
+                        Some(rows) => { group.setRows(rows); }
+                        None => {}
+                    }
+                }
+            } finally {
+                group.lock.release();
+            }
+        }
+    }
+
+    ## The builder writes to the collection of one group.
+    safe func builderFor(collection: WindowCollection): WindowBuilder {
+        let me = this;
+        match (me.builder) {
+            Some(builder) => {
+                if (builder.collection == collection) {
+                    return builder;
+                }
+            }
+            None => {}
+        }
+        let made = WindowBuilder(collection);
+        me.builder = Some(made);
+        return made;
+    }
+
+    func sinkRows(task: WindowSourceTask, group: WindowHashGroup) {
+        let sink = this.source.sink;
+        group.prepareGlobals();
+        let locals = group.statesOf(task.thread);
+        if (locals.states.length() == 0) {
+            for (i in 0..sink.executors.length()) {
+                let executor = sink.executors[i];
+                let shown = group.globals[i];
+                let state = executor.makeLocal(sink.context, shown);
+                locals.add(state);
+            }
+        }
+        match (group.scanner(task.begin)) {
+            Some(scanner) => {
+                for (_ in task.begin..task.end) {
+                    let row = scanner.scanned();
+                    if (not scanner.scan()) {
+                        break;
+                    }
+                    this.collected.compute(scanner.chunk);
+                    if (not this.collected.isEmpty()) {
+                        let builder = this.builderFor(group.collection);
+                        builder.sink(this.collected.chunk, row);
+                    }
+                    this.sunk.compute(scanner.chunk);
+                    for (i in 0..sink.executors.length()) {
+                        let executor = sink.executors[i];
+                        executor.sink(this.sunk.chunk, this.collected.chunk, row, group.globals[i], locals.states[i]);
+                    }
+                }
+            }
+            None => {}
+        }
+        group.addDone(STAGE_SINK, task.finish());
+    }
+
+    func finishGroup(task: WindowSourceTask, group: WindowHashGroup) {
+        let sink = this.source.sink;
+        group.collection.combine(sink.columns.validityColumns);
+        let locals = group.statesOf(task.thread);
+        for (i in 0..sink.executors.length()) {
+            let executor = sink.executors[i];
+            executor.finish(group.collection, group.globals[i], locals.states[i]);
+        }
+        group.addDone(STAGE_FINALIZE, task.finish());
+    }
+
+    ## UpdateScanner: the task has the same group until it ends.
+    safe func scannerFor(group: WindowHashGroup, chunk: int): WindowCollectionChunkScanner {
+        let me = this;
+        match (me.scanner) {
+            Some(scanner) => {
+                scanner.seek(chunk);
+                return scanner;
+            }
+            None => {}
+        }
+        match (group.scanner(chunk)) {
+            Some(made) => {
+                me.scanner = Some(made);
+                return made;
+            }
+            None => { throw InternalException("A window has no rows"); }
+        }
+    }
+
+    ## GetData
+    safe func computeRows(task: WindowSourceTask, group: WindowHashGroup, result: DataChunk) {
+        let me = this;
+        let sink = me.source.sink;
+        let scanner = me.scannerFor(group, task.begin);
+        me.batchIndex = group.batchBase + task.begin;
+        let row = scanner.scanned();
+        scanner.scan();
+        let input = scanner.chunk;
+        let locals = group.statesOf(task.thread);
+        me.output.reset();
+        for (i in 0..sink.executors.length()) {
+            let executor = sink.executors[i];
+            let column = me.output.data[i];
+            me.evaluated.compute(input);
+            executor.evaluate(row, me.evaluated.chunk, column, group.globals[i], locals.states[i]);
+        }
+        me.output.setCardinality(input.count);
+        result.setCardinality(input.count);
+        let width = input.columnCount();
+        for (i in 0..width) {
+            let column = input.data[i];
+            result.data[i].reference(column);
+        }
+        for (i in 0..me.output.columnCount()) {
+            let column = me.output.data[i];
+            result.data[width + i].reference(column);
+        }
+        task.advance();
+    }
+}
+
+pub func windowNames(selectList: list[Expression]): string {
+    var names: list[string] = [];
+    for (i in 0..selectList.length()) {
+        let expression = selectList[i];
+        names.push(expression.getName());
+    }
+    return names.join("\n");
+}
+
+pub class PhysicalWindow : PhysicalOperator {
+    pub let selectList: list[Expression];
+    ## The one with the most orders.
+    pub let orderIndex: int;
+    ## Whether one of them has neither partitions nor orders.
+    pub let isOrderDependent: bool;
+
+    pub func constructor(types: list[LogicalType], selectList: list[Expression], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_WINDOW, types, estimatedCardinality);
+        this.selectList = selectList;
+        var most = 0;
+        var index = 0;
+        var isOrderDependent = false;
+        for (i in 0..selectList.length()) {
+            let call = windowCallAt(selectList, i);
+            if (call.partitions.length() == 0 and call.orders.length() == 0) {
+                isOrderDependent = true;
+            }
+            if (call.orders.length() > most) {
+                index = i;
+                most = call.orders.length();
+            }
+        }
+        this.orderIndex = index;
+        this.isOrderDependent = isOrderDependent;
+    }
+
+    # ---- the sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return not this.isOrderDependent; }
+
+    pub override func sinkOrderDependent(): bool { return this.isOrderDependent; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let child = this.children[0];
+        return WindowGlobalSink(context, this.selectList, this.orderIndex, child.types, this.estimatedCardinality);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let kept = this.sinkState();
+        let all: WindowGlobalSink = kept as WindowGlobalSink;
+        let sorted = all.strategy.makeLocalSink(context.client);
+        return WindowLocalSink(sorted);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: WindowGlobalSink = input.globalState as WindowGlobalSink;
+        let local: WindowLocalSink = input.localState as WindowLocalSink;
+        all.count.add(chunk.count);
+        all.strategy.sink(chunk, all.sorted, local.sorted);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: WindowGlobalSink = input.globalState as WindowGlobalSink;
+        let local: WindowLocalSink = input.localState as WindowLocalSink;
+        all.strategy.combine(all.sorted, local.sorted);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: WindowGlobalSink = state as WindowGlobalSink;
+        return all.strategy.finishSink(all.sorted);
+    }
+
+    pub override func sinkProgress(context: ClientContextBase, globalState: GlobalSinkState, source: ProgressData):
+        ProgressData {
+        let all: WindowGlobalSink = globalState as WindowGlobalSink;
+        return all.strategy.sinkProgress(all.sorted, source);
+    }
+
+    # ---- the source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func parallelSource(): bool { return true; }
+
+    func partitionCount(): int {
+        let call = windowCallAt(this.selectList, this.orderIndex);
+        return call.partitions.length();
+    }
+
+    ## Only without partitions the chunks come in an order.
+    pub override func supportsPartitioning(info: OperatorPartitionInfo): bool {
+        return not info.requiresPartitionColumns() and this.partitionCount() == 0;
+    }
+
+    pub override func sourceOrder(): int {
+        if (this.partitionCount() > 0) {
+            return ORDER_PRESERVATION_TYPE_NO_ORDER;
+        }
+        let call = windowCallAt(this.selectList, this.orderIndex);
+        return if (call.orders.length() == 0) { ORDER_PRESERVATION_TYPE_INSERTION_ORDER }
+            else { ORDER_PRESERVATION_TYPE_FIXED_ORDER };
+    }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let kept = this.sinkState();
+        let all: WindowGlobalSink = kept as WindowGlobalSink;
+        return WindowGlobalSource(all);
+    }
+
+    pub override func makeLocalSourceState(context: ExecutionContext, globalState: GlobalSourceState):
+        LocalSourceState {
+        let source: WindowGlobalSource = globalState as WindowGlobalSource;
+        return WindowLocalSource(source);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let source: WindowGlobalSource = input.globalState as WindowGlobalSource;
+        let local: WindowLocalSource = input.localState as WindowLocalSource;
+        while (source.hasUnfinishedTasks() and chunk.count == 0) {
+            if (not local.taskFinished() or local.assignTask()) {
+                var isDone = false;
+                try {
+                    local.executeTask(chunk);
+                    isDone = true;
+                } finally {
+                    if (not isDone) {
+                        source.stop();
+                    }
+                }
+                continue;
+            }
+            source.acquire();
+            let hasMore = source.hasMoreTasks();
+            var blocked = 0;
+            if (hasMore) {
+                # there are more, but not yet
+                blocked = source.blockSource(input.interrupt);
+            } else {
+                source.unblockTasks();
+            }
+            source.release();
+            if (hasMore) {
+                return blocked;
+            }
+            break;
+        }
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func partitionData(context: ExecutionContext, chunk: DataChunk, globalState: GlobalSourceState,
+        localState: LocalSourceState, info: OperatorPartitionInfo): OperatorPartitionData {
+        if (info.requiresPartitionColumns()) {
+            throw InternalException("PhysicalWindow::GetPartitionData: partition columns not supported");
+        }
+        let local: WindowLocalSource = localState as WindowLocalSource;
+        return OperatorPartitionData(local.batchIndex);
+    }
+
+    pub override func progress(context: ClientContextBase, globalState: GlobalSourceState): ProgressData {
+        let source: WindowGlobalSource = globalState as WindowGlobalSource;
+        let count = source.sink.count.load();
+        if (count == 0) {
+            let unknown = ProgressData();
+            safe {
+                unknown.setInvalid();
+            }
+            return unknown;
+        }
+        let out = ProgressData(source.completed.load() as float, source.totalTasks as float);
+        # as rows
+        out.normalize(count as float);
+        return out;
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        out.put("Projections", windowNames(this.selectList));
+        return out;
+    }
+}
