@@ -1,0 +1,675 @@
+@mode(host.dual)
+
+# Search by a deterministic automaton whose states are made as the text needs them. It tells whether and where to a
+# match reaches; the program read backwards tells where it begins.
+# Upstream: third_party/re2/re2/dfa.cc.
+# Not ported here: sets of patterns, and sharing the states between threads: an automaton belongs to one thread.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.numeric import (mulWrap);
+from lib.re2.prog import (EMPTY_BEGIN_LINE, EMPTY_BEGIN_TEXT, EMPTY_END_LINE, EMPTY_END_TEXT, EMPTY_NON_WORD_BOUNDARY,
+    EMPTY_WORD_BOUNDARY, INST_ARGUMENT, INST_BYTE_RANGE, INST_CAPTURE, INST_EMPTY_WIDTH, INST_LAST, INST_MATCH,
+    INST_NOP, INST_OUT, INST_SIZE, Prog, isWordByte, matchesByte);
+from os.memory import (copyMemory, load32, load64, load8, loadSigned32, store32, store64);
+
+## Between the threads that began at one place of the text and those that began later.
+const MARK: int = -1;
+## The "byte" behind the text.
+const END_OF_TEXT: int = 256;
+
+# The flags of a state: what is true before the next byte (the EMPTY_* bits), whether the last byte ended a match and
+# was of a word, and from bit 16 on what the state would like to know of the next byte.
+const FLAG_EMPTY_MASK: int = 255;
+const FLAG_MATCH: int = 256;
+const FLAG_LAST_WORD: int = 512;
+const FLAG_NEED_SHIFT: int = 16;
+
+# What stands in the table for a state and a byte: nothing yet, no match from here on, or a state << 1 and whether the
+# byte before the one read ended a match.
+const NEXT_UNKNOWN: int = 0;
+const NEXT_DEAD: int = 1;
+
+## sizeof(DFA::State) and what upstream counts for its place in the cache.
+const STATE_SIZE: int = 24;
+const STATE_OVERHEAD: int = 40;
+const DFA_SIZE: int = 328;
+
+pub const SEARCH_FAILED: int = -1;
+pub const SEARCH_NOTHING: int = 0;
+pub const SEARCH_FOUND: int = 1;
+
+## Workq: the instructions that are waited at, the preferred ones first.
+class WorkQueue {
+    let items: AllocatedData;
+    let stamps: AllocatedData;
+    pub var count: int = 0;
+    var round: int = 1;
+    let hasMarks: bool;
+    var lastIsMark: bool = true;
+
+    pub func constructor(size: int, hasMarks: bool) {
+        let items = defaultAllocator().newData((2 * size + 2) * 4);
+        let stamps = defaultAllocator().newData(size * 4);
+        for (i in 0..size) {
+            store32(stamps.address + 4 * i, 0);
+        }
+        this.items = items;
+        this.stamps = stamps;
+        this.hasMarks = hasMarks;
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.count = 0;
+        me.lastIsMark = true;
+        me.round = me.round + 1;
+        if (me.round == 4294967295) {
+            me.round = 1;
+            for (i in 0..me.stamps.size / 4) {
+                store32(me.stamps.address + 4 * i, 0);
+            }
+        }
+    }
+
+    pub func at(i: int): int { return loadSigned32(this.items.address + 4 * i); }
+
+    pub func usesMarks(): bool { return this.hasMarks; }
+
+    ## Returns whether it was not in the queue.
+    pub safe func insert(id: int): bool {
+        let me = this;
+        if (load32(me.stamps.address + 4 * id) == me.round) {
+            return false;
+        }
+        store32(me.stamps.address + 4 * id, me.round);
+        store32(me.items.address + 4 * me.count, id);
+        me.count = me.count + 1;
+        me.lastIsMark = false;
+        return true;
+    }
+
+    pub safe func mark() {
+        let me = this;
+        if (me.hasMarks and not me.lastIsMark) {
+            store32(me.items.address + 4 * me.count, MARK);
+            me.count = me.count + 1;
+            me.lastIsMark = true;
+        }
+    }
+}
+
+pub class Dfa {
+    let prog: Prog;
+    ## Whether the longest match is looked for, not the preferred one.
+    let longest: bool;
+    let budget: int;
+    var budgetLeft: int;
+    ## Not even a few states fit.
+    let isTooSmall: bool;
+    ## The class of every byte.
+    let classes: AllocatedData;
+    let classCount: int;
+    ## The size of a row of the table: a cell of 4 bytes for every class and one for the end of the text.
+    let rowSize: int;
+    ## State 1 has the row 1, and so on.
+    var table: AllocatedData;
+    var stateCount: int = 0;
+    ## For every state: where its instructions begin in `insts`, how many it has, its flags, the next one with the same
+    ## hash.
+    var states: AllocatedData;
+    var insts: AllocatedData;
+    var instCount: int = 0;
+    var byHash: dict[int, int] = {};
+    ## The first states: what comes before the text, + 4 for an anchored search; as in the table.
+    var starts: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];
+    var queue: WorkQueue;
+    var spare: WorkQueue;
+    let stack: AllocatedData;
+    ## Where in the text the states were last forgotten; 0 for not yet.
+    var resetAt: int = 0;
+
+    pub func constructor(prog: Prog, longest: bool, memory: int) {
+        this.prog = prog;
+        this.longest = longest;
+        let allocator = defaultAllocator();
+        let classes = allocator.newData(256);
+        let classCount = prog.byteClasses(classes.address);
+        this.classes = classes;
+        this.classCount = classCount;
+        this.rowSize = 4 * (classCount + 1);
+        let marks = if (longest) { prog.count } else { 0 };
+        let budget = memory - DFA_SIZE - (prog.count + marks) * 16 - (prog.count + marks + 1) * 4;
+        this.budget = budget;
+        this.budgetLeft = budget;
+        this.isTooSmall = budget < 20 * (STATE_SIZE + 8 * (classCount + 1) + 4 * (prog.count + marks));
+        this.table = allocator.newData(16 * 4 * (classCount + 1));
+        this.states = allocator.newData(16 * 32);
+        this.insts = allocator.newData(256);
+        this.queue = WorkQueue(prog.count, longest);
+        this.spare = WorkQueue(prog.count, longest);
+        this.stack = allocator.newData(4 * (2 * prog.count + 8));
+    }
+
+    ## AddToQueue: `id` and all that it leads to without a byte.
+    func follow(queue: WorkQueue, id: int, flags: int) {
+        let code = this.prog.code;
+        let stack = this.stack.address;
+        store32(stack, id);
+        var n = 1;
+        while (n > 0) {
+            n = n - 1;
+            var at = loadSigned32(stack + 4 * n);
+            if (at == MARK) {
+                queue.mark();
+                continue;
+            }
+            while (at != 0 and queue.insert(at)) {
+                let inst = code + at * INST_SIZE;
+                let op = load64(inst);
+                let isLast = load64(inst + INST_LAST) != 0;
+                if (op == INST_BYTE_RANGE or op == INST_MATCH) {
+                    at = if (isLast) { 0 } else { at + 1 };
+                    continue;
+                }
+                if (not isLast) {
+                    store32(stack + 4 * n, at + 1);
+                    n = n + 1;
+                }
+                # The loop over the text: who begins later comes behind a mark.
+                if (op == INST_NOP and queue.usesMarks() and at == this.prog.startUnanchored
+                    and at != this.prog.start) {
+                    store32(stack + 4 * n, MARK);
+                    n = n + 1;
+                }
+                if (op == INST_EMPTY_WIDTH and (load64(inst + INST_ARGUMENT) & bnot flags) != 0) {
+                    at = 0;
+                } else {
+                    at = load64(inst + INST_OUT);
+                }
+            }
+        }
+    }
+
+    ## StateToWorkq.
+    safe func unpack(state: int) {
+        let me = this;
+        let at = me.states.address + 32 * state;
+        let first = me.insts.address + 4 * load64(at);
+        let flags = load64(at + 16) & FLAG_EMPTY_MASK;
+        let queue = me.queue;
+        queue.clear();
+        for (i in 0..load64(at + 8)) {
+            let id = loadSigned32(first + 4 * i);
+            if (id == MARK) {
+                queue.mark();
+            } else {
+                me.follow(queue, id, flags);
+            }
+        }
+    }
+
+    safe func swapQueues() {
+        let me = this;
+        let queue = me.queue;
+        let spare = me.spare;
+        me.queue = spare;
+        me.spare = queue;
+    }
+
+    ## RunWorkqOnEmptyString: follow the empty widths that hold by now.
+    safe func runOnEmpty(flags: int) {
+        let me = this;
+        let origin = me.queue;
+        let to = me.spare;
+        to.clear();
+        for (i in 0..origin.count) {
+            let id = origin.at(i);
+            if (id == MARK) {
+                to.mark();
+            } else {
+                me.follow(to, id, flags);
+            }
+        }
+        me.swapQueues();
+    }
+
+    ## RunWorkqOnByte: returns whether there was a match before the byte.
+    safe func runOnByte(c: int, flags: int): bool {
+        let me = this;
+        let origin = me.queue;
+        let to = me.spare;
+        let code = me.prog.code;
+        to.clear();
+        var isMatch = false;
+        for (i in 0..origin.count) {
+            let id = origin.at(i);
+            if (id == MARK) {
+                if (isMatch) {
+                    break;
+                }
+                to.mark();
+                continue;
+            }
+            let inst = code + id * INST_SIZE;
+            let op = load64(inst);
+            if (op == INST_BYTE_RANGE) {
+                if (c < 256 and matchesByte(load64(inst + INST_ARGUMENT), c)) {
+                    me.follow(to, load64(inst + INST_OUT), flags);
+                }
+            } else if (op == INST_MATCH and not (me.prog.anchorEnd and c != END_OF_TEXT)) {
+                isMatch = true;
+                if (not me.longest) {
+                    break;
+                }
+            }
+        }
+        me.swapQueues();
+        return isMatch;
+    }
+
+    ## WorkqToCachedState: what the table shall have for the queue; NEXT_UNKNOWN when there is no memory left.
+    safe func pack(given: int): int {
+        let me = this;
+        let queue = me.queue;
+        let code = me.prog.code;
+        # The state stands behind the others until it is known to be new.
+        let most = me.instCount + queue.count + 1;
+        if (4 * most > me.insts.size) {
+            let room = if (2 * me.insts.size > 4 * most) { 2 * me.insts.size } else { 8 * most };
+            me.insts.resize(room);
+        }
+        let base = me.insts.address + 4 * me.instCount;
+        var n = 0;
+        var needs = 0;
+        var sawMatch = false;
+        for (i in 0..queue.count) {
+            let id = queue.at(i);
+            # What comes behind a sure match cannot matter.
+            if (sawMatch and (not me.longest or id == MARK)) {
+                break;
+            }
+            if (id == MARK) {
+                if (n > 0 and loadSigned32(base + 4 * n - 4) != MARK) {
+                    store32(base + 4 * n, MARK);
+                    n = n + 1;
+                }
+                continue;
+            }
+            let inst = code + id * INST_SIZE;
+            let op = load64(inst);
+            # A list stands in the state by where it begins.
+            if (load64(inst - INST_SIZE + INST_LAST) != 0) {
+                store32(base + 4 * n, id);
+                n = n + 1;
+            }
+            if (op == INST_EMPTY_WIDTH) {
+                needs = needs | load64(inst + INST_ARGUMENT);
+            } else if (op == INST_MATCH and not me.prog.anchorEnd) {
+                sawMatch = true;
+            }
+        }
+        if (n > 0 and loadSigned32(base + 4 * n - 4) == MARK) {
+            n = n - 1;
+        }
+        # What is true here is of no use when nothing asks for it.
+        var flags = if (needs == 0) { given & FLAG_MATCH } else { given };
+        if (n == 0 and flags == 0) {
+            return NEXT_DEAD;
+        }
+        if (me.longest) {
+            # Among equals no order matters.
+            sortBetweenMarks(base, n);
+        }
+        return me.cached(n, flags | (needs << FLAG_NEED_SHIFT));
+    }
+
+    ## CachedState, for the instructions behind those of the last state.
+    safe func cached(n: int, flags: int): int {
+        let me = this;
+        let base = me.insts.address + 4 * me.instCount;
+        var hash = flags * 31 + n;
+        for (i in 0..n) {
+            hash = mulWrap(hash, 1000003) ^ loadSigned32(base + 4 * i);
+        }
+        let first = match (me.byHash.get(hash)) {
+            Some(state) => state,
+            None => 0,
+        };
+        var state = first;
+        while (state != 0) {
+            let at = me.states.address + 32 * state;
+            if (load64(at + 8) == n and load64(at + 16) == flags
+                and sameInsts(me.insts.address + 4 * load64(at), base, n)) {
+                return cellOf(state, flags);
+            }
+            state = load64(at + 24);
+        }
+        let memory = STATE_SIZE + 8 * (me.classCount + 1) + 4 * n + STATE_OVERHEAD;
+        if (me.budgetLeft < memory) {
+            me.budgetLeft = -1;
+            return NEXT_UNKNOWN;
+        }
+        me.budgetLeft = me.budgetLeft - memory;
+        state = me.stateCount + 1;
+        if ((state + 1) * 32 > me.states.size) {
+            me.states.resize(2 * me.states.size);
+            me.table.resize(2 * me.table.size);
+        }
+        let at = me.states.address + 32 * state;
+        store64(at, me.instCount);
+        store64(at + 8, n);
+        store64(at + 16, flags);
+        store64(at + 24, first);
+        let row = me.table.address + state * me.rowSize;
+        for (i in 0..me.classCount + 1) {
+            store32(row + 4 * i, NEXT_UNKNOWN);
+        }
+        me.byHash[hash] = state;
+        me.stateCount = state;
+        me.instCount = me.instCount + n;
+        return cellOf(state, flags);
+    }
+
+    ## RunStateOnByte: what follows `state` with the byte `c`, for the table.
+    safe func step(state: int, c: int): int {
+        let me = this;
+        let flags = load64(me.states.address + 32 * state + 16);
+        me.unpack(state);
+        let before = flags & FLAG_EMPTY_MASK;
+        var now = before;
+        var behind = 0;
+        if (c == 10) {
+            now = now | EMPTY_END_LINE;
+            behind = EMPTY_BEGIN_LINE;
+        } else if (c == END_OF_TEXT) {
+            now = now | EMPTY_END_LINE | EMPTY_END_TEXT;
+        }
+        let isWord = c < 256 and isWordByte(c);
+        now = now | (if (isWord == ((flags & FLAG_LAST_WORD) != 0)) { EMPTY_NON_WORD_BOUNDARY }
+            else { EMPTY_WORD_BOUNDARY });
+        if ((now & bnot before & (flags >> FLAG_NEED_SHIFT)) != 0) {
+            me.runOnEmpty(now);
+        }
+        if (me.runOnByte(c, behind)) {
+            behind = behind | FLAG_MATCH;
+        }
+        if (isWord) {
+            behind = behind | FLAG_LAST_WORD;
+        }
+        let next = me.pack(behind);
+        if (next != NEXT_UNKNOWN) {
+            store32(me.cell(state, c), next);
+        }
+        return next;
+    }
+
+    func cell(state: int, c: int): int {
+        let class_ = if (c == END_OF_TEXT) { this.classCount } else { load8(this.classes.address + c) };
+        return this.table.address + state * this.rowSize + 4 * class_;
+    }
+
+    ## ResetCache, all but one state, which gets the number 1.
+    safe func forgetAllBut(state: int) {
+        let me = this;
+        let at = me.states.address + 32 * state;
+        let n = load64(at + 8);
+        let flags = load64(at + 16);
+        copyMemory(me.insts.address, me.insts.address + 4 * load64(at), 4 * n);
+        me.starts = [0, 0, 0, 0, 0, 0, 0, 0];
+        me.byHash = {};
+        me.stateCount = 0;
+        me.instCount = 0;
+        me.budgetLeft = me.budget;
+        me.cached(n, flags);
+    }
+
+    ## AnalyzeSearch: the first state for what stands before the text: 0 nothing, 1 a new line, 2 a byte of a word, 3
+    ## another one.
+    safe func startState(before: int, anchored: bool): int {
+        let me = this;
+        let place = before + (if (anchored) { 4 } else { 0 });
+        let known = me.starts[place];
+        if (known != NEXT_UNKNOWN) {
+            return known;
+        }
+        let flags = [EMPTY_BEGIN_TEXT | EMPTY_BEGIN_LINE, EMPTY_BEGIN_LINE, FLAG_LAST_WORD, 0][before];
+        for (turn in 0..2) {
+            me.queue.clear();
+            let first = if (anchored) { me.prog.start } else { me.prog.startUnanchored };
+            me.follow(me.queue, first, flags & FLAG_EMPTY_MASK);
+            let state = me.pack(flags);
+            if (state != NEXT_UNKNOWN) {
+                me.starts[place] = state;
+                return state;
+            }
+            me.forgetAllBut(me.stateCount);
+        }
+        return NEXT_UNKNOWN;
+    }
+
+    ## Search from `begin` to `end` of a text that goes from `textBegin` to `textEnd`; a reversed program begins at the
+    ## end. Returns SEARCH_FOUND + where the match ends (or begins, reversed), 0 for no match, -1 when it takes too
+    ## much memory. `earliest`: any match will do.
+    pub safe func search(textBegin: int, textEnd: int, begin: int, end: int, anchored: bool, earliest: bool): int {
+        let me = this;
+        if (me.isTooSmall) {
+            return SEARCH_FAILED;
+        }
+        let forward = not me.prog.reversed;
+        let first = if (forward) { begin } else { end };
+        let last = if (forward) { end } else { begin };
+        var before = 0;
+        if (first != (if (forward) { textBegin } else { textEnd })) {
+            let c = load8(if (forward) { first - 1 } else { first });
+            before = if (c == 10) { 1 } else if (isWordByte(c)) { 2 } else { 3 };
+        }
+        let start = me.startState(before, anchored);
+        if (start == NEXT_UNKNOWN) {
+            return SEARCH_FAILED;
+        }
+        if (start == NEXT_DEAD) {
+            return SEARCH_NOTHING;
+        }
+        let classes = me.classes.address;
+        let rowSize = me.rowSize;
+        var table = me.table.address;
+        var state = start >> 1;
+        me.resetAt = 0;
+        var found = SEARCH_NOTHING;
+        var p = first;
+        while (p != last) {
+            var c = 0;
+            if (forward) {
+                c = load8(p);
+                p = p + 1;
+            } else {
+                p = p - 1;
+                c = load8(p);
+            }
+            var next = load32(table + state * rowSize + 4 * load8(classes + c));
+            if (next == NEXT_UNKNOWN) {
+                next = me.made(state, c, p);
+                if (next == NEXT_UNKNOWN) {
+                    return SEARCH_FAILED;
+                }
+                table = me.table.address;
+            }
+            if (next == NEXT_DEAD) {
+                return found;
+            }
+            if ((next & 1) != 0) {
+                # Known one byte later than it is.
+                found = SEARCH_FOUND + p - (if (forward) { 1 } else { -1 });
+                if (earliest) {
+                    return found;
+                }
+            }
+            state = next >> 1;
+        }
+        # One more: the byte behind the end, or that there is none.
+        var c = END_OF_TEXT;
+        if (last != (if (forward) { textEnd } else { textBegin })) {
+            c = load8(if (forward) { last } else { last - 1 });
+        }
+        var next = load32(me.cell(state, c));
+        if (next == NEXT_UNKNOWN) {
+            next = me.made(state, c, p);
+            if (next == NEXT_UNKNOWN) {
+                return SEARCH_FAILED;
+            }
+        }
+        return if (next != NEXT_DEAD and (next & 1) != 0) { SEARCH_FOUND + p } else { found };
+    }
+
+    ## A cell that is not in the table yet. When the memory is used up all states are forgotten; when that comes again
+    ## soon it is of no use to go on, and NEXT_UNKNOWN comes back.
+    safe func made(state: int, c: int, p: int): int {
+        let me = this;
+        let next = me.step(state, c);
+        if (next != NEXT_UNKNOWN) {
+            return next;
+        }
+        let moved = if (p > me.resetAt) { p - me.resetAt } else { me.resetAt - p };
+        if (me.resetAt != 0 and moved < 10 * me.stateCount) {
+            return NEXT_UNKNOWN;
+        }
+        me.resetAt = p;
+        me.forgetAllBut(state);
+        return me.step(1, c);
+    }
+
+    ## The cell for the range of possible matches, where nothing is ever forgotten.
+    safe func cellFor(state: int, c: int): int {
+        let known = load32(this.cell(state, c));
+        return if (known != NEXT_UNKNOWN) { known } else { this.step(state, c) };
+    }
+
+    ## Whether a match can still come: the state is one with instructions.
+    func goesOn(cell: int): bool {
+        return cell != NEXT_DEAD and load64(this.states.address + 32 * (cell >> 1) + 8) > 0;
+    }
+
+    ## PossibleMatchRange: bytes that no matching text is before, and others that none is behind. At most `length`
+    ## bytes each. Nothing when there are no such bounds.
+    pub safe func possibleRange(length: int): Option[MatchRange] {
+        let me = this;
+        if (me.isTooSmall) {
+            return None;
+        }
+        let start = me.startState(0, true);
+        if (start == NEXT_UNKNOWN) {
+            return None;
+        }
+        if (start == NEXT_DEAD) {
+            return Some(MatchRange([], []));
+        }
+        # A state that comes again is one of a repetition: that is as far as the bounds go.
+        var seen: dict[int, int] = {};
+        var least: list[int] = [];
+        var state = start >> 1;
+        while (least.length() < length and not seen.containsKey(state)) {
+            seen[state] = 1;
+            let end = me.cellFor(state, END_OF_TEXT);
+            if (end == NEXT_UNKNOWN) {
+                return None;
+            }
+            if (end != NEXT_DEAD and (end & 1) != 0) {
+                break;
+            }
+            var next = NEXT_DEAD;
+            for (byte in 0..256) {
+                let cell = me.cellFor(state, byte);
+                if (cell == NEXT_UNKNOWN) {
+                    return None;
+                }
+                if (me.goesOn(cell)) {
+                    least.push(byte);
+                    next = cell;
+                    break;
+                }
+            }
+            if (next == NEXT_DEAD) {
+                break;
+            }
+            state = next >> 1;
+        }
+        var seenAgain: dict[int, int] = {};
+        var most: list[int] = [];
+        state = start >> 1;
+        while (most.length() < length and not seenAgain.containsKey(state)) {
+            seenAgain[state] = 1;
+            var next = NEXT_DEAD;
+            for (i in 0..256) {
+                let cell = me.cellFor(state, 255 - i);
+                if (cell == NEXT_UNKNOWN) {
+                    return None;
+                }
+                if (me.goesOn(cell)) {
+                    most.push(255 - i);
+                    next = cell;
+                    break;
+                }
+            }
+            if (next == NEXT_DEAD) {
+                return Some(MatchRange(least, most));
+            }
+            state = next >> 1;
+        }
+        let above = prefixSuccessor(most);
+        if (above.length() == 0) {
+            return None;
+        }
+        return Some(MatchRange(least, above));
+    }
+}
+
+pub class MatchRange {
+    pub let least: list[int];
+    pub let most: list[int];
+
+    pub func constructor(least: list[int], most: list[int]) {
+        this.least = least;
+        this.most = most;
+    }
+}
+
+## PrefixSuccessor: the first text behind all that begin with `prefix`; empty when there is none.
+pub func prefixSuccessor(prefix: list[int]): list[int] {
+    var n = prefix.length();
+    while (n > 0) {
+        if (prefix[n - 1] < 255) {
+            var out = prefix.slice(0, n);
+            out[n - 1] = out[n - 1] + 1;
+            return out;
+        }
+        n = n - 1;
+    }
+    return [];
+}
+
+func cellOf(state: int, flags: int): int { return (state << 1) | (if ((flags & FLAG_MATCH) != 0) { 1 } else { 0 }); }
+
+func sameInsts(a: int, b: int, n: int): bool {
+    for (i in 0..n) {
+        if (load32(a + 4 * i) != load32(b + 4 * i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+## Sort the instructions between the marks, by insertion: they nearly are in order.
+func sortBetweenMarks(base: int, n: int) {
+    for (i in 1..n) {
+        let id = loadSigned32(base + 4 * i);
+        if (id == MARK) {
+            continue;
+        }
+        var k = i;
+        while (k > 0 and loadSigned32(base + 4 * k - 4) > id) {
+            store32(base + 4 * k, loadSigned32(base + 4 * k - 4));
+            k = k - 1;
+        }
+        store32(base + 4 * k, id);
+    }
+}

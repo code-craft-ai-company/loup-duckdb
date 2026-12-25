@@ -222,6 +222,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   object, as an argument (write a function); a cast of a call (`f(x) as T`: bind the call first).
 - `this.one(task)`, where `one` puts its argument in a list and gives that to another method of the same object, leaks
   the argument natively. A plain function does not (`setTask` in `source/parallel/pipeline_event.loup`, E10).
+- `.slice()` on a parameter that is a list of objects leaks the caller's list natively, whichever path the function
+  takes: `let own = objects;` first, then `own.slice(…)` (small program, E28).
+- A struct that is built in the arguments of a call, or assigned again to a `var`, leaks natively. Small ones can be
+  numbers with their parts in the bits (`source/lib/re2/compile.loup`).
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
   `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
   `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the

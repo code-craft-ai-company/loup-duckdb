@@ -1,53 +1,553 @@
 @mode(host.dual)
 
-# Regular expressions, for the binder's COLUMNS('pattern').
-# Upstream: third_party/re2 (RE2::PartialMatch and RE2::Extract).
-# Not ported here yet: RE2 itself (E28). Until then this is an adapter around Loup's system.regex, which reads most of
-# RE2's syntax and has error messages of its own.
+# Regular expressions of RE2: patterns, matches, and texts made of matches.
+# Upstream: third_party/re2/re2/re2.{h,cc}, and Prog::SearchDFA of dfa.cc.
+# The engines are those of upstream but for the one-pass one, which only is a faster way to the same groups: the
+# automaton says where a match is, and backtracking or the threads of the NFA say where its groups are.
 
-from common.exception import (InternalException);
-from system.regex import (Regex);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.types.string_type import (bytesOfText);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.re2.backtrack import (Backtracker, canBacktrack);
+from lib.re2.compile import (compiledRegexp);
+from lib.re2.dfa import (Dfa, MatchRange, SEARCH_FAILED, SEARCH_FOUND, SEARCH_NOTHING, prefixSuccessor);
+from lib.re2.flags import (PARSE_DOT_NL, PARSE_FOLD_CASE, PARSE_LIKE_PERL, PARSE_LITERAL, REGEXP_BEGIN_TEXT,
+    REGEXP_CAPTURE, REGEXP_CONCAT, REGEXP_EMPTY_MATCH);
+from lib.re2.nfa import (Nfa);
+from lib.re2.parse import (RegexpParser, re2ErrorText);
+from lib.re2.prog import (ANCHOR_BOTH, ANCHOR_NONE, ANCHOR_START, Prog);
+from lib.re2.regexp import (Regexp, joinedRegexps);
+from lib.unicode.utf8 import (isUtf8, sequenceLength, storeCodepoint);
+from os.memory import (load64, load8, loadString, store64);
 
+# RE2::Options, as a number of these. The others are as they are by default.
+pub const RE2_DEFAULT: int = 0;
+pub const RE2_CASE_INSENSITIVE: int = 1;
+pub const RE2_LITERAL: int = 2;
+pub const RE2_DOT_NL: int = 4;
+
+## kDefaultMaxMem.
+const MAX_MEMORY: int = 8388608;
+const PROG_SIZE: int = 432;
+## kVecSize: a rewrite may name this many groups at most, the whole match included.
+const MOST_REWRITE_GROUPS: int = 17;
+
+func groupCount(re: Regexp): int {
+    var out = if (re.op == REGEXP_CAPTURE) { 1 } else { 0 };
+    for (sub in re.subs) {
+        out = out + groupCount(sub);
+    }
+    return out;
+}
+
+## The bytes of code points.
+func utf8Bytes(runes: list[int]): list[int] {
+    let room = defaultAllocator().newData(8);
+    var out: list[int] = [];
+    for (rune in runes) {
+        let n = storeCodepoint(room.address, rune);
+        for (i in 0..n) {
+            out.push(load8(room.address + i));
+        }
+    }
+    return out;
+}
+
+## Upstream's dfa_mem_ for a program that was given so much memory.
+func automatonMemory(prog: Prog, memory: int): int {
+    let left = memory - PROG_SIZE - 16 * prog.count - (if (prog.count <= 512) { 2 * prog.count } else { 0 });
+    return if (left < 0) { 0 } else { left };
+}
+
+## A pattern that is ready to match. It keeps what it needs for matching, so it belongs to one thread.
 pub class RE2 {
-    ## The compiled pattern, in a list as there is none for a wrong pattern (the native build has no Option of it).
-    let compiled: list[Regex];
     ## What is wrong with the pattern, or "".
-    pub let error: string;
+    pub var error: string = "";
+    ## NumberOfCapturingGroups: -1 for a wrong pattern.
+    pub var groups: int = -1;
+    ## The tree of the whole pattern; none for a wrong one.
+    var trees: list[Regexp] = [];
+    ## The tree that is compiled: without a prefix that every match begins with.
+    var suffix: list[Regexp] = [];
+    var progs: list[Prog] = [];
+    ## The program that reads backwards, when it was needed; and whether there is none.
+    var reversed: list[Prog] = [];
+    var lacksReversed: bool = false;
+    ## What a text must begin with, in bytes; and whether in any case.
+    var prefix: list[int] = [];
+    var prefixFolds: bool = false;
+    var firstDfa: list[Dfa] = [];
+    var longestDfa: list[Dfa] = [];
+    var reversedDfa: list[Dfa] = [];
+    var backtrackers: list[Backtracker] = [];
+    var nfas: list[Nfa] = [];
+    ## The groups of the last match: 8 bytes each where it begins and where it ends.
+    var spans: AllocatedData;
+    ## Where the last search of an automaton began and ended.
+    var foundBegin: int = 0;
+    var foundEnd: int = 0;
 
-    pub func constructor(pattern: string) {
-        var compiled: list[Regex] = [];
-        var error = "";
-        match (Regex.compile(pattern)) {
-            Ok(re) => { compiled.push(re); }
-            Err(message) => { error = message; }
+    pub func constructor(pattern: string, options: int) {
+        this.spans = defaultAllocator().newData(32);
+        let me = this;
+        let flags = PARSE_LIKE_PERL | (if ((options & RE2_CASE_INSENSITIVE) != 0) { PARSE_FOLD_CASE } else { 0 })
+            | (if ((options & RE2_LITERAL) != 0) { PARSE_LITERAL } else { 0 })
+            | (if ((options & RE2_DOT_NL) != 0) { PARSE_DOT_NL } else { 0 });
+        let parser = RegexpParser(pattern, flags);
+        safe {
+            match (parser.parse()) {
+                Some(tree) => { me.compile(tree); }
+                None => {
+                    let text = re2ErrorText(parser.error);
+                    me.error = if (parser.errorArgument == "") { text } else { text + ": " + parser.errorArgument };
+                }
+            }
         }
-        this.compiled = compiled;
-        this.error = error;
     }
 
-    func expression(): Regex {
-        if (this.compiled.length() == 0) {
-            throw InternalException("Matching with a wrong pattern: " + this.error);
+    pub func isOk(): bool { return this.groups >= 0; }
+
+    ## Regexp(): the tree of a right pattern.
+    pub func tree(): Regexp { return this.trees[0]; }
+
+    ## RequiredPrefix, and the program for what comes behind it.
+    safe func compile(tree: Regexp) {
+        let me = this;
+        me.trees.push(tree);
+        var rest = tree;
+        var i = 0;
+        if (tree.op == REGEXP_CONCAT) {
+            while (i < tree.subs.length() and isBeginText(tree.subs[i])) {
+                i = i + 1;
+            }
         }
-        return this.compiled[0];
+        if (i > 0 and i < tree.subs.length()) {
+            let first = tree.subs[i];
+            if (first.isLiteral()) {
+                let bytes = utf8Bytes(first.runes);
+                me.prefix = bytes;
+                me.prefixFolds = first.foldsCase();
+                if (i + 1 < tree.subs.length()) {
+                    let left = tree.subs.slice(i + 1, tree.subs.length());
+                    rest = joinedRegexps(REGEXP_CONCAT, left, tree.flags, false);
+                } else {
+                    rest = Regexp(REGEXP_EMPTY_MATCH, tree.flags);
+                }
+            }
+        }
+        me.suffix.push(rest);
+        match (compiledRegexp(rest, false, MAX_MEMORY * 2 / 3)) {
+            Some(prog) => {
+                me.progs.push(prog);
+                me.groups = groupCount(rest);
+            }
+            None => { me.error = "pattern too large - compile failed"; }
+        }
     }
+
+    ## ReverseProg: whether there is one.
+    safe func hasReversed(): bool {
+        let me = this;
+        if (me.reversed.length() == 0 and not me.lacksReversed) {
+            let rest = me.suffix[0];
+            match (compiledRegexp(rest, true, MAX_MEMORY / 3)) {
+                Some(prog) => { me.reversed.push(prog); }
+                None => { me.lacksReversed = true; }
+            }
+        }
+        return not me.lacksReversed;
+    }
+
+    ## Prog::GetDFA.
+    safe func automaton(isReversed: bool, longest: bool): Dfa {
+        let me = this;
+        if (isReversed) {
+            if (me.reversedDfa.length() == 0) {
+                let prog = me.reversed[0];
+                let dfa = Dfa(prog, true, automatonMemory(prog, MAX_MEMORY / 3));
+                me.reversedDfa.push(dfa);
+            }
+            return me.reversedDfa[0];
+        }
+        let prog = me.progs[0];
+        let memory = automatonMemory(prog, MAX_MEMORY * 2 / 3) / 2;
+        if (longest) {
+            if (me.longestDfa.length() == 0) {
+                let dfa = Dfa(prog, true, memory);
+                me.longestDfa.push(dfa);
+            }
+            return me.longestDfa[0];
+        }
+        if (me.firstDfa.length() == 0) {
+            let dfa = Dfa(prog, false, memory);
+            me.firstDfa.push(dfa);
+        }
+        return me.firstDfa[0];
+    }
+
+    ## Prog::SearchDFA over the bytes from `begin` to `end` of the text from `textBegin` to `textEnd`. `isFull`: the
+    ## match has all of them; `needsPlace`: foundBegin and foundEnd shall say where it is.
+    safe func searchAutomaton(isReversed: bool, textBegin: int, textEnd: int, begin: int, end: int, anchored: bool,
+        isFull: bool, prefersLongest: bool, needsPlace: bool): int {
+        let me = this;
+        let prog = if (isReversed) { me.reversed[0] } else { me.progs[0] };
+        let caret = if (isReversed) { prog.anchorEnd } else { prog.anchorStart };
+        let dollar = if (isReversed) { prog.anchorStart } else { prog.anchorEnd };
+        if ((caret and textBegin != begin) or (dollar and textEnd != end)) {
+            return SEARCH_NOTHING;
+        }
+        let mustEnd = isFull or prog.anchorEnd;
+        # Where any match will do the longest automaton knows it first.
+        let earliest = not needsPlace and not mustEnd;
+        let dfa = me.automaton(isReversed, prefersLongest or mustEnd or earliest);
+        let found = dfa.search(textBegin, textEnd, begin, end, anchored or prog.anchorStart or isFull, earliest);
+        if (found == SEARCH_FAILED or found == SEARCH_NOTHING) {
+            return found;
+        }
+        let place = found - SEARCH_FOUND;
+        if (mustEnd and place != (if (isReversed) { begin } else { end })) {
+            return SEARCH_NOTHING;
+        }
+        me.foundBegin = if (isReversed) { place } else { begin };
+        me.foundEnd = if (isReversed) { end } else { place };
+        return SEARCH_FOUND;
+    }
+
+    ## Whether the text has the prefix.
+    func hasPrefix(at: int, size: int): bool {
+        let n = this.prefix.length();
+        if (n > size) {
+            return false;
+        }
+        for (i in 0..n) {
+            var c = load8(at + i);
+            if (this.prefixFolds and c >= 65 and c <= 90) {
+                c = c + 32;
+            }
+            if (c != this.prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## Match: search the text of `size` bytes at `text`, in the part from `startAt` to `endAt`. `wanted` is how many
+    ## groups are asked for, the whole match is the first; hasGroup, groupBegin and groupEnd tell of them.
+    pub safe func search(text: int, size: int, startAt: int, endAt: int, anchor: int, wanted: int): bool {
+        let me = this;
+        if (not me.isOk() or startAt > endAt or endAt > size) {
+            return false;
+        }
+        if (16 * wanted > me.spans.size) {
+            me.spans.resize(16 * wanted);
+        }
+        for (i in 0..2 * wanted) {
+            store64(me.spans.address + 8 * i, 0);
+        }
+        let prog = me.progs[0];
+        let captures = if (wanted > 1 + me.groups) { 1 + me.groups } else { wanted };
+        if ((prog.anchorStart and startAt != 0) or (prog.anchorEnd and endAt != size)) {
+            return false;
+        }
+        var how = anchor;
+        if (prog.anchorStart and prog.anchorEnd) {
+            how = ANCHOR_BOTH;
+        } else if (prog.anchorStart and how != ANCHOR_BOTH) {
+            how = ANCHOR_START;
+        }
+        let textEnd = text + size;
+        var begin = text + startAt;
+        let end = text + endAt;
+        let prefixSize = me.prefix.length();
+        if (prefixSize > 0) {
+            if (startAt != 0 or not me.hasPrefix(begin, endAt)) {
+                return false;
+            }
+            begin = begin + prefixSize;
+            if (how != ANCHOR_BOTH) {
+                how = ANCHOR_START;
+            }
+        }
+        let anchored = how != ANCHOR_NONE;
+        let isFull = how == ANCHOR_BOTH;
+        var found = SEARCH_FAILED;
+        if (anchored) {
+            # With groups to find in a small text the automaton is no help.
+            if (captures <= 1 or not canBacktrack(prog, size)) {
+                found = me.searchAutomaton(false, text, textEnd, begin, end, true, isFull, false, true);
+            }
+        } else if (prog.anchorEnd) {
+            if (me.hasReversed()) {
+                found = me.searchAutomaton(true, text, textEnd, begin, end, true, false, true, wanted > 0);
+            }
+        } else {
+            found = me.searchAutomaton(false, text, textEnd, begin, end, false, false, false, wanted > 0);
+            if (found == SEARCH_FOUND and wanted > 0) {
+                # Where it ends is known; from there back to where it begins.
+                let foundEnd = me.foundEnd;
+                found = SEARCH_FAILED;
+                if (me.hasReversed()) {
+                    found = me.searchAutomaton(true, text, textEnd, begin, foundEnd, true, false, true, true);
+                }
+            }
+        }
+        if (found == SEARCH_NOTHING) {
+            return false;
+        }
+        if (found == SEARCH_FOUND and captures <= 1) {
+            if (captures == 1) {
+                store64(me.spans.address, me.foundBegin - prefixSize);
+                store64(me.spans.address + 8, me.foundEnd);
+            }
+            return true;
+        }
+        let knowsPlace = found == SEARCH_FOUND;
+        let origin = if (knowsPlace) { me.foundBegin } else { begin };
+        let to = if (knowsPlace) { me.foundEnd } else { end };
+        if (not me.findGroups(text, textEnd, origin, to, anchored or knowsPlace, isFull or knowsPlace, captures)) {
+            return false;
+        }
+        if (captures > 0) {
+            store64(me.spans.address, load64(me.spans.address) - prefixSize);
+        }
+        return true;
+    }
+
+    ## Prog::SearchBitState or Prog::SearchNFA.
+    safe func findGroups(textBegin: int, textEnd: int, begin: int, end: int, anchored: bool, isFull: bool,
+        captures: int): bool {
+        let me = this;
+        let prog = me.progs[0];
+        if ((prog.anchorStart and textBegin != begin) or (prog.anchorEnd and textEnd != end)) {
+            return false;
+        }
+        let mustEnd = isFull or prog.anchorEnd;
+        if (16 * (1 + me.groups) > me.spans.size) {
+            me.spans.resize(16 * (1 + me.groups));
+        }
+        let all = 1 + me.groups;
+        let target = me.spans.address;
+        # Both find all groups; those that were not asked for are not looked at.
+        if (canBacktrack(prog, end - begin)) {
+            if (me.backtrackers.length() == 0) {
+                let made = Backtracker(prog, all);
+                me.backtrackers.push(made);
+            }
+            let backtracker = me.backtrackers[0];
+            return backtracker.search(textBegin, textEnd, begin, end, anchored or prog.anchorStart, mustEnd, target);
+        }
+        if (me.nfas.length() == 0) {
+            let made = Nfa(prog, all);
+            me.nfas.push(made);
+        }
+        let nfa = me.nfas[0];
+        return nfa.search(textBegin, textEnd, begin, end, anchored or prog.anchorStart, mustEnd, target);
+    }
+
+    ## Whether a group of the last match took part in it. Group 0 is the whole match.
+    pub func hasGroup(group: int): bool { return load64(this.spans.address + 16 * group + 8) != 0; }
+
+    ## The addresses in the text where a group begins and ends.
+    pub func groupBegin(group: int): int { return load64(this.spans.address + 16 * group); }
+    pub func groupEnd(group: int): int { return load64(this.spans.address + 16 * group + 8); }
+
+    ## PartialMatch and FullMatch of bytes.
+    pub func matchesPart(text: int, size: int): bool { return this.search(text, size, 0, size, ANCHOR_NONE, 0); }
+    pub func matchesAll(text: int, size: int): bool { return this.search(text, size, 0, size, ANCHOR_BOTH, 0); }
 
     pub func partialMatch(text: string): bool {
-        let re = this.expression();
-        return re.isMatch(text);
+        let bytes = bytesOfText(text);
+        return this.matchesPart(bytes.address, text.byteLength());
+    }
+
+    ## Rewrite: append `rewrite` with the groups of the last match for \0 to \9. False when it is a wrong one.
+    func rewriteTo(out: TextBuffer, rewrite: int, size: int, groups: int): bool {
+        var i = 0;
+        while (i < size) {
+            let c = load8(rewrite + i);
+            i = i + 1;
+            if (c != 92) {
+                out.addByte(c);
+                continue;
+            }
+            let next = if (i < size) { load8(rewrite + i) } else { -1 };
+            i = i + 1;
+            if (next >= 48 and next <= 57) {
+                let group = next - 48;
+                if (group >= groups) {
+                    return false;
+                }
+                if (this.hasGroup(group)) {
+                    out.addBytes(this.groupBegin(group), this.groupEnd(group) - this.groupBegin(group));
+                }
+            } else if (next == 92) {
+                out.addByte(92);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## How many groups a rewrite needs, the whole match included; 0 when the pattern has not that many.
+    func rewriteGroups(rewrite: int, size: int): int {
+        let n = 1 + maxSubmatch(rewrite, size);
+        return if (n > 1 + this.groups or n > MOST_REWRITE_GROUPS) { 0 } else { n };
+    }
+
+    ## Replace: the first match becomes the rewrite. False when nothing is to be changed; then `out` is of no use.
+    pub func replaceFirst(text: int, size: int, rewrite: int, rewriteSize: int, out: TextBuffer): bool {
+        let groups = this.rewriteGroups(rewrite, rewriteSize);
+        if (groups == 0 or not this.search(text, size, 0, size, ANCHOR_NONE, groups)) {
+            return false;
+        }
+        let begin = this.groupBegin(0);
+        let end = this.groupEnd(0);
+        out.addBytes(text, begin - text);
+        if (not this.rewriteTo(out, rewrite, rewriteSize, groups)) {
+            return false;
+        }
+        out.addBytes(end, text + size - end);
+        return true;
+    }
+
+    ## GlobalReplace: every match becomes the rewrite. False when there is none.
+    pub func replaceAll(text: int, size: int, rewrite: int, rewriteSize: int, out: TextBuffer): bool {
+        let groups = this.rewriteGroups(rewrite, rewriteSize);
+        if (groups == 0) {
+            return false;
+        }
+        var p = 0;
+        var lastEnd = -1;
+        var count = 0;
+        while (p <= size) {
+            if (not this.search(text, size, p, size, ANCHOR_NONE, groups)) {
+                break;
+            }
+            let begin = this.groupBegin(0) - text;
+            let end = this.groupEnd(0) - text;
+            if (p < begin) {
+                out.addBytes(text + p, begin - p);
+            }
+            if (begin == lastEnd and begin == end) {
+                # Right behind the last match nothing does not count: go on by a character.
+                if (p < size) {
+                    let n = characterSize(text + p, size - p);
+                    out.addBytes(text + p, n);
+                    p = p + n;
+                } else {
+                    p = p + 1;
+                }
+                continue;
+            }
+            this.rewriteTo(out, rewrite, rewriteSize, groups);
+            p = end;
+            lastEnd = end;
+            count = count + 1;
+        }
+        if (count == 0) {
+            return false;
+        }
+        if (p < size) {
+            out.addBytes(text + p, size - p);
+        }
+        return true;
+    }
+
+    ## Extract: the rewrite of the first match. False when there is none; what is in `out` then counts all the same.
+    pub func extractTo(text: int, size: int, rewrite: int, rewriteSize: int, out: TextBuffer): bool {
+        let groups = this.rewriteGroups(rewrite, rewriteSize);
+        if (groups == 0 or not this.search(text, size, 0, size, ANCHOR_NONE, groups)) {
+            return false;
+        }
+        return this.rewriteTo(out, rewrite, rewriteSize, groups);
     }
 
     ## Extract with the rewrite "\<group>": "" where nothing matches or there is no such group.
     pub func extract(text: string, group: int): string {
-        let re = this.expression();
-        match (re.findFirst(text)) {
-            Some(found) => {
-                if (group > found.groupCount()) {
-                    return "";
-                }
-                return found.groupByIndex(group).unwrap_or("");
+        let bytes = bytesOfText(text);
+        let size = text.byteLength();
+        if (group > this.groups or not this.search(bytes.address, size, 0, size, ANCHOR_NONE, group + 1)
+            or not this.hasGroup(group)) {
+            return "";
+        }
+        return loadString(this.groupBegin(group), this.groupEnd(group) - this.groupBegin(group));
+    }
+
+    ## PossibleMatchRange: bounds for the texts that match all in all, of at most `length` bytes each.
+    pub safe func possibleRange(length: int): Option[MatchRange] {
+        let me = this;
+        if (not me.isOk()) {
+            return None;
+        }
+        var least: list[int] = [];
+        var most: list[int] = [];
+        for (c in me.prefix) {
+            if (most.length() < length) {
+                least.push(if (me.prefixFolds and c >= 97 and c <= 122) { c - 32 } else { c });
+                most.push(c);
             }
-            None => { return ""; }
+        }
+        let left = length - most.length();
+        if (left > 0) {
+            let dfa = me.automaton(false, true);
+            match (dfa.possibleRange(left)) {
+                Some(range) => {
+                    for (c in range.least) {
+                        least.push(c);
+                    }
+                    for (c in range.most) {
+                        most.push(c);
+                    }
+                    return Some(MatchRange(least, most));
+                }
+                None => {}
+            }
+        }
+        if (most.length() == 0) {
+            return None;
+        }
+        return Some(MatchRange(least, prefixSuccessor(most)));
+    }
+}
+
+func isBeginText(re: Regexp): bool { return re.op == REGEXP_BEGIN_TEXT; }
+
+## The size of the character at `at`; 1 for what is none.
+func characterSize(at: int, left: int): int {
+    let n = sequenceLength(load8(at));
+    return if (n > 1 and n <= left and isUtf8(at, n)) { n } else { 1 };
+}
+
+## MaxSubmatch: the highest group that a rewrite names.
+pub func maxSubmatch(rewrite: int, size: int): int {
+    var most = 0;
+    var i = 0;
+    while (i < size) {
+        if (load8(rewrite + i) == 92) {
+            i = i + 1;
+            let c = if (i < size) { load8(rewrite + i) } else { -1 };
+            if (c >= 48 and c <= 57 and c - 48 > most) {
+                most = c - 48;
+            }
+        }
+        i = i + 1;
+    }
+    return most;
+}
+
+## QuoteMeta: a pattern that matches just this text.
+pub func quoteMeta(text: int, size: int, out: TextBuffer) {
+    for (i in 0..size) {
+        let c = load8(text + i);
+        let isPlain = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c >= 128;
+        if (c == 0) {
+            out.addText("\\x00");
+        } else {
+            if (not isPlain) {
+                out.addByte(92);
+            }
+            out.addByte(c);
         }
     }
 }

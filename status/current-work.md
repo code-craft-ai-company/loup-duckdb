@@ -849,3 +849,11 @@
   places where upstream logs do so. `tests/unit/logging`. Upstream's `test/sql/logging` (E24.23) has not run yet.
 - Missing in Parquet: ZSTD and Brotli (asks A3, A8), encrypted files (E33, ask A9), writing batches in order (E21.25).
 - Native builds of the whole engine need 7.5 GB and more: never two at once on a machine with 16 GB.
+
+## 2026-12-25: Regular expressions (E28, E18.34, E08.11, E08.18) (cloud session)
+
+- `source/lib/re2/` is all of RE2 that DuckDB needs: parser, simplifier, compiler, DFA, NFA and backtracking. Matches,
+  groups, errors and possible ranges are those of the reference for 2,418 pairs of patterns and options, without leaks.
+  Left out, since nobody can see it: one-pass programs, Latin-1, sets of patterns, prefix acceleration.
+- The `regexp_…` functions, `string_split_regex`, the rule that makes LIKE of patterns, and REGEX_RANGE. Their queries
+  with the answers of the reference: `tests/unit/execution/regexp_queries.tsv` (not run natively yet).
