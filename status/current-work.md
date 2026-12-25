@@ -997,3 +997,25 @@
   TIMESTAMPTZ inside of nested values cast to text, columns without a type under the PEG parser.
 - A dropped table with a key or a foreign key gives its blocks back: two native leaks (`docs/conventions.md`: a method
   named `add`, and a call's result compared with an object).
+
+## 2026-12-25: a C API is possible, and faster numbers (E27.15, E35) (cloud session)
+
+- E27.15: `docs/design/c-abi.md`. Loup functions can be called from C, and can call C functions; the toolchain cannot
+  make the library yet (ask A17, drafted). E27.16 to E27.26 wait for it.
+- Profiles of slow queries gave ask A18 (drafted): virtual calls cost one comparison for each class that has the method,
+  and `sqrt` works in integers. A backend with a binary search made joins and `GROUP BY` about 30% faster.
+- `os.numbers`: square roots and products of 128 bits with one instruction. The text of a DOUBLE or FLOAT is written
+  into memory without strings between (`writeReal`); 600,000 texts equal those of the reference. The sort by bytes reads
+  its rows without counting references.
+
+## 2026-12-25: queries that check themselves, and the test configurations (E35.1 to E35.5) (cloud session)
+
+- `source/verification`: `PRAGMA enable_verification` runs each statement again as copied, serialized, parsed again,
+  prepared, unoptimized, without caching operators and with external operators, and compares the rows. The expressions
+  keep what the optimizer said of their values (`verificationStats`), and the executor checks it (`verify_result.loup`).
+- `debug_verify_vector` gives each plan a `PhysicalVerifyVector` on top, or changes the vectors of each expression.
+  `debug_verify_blocks` counts the blocks after a checkpoint and reads the metadata of unchanged tables again; what
+  `RowGroupCollection::Checkpoint` checks of single row groups is left.
+- `tests/harness/backend/engine.loup` opens the database as the test configuration says: settings, block size, storage
+  version, `initial_db`, `force_restart` (`reload.loup`), and `checkpoint_threshold` 0 as upstream's `unittest` has it.
+- All of this is type checked but has not run yet: the next native build of the test program is the first with it.

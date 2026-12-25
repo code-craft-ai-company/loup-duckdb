@@ -1,0 +1,184 @@
+@mode(host.dual)
+
+# Gives the rows of its child in vectors of another form, which nothing above may notice: the setting
+# debug_verify_vector puts it on top of each plan.
+# Upstream: src/execution/operator/helper/physical_verify_vector.cpp,
+# src/include/duckdb/execution/operator/helper/physical_verify_vector.hpp.
+
+from common.engine_enums import (DEBUG_VECTOR_VERIFICATION_CONSTANT_OPERATOR,
+    DEBUG_VECTOR_VERIFICATION_DICTIONARY_OPERATOR, DEBUG_VECTOR_VERIFICATION_NESTED_SHUFFLE,
+    DEBUG_VECTOR_VERIFICATION_SEQUENCE_OPERATOR, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_VERIFY_VECTOR);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_INTERVAL,
+    LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_TINYINT);
+from common.exception import (InternalException);
+from common.numeric import (INT64_MAX, INT64_MIN);
+from common.types.data_chunk import (DataChunk);
+from common.types.selection_vector import (selectionWithRoom);
+from common.types.value import (Value);
+from common.types.vector import (constantReference, Vector);
+from common.types.verify_vector import (debugShuffleNestedVector, debugTransformToDictionary);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator);
+from execution.physical_operator_states import (GlobalOperatorState, OperatorState);
+
+class VerifyVectorState : OperatorState {
+    pub var position: int = 0;
+
+    pub func constructor() { super(); }
+
+    ## The rows up to `position` were given: whether the input has more.
+    pub safe func moveTo(position: int, count: int): int {
+        let me = this;
+        if (position >= count) {
+            me.position = 0;
+            return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+        }
+        me.position = position;
+        return OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT;
+    }
+}
+
+func emitConstants(input: DataChunk, chunk: DataChunk, state: VerifyVectorState): int {
+    # another thread may still read the input
+    let copied = DataChunk();
+    copied.initialize(input.getTypes());
+    input.copyTo(copied);
+    for (i in 0..chunk.columnCount()) {
+        constantReference(chunk.data[i], copied.data[i], state.position, 1);
+    }
+    chunk.setCardinality(1);
+    return state.moveTo(state.position + 1, input.count);
+}
+
+## The bits of a type that a sequence can have, or 0.
+func sequenceBits(id: int): int {
+    if (id == LOGICAL_TYPE_ID_TINYINT) { return 8; }
+    if (id == LOGICAL_TYPE_ID_SMALLINT) { return 16; }
+    if (id == LOGICAL_TYPE_ID_INTEGER) { return 32; }
+    return if (id == LOGICAL_TYPE_ID_BIGINT) { 64 } else { 0 };
+}
+
+## Whether a - b is a number of so many bits.
+func differenceFits(a: int, b: int, bits: int): bool {
+    if ((b < 0 and a > INT64_MAX + b) or (b > 0 and a < INT64_MIN + b)) {
+        return false;
+    }
+    if (bits == 64) {
+        return true;
+    }
+    let limit = 1 << (bits - 1);
+    let difference = a - b;
+    return difference >= -limit and difference < limit;
+}
+
+## The rows from `start` on that are the same value or a sequence.
+class Run {
+    pub var length: int = 0;
+    pub var isConstant: bool = true;
+    pub var first: Value? = None;
+    pub var increment: int = 0;
+
+    pub func constructor(v: Vector, start: int, count: int) {
+        let id = v.valueType.id;
+        let bits = sequenceBits(id);
+        let first = v.getValue(start);
+        this.first = Some(first);
+        this.length = 1;
+        var last = first.number;
+        var row = start + 1;
+        while (row < count) {
+            let value = v.getValue(row);
+            if (this.isConstant and id != LOGICAL_TYPE_ID_INTERVAL and value.notDistinctFrom(first)) {
+                this.length = this.length + 1;
+                row = row + 1;
+                continue;
+            }
+            if (bits == 0 or value.isNull or first.isNull) {
+                break;
+            }
+            if (this.isConstant) {
+                if (this.length > 1 or not differenceFits(value.number, last, bits)) {
+                    break;
+                }
+                this.isConstant = false;
+                this.increment = value.number - last;
+            } else if (not differenceFits(value.number, last, 64) or value.number - last != this.increment) {
+                break;
+            }
+            last = value.number;
+            this.length = this.length + 1;
+            row = row + 1;
+        }
+    }
+}
+
+func emitSequences(input: DataChunk, chunk: DataChunk, state: VerifyVectorState): int {
+    let start = state.position;
+    var runs: list[Run] = [];
+    var length = 0;
+    for (i in 0..chunk.columnCount()) {
+        let run = Run(input.data[i], start, input.count);
+        if (run.length > length) {
+            length = run.length;
+        }
+        runs.push(run);
+    }
+    for (i in 0..chunk.columnCount()) {
+        let run = runs[i];
+        let target = chunk.data[i];
+        if (run.length != length) {
+            let sel = selectionWithRoom(length);
+            for (k in 0..length) {
+                sel.set(k, start + k);
+            }
+            target.reference(input.data[i]);
+            target.slice(sel, length);
+        } else if (run.isConstant) {
+            let value: Value = run.first!;
+            target.referenceValue(value);
+        } else {
+            let value: Value = run.first!;
+            target.sequence(value.number, run.increment, length);
+        }
+    }
+    chunk.setCardinality(length);
+    return state.moveTo(start + length, input.count);
+}
+
+pub class PhysicalVerifyVector : PhysicalOperator {
+    ## DEBUG_VECTOR_VERIFICATION_...
+    let verification: int;
+
+    pub func constructor(child: PhysicalOperator, verification: int) {
+        super(PHYSICAL_OPERATOR_TYPE_VERIFY_VECTOR, child.types, child.estimatedCardinality);
+        this.verification = verification;
+    }
+
+    pub override func makeOperatorState(context: ExecutionContext): OperatorState { return VerifyVectorState(); }
+
+    pub override func execute(context: ExecutionContext, input: DataChunk, chunk: DataChunk,
+        globalState: GlobalOperatorState, state: OperatorState): int {
+        let own: VerifyVectorState = state as VerifyVectorState;
+        let how = this.verification;
+        if (how == DEBUG_VECTOR_VERIFICATION_CONSTANT_OPERATOR) {
+            return emitConstants(input, chunk, own);
+        }
+        if (how == DEBUG_VECTOR_VERIFICATION_SEQUENCE_OPERATOR) {
+            return emitSequences(input, chunk, own);
+        }
+        if (how != DEBUG_VECTOR_VERIFICATION_DICTIONARY_OPERATOR and how != DEBUG_VECTOR_VERIFICATION_NESTED_SHUFFLE) {
+            throw InternalException("PhysicalVerifyVector created but no verification code present");
+        }
+        input.copyTo(chunk);
+        for (i in 0..chunk.columnCount()) {
+            if (how == DEBUG_VECTOR_VERIFICATION_DICTIONARY_OPERATOR) {
+                debugTransformToDictionary(chunk.data[i], chunk.count);
+            } else {
+                debugShuffleNestedVector(chunk.data[i], chunk.count);
+            }
+        }
+        return OPERATOR_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func parallelOperator(): bool { return true; }
+}

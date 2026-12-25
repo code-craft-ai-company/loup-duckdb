@@ -80,7 +80,12 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   returns: put `this.x!` in a `let` first.
 - A method that writes a `var` field is a `modifier`; calling one on anything but `self` needs `safe { }`.
 - A module-level `let` initialised from an imported const sees `None`: build such tables lazily.
-- Natively every `Result`/`Option` return heap-allocates: keep them off per-row paths.
+- Natively every `Result`/`Option` return heap-allocates: keep them off per-row paths. So does a returned struct: a
+  loop over rows works on ints and addresses (`grisuWrite` packs two numbers into one int for that reason).
+- Natively a virtual call compares the class with every class that has a method of that name, one after the other
+  (ask A18): up to 30 ns. Loops over rows belong inside the overridden method (`rows`, `updateRows`), not around it.
+- A field of an object that is read in a loop counts a reference each time: `let rows = this.rows;` before the loop.
+- `core.math`'s `sqrt` takes 550 ns natively; use `squareRoot` of `source/common/numeric.loup`.
 - Floats: never call `core.math` directly; go through the libm adapter (`source/lib/libm`, ask A5, E18.24).
 - Native leaks: bind a call's result before using it, do not pass a struct field straight to a method, no closures
   that capture lists or objects, no two top-level functions with the same name in different modules.
