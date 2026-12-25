@@ -43,7 +43,21 @@ statistics of TIME_NS are not used, and `parquet_metadata` shows `file_offset` b
 - The codecs have to write the same bytes as upstream's libraries: files are compared with those of the reference
   build. Snappy, LZ4 and gzip do. ZSTD and Brotli wait for the Loup runtime (asks A3 and A8).
 
+## VARIANT columns
+
+- A file has them as a group: `metadata` (the names of all members), `value` (the binary values) and, when shredded,
+  `typed_value`. The names of a row stand together in the metadata, as they do in our own VARIANT.
+- Reading (`reader/variant/`): the group is read as a STRUCT, turned into `VariantValue` trees, and written as VARIANT
+  vectors. Values in the binary form are decoded by `variant_binary_decoder.loup`.
+- Writing (`writer/variant/`): values are changed before the row group is analyzed, by the function
+  `variant_to_parquet_variant` with the wanted type as its result (`ParquetWriter.transformedRows`). Only a VARIANT
+  that is a column of its own can be written, as upstream.
+- What to shred on: the SHREDDING option of COPY, or else what most values of the first row group are
+  (`analyze_variant.loup`). That is not the choice that tables make in `storage/table/variant/`.
+- The writer needs its children again after the analysis. `parquet_column_writers.loup` makes them, since the writer of
+  VARIANT columns cannot import the module that makes writers.
+
 ## Not here yet
 
-VARIANT columns (E23.32–.35), encrypted files (E23.36, with E33), ZSTD and Brotli, writing batches in order with many
+Encrypted files (E23.36, with E33), ZSTD and Brotli, writing batches in order with many
 threads (E21.25), the log of row groups (E03), partition data for the optimizer.

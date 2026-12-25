@@ -835,3 +835,15 @@
 - Upstream's own tests run against the engine: 2189 of 3413 files of test/sql passed before CSV, COPY, the profiler and
   compression were in (873, 1361 and 2101 before that).
 - Open: ZSTD (E14.16, E14.17: ask A8).
+
+## 2026-12-24 and 25: Storage, transactions, files and VARIANT (E13, E15-E17, E21-E24) (cloud session)
+
+- The database file, checkpoints, the log, transactions, indexes and MERGE INTO are written, and the engine runs
+  upstream's tests through `tests/harness/backend/engine.loup`. The last run over the whole of `test/sql` (before CSV,
+  JSON, Parquet and VARIANT): 2,189 of 3,413 files pass.
+- CSV reading and writing, COPY, EXPORT and IMPORT, the profiler and system views, JSON (E22), Parquet (E23) and
+  VARIANT (E03.35, E13.20, E13.21, E23.32-E23.35) are written. They are checked, and parts have unit tests with values
+  of the reference build; upstream's tests for them have **not run yet**, since the native build of the test program
+  takes one to two hours.
+- Missing in Parquet: ZSTD and Brotli (asks A3, A8), encrypted files (E33, ask A9), writing batches in order (E21.25).
+- Native builds of the whole engine need 7.5 GB and more: never two at once on a machine with 16 GB.

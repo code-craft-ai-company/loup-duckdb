@@ -3,32 +3,39 @@
 # Writes a Parquet file, one row group after the other.
 # Upstream: extension/parquet/parquet_writer.cpp, extension/parquet/include/parquet_writer.hpp. What the writers of the
 # columns need of ParquetWriter is in parquet_file_output.loup.
-# Not ported here yet: encrypted files (E33), and changing the values of VARIANT columns before they are written
-# (AnalyzeSchema, ParquetWriteTransformData; E23.32).
+# Not ported here yet: encrypted files (E33).
 
 from catalog.catalog_entry import (ClientContextBase);
 from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT);
 from common.exception import (InternalException, IOException);
+from common.types.column.client_collection import (clientCollection);
 from common.types.column.column_data_collection import (ColumnDataCollection);
-from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState, ColumnDataScanState);
 from common.types.data_chunk import (DataChunk);
 from common.types.logical_type import (LogicalType);
 from common.types.value import (integerValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (executorOf);
 from extension.parquet.format.parquet_types import (PARQUET_REPETITION_REPEATED, PARQUET_REPETITION_REQUIRED,
     ParquetBloomFilterAlgorithm, ParquetBloomFilterCompression, ParquetBloomFilterHash, ParquetBloomFilterHeader,
     ParquetColumnMetaData, ParquetColumnOrder, ParquetKeyValue, ParquetRowGroup, ParquetSchemaElement);
-from extension.parquet.parquet_column_writers import (parquetColumnWriter);
+from extension.parquet.parquet_column_writers import (finishVariantAnalysis, parquetColumnWriter);
 from extension.parquet.parquet_field_id import (ParquetFieldIds);
 from extension.parquet.parquet_file_output import (ParquetFileOutput, ParquetWriteOptions);
 from extension.parquet.parquet_geometry import (GEOPARQUET_NONE);
 from extension.parquet.parquet_options import (settingIsOn);
+from extension.parquet.parquet_shredding import (ParquetShredding);
 from extension.parquet.parquet_written_statistics import (ParquetStatisticsUnifier);
 from extension.parquet.writer.parquet_column_writer import (addWord, ParquetColumnWriter, ParquetWriterState);
+from extension.parquet.writer.variant.analyze_variant import (VariantAnalysis);
+from extension.parquet.writer.variant_column_writer import (VariantColumnWriter);
 from function.copy_function import (CopyFileStatistics);
 from lib.fmt.text_buffer import (TextBuffer);
 from lib.thrift.compact_protocol import (ThriftWriter);
 from main.version import (DUCKDB_SOURCE_ID, DUCKDB_VERSION);
 from parser.keyword_helper import (writeQuoted);
+from planner.expression import (Expression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
 
 ## How many columns are written in one pass over the rows.
 const COLUMNS_PER_PASS: int = 8;
@@ -46,6 +53,7 @@ pub class PreparedRowGroup {
 pub class ParquetWriter {
     let output: ParquetFileOutput;
     let columns: list[ParquetColumnWriter];
+    let types: list[LogicalType];
     ## What was written, or a guess while rows are being written.
     var totalWritten: int = 0;
     ## NumberOfRowGroups
@@ -53,7 +61,7 @@ pub class ParquetWriter {
     var statistics: CopyFileStatistics? = None;
 
     pub func constructor(context: ClientContextBase, path: string, names: list[string], types: list[LogicalType],
-        ids: ParquetFieldIds, options: ParquetWriteOptions) {
+        ids: ParquetFieldIds, shredding: ParquetShredding, options: ParquetWriteOptions) {
         let output = ParquetFileOutput(context, path, options);
         writeMagic(output);
         output.metadata.setNumRows(0);
@@ -67,11 +75,12 @@ pub class ParquetWriter {
         }
         var columns: list[ParquetColumnWriter] = [];
         for ((i, name) in names.enumerate()) {
-            let column = parquetColumnWriter(output, [], types[i], name, Some(ids));
+            let column = parquetColumnWriter(output, [], types[i], name, Some(ids), Some(shredding));
             columns.push(column);
         }
         this.output = output;
         this.columns = columns;
+        this.types = types;
     }
 
     ## FileSize
@@ -111,7 +120,7 @@ pub class ParquetWriter {
         match (this.statistics) {
             Some(_) => {
                 for (column in this.columns) {
-                    addUnifiers(this.output, column, "");
+                    addUnifiers(this.output, column, "", "");
                 }
             }
             None => {}
@@ -123,8 +132,89 @@ pub class ParquetWriter {
         }
     }
 
+    ## AnalyzeSchema: decides what the VARIANT columns are shredded on, by the rows of the first row group.
+    func analyzeColumns(rows: ColumnDataCollection): void {
+        var writers: list[VariantColumnWriter] = [];
+        var analyses: list[VariantAnalysis] = [];
+        var places: list[int] = [];
+        for ((i, column) in this.columns.enumerate()) {
+            if (column is VariantColumnWriter) {
+                let variant: VariantColumnWriter = column as VariantColumnWriter;
+                if (variant.needsAnalysis()) {
+                    writers.push(variant);
+                    analyses.push(VariantAnalysis());
+                    places.push(i);
+                }
+            }
+        }
+        if (places.isEmpty()) {
+            return;
+        }
+        let scan = ColumnDataScanState();
+        let chunk = DataChunk();
+        rows.initializeScanOf(scan, places);
+        rows.initializeScanChunk(scan, chunk);
+        while (rows.scan(scan, chunk)) {
+            for ((i, analysis) in analyses.enumerate()) {
+                analysis.add(chunk.data[i], chunk.count);
+            }
+        }
+        for ((i, writer) in writers.enumerate()) {
+            finishVariantAnalysis(writer, analyses[i]);
+        }
+    }
+
+    ## InitializePreprocessing and ApplyTransform: the rows with the values that the file gets.
+    func transformedRows(rows: ColumnDataCollection): ColumnDataCollection {
+        var isNeeded = false;
+        var types: list[LogicalType] = [];
+        var expressions: list[Expression] = [];
+        for ((i, column) in this.columns.enumerate()) {
+            let source = BoundReferenceExpression("", this.types[i], i);
+            if (column.hasTransform()) {
+                isNeeded = true;
+                types.push(column.transformedType());
+                expressions.push(column.transformExpression(source));
+            } else {
+                types.push(this.types[i]);
+                expressions.push(source);
+            }
+        }
+        if (not isNeeded) {
+            return rows;
+        }
+        let out = clientCollection(this.output.context, types);
+        let executor = executorOf(expressions, Some(this.output.context));
+        let result = DataChunk();
+        let input = DataChunk();
+        let scan = ColumnDataScanState();
+        let append = ColumnDataAppendState();
+        safe {
+            result.initialize(types, STANDARD_VECTOR_SIZE);
+            out.initializeAppend(append);
+        }
+        rows.initializeScan(scan);
+        rows.initializeScanChunk(scan, input);
+        while (rows.scan(scan, input)) {
+            safe {
+                result.reset();
+                executor.execute(input, result);
+                out.appendTo(append, result);
+            }
+        }
+        return out;
+    }
+
     ## PrepareRowGroup
-    pub func prepareRowGroup(rows: ColumnDataCollection): PreparedRowGroup {
+    pub func prepareRowGroup(given: ColumnDataCollection): PreparedRowGroup {
+        let lock = this.output.lock;
+        lock.acquire();
+        try {
+            this.analyzeColumns(given);
+        } finally {
+            lock.release();
+        }
+        let rows = this.transformedRows(given);
         let group = ParquetRowGroup();
         group.setNumRows(rows.count);
         group.setTotalByteSize(0);
@@ -324,8 +414,8 @@ func chunkOfColumn(group: ParquetRowGroup, column: int): ParquetColumnMetaData {
     return chunk.metaData!;
 }
 
-## GetStatsUnifier: one for each column with values, by its whole name.
-func addUnifiers(output: ParquetFileOutput, column: ParquetColumnWriter, outer: string): void {
+## GetStatsUnifier: one for each column with values, by its whole name. The metadata of a VARIANT column get its type.
+func addUnifiers(output: ParquetFileOutput, column: ParquetColumnWriter, outer: string, variantType: string): void {
     let schema = column.schema;
     var name = outer;
     if (schema.repetitionType != PARQUET_REPETITION_REPEATED) {
@@ -333,11 +423,16 @@ func addUnifiers(output: ParquetFileOutput, column: ParquetColumnWriter, outer: 
         name = if (outer == "") { quoted } else { outer + "." + quoted };
     }
     if (column.children.length() == 0) {
-        output.addUnifier(ParquetStatisticsUnifier(name, schema.valueType));
+        output.addUnifier(ParquetStatisticsUnifier(name, schema.valueType, variantType));
         return;
     }
     for (child in column.children) {
-        addUnifiers(output, child, name);
+        var within = "";
+        if (column is VariantColumnWriter and child.schema.name == "metadata") {
+            let t = column.transformedType();
+            within = t.toString();
+        }
+        addUnifiers(output, child, name, within);
     }
 }
 
