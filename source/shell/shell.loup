@@ -1,0 +1,385 @@
+@mode(host.dual)
+
+# The shell: its command line, its start and its end.
+# Upstream: RunShell, main, ProcessDuckDBRC and InterruptHandler of tools/shell/shell.cpp, and the functions of the
+# options in tools/shell/shell_command_line_option.cpp.
+# Ctrl+C interrupts the query when lines are typed in; otherwise it ends the program at once.
+
+from common.engine_enums import (ACCESS_MODE_READ_ONLY);
+from common.exception import (DuckDBException);
+from common.file_system import (getHomeDirectory);
+from common.types.value import (booleanValue);
+from main.version import (DUCKDB_RELEASE_CODENAME, DUCKDB_VERSION, DUCKDB_VERSION_LINE);
+from os.memory import (store64);
+from os.process import (awaitInterrupt, holdInterrupts, isTerminal);
+from os.threads import (hasThreads);
+from platform.env import (environmentVariable);
+from platform.thread import (AtomicWord, startThread, ThreadBody);
+from shell.highlight_colors import (ELEMENT_STARTUP_TEXT, ELEMENT_STARTUP_VERSION, HIGHLIGHT_MODE_DARK,
+    HIGHLIGHT_MODE_LIGHT);
+from shell.shell_command_line_option import (CommandLineOption, findOption, printUsage);
+from shell.shell_database import (closeDatabase, enterSafeMode, openDatabaseFile);
+from shell.shell_file import (openInput);
+from shell.shell_highlight import (detectDarkLightMode, printDatabaseError, printElement);
+from shell.shell_metadata_command import (processFile, processInput, runDotCommand, runInitialCommand);
+from shell.shell_output import (leaveShell, resetOutput);
+from shell.shell_query import (executeSql, shownError);
+from shell.shell_state import (BAIL_AUTOMATIC, BAIL_ON_ERROR, COMMAND_EXIT, COMMAND_SUCCESS, DONT_BAIL_ON_ERROR,
+    FLAG_ECHO, INPUT_DUCKDB_RC, INPUT_STANDARD, MODE_ASCII, MODE_BOX, MODE_COLUMN, MODE_CSV, MODE_HTML, MODE_JSON,
+    MODE_JSONLINES, MODE_LINE, MODE_LIST, MODE_MARKDOWN, MODE_QUOTE, MODE_TABLE, SEPARATOR_COMMA, SEPARATOR_RECORD,
+    SEPARATOR_UNIT, ShellState, STARTUP_ALL, STARTUP_NONE);
+from storage.storage_versions import (serializationVersionOf);
+
+const KEPT_HISTORY: int = 2000;
+
+# ---- Ctrl+C
+
+## InterruptHandler: waits for the signals, as there are no signal handlers here.
+class InterruptWatcher : ThreadBody {
+    let descriptor: int;
+    ## The words of the state, which lives as long as the program.
+    let interrupts: AtomicWord;
+    let target: AtomicWord;
+
+    pub func constructor(descriptor: int, state: ShellState) {
+        super();
+        this.descriptor = descriptor;
+        this.interrupts = state.interrupts;
+        this.target = state.interruptTarget;
+    }
+
+    pub override func run(): void {
+        while (awaitInterrupt(this.descriptor)) {
+            if (this.interrupts.add(1) >= 2) {
+                exit(1);
+            }
+            let word = this.target.load();
+            if (word != 0) {
+                store64(word, 1);
+            }
+        }
+    }
+}
+
+func watchInterrupts(state: ShellState) {
+    if (not hasThreads()) {
+        return;
+    }
+    let descriptor = holdInterrupts();
+    if (descriptor >= 0) {
+        let watcher = InterruptWatcher(descriptor, state);
+        startThread(watcher);
+    }
+}
+
+# ---- the options
+
+struct OptionCall {
+    option: CommandLineOption;
+    ## The word behind it, if it takes one.
+    given: string;
+}
+
+## The output mode that an option of this name sets; -1 for the other options.
+func modeOf(option: string): int {
+    return match (option) {
+        "box" => MODE_BOX,
+        "column" => MODE_COLUMN,
+        "html" => MODE_HTML,
+        "json" => MODE_JSON,
+        "jsonlines" => MODE_JSONLINES,
+        "line" => MODE_LINE,
+        "list" => MODE_LIST,
+        "markdown" => MODE_MARKDOWN,
+        "quote" => MODE_QUOTE,
+        "table" => MODE_TABLE,
+        _ => -1
+    };
+}
+
+safe func allow(state: ShellState, setting: string) {
+    let myState = state;
+    myState.settings[setting] = booleanValue(true);
+}
+
+## What an option does before the database is opened. false: the shell ends.
+func runEarly(state: ShellState, call: OptionCall): bool {
+    let myState = state;
+    let given = call.given;
+    match (call.option.name) {
+        "batch" => { safe { myState.isInteractive = false; } }
+        "c" => { safe { myState.isInteractive = false; } }
+        "f" => { safe { myState.isInteractive = false; } }
+        "h" => { safe { myState.isInteractive = false; } }
+        "help" => { safe { myState.isInteractive = false; } }
+        "s" => { safe { myState.isInteractive = false; } }
+        "dark-mode" => { chooseColors(state, HIGHLIGHT_MODE_DARK); }
+        "light-mode" => { chooseColors(state, HIGHLIGHT_MODE_LIGHT); }
+        "init" => { safe { myState.initFile = given; } }
+        "no-init" => { safe { myState.runsInit = false; } }
+        "readonly" => { safe { myState.accessMode = ACCESS_MODE_READ_ONLY; } }
+        "safe" => { enterSafeMode(state); }
+        "unredacted" => { allow(state, "allow_unredacted_secrets"); }
+        "unsigned" => { allow(state, "allow_unsigned_extensions"); }
+        "storage-version" => {
+            try {
+                serializationVersionOf(given);
+            } catch (DuckDBException as e) {
+                safe {
+                    state.printError(state.programName + ": Error: unknown argument (" + given
+                        + ") for '-storage-version': " + shownError(e) + "\n");
+                }
+                return false;
+            }
+            safe { myState.storageVersion = given; }
+        }
+        _ => {}
+    }
+    return true;
+}
+
+func chooseColors(state: ShellState, mode: int) {
+    let myState = state;
+    safe {
+        myState.highlightMode = mode;
+        state.highlight.toggleMode(mode);
+    }
+}
+
+## RunInitialCommand for an option: the shell ends with an error unless it may go on.
+func runGiven(state: ShellState, text: string, bails: bool) {
+    let code = runInitialCommand(state, text, bails);
+    if (code != 0) {
+        leaveShell(state, code);
+    }
+}
+
+## What an option does once the database is open. false: the shell ends.
+func runLate(state: ShellState, call: OptionCall): bool {
+    let myState = state;
+    let name = call.option.name;
+    let given = call.given;
+    let mode = modeOf(name);
+    if (mode >= 0) {
+        safe { state.setMode(mode); }
+        return true;
+    }
+    match (name) {
+        "ascii" => {
+            safe {
+                state.setMode(MODE_ASCII);
+                myState.columnSeparator = SEPARATOR_UNIT;
+                myState.rowSeparator = SEPARATOR_RECORD;
+            }
+        }
+        "csv" => {
+            safe {
+                state.setMode(MODE_CSV);
+                myState.columnSeparator = SEPARATOR_COMMA;
+            }
+        }
+        "bail" => { safe { myState.bail = BAIL_ON_ERROR; } }
+        "batch" => { safe { myState.isInteractive = false; } }
+        "interactive" => { safe { myState.isInteractive = true; } }
+        "dark-mode" => { chooseColors(state, HIGHLIGHT_MODE_DARK); }
+        "light-mode" => { chooseColors(state, HIGHLIGHT_MODE_LIGHT); }
+        "echo" => { safe { state.setFlag(FLAG_ECHO, true); } }
+        "header" => { safe { myState.showHeader = true; } }
+        "noheader" => { safe { myState.showHeader = false; } }
+        "newline" => { safe { myState.rowSeparator = given; } }
+        "nullvalue" => { safe { myState.nullValue = given; } }
+        "separator" => { safe { myState.columnSeparator = given; } }
+        "no-stdin" => { safe { myState.readsInput = false; } }
+        "f" => {
+            safe { myState.readsInput = false; }
+            if (not processFile(state, given)) {
+                leaveShell(state, 1);
+            }
+        }
+        "ui" => { runGiven(state, state.uiCommand, true); }
+        "help" => {
+            printUsage(state);
+            return false;
+        }
+        "h" => {
+            printUsage(state);
+            return false;
+        }
+        "version" => {
+            safe { state.printConsole(DUCKDB_VERSION_LINE + "\n"); }
+            return false;
+        }
+        _ => {
+            if (name == "c" or name == "s" or name == "cmd") {
+                if (name != "cmd") {
+                    safe { myState.readsInput = false; }
+                }
+                runGiven(state, given, state.bail == BAIL_AUTOMATIC or state.bail == BAIL_ON_ERROR);
+            }
+        }
+    }
+    return true;
+}
+
+# ---- the start and the end
+
+## ProcessDuckDBRC
+func processInitFile(state: ShellState): bool {
+    let myState = state;
+    let isDefault = state.initFile == "";
+    let path = if (isDefault) { getHomeDirectory(None) + "/.duckdbrc" } else { state.initFile };
+    safe { myState.rcPath = path; }
+    return processFile(state, path, INPUT_DUCKDB_RC, isDefault);
+}
+
+## The lines that are typed in.
+func converse(state: ShellState): int {
+    if (state.startupText != STARTUP_NONE) {
+        printElement(state, "DuckDB " + DUCKDB_VERSION + " (" + DUCKDB_RELEASE_CODENAME + ")\n", ELEMENT_STARTUP_VERSION);
+    }
+    if (state.startupText == STARTUP_ALL) {
+        printElement(state, "Enter \".help\" for usage hints.\n", ELEMENT_STARTUP_TEXT);
+    }
+    let chosen = environmentVariable("DUCKDB_HISTORY");
+    let file = if (chosen != "") { chosen } else { getHomeDirectory(None) + "/.duckdb_history" };
+    if (state.usesLinenoise) {
+        safe { state.history.load(file, state.isMultiLine); }
+    }
+    let code = processInput(state, INPUT_STANDARD);
+    if (state.usesLinenoise) {
+        safe {
+            state.history.setMostEntries(KEPT_HISTORY);
+            state.history.save(file);
+        }
+    }
+    return code;
+}
+
+## The statements and commands behind the name of the database.
+func runWords(state: ShellState, words: list[string]): int {
+    for (word in words) {
+        if (word.startsWith(".")) {
+            let result = runDotCommand(state, word);
+            if (result != COMMAND_SUCCESS) {
+                return if (result == COMMAND_EXIT) { 0 } else { result };
+            }
+        } else if (not executeSql(state, word)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+func missingArgument(state: ShellState, option: CommandLineOption): string {
+    return "Missing Argument Error: Argument '-" + option.name + "' needs " + option.argumentCount.to_string()
+        + " arguments, but got 0\nOPTION:\n  -" + option.name + " " + option.arguments + "    " + option.description
+        + "\n\nRun '" + state.programName + " -help' for a list of options.\n";
+}
+
+func run(state: ShellState, arguments: list[string]): int {
+    let myState = state;
+    var calls: list[OptionCall] = [];
+    var words: list[string] = [];
+    var i = 0;
+    while (i < arguments.length()) {
+        let word = arguments[i];
+        i = i + 1;
+        if (not word.startsWith("-")) {
+            if (state.databaseFile == "") {
+                safe { myState.databaseFile = word; }
+            } else {
+                safe {
+                    myState.readsInput = false;
+                    myState.isInteractive = false;
+                }
+                words.push(word);
+            }
+            continue;
+        }
+        let name = word.substring(if (word.startsWith("--")) { 2 } else { 1 }, word.length());
+        let found = findOption(name, state.programName);
+        if (found.0.is_none()) {
+            printDatabaseError(state, found.1);
+            return 1;
+        }
+        let option = found.0!;
+        var given = "";
+        if (option.argumentCount > 0) {
+            if (i >= arguments.length()) {
+                printDatabaseError(state, missingArgument(state, option));
+                return 1;
+            }
+            given = arguments[i];
+            i = i + 1;
+        }
+        let call = OptionCall(option = option, given = given);
+        if (not runEarly(state, call)) {
+            return 0;
+        }
+        calls.push(call);
+    }
+    if (state.databaseFile == "") {
+        safe { myState.databaseFile = ":memory:"; }
+    }
+    if (state.isInteractive) {
+        watchInterrupts(state);
+    }
+    openDatabaseFile(state);
+    if (state.runsInit and not processInitFile(state) and state.bail != DONT_BAIL_ON_ERROR) {
+        printDatabaseError(state, "Encountered errors while executing init file \"" + state.rcPath + "\". Exiting.");
+        return 1;
+    }
+    detectDarkLightMode(state);
+    for (call in calls) {
+        if (not runLate(state, call)) {
+            return 0;
+        }
+    }
+    if (not state.readsInput) {
+        return runWords(state, words);
+    }
+    if (state.isInteractive) {
+        return converse(state);
+    }
+    safe { myState.input = Some(myState.typedInput); }
+    let code = processInput(state, INPUT_STANDARD);
+    safe { myState.input = None; }
+    return code;
+}
+
+## argv[0], which args() leaves out.
+func programName(): string {
+    match (openInput("/proc/self/cmdline")) {
+        Some(file) => {
+            let name = file.readLine();
+            file.close();
+            return name ?? "duckdb";
+        }
+        None => { return "duckdb"; }
+    }
+}
+
+## main: what the program ends with.
+pub func runShell(arguments: list[string]): int {
+    let state = ShellState();
+    var code = 0;
+    try {
+        safe {
+            state.isInteractive = isTerminal(0);
+            state.outputIsConsole = isTerminal(1);
+            state.errorIsConsole = isTerminal(2);
+            state.programName = programName();
+            state.initialize();
+        }
+        code = run(state, arguments);
+        safe { state.lastResult = None; }
+        closeDatabase(state);
+        safe { state.opensWithDesktop = false; }
+        resetOutput(state);
+    } catch (DuckDBException as e) {
+        code = 1;
+        safe { state.printError("Exited due to error: " + shownError(e)); }
+    }
+    safe { state.standardOutput.flush(); }
+    return code;
+}
