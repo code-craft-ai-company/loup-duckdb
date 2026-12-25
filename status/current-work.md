@@ -857,3 +857,10 @@
   Left out, since nobody can see it: one-pass programs, Latin-1, sets of patterns, prefix acceleration.
 - The `regexp_…` functions, `string_split_regex`, the rule that makes LIKE of patterns, and REGEX_RANGE. Their queries
   with the answers of the reference: `tests/unit/execution/regexp_queries.tsv` (not run natively yet).
+
+## 2026-12-25: Secrets (E24.25, E24.26) (cloud session)
+
+- `source/main/secret/`, CREATE and DROP SECRET, their settings, and duckdb_secrets, which_secret and
+  duckdb_secret_types. A secret file has the bytes of the reference's (`tests/unit/main/secret_test.lpscr`).
+  Upstream's `test/sql/secrets` has not run yet.
+- Natively a list has no `isEmpty()`: the build of the test program stops there. Write `length() == 0`.
