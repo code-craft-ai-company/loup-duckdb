@@ -916,3 +916,18 @@
   the memory of the buffer manager for the next query; `duckdb_external_file_cache()` shows it. The caching file system
   for remote files waits for HTTP (E24.27).
 - The profiler counts the bytes that queries read from files and write to them (`source/common/byte_counts.loup`).
+
+## 2026-12-25: ICU extension (E31, E18.26, E18.35) (cloud session)
+
+- `source/lib/icu`: time zones, 18 calendars and collations rewritten in Loup, with the data of ICU as tables that
+  `tools/codegen/icu_data.loup` makes; `source/extension/icu`: the functions, casts and settings. Dates in 18 calendars
+  and the sort keys of 312 collation names were compared with the reference build without a difference.
+- Not there: sort orders of scripts named in a locale (`colReorder`, `kr`) for script names.
+
+## 2026-12-25: The command-line shell (E25) (cloud session)
+
+- `source/shell` is the `duckdb` program: options, dot commands, output modes, pager, prompts, highlighting, the line
+  editor with search and completion, and the progress bar. Design and known differences: `docs/design/shell.md`.
+- `source/platform/host/os/process.lphc` starts commands, holds back interrupts and sets the terminal.
+- Tests: `tests/unit/shell`, with lines coloured by the reference build. Upstream's `tools/shell/tests` run with
+  `--shell-binary build/duckdb`.
