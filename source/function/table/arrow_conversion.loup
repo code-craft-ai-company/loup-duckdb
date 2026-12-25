@@ -1,0 +1,930 @@
+@mode(host.dual)
+
+# The rows of an Arrow array as vectors. Where the bytes are the same, a vector points into the array.
+# Upstream: src/function/table/arrow_conversion.cpp.
+# Two differences: the values that an extension type converts get the NULLs of the column, so that a conversion need not
+# read what stands in their place, and have room for all elements of long lists.
+
+from common.arrow.appender.varchar_data import (ARROW_VIEW_INLINED_BYTES, ARROW_VIEW_SIZE);
+from common.arrow.arrow import (ArrowArray);
+from common.engine_enums import (ARROW_ARRAY_PHYSICAL_TYPE_DICTIONARY_ENCODED,
+    ARROW_ARRAY_PHYSICAL_TYPE_RUN_END_ENCODED, ARROW_DATE_TIME_TYPE_DAYS, ARROW_DATE_TIME_TYPE_MICROSECONDS,
+    ARROW_DATE_TIME_TYPE_MILLISECONDS, ARROW_DATE_TIME_TYPE_MONTH_DAY_NANO, ARROW_DATE_TIME_TYPE_MONTHS,
+    ARROW_DATE_TIME_TYPE_NANOSECONDS, ARROW_DATE_TIME_TYPE_SECONDS, ARROW_VARIABLE_SIZE_TYPE_FIXED_SIZE,
+    ARROW_VARIABLE_SIZE_TYPE_NORMAL, ARROW_VARIABLE_SIZE_TYPE_VIEW, DECIMAL_BIT_WIDTH_DECIMAL_128,
+    DECIMAL_BIT_WIDTH_DECIMAL_32, DECIMAL_BIT_WIDTH_DECIMAL_64);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BIGNUM,
+    LOGICAL_TYPE_ID_BIT, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER,
+    LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_SMALLINT,
+    LOGICAL_TYPE_ID_SQLNULL, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_NS,
+    LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_MS, LOGICAL_TYPE_ID_TIMESTAMP_NS,
+    LOGICAL_TYPE_ID_TIMESTAMP_SEC, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_UNION, LOGICAL_TYPE_ID_USMALLINT,
+    LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_UUID, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (ConversionException, InternalException, InvalidInputException, NotImplementedException);
+from common.operator.numeric_arithmetic import (multiplyOverflows);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BOOL, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
+    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INT16, PHYSICAL_TYPE_INT32, PHYSICAL_TYPE_INT64, PHYSICAL_TYPE_INT8,
+    PHYSICAL_TYPE_INTERVAL, PHYSICAL_TYPE_UINT16, PHYSICAL_TYPE_UINT32, PHYSICAL_TYPE_UINT64, PHYSICAL_TYPE_UINT8,
+    PHYSICAL_TYPE_VARCHAR, physicalTypeSize, physicalTypeToString, structInfo);
+from common.types.nested_vector import (checkMapValidity, MAP_INVALID_REASON_DUPLICATE_KEY,
+    MAP_INVALID_REASON_NULL_KEY, MAP_INVALID_REASON_VALID);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.string_type import (setString, STRING_SIZE);
+from common.types.uuid import (uuidOfBlob);
+from common.types.validity_mask import (ValidityMask);
+from common.types.value import (nullValue, unionValue);
+from common.types.vector import (addString, addStringBuffer, arrayChild, flatIsNull, listBuffer, listChild, structChild,
+    UnifiedVectorFormat, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.table.arrow.arrow_array_scan_state import (ArrowArrayScanState, ArrowAuxiliaryBuffer,
+    ArrowScanLocalState);
+from function.table.arrow.arrow_type_info import (ArrowType, ArrowTypeExtensionData);
+from os.memory import (copyMemory, load16, load32, load64, load8, loadSigned16, loadSigned32, loadSigned8, store16,
+    store32, store64, store8);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID);
+
+const LARGEST_INDEX: int = 4294967295;
+const MILLIS_PER_DAY: int = 86400000;
+const LIST_ENTRY_SIZE: int = 16;
+const INTERVAL_SIZE: int = 16;
+
+# ---- places and NULLs
+
+## GetEffectiveOffset: the place in the array of the first row that is read. `nestedOffset` is -1 outside of lists.
+func effectiveOffset(array: ArrowArray, parentOffset: int, chunkOffset: int, nestedOffset: int): int {
+    if (nestedOffset != -1) {
+        return array.offset + nestedOffset;
+    }
+    return array.offset + parentOffset + chunkOffset;
+}
+
+## GetValidityMask. With `addNull` there is one more row, which is NULL.
+safe func readValidity(mask: ValidityMask, array: ArrowArray, chunkOffset: int, size: int, parentOffset: int,
+    nestedOffset: int, addNull: bool) {
+    let own = mask;
+    if (array.nullCount != 0 and array.buffers.length() > 0 and array.buffers[0] != 0) {
+        let first = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+        own.ensureWritable();
+        let source = array.buffers[0] + (first >> 3);
+        let shift = first & 7;
+        let bytes = (size + 7) >> 3;
+        if (shift == 0) {
+            if (bytes > 0) {
+                copyMemory(own.words, source, bytes);
+            }
+        } else {
+            let last = (shift + size - 1) >> 3;
+            for (i in 0..bytes) {
+                let next = if (i < last) { load8(source + i + 1) } else { 0 };
+                store8(own.words + i, ((load8(source + i) >> shift) | (next << (8 - shift))) & 255);
+            }
+        }
+    }
+    if (addNull) {
+        own.resize(size + 1);
+        own.setInvalid(size);
+    }
+}
+
+## SetValidityMask
+func setValidity(vector: Vector, array: ArrowArray, chunkOffset: int, size: int, parentOffset: int, nestedOffset: int,
+    addNull: bool = false) {
+    readValidity(vector.validity, array, chunkOffset, size, parentOffset, nestedOffset, addNull);
+}
+
+## What is NULL in the one is NULL in the other too.
+safe func addNulls(target: Vector, mask: ValidityMask, size: int) {
+    if (mask.allValid()) {
+        return;
+    }
+    let own = target;
+    for (i in 0..size) {
+        if (not mask.rowIsValid(i)) {
+            own.validity.setInvalid(i);
+        }
+    }
+}
+
+func bufferOf(array: ArrowArray, index: int): int { return array.buffers[index]; }
+
+func arrayOwnerOf(state: ArrowArrayScanState): ArrowArray {
+    match (state.owner) {
+        Some(owner) => { return owner; }
+        None => { throw InternalException("The memory of an Arrow array has no owner"); }
+    }
+}
+
+## DirectConversion: the values stay where they are.
+func pointInto(vector: Vector, array: ArrowArray, state: ArrowArrayScanState, first: int) {
+    let size = physicalTypeSize(vector.valueType.internalType());
+    vector.setData(bufferOf(array, 1) + size * first);
+    let buffer = ArrowAuxiliaryBuffer(arrayOwnerOf(state));
+    vector.setBuffer(buffer);
+}
+
+# ---- lists
+
+## ConvertArrowListOffsets: the entries of the lists. Gives how many elements they have, and where the first one is.
+func readOffsets(vector: Vector, array: ArrowArray, size: int, arrowType: ArrowType, first: int): tuple[int, int] {
+    let info = arrowType.listInfo();
+    let width = if (info.sizeType == ARROW_VARIABLE_SIZE_TYPE_NORMAL) { 4 } else { 8 };
+    if (size == 0) {
+        return (0, 0);
+    }
+    let offsets = bufferOf(array, 1) + first * width;
+    let entries = vector.data;
+    if (not info.isView) {
+        let start = loadUnsigned(offsets, width);
+        var at = start;
+        for (i in 0..size) {
+            let next = loadUnsigned(offsets + (i + 1) * width, width);
+            store64(entries + i * LIST_ENTRY_SIZE, at - start);
+            store64(entries + i * LIST_ENTRY_SIZE + 8, next - at);
+            at = next;
+        }
+        return (at - start, start);
+    }
+    let sizes = bufferOf(array, 2) + first * width;
+    var total = 0;
+    var lowest = loadUnsigned(offsets, width);
+    for (i in 0..size) {
+        let place = loadUnsigned(offsets + i * width, width);
+        let length = loadUnsigned(sizes + i * width, width);
+        store64(entries + i * LIST_ENTRY_SIZE, place);
+        store64(entries + i * LIST_ENTRY_SIZE + 8, length);
+        total = total + length;
+        if (length != 0 and place < lowest) {
+            lowest = place;
+        }
+    }
+    if (lowest != 0) {
+        for (i in 0..size) {
+            let entry = entries + i * LIST_ENTRY_SIZE;
+            let place = load64(entry);
+            store64(entry, if (place <= lowest) { 0 } else { place - lowest });
+        }
+    }
+    return (total, lowest);
+}
+
+func loadUnsigned(place: int, width: int): int { return if (width == 4) { load32(place) } else { load64(place) }; }
+
+## ArrowToDuckDBList
+func readList(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?, parentOffset: int) {
+    let info = arrowType.listInfo();
+    setValidity(vector, array, chunkOffset, size, parentOffset, nestedOffset);
+    let first = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    let places = readOffsets(vector, array, size, arrowType, first);
+    let total = places.0;
+    let start = places.1;
+    let elements = listBuffer(vector);
+    elements.reserve(total);
+    elements.setSize(total);
+    let child = listChild(vector);
+    let childArray = array.children[0];
+    setValidity(child, childArray, chunkOffset, total, array.offset, start);
+    match (parentMask) {
+        Some(mask) => { addNulls(vector, mask, size); }
+        None => {}
+    }
+    let childState = state.child(0);
+    if (total == 0 and start == 0) {
+        readPlain(child, childArray, chunkOffset, childState, total, info.child, -1, None, 0);
+        return;
+    }
+    readAny(child, childArray, chunkOffset, childState, total, info.child, start, None, 0);
+}
+
+## ArrowToDuckDBArray
+func readFixedLists(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?, parentOffset: int) {
+    let info = arrowType.arrayInfo();
+    let length = info.fixedSize;
+    let total = length * size;
+    let start = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset) * length;
+    setValidity(vector, array, chunkOffset, size, parentOffset, nestedOffset);
+    let child = arrayChild(vector);
+    let childArray = array.children[0];
+    setValidity(child, childArray, chunkOffset, total, array.offset, start);
+    match (parentMask) {
+        Some(mask) => { addNulls(vector, mask, size); }
+        None => {}
+    }
+    if (not vector.validity.allValid()) {
+        for (i in 0..size) {
+            if (flatIsNull(vector, i)) {
+                setRangeNull(child, i * length, length);
+            }
+        }
+    }
+    let childState = state.child(0);
+    if (total == 0 and start == 0) {
+        readPlain(child, childArray, chunkOffset, childState, total, info.child, -1, None, 0);
+    } else if (childArray.dictionary.is_some()) {
+        readDictionary(child, childArray, chunkOffset, childState, total, info.child, start, None, 0);
+    } else {
+        readPlain(child, childArray, chunkOffset, childState, total, info.child, start, None, 0);
+    }
+}
+
+safe func setRangeNull(vector: Vector, first: int, count: int) {
+    let own = vector;
+    for (i in 0..count) {
+        own.validity.setInvalid(first + i);
+    }
+}
+
+## ArrowToDuckDBMapVerify
+func verifyMap(vector: Vector, count: int) {
+    let reason = checkMapValidity(vector, count, SelectionVector());
+    if (reason == MAP_INVALID_REASON_DUPLICATE_KEY) {
+        throw InvalidInputException("Arrow map contains duplicate key, which isn't supported by DuckDB map type");
+    }
+    if (reason == MAP_INVALID_REASON_NULL_KEY) {
+        throw InvalidInputException("Arrow map contains NULL as map key, which isn't supported by DuckDB map type");
+    }
+    if (reason != MAP_INVALID_REASON_VALID) {
+        throw InternalException("MapInvalidReason not implemented");
+    }
+}
+
+# ---- texts
+
+func readArrowTexts(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentOffset: int) {
+    let info = arrowType.stringInfo();
+    let first = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    let out = vector.data;
+    if (info.sizeType == ARROW_VARIABLE_SIZE_TYPE_FIXED_SIZE) {
+        setValidity(vector, array, chunkOffset, size, parentOffset, nestedOffset);
+        let length = info.fixedSize;
+        let texts = bufferOf(array, 1) + first * length;
+        for (i in 0..size) {
+            if (not flatIsNull(vector, i)) {
+                addString(vector, out + i * STRING_SIZE, texts + i * length, length);
+            }
+        }
+        return;
+    }
+    # longer texts stay in the array
+    let keeper = ArrowAuxiliaryBuffer(arrayOwnerOf(state));
+    addStringBuffer(vector, keeper);
+    if (info.sizeType == ARROW_VARIABLE_SIZE_TYPE_VIEW) {
+        let views = bufferOf(array, 1) + first * ARROW_VIEW_SIZE;
+        for (i in 0..size) {
+            if (not flatIsNull(vector, i)) {
+                let view = views + i * ARROW_VIEW_SIZE;
+                let length = load32(view);
+                if (length <= ARROW_VIEW_INLINED_BYTES) {
+                    setString(out + i * STRING_SIZE, view + 4, length);
+                } else {
+                    let texts = bufferOf(array, 2 + loadSigned32(view + 8));
+                    setString(out + i * STRING_SIZE, texts + loadSigned32(view + 12), length);
+                }
+            }
+        }
+        return;
+    }
+    let width = if (info.sizeType == ARROW_VARIABLE_SIZE_TYPE_NORMAL) { 4 } else { 8 };
+    let offsets = bufferOf(array, 1) + first * width;
+    let texts = bufferOf(array, 2);
+    for (i in 0..size) {
+        if (not flatIsNull(vector, i)) {
+            let place = loadUnsigned(offsets + i * width, width);
+            let length = loadUnsigned(offsets + (i + 1) * width, width) - place;
+            if (length > LARGEST_INDEX) {
+                throw ConversionException("DuckDB does not support Strings over 4GB");
+            }
+            setString(out + i * STRING_SIZE, texts + place, length);
+        }
+    }
+}
+
+# ---- dates and times
+
+func loadNumber(place: int, width: int): int { return if (width == 4) { loadSigned32(place) } else { load64(place) }; }
+
+## TimeConversion, TimeNSConversion and TimestampTZConversion: each value times `factor`.
+func multiplyTimes(vector: Vector, source: int, width: int, size: int, factor: int, message: string) {
+    let out = vector.data;
+    for (i in 0..size) {
+        if (not flatIsNull(vector, i)) {
+            let value = loadNumber(source + i * width, width);
+            if (multiplyOverflows(value, factor)) {
+                throw ConversionException(message);
+            }
+            store64(out + i * 8, value * factor);
+        }
+    }
+}
+
+func divideTimes(vector: Vector, source: int, size: int) {
+    let out = vector.data;
+    for (i in 0..size) {
+        store64(out + i * 8, load64(source + i * 8) / 1000);
+    }
+}
+
+func readTimes(vector: Vector, array: ArrowArray, state: ArrowArrayScanState, first: int, size: int,
+    arrowType: ArrowType) {
+    let id = vector.valueType.id;
+    let unit = arrowType.dateTimeInfo().unit;
+    let source = bufferOf(array, 1);
+    let isTimestamp = id == LOGICAL_TYPE_ID_TIMESTAMP_TZ;
+    # how many of what the vector has are in a second
+    let perSecond = if (id == LOGICAL_TYPE_ID_TIME_NS) { 1000000000 } else { 1000000 };
+    let message = if (isTimestamp) { "Could not convert TimestampTZ to Microsecond" } else if (perSecond > 1000000) {
+        "Could not convert TimeNS to Nanoseconds" } else { "Could not convert Time to Microsecond" };
+    let width = if (isTimestamp) { 8 } else { 4 };
+    if (unit == ARROW_DATE_TIME_TYPE_SECONDS) {
+        multiplyTimes(vector, source + first * width, width, size, perSecond, message);
+    } else if (unit == ARROW_DATE_TIME_TYPE_MILLISECONDS) {
+        multiplyTimes(vector, source + first * width, width, size, perSecond / 1000, message);
+    } else if (unit == ARROW_DATE_TIME_TYPE_MICROSECONDS) {
+        if (isTimestamp) {
+            pointInto(vector, array, state, first);
+        } else {
+            multiplyTimes(vector, source + first * 8, 8, size, perSecond / 1000000, message);
+        }
+    } else if (unit == ARROW_DATE_TIME_TYPE_NANOSECONDS) {
+        if (id == LOGICAL_TYPE_ID_TIME_NS) {
+            multiplyTimes(vector, source + first * 8, 8, size, 1, message);
+        } else {
+            divideTimes(vector, source + first * 8, size);
+        }
+    } else {
+        throw NotImplementedException("Unsupported precision for " + (if (isTimestamp) { "TimestampTZ" } else if (
+            id == LOGICAL_TYPE_ID_TIME_NS) { "TimeNS" } else { "Time" }) + " Type ");
+    }
+}
+
+func readDates(vector: Vector, array: ArrowArray, state: ArrowArrayScanState, first: int, size: int,
+    arrowType: ArrowType) {
+    let unit = arrowType.dateTimeInfo().unit;
+    if (unit == ARROW_DATE_TIME_TYPE_DAYS) {
+        pointInto(vector, array, state, first);
+    } else if (unit == ARROW_DATE_TIME_TYPE_MILLISECONDS) {
+        let source = bufferOf(array, 1) + first * 8;
+        for (i in 0..size) {
+            store32(vector.data + i * 4, load64(source + i * 8) / MILLIS_PER_DAY);
+        }
+    } else {
+        throw NotImplementedException("Unsupported precision for Date Type ");
+    }
+}
+
+func storeInterval(place: int, months: int, days: int, micros: int) {
+    store32(place, months);
+    store32(place + 4, days);
+    store64(place + 8, micros);
+}
+
+func readIntervals(vector: Vector, array: ArrowArray, first: int, size: int, arrowType: ArrowType) {
+    let unit = arrowType.dateTimeInfo().unit;
+    let source = bufferOf(array, 1);
+    let out = vector.data;
+    if (unit == ARROW_DATE_TIME_TYPE_MONTHS) {
+        for (i in 0..size) {
+            storeInterval(out + i * INTERVAL_SIZE, loadSigned32(source + (first + i) * 4), 0, 0);
+        }
+    } else if (unit == ARROW_DATE_TIME_TYPE_MONTH_DAY_NANO) {
+        for (i in 0..size) {
+            let place = source + (first + i) * INTERVAL_SIZE;
+            storeInterval(out + i * INTERVAL_SIZE, loadSigned32(place), loadSigned32(place + 4),
+                load64(place + 8) / 1000);
+        }
+    } else if (unit == ARROW_DATE_TIME_TYPE_NANOSECONDS) {
+        for (i in 0..size) {
+            storeInterval(out + i * INTERVAL_SIZE, 0, 0, load64(source + (first + i) * 8) / 1000);
+        }
+    } else {
+        let factor = match (unit) {
+            ARROW_DATE_TIME_TYPE_SECONDS => 1000000,
+            ARROW_DATE_TIME_TYPE_DAYS => 1000,
+            ARROW_DATE_TIME_TYPE_MILLISECONDS => 1000,
+            ARROW_DATE_TIME_TYPE_MICROSECONDS => 1,
+            _ => throw NotImplementedException("Unsupported precision for Interval/Duration Type ")
+        };
+        for (i in 0..size) {
+            let value = load64(source + (first + i) * 8);
+            if (multiplyOverflows(value, factor)) {
+                throw ConversionException("Could not convert Interval to Microsecond");
+            }
+            storeInterval(out + i * INTERVAL_SIZE, 0, 0, value * factor);
+        }
+    }
+}
+
+# ---- numbers
+
+## ConvertDecimal
+func readDecimals(vector: Vector, array: ArrowArray, state: ArrowArrayScanState, first: int, size: int,
+    arrowType: ArrowType) {
+    let bits = arrowType.decimalInfo().bitWidth;
+    let width = match (bits) {
+        DECIMAL_BIT_WIDTH_DECIMAL_32 => 4,
+        DECIMAL_BIT_WIDTH_DECIMAL_64 => 8,
+        DECIMAL_BIT_WIDTH_DECIMAL_128 => 16,
+        _ => throw NotImplementedException("Unsupported precision for Arrow Decimal Type.")
+    };
+    let own = physicalTypeSize(vector.valueType.internalType());
+    if (own == width) {
+        pointInto(vector, array, state, first);
+        return;
+    }
+    let source = bufferOf(array, 1) + first * width;
+    let out = vector.data;
+    for (i in 0..size) {
+        if (not flatIsNull(vector, i)) {
+            let value = loadNumber(source + i * width, width);
+            if (own == 2) {
+                store16(out + i * 2, value);
+            } else if (own == 4) {
+                store32(out + i * 4, value);
+            } else if (own == 8) {
+                store64(out + i * 8, value);
+            } else {
+                store64(out + i * 16, value);
+                store64(out + i * 16 + 8, if (value < 0) { -1 } else { 0 });
+            }
+        }
+    }
+}
+
+func readBooleans(vector: Vector, array: ArrowArray, first: int, size: int) {
+    let source = bufferOf(array, 1);
+    for (i in 0..size) {
+        let bit = first + i;
+        store8(vector.data + i, (load8(source + (bit >> 3)) >> (bit & 7)) & 1);
+    }
+}
+
+## Whether the values are the same bytes in both.
+func isDirect(id: int): bool {
+    return match (id) {
+        LOGICAL_TYPE_ID_TINYINT => true,
+        LOGICAL_TYPE_ID_SMALLINT => true,
+        LOGICAL_TYPE_ID_INTEGER => true,
+        LOGICAL_TYPE_ID_FLOAT => true,
+        LOGICAL_TYPE_ID_DOUBLE => true,
+        LOGICAL_TYPE_ID_UTINYINT => true,
+        LOGICAL_TYPE_ID_USMALLINT => true,
+        LOGICAL_TYPE_ID_UINTEGER => true,
+        LOGICAL_TYPE_ID_UBIGINT => true,
+        LOGICAL_TYPE_ID_BIGINT => true,
+        LOGICAL_TYPE_ID_HUGEINT => true,
+        LOGICAL_TYPE_ID_UHUGEINT => true,
+        LOGICAL_TYPE_ID_TIMESTAMP => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_SEC => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_MS => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_NS => true,
+        LOGICAL_TYPE_ID_TIME_TZ => true,
+        _ => false
+    };
+}
+
+# ---- columns
+
+## A column of any physical type.
+func readAny(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?, parentOffset: int) {
+    let kind = arrowType.physicalType();
+    if (kind == ARROW_ARRAY_PHYSICAL_TYPE_DICTIONARY_ENCODED) {
+        readDictionary(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset);
+    } else if (kind == ARROW_ARRAY_PHYSICAL_TYPE_RUN_END_ENCODED) {
+        readRuns(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+    } else {
+        readPlain(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset);
+    }
+}
+
+## The values of an extension type that are converted: arrow_to_duckdb.
+func readExtension(extension: ArrowTypeExtensionData, vector: Vector, array: ArrowArray, chunkOffset: int,
+    state: ArrowArrayScanState, size: int, arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?,
+    parentOffset: int): bool {
+    match (extension.casts) {
+        Some(casts) => {
+            let room = if (size < STANDARD_VECTOR_SIZE) { STANDARD_VECTOR_SIZE } else { size };
+            let source = Vector(extension.internalType, true, false, room);
+            safe {
+                source.validity.resize(room);
+            }
+            addNulls(source, vector.validity, size);
+            readPlain(source, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset, true);
+            casts.toDuckDB(state.context, source, vector, size);
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+## ColumnArrowToDuckDB, once the validity of the vector is set.
+func readPlain(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?, parentOffset: int,
+    ignoresExtensions: bool = false) {
+    if (not ignoresExtensions) {
+        match (arrowType.extension) {
+            Some(extension) => {
+                if (readExtension(extension, vector, array, chunkOffset, state, size, arrowType, nestedOffset,
+                    parentMask, parentOffset)) {
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+    let id = vector.valueType.id;
+    let first = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    if (isDirect(id)) {
+        pointInto(vector, array, state, first);
+        return;
+    }
+    match (id) {
+        LOGICAL_TYPE_ID_SQLNULL => { vector.referenceValue(nullValue(vector.valueType)); }
+        LOGICAL_TYPE_ID_BOOLEAN => { readBooleans(vector, array, first, size); }
+        LOGICAL_TYPE_ID_UUID => {
+            let source = bufferOf(array, 1) + first * 16;
+            for (i in 0..size) {
+                if (not flatIsNull(vector, i)) {
+                    uuidOfBlob(source + i * 16, vector.data + i * 16);
+                }
+            }
+        }
+        LOGICAL_TYPE_ID_BLOB => {
+            readArrowTexts(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+        }
+        LOGICAL_TYPE_ID_BIT => {
+            readArrowTexts(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+        }
+        LOGICAL_TYPE_ID_BIGNUM => {
+            readArrowTexts(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+        }
+        LOGICAL_TYPE_ID_VARCHAR => {
+            readArrowTexts(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+        }
+        LOGICAL_TYPE_ID_DATE => { readDates(vector, array, state, first, size, arrowType); }
+        LOGICAL_TYPE_ID_TIME => { readTimes(vector, array, state, first, size, arrowType); }
+        LOGICAL_TYPE_ID_TIME_NS => { readTimes(vector, array, state, first, size, arrowType); }
+        LOGICAL_TYPE_ID_TIMESTAMP_TZ => { readTimes(vector, array, state, first, size, arrowType); }
+        LOGICAL_TYPE_ID_INTERVAL => { readIntervals(vector, array, first, size, arrowType); }
+        LOGICAL_TYPE_ID_DECIMAL => { readDecimals(vector, array, state, first, size, arrowType); }
+        LOGICAL_TYPE_ID_LIST => {
+            readList(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset);
+        }
+        LOGICAL_TYPE_ID_MAP => {
+            readList(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset);
+            verifyMap(vector, size);
+        }
+        LOGICAL_TYPE_ID_ARRAY => {
+            readFixedLists(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentMask, parentOffset);
+        }
+        LOGICAL_TYPE_ID_STRUCT => { readStruct(vector, array, chunkOffset, state, size, arrowType, nestedOffset); }
+        LOGICAL_TYPE_ID_UNION => {
+            readUnion(vector, array, chunkOffset, state, size, arrowType, nestedOffset, parentOffset);
+        }
+        _ => {
+            throw NotImplementedException("Unsupported type for arrow conversion: " + vector.valueType.toString());
+        }
+    }
+}
+
+func readStruct(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int) {
+    let info = arrowType.structInfo();
+    for (i in 0..array.children.length()) {
+        let child = structChild(vector, i);
+        let childArray = array.children[i];
+        setValidity(child, childArray, chunkOffset, size, array.offset, nestedOffset);
+        addNulls(child, vector.validity, size);
+        let childState = state.child(i);
+        readAny(child, childArray, chunkOffset, childState, size, info.children[i], nestedOffset,
+            Some(vector.validity), array.offset);
+    }
+}
+
+func readUnion(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentOffset: int) {
+    let info = arrowType.structInfo();
+    let known = structInfo(vector.valueType);
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (i in 1..known.childTypes.length()) {
+        names.push(known.childNames[i]);
+        types.push(known.childTypes[i]);
+    }
+    # older versions of Arrow have a buffer for the validity here
+    let tags = bufferOf(array, if (array.buffers.length() == 1) { 0 } else { 1 })
+        + effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    var members: list[Vector] = [];
+    for (i in 0..array.children.length()) {
+        let member = Vector(types[i], true, false, size);
+        let childArray = array.children[i];
+        let childState = state.child(i);
+        let childType = info.children[i];
+        setValidity(member, childArray, chunkOffset, size, parentOffset, nestedOffset);
+        # as upstream, only plain members of a union in a list are read from the right place
+        if (childType.physicalType() == ARROW_ARRAY_PHYSICAL_TYPE_DICTIONARY_ENCODED
+            or childType.physicalType() == ARROW_ARRAY_PHYSICAL_TYPE_RUN_END_ENCODED) {
+            readAny(member, childArray, chunkOffset, childState, size, childType, -1, None, 0);
+        } else {
+            readPlain(member, childArray, chunkOffset, childState, size, childType, nestedOffset,
+                Some(vector.validity), 0);
+        }
+        members.push(member);
+    }
+    for (i in 0..size) {
+        let tag = load8(tags + i);
+        if (tag >= members.length()) {
+            throw InvalidInputException("Arrow union tag out of range: " + tag.to_string());
+        }
+        let member = members[tag];
+        let value = member.getValue(i);
+        if (value.isNull) {
+            vector.setValue(i, nullValue(vector.valueType));
+        } else {
+            let tagged = unionValue(names, types, tag, value);
+            vector.setValue(i, tagged);
+        }
+    }
+}
+
+# ---- runs
+
+## Whether FlattenRunEndsSwitch has the type.
+func canRepeat(physical: int): bool {
+    return match (physical) {
+        PHYSICAL_TYPE_INT8 => true,
+        PHYSICAL_TYPE_INT16 => true,
+        PHYSICAL_TYPE_INT32 => true,
+        PHYSICAL_TYPE_INT64 => true,
+        PHYSICAL_TYPE_INT128 => true,
+        PHYSICAL_TYPE_UINT8 => true,
+        PHYSICAL_TYPE_UINT16 => true,
+        PHYSICAL_TYPE_UINT32 => true,
+        PHYSICAL_TYPE_UINT64 => true,
+        PHYSICAL_TYPE_BOOL => true,
+        PHYSICAL_TYPE_FLOAT => true,
+        PHYSICAL_TYPE_DOUBLE => true,
+        PHYSICAL_TYPE_INTERVAL => true,
+        PHYSICAL_TYPE_VARCHAR => true,
+        _ => false
+    };
+}
+
+func runEndAt(ends: UnifiedVectorFormat, width: int, run: int): int {
+    let place = ends.data + ends.index(run) * width;
+    return if (width == 2) { loadSigned16(place) } else { loadNumber(place, width) };
+}
+
+## FindRunIndex: the run that has the row.
+func runOfRow(ends: UnifiedVectorFormat, width: int, count: int, row: int): int {
+    var begin = 0;
+    var end = count;
+    while (begin < end) {
+        let middle = (begin + end) / 2;
+        if (row >= runEndAt(ends, width, middle)) {
+            begin = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    return begin;
+}
+
+## FlattenRunEnds: the `count` rows from `first` on.
+safe func repeatRuns(result: Vector, runEnds: Vector, values: Vector, runs: int, first: int, count: int, width: int) {
+    let own = result;
+    let ends = runEnds.toUnifiedFormat(runs);
+    let format = values.toUnifiedFormat(runs);
+    let size = physicalTypeSize(values.valueType.internalType());
+    let allValid = format.validity.allValid();
+    var run = runOfRow(ends, width, runs, first);
+    var done = 0;
+    while (run < runs and done < count) {
+        let source = format.data + format.index(run) * size;
+        let left = runEndAt(ends, width, run) - (first + done);
+        let taken = if (left < count - done) { left } else { count - done };
+        if (allValid or format.isValid(run)) {
+            for (i in 0..taken) {
+                copyMemory(own.data + (done + i) * size, source, size);
+                if (not allValid) {
+                    own.validity.setValid(done + i);
+                }
+            }
+        } else {
+            for (i in 0..taken) {
+                own.validity.setInvalid(done + i);
+            }
+        }
+        done = done + taken;
+        run = run + 1;
+    }
+}
+
+## ColumnArrowToDuckDBRunEndEncoded
+func readRuns(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentOffset: int) {
+    let info = arrowType.structInfo();
+    let endType = info.children[0].duckType();
+    let runs = array.children[0].length;
+    if (state.runEnds.is_none()) {
+        let ends = Vector(endType, true, false, runs);
+        let values = Vector(info.children[1].duckType(), true, false, runs);
+        let endArray = array.children[0];
+        let valueArray = array.children[1];
+        readPlain(ends, endArray, chunkOffset, state, runs, info.children[0], -1, None, 0);
+        setValidity(values, valueArray, chunkOffset, runs, parentOffset, nestedOffset);
+        readPlain(values, valueArray, chunkOffset, state, runs, info.children[1], -1, None, 0);
+        state.setRuns(ends, values);
+    }
+    let runEnds = state.runEnds!;
+    let runValues = state.runValues!;
+    let physicalEnd = endType.internalType();
+    if (physicalEnd != PHYSICAL_TYPE_INT16 and physicalEnd != PHYSICAL_TYPE_INT32
+        and physicalEnd != PHYSICAL_TYPE_INT64) {
+        throw NotImplementedException("Type '" + physicalTypeToString(physicalEnd)
+            + "' not implemented for RunEndEncoding");
+    }
+    let physical = runValues.valueType.internalType();
+    if (not canRepeat(physical)) {
+        throw NotImplementedException("RunEndEncoded value type '" + physicalTypeToString(physical)
+            + "' not supported yet");
+    }
+    if (physical == PHYSICAL_TYPE_VARCHAR) {
+        match (runValues.auxiliary) {
+            Some(texts) => { vector.setAuxiliary(texts); }
+            None => {}
+        }
+    }
+    let first = effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    repeatRuns(vector, runEnds, runValues, runs, first, size, physicalTypeSize(physicalEnd));
+}
+
+# ---- dictionaries
+
+## CanContainNull
+func canContainNull(array: ArrowArray, parentMask: ValidityMask?): bool {
+    if (array.nullCount > 0) {
+        return true;
+    }
+    match (parentMask) {
+        Some(mask) => { return not mask.allValid(); }
+        None => { return false; }
+    }
+}
+
+## The place in the dictionary that a row has.
+func indexAt(place: int, id: int): int {
+    return match (id) {
+        LOGICAL_TYPE_ID_UTINYINT => load8(place),
+        LOGICAL_TYPE_ID_TINYINT => loadSigned8(place),
+        LOGICAL_TYPE_ID_USMALLINT => load16(place),
+        LOGICAL_TYPE_ID_SMALLINT => loadSigned16(place),
+        LOGICAL_TYPE_ID_UINTEGER => load32(place),
+        LOGICAL_TYPE_ID_INTEGER => loadSigned32(place),
+        LOGICAL_TYPE_ID_UBIGINT => load64(place),
+        LOGICAL_TYPE_ID_BIGINT => load64(place),
+        _ => -1
+    };
+}
+
+func isIndexType(id: int): bool {
+    return id == LOGICAL_TYPE_ID_UTINYINT or id == LOGICAL_TYPE_ID_TINYINT or id == LOGICAL_TYPE_ID_USMALLINT
+        or id == LOGICAL_TYPE_ID_SMALLINT or id == LOGICAL_TYPE_ID_UINTEGER or id == LOGICAL_TYPE_ID_INTEGER
+        or id == LOGICAL_TYPE_ID_UBIGINT or id == LOGICAL_TYPE_ID_BIGINT;
+}
+
+## SetSelectionVector: with a mask, what is NULL gets the last value of the dictionary, which is NULL.
+func selectionOf(indexes: int, indexType: LogicalType, size: int, mask: ValidityMask?, last: int): SelectionVector {
+    let id = indexType.id;
+    if (not isIndexType(id)) {
+        let message = "(Arrow) Unsupported type for selection vectors " + indexType.toString();
+        if (mask.is_some()) {
+            throw NotImplementedException(message);
+        }
+        throw ConversionException(message);
+    }
+    if (last > LARGEST_INDEX) {
+        throw ConversionException("DuckDB only supports indices that fit on an uint32");
+    }
+    let sel = selectionWithRoom(size);
+    let width = physicalTypeSize(indexType.internalType());
+    match (mask) {
+        Some(valid) => {
+            for (i in 0..size) {
+                sel.set(i, if (valid.rowIsValid(i)) { indexAt(indexes + i * width, id) } else { last });
+            }
+        }
+        None => {
+            for (i in 0..size) {
+                sel.set(i, indexAt(indexes + i * width, id));
+            }
+        }
+    }
+    return sel;
+}
+
+## The values of a dictionary and a NULL after them.
+func readDictionaryValues(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState,
+    arrowType: ArrowType, hasNulls: bool): Vector {
+    let length = array.length;
+    let values = Vector(vector.valueType, true, false, length + 1);
+    setValidity(values, array, chunkOffset, length, 0, 0, hasNulls);
+    if (not hasNulls) {
+        safe {
+            values.validity.resize(length + 1);
+        }
+    }
+    setRangeNull(values, length, 1);
+    readAny(values, array, chunkOffset, state, length, arrowType, -1, None, 0);
+    state.setDictionary(values, array);
+    return values;
+}
+
+## ColumnArrowToDuckDBDictionary
+func readDictionary(vector: Vector, array: ArrowArray, chunkOffset: int, state: ArrowArrayScanState, size: int,
+    arrowType: ArrowType, nestedOffset: int, parentMask: ValidityMask?, parentOffset: int) {
+    let hasNulls = canContainNull(array, parentMask);
+    let dictionary = array.dictionary!;
+    var known = state.dictionaryOf(dictionary);
+    if (known.is_none()) {
+        let made = readDictionaryValues(vector, dictionary, chunkOffset, state, arrowType.dictionary!, hasNulls);
+        known = Some(made);
+    }
+    let values: Vector = known!;
+    let indexType = arrowType.duckType();
+    let indexes = bufferOf(array, 1) + physicalTypeSize(indexType.internalType())
+        * effectiveOffset(array, parentOffset, chunkOffset, nestedOffset);
+    var mask: ValidityMask? = None;
+    if (hasNulls) {
+        mask = Some(indexValidity(array, chunkOffset, size, parentMask, parentOffset));
+    }
+    let sel = selectionOf(indexes, indexType, size, mask, dictionary.length);
+    vector.reference(values);
+    vector.slice(sel, size);
+}
+
+## Which places are there. As upstream, those in a list are looked up as if they were not in one.
+safe func indexValidity(array: ArrowArray, chunkOffset: int, size: int, parentMask: ValidityMask?,
+    parentOffset: int): ValidityMask {
+    let out = ValidityMask(if (size < STANDARD_VECTOR_SIZE) { STANDARD_VECTOR_SIZE } else { size });
+    readValidity(out, array, chunkOffset, size, parentOffset, -1, false);
+    match (parentMask) {
+        Some(parent) => {
+            if (not parent.allValid()) {
+                for (i in 0..size) {
+                    if (not parent.rowIsValid(i)) {
+                        out.setInvalid(i);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# ---- chunks
+
+## ArrowTableFunction::ArrowToDuckDB. `isProjected`: the array has only the columns that are read, in their order.
+## `rowIdColumn` is the column of the array that has the row numbers, if one does.
+pub func arrowToDuckDB(state: ArrowScanLocalState, columns: list[ArrowType], output: DataChunk,
+    isProjected: bool = true, rowIdColumn: int = COLUMN_IDENTIFIER_ROW_ID) {
+    let parent = state.chunk;
+    for (i in 0..output.columnCount()) {
+        var column = if (state.columnIds.length() == 0) { i } else { state.columnIds[i] };
+        var place = if (isProjected) { i } else { column };
+        if (rowIdColumn != COLUMN_IDENTIFIER_ROW_ID) {
+            if (column == COLUMN_IDENTIFIER_ROW_ID) {
+                place = rowIdColumn;
+            } else if (column >= rowIdColumn) {
+                column = column + 1;
+                place = place + 1;
+            }
+        }
+        if (rowIdColumn != COLUMN_IDENTIFIER_ROW_ID or column != COLUMN_IDENTIFIER_ROW_ID) {
+            let array = parent.children[place];
+            if (array.isReleased) {
+                throw InvalidInputException("arrow_scan: released array passed");
+            }
+            if (array.length != parent.length) {
+                throw InvalidInputException("arrow_scan: array length mismatch");
+            }
+            let arrowType = columns[column];
+            let own = state.state(column);
+            if (own.owner.is_none()) {
+                own.setOwner(parent);
+            }
+            let vector = output.data[i];
+            if (arrowType.physicalType() != ARROW_ARRAY_PHYSICAL_TYPE_DICTIONARY_ENCODED
+                and arrowType.physicalType() != ARROW_ARRAY_PHYSICAL_TYPE_RUN_END_ENCODED) {
+                setValidity(vector, array, state.chunkOffset, output.count, parent.offset, -1);
+            }
+            readAny(vector, array, state.chunkOffset, own, output.count, arrowType, -1, None, 0);
+        }
+    }
+}

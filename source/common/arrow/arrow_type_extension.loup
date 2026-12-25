@@ -1,0 +1,472 @@
+@mode(host.dual)
+
+# The types of DuckDB that Arrow only knows as extension types, and the types that extensions add to these.
+# Upstream: src/common/arrow/arrow_type_extension.cpp, src/include/duckdb/common/arrow/arrow_type_extension.hpp
+# (ArrowTypeExtension, ArrowTypeExtensionSet and what DBConfig has of it), and
+# ArrowTypeExtensionData::GetExtensionTypes of src/function/table/arrow/arrow_duck_schema.cpp.
+# A database keeps the set in its extension callbacks (main/extension_callback_manager.loup).
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.coordinate_systems import (crsOf, tryConvertCrs, tryIdentifyCrs);
+from common.arrow.arrow import (ArrowSchema);
+from common.arrow.schema_metadata import (ARROW_EXTENSION_NAME, ARROW_EXTENSION_NON_CANONICAL, ARROW_METADATA_KEY,
+    ArrowExtensionMetadata, ArrowSchemaMetadata, canonicalMetadata, vendorMetadata);
+from common.engine_enums import (ARROW_FORMAT_VERSION_V1_4, ARROW_OFFSET_SIZE_LARGE, ARROW_VARIABLE_SIZE_TYPE_NORMAL,
+    ARROW_VARIABLE_SIZE_TYPE_SUPER_SIZE, ARROW_VARIABLE_SIZE_TYPE_VIEW);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGNUM, LOGICAL_TYPE_ID_BIT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_TIME_TZ,
+    LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UUID);
+from common.exception import (InternalException, InvalidInputException, NotImplementedException,
+    SerializationException);
+from common.types.geometry import (BlobWriter, geometryFromWkb);
+from common.types.geometry_crs import (CRS_AUTH_CODE, CRS_PROJJSON, CRS_SRID, CRS_WKT2_2019);
+from common.types.logical_type import (GeoTypeInfo, jsonType, LogicalType);
+from common.types.string_type import (bytesOfText, STRING_SIZE, stringData, stringSize);
+from common.types.vector import (addString, flatSetNull, Vector);
+from function.table.arrow.arrow_type_info import (ArrowExtensionCasts, ArrowStringInfo, ArrowType,
+    ArrowTypeExtensionData, ArrowTypeInfo);
+from function.table.arrow.arrow_type_format import (typeOfFormat);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.yyjson.json_builder import (buildCopy, buildObject, buildString, objectAdd);
+from lib.yyjson.json_reader import (JsonMemory);
+from lib.yyjson.json_tags import (JSON_READ_ALL);
+from lib.yyjson.json_value import (jsonIsObject, jsonIsText, jsonLength, jsonMember, jsonTextAt);
+from lib.yyjson.json_writer import (jsonValueText, writeBuiltJson);
+from main.extension_callback_base import (ArrowExtensionsBase);
+from os.memory import (load8, loadString, store8);
+from platform.thread import (Lock);
+
+## ArrowTypeExtension: how a type is written into a schema and read from one. The ones that need more than a format
+## are subclasses.
+pub class ArrowTypeExtension {
+    ## GetInfo
+    pub let info: ArrowExtensionMetadata;
+    ## GetTypeExtension
+    pub let data: ArrowTypeExtensionData;
+
+    pub func constructor(info: ArrowExtensionMetadata, data: ArrowTypeExtensionData) {
+        this.info = info;
+        this.data = data;
+    }
+
+    pub func duckdbType(): LogicalType { return this.data.duckdbType; }
+
+    ## GetType
+    pub func arrowType(context: ClientContextBase, schema: ArrowSchema): ArrowType {
+        return ArrowType(this.data.duckdbType);
+    }
+
+    ## PopulateArrowSchema
+    pub func populateSchema(schema: ArrowSchema, valueType: LogicalType, context: ClientContextBase): void {
+        schema.setFormat(this.info.arrowFormat);
+        let metadata = this.metadata();
+        schema.setMetadata(metadata);
+    }
+
+    func metadata(): ArrowSchemaMetadata {
+        if (this.info.isCanonical()) {
+            return canonicalMetadata(this.info.extensionName);
+        }
+        return vendorMetadata(this.info.typeName, this.info.vendorName);
+    }
+}
+
+## The information of a text or of bytes with the format "u" or "z", "U" or "Z", "vu" or "vz"; None for another format.
+func variableSizeInfo(format: string, letter: string, large: string): ArrowTypeInfo? {
+    if (format == letter) {
+        return Some(ArrowStringInfo(ARROW_VARIABLE_SIZE_TYPE_NORMAL));
+    }
+    if (format == large) {
+        return Some(ArrowStringInfo(ARROW_VARIABLE_SIZE_TYPE_SUPER_SIZE));
+    }
+    if (format == "v" + letter) {
+        return Some(ArrowStringInfo(ARROW_VARIABLE_SIZE_TYPE_VIEW));
+    }
+    return None;
+}
+
+## The format for bytes.
+func blobFormat(context: ClientContextBase): string {
+    let options = context.clientProperties();
+    if (options.arrowOutputVersion >= ARROW_FORMAT_VERSION_V1_4) {
+        return "vz";
+    }
+    return if (options.arrowOffsetSize == ARROW_OFFSET_SIZE_LARGE) { "Z" } else { "z" };
+}
+
+## ArrowBit and ArrowBignum: bytes that only DuckDB can read.
+class ArrowBytesExtension : ArrowTypeExtension {
+    ## How errors call the type.
+    let shown: string;
+
+    pub func constructor(info: ArrowExtensionMetadata, data: ArrowTypeExtensionData, shown: string) {
+        super(info, data);
+        this.shown = shown;
+    }
+
+    pub override func arrowType(context: ClientContextBase, schema: ArrowSchema): ArrowType {
+        let info = variableSizeInfo(schema.format, "z", "Z");
+        if (info.is_none()) {
+            throw InvalidInputException("Arrow extension type \"" + schema.format + "\" not supported for "
+                + this.shown);
+        }
+        return ArrowType(this.data.duckdbType, info);
+    }
+
+    pub override func populateSchema(schema: ArrowSchema, valueType: LogicalType, context: ClientContextBase): void {
+        let metadata = this.metadata();
+        schema.setMetadata(metadata);
+        schema.setFormat(blobFormat(context));
+    }
+}
+
+class ArrowJsonExtension : ArrowTypeExtension {
+    pub func constructor(info: ArrowExtensionMetadata, data: ArrowTypeExtensionData) { super(info, data); }
+
+    pub override func arrowType(context: ClientContextBase, schema: ArrowSchema): ArrowType {
+        let info = variableSizeInfo(schema.format, "u", "U");
+        if (info.is_none()) {
+            throw InvalidInputException("Arrow extension type \"" + schema.format + "\" not supported for arrow.json");
+        }
+        return ArrowType(jsonType(), info);
+    }
+
+    pub override func populateSchema(schema: ArrowSchema, valueType: LogicalType, context: ClientContextBase): void {
+        let metadata = this.metadata();
+        schema.setMetadata(metadata);
+        let options = context.clientProperties();
+        if (options.produceArrowStringView and options.arrowOutputVersion >= ARROW_FORMAT_VERSION_V1_4) {
+            schema.setFormat("vu");
+        } else {
+            schema.setFormat(if (options.arrowOffsetSize == ARROW_OFFSET_SIZE_LARGE) { "U" } else { "u" });
+        }
+    }
+}
+
+## ArrowBool8: a BOOLEAN of a byte.
+class ArrowBool8Casts : ArrowExtensionCasts {
+    pub func constructor() { super(); }
+
+    pub override func toDuckDB(context: ClientContextBase, source: Vector, result: Vector, count: int): void {
+        for (i in 0..count) {
+            store8(result.data + i, if (load8(source.data + i) != 0) { 1 } else { 0 });
+        }
+    }
+
+    pub override func toArrow(context: ClientContextBase, source: Vector, result: Vector, count: int): void {
+        let view = source.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (view.isValid(i)) {
+                store8(result.data + i, load8(view.data + view.index(i)));
+            } else {
+                flatSetNull(result, i);
+            }
+        }
+    }
+}
+
+# ---- geometries
+
+class ArrowGeometryCasts : ArrowExtensionCasts {
+    pub func constructor() { super(); }
+
+    ## Geometry::FromBinary
+    pub override func toDuckDB(context: ClientContextBase, source: Vector, result: Vector, count: int): void {
+        let view = source.toUnifiedFormat(count);
+        for (i in 0..count) {
+            if (view.isValid(i)) {
+                let text = view.data + view.index(i) * STRING_SIZE;
+                let writer = BlobWriter();
+                geometryFromWkb(stringData(text), stringSize(text), writer, true);
+                addString(result, result.data + i * STRING_SIZE, writer.address, writer.size);
+            } else {
+                flatSetNull(result, i);
+            }
+        }
+    }
+
+    ## Geometry::ToBinary
+    pub override func toArrow(context: ClientContextBase, source: Vector, result: Vector, count: int): void {
+        result.reinterpret(source);
+    }
+}
+
+class ArrowGeometryExtension : ArrowTypeExtension {
+    pub func constructor(info: ArrowExtensionMetadata, data: ArrowTypeExtensionData) { super(info, data); }
+
+    pub override func arrowType(context: ClientContextBase, schema: ArrowSchema): ArrowType {
+        var text = "";
+        match (schema.metadata) {
+            Some(metadata) => { text = metadata.option(ARROW_METADATA_KEY); }
+            None => {}
+        }
+        var system: GeoTypeInfo? = None;
+        if (text != "") {
+            system = systemOfMetadata(context, text);
+        }
+        let valueType = match (system) {
+            Some(found) => LogicalType(LOGICAL_TYPE_ID_GEOMETRY, Some(found)),
+            None => LogicalType(LOGICAL_TYPE_ID_GEOMETRY)
+        };
+        let info = variableSizeInfo(schema.format, "z", "Z");
+        if (info.is_none()) {
+            throw InvalidInputException("Arrow extension type \"" + schema.format
+                + "\" not supported for geoarrow.wkb");
+        }
+        return ArrowType(valueType, info);
+    }
+
+    pub override func populateSchema(schema: ArrowSchema, valueType: LogicalType, context: ClientContextBase): void {
+        let metadata = ArrowSchemaMetadata();
+        metadata.addOption(ARROW_EXTENSION_NAME, "geoarrow.wkb");
+        let memory = JsonMemory();
+        let root = buildObject(memory);
+        match (crsOf(valueType)) {
+            Some(crs) => { writeSystem(memory, root, crs, context); }
+            None => {}
+        }
+        let json = TextBuffer();
+        writeBuiltJson(root, json);
+        let text = json.toString();
+        metadata.addOption(ARROW_METADATA_KEY, text);
+        schema.setMetadata(metadata);
+        schema.setFormat(blobFormat(context));
+    }
+}
+
+func memberOf(root: int, name: string): int {
+    let bytes = bytesOfText(name);
+    return jsonMember(root, bytes.address, bytes.size);
+}
+
+## The coordinate system that the metadata of GeoArrow names.
+func systemOfMetadata(context: ClientContextBase, text: string): GeoTypeInfo? {
+    let memory = JsonMemory();
+    let bytes = bytesOfText(text);
+    let root = memory.read(bytes.address, bytes.size, JSON_READ_ALL);
+    if (root == 0) {
+        throw SerializationException("Invalid JSON in GeoArrow metadata");
+    }
+    if (not jsonIsObject(root)) {
+        throw SerializationException("Invalid GeoArrow metadata: not a JSON object");
+    }
+    let edges = memberOf(root, "edges");
+    if (jsonIsText(edges) and loadString(jsonTextAt(edges), jsonLength(edges)) != "planar") {
+        throw NotImplementedException("Can't import non-planar edges");
+    }
+    let crs = memberOf(root, "crs");
+    if (jsonIsText(crs)) {
+        return tryIdentifyCrs(context, loadString(jsonTextAt(crs), jsonLength(crs)));
+    }
+    if (jsonIsObject(crs)) {
+        let written = jsonValueText(crs);
+        return tryIdentifyCrs(context, written);
+    }
+    return None;
+}
+
+func addMember(memory: JsonMemory, root: int, name: string, value: int) {
+    let key = buildString(memory, name);
+    objectAdd(root, key, value);
+}
+
+## WriteCRS
+func writeSystem(memory: JsonMemory, root: int, crs: GeoTypeInfo, context: ClientContextBase) {
+    var shown = crs;
+    for (target in [CRS_PROJJSON, CRS_WKT2_2019, CRS_AUTH_CODE, CRS_SRID]) {
+        let converted = tryConvertCrs(context, crs, target);
+        if (converted.is_some()) {
+            shown = converted!;
+            break;
+        }
+    }
+    var kind = "";
+    if (shown.crsType == CRS_PROJJSON) {
+        let reader = JsonMemory();
+        let bytes = bytesOfText(shown.definition);
+        let value = reader.read(bytes.address, bytes.size, JSON_READ_ALL);
+        if (value == 0) {
+            throw SerializationException("Could not parse PROJJSON CRS for GeoArrow metadata");
+        }
+        addMember(memory, root, "crs_type", buildString(memory, "projjson"));
+        addMember(memory, root, "crs", buildCopy(memory, value));
+        return;
+    }
+    if (shown.crsType == CRS_AUTH_CODE) {
+        kind = "authority_code";
+    } else if (shown.crsType == CRS_SRID) {
+        kind = "srid";
+    } else if (shown.crsType == CRS_WKT2_2019) {
+        kind = "wkt2:2019";
+    } else {
+        throw SerializationException("Could not serialize CRS of type " + crs.crsType.to_string()
+            + " for GeoArrow metadata");
+    }
+    addMember(memory, root, "crs_type", buildString(memory, kind));
+    addMember(memory, root, "crs", buildString(memory, shown.definition));
+}
+
+# ---- the set
+
+## TypeInfo, and the extensions for it in the order in which they were registered.
+class ExtensionsOfType {
+    pub let alias: string;
+    pub let typeId: int;
+    pub let first: int;
+
+    pub func constructor(alias: string, typeId: int, first: int) {
+        this.alias = alias;
+        this.typeId = typeId;
+        this.first = first;
+    }
+}
+
+pub class ArrowTypeExtensionSet : ArrowExtensionsBase {
+    let lock: Lock;
+    var extensions: list[ArrowTypeExtension] = [];
+    var byType: list[ExtensionsOfType] = [];
+
+    ## Initialize: with the ones that DuckDB itself has.
+    pub func constructor() {
+        super();
+        this.lock = Lock();
+        for (extension in builtInExtensionTypes()) {
+            let place = this.extensions.length();
+            this.extensions.push(extension);
+            let valueType = extension.duckdbType();
+            this.byType.push(ExtensionsOfType(valueType.alias(), valueType.id, place));
+        }
+    }
+
+    ## The place of the extension, or -1.
+    func placeOf(info: ArrowExtensionMetadata): int {
+        for (i in 0..this.extensions.length()) {
+            let known = this.extensions[i];
+            if (known.info.equals(info)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    func placeOfType(alias: string, typeId: int): int {
+        for (entry in this.byType) {
+            if (entry.typeId == typeId and entry.alias == alias) {
+                return entry.first;
+            }
+        }
+        return -1;
+    }
+
+    ## DBConfig::RegisterArrowExtension
+    pub safe func register(extension: ArrowTypeExtension) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.placeOf(extension.info) >= 0) {
+                throw NotImplementedException("Arrow Extension with configuration " + extension.info.toString()
+                    + " is already registered");
+            }
+            let place = me.extensions.length();
+            me.extensions.push(extension);
+            let valueType = extension.duckdbType();
+            me.byType.push(ExtensionsOfType(valueType.alias(), valueType.id, place));
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## DBConfig::HasArrowExtension and GetArrowExtension, for what a schema says.
+    pub func find(info: ArrowExtensionMetadata): ArrowTypeExtension? {
+        this.lock.acquire();
+        let place = this.placeOf(info);
+        let found = if (place < 0) { None } else { Some(this.extensions[place]) };
+        this.lock.release();
+        return found;
+    }
+
+    ## GetArrowExtensionInternal, for one that is not registered: its values are what the format says.
+    pub func findOrMake(info: ArrowExtensionMetadata): ArrowTypeExtension {
+        match (this.find(info)) {
+            Some(known) => { return known; }
+            None => {}
+        }
+        let made = typeOfFormat(info.arrowFormat);
+        if (made.is_none()) {
+            throw InternalException("Attempted to dereference unique_ptr that is NULL!");
+        }
+        let plain: ArrowType = made!;
+        let data = ArrowTypeExtensionData(plain.duckType());
+        return ArrowTypeExtension(info, data);
+    }
+
+    ## The same for a type of DuckDB: by its name and what it is, else by its name alone.
+    pub func findForType(valueType: LogicalType): ArrowTypeExtension? {
+        this.lock.acquire();
+        let alias = valueType.alias();
+        var place = this.placeOfType(alias, valueType.id);
+        if (place < 0) {
+            place = this.placeOfType(alias, LOGICAL_TYPE_ID_ANY);
+        }
+        let found = if (place < 0) { None } else { Some(this.extensions[place]) };
+        this.lock.release();
+        return found;
+    }
+}
+
+func plainData(typeId: int): ArrowTypeExtensionData { return ArrowTypeExtensionData(LogicalType(typeId)); }
+
+func builtInExtensionTypes(): list[ArrowTypeExtension] {
+    var out: list[ArrowTypeExtension] = [];
+    let uuid = plainData(LOGICAL_TYPE_ID_UUID);
+    out.push(ArrowTypeExtension(ArrowExtensionMetadata("arrow.uuid", "", "", "w:16"), uuid));
+    let boolCasts = ArrowBool8Casts();
+    let bool8 = ArrowTypeExtensionData(LogicalType(LOGICAL_TYPE_ID_BOOLEAN), Some(LogicalType(LOGICAL_TYPE_ID_TINYINT)),
+        Some(boolCasts));
+    out.push(ArrowTypeExtension(ArrowExtensionMetadata("arrow.bool8", "", "", "c"), bool8));
+    let hugeint = plainData(LOGICAL_TYPE_ID_HUGEINT);
+    out.push(ArrowTypeExtension(vendorType("hugeint", "w:16"), hugeint));
+    let uhugeint = plainData(LOGICAL_TYPE_ID_UHUGEINT);
+    out.push(ArrowTypeExtension(vendorType("uhugeint", "w:16"), uhugeint));
+    let timeTz = plainData(LOGICAL_TYPE_ID_TIME_TZ);
+    out.push(ArrowTypeExtension(vendorType("time_tz", "w:8"), timeTz));
+    let geometryCasts = ArrowGeometryCasts();
+    let geometry = ArrowTypeExtensionData(LogicalType(LOGICAL_TYPE_ID_GEOMETRY),
+        Some(LogicalType(LOGICAL_TYPE_ID_BLOB)), Some(geometryCasts));
+    out.push(ArrowGeometryExtension(ArrowExtensionMetadata("geoarrow.wkb"), geometry));
+    let json = ArrowTypeExtensionData(jsonType());
+    out.push(ArrowJsonExtension(ArrowExtensionMetadata("arrow.json"), json));
+    let bit = plainData(LOGICAL_TYPE_ID_BIT);
+    out.push(ArrowBytesExtension(vendorType("bit", ""), bit, "BIT type"));
+    let bignum = plainData(LOGICAL_TYPE_ID_BIGNUM);
+    out.push(ArrowBytesExtension(vendorType("bignum", ""), bignum, "Bignum"));
+    return out;
+}
+
+func vendorType(name: string, format: string): ArrowExtensionMetadata {
+    return ArrowExtensionMetadata(ARROW_EXTENSION_NON_CANONICAL, "DuckDB", name, format);
+}
+
+## DBConfig::GetConfig(context).arrow_extensions
+pub func arrowExtensionsOf(context: ClientContextBase): ArrowTypeExtensionSet {
+    match (context.extensionCallbacks()) {
+        Some(callbacks) => {
+            let any = callbacks.arrowExtensions();
+            return any as ArrowTypeExtensionSet;
+        }
+        None => { throw InternalException("This context has no extension types of Arrow"); }
+    }
+}
+
+## ArrowTypeExtensionData::GetExtensionTypes: for each type its extension type, or None.
+pub func extensionTypesOf(context: ClientContextBase, types: list[LogicalType]): list[ArrowTypeExtensionData?] {
+    let known = arrowExtensionsOf(context);
+    var out: list[ArrowTypeExtensionData?] = [];
+    for (valueType in types) {
+        match (known.findForType(valueType)) {
+            Some(extension) => { out.push(Some(extension.data)); }
+            None => { out.push(None); }
+        }
+    }
+    return out;
+}

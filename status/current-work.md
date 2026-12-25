@@ -980,3 +980,20 @@
   - about C++ lifetimes or allocators that Loup does not have: results used after their connection was destroyed,
     `test_custom_allocator.cpp`, `test_block_allocator_tls.cpp`, `test_insertion_order_preserving_map.cpp`;
   - need a repository of native extensions: `test_extension_setting_autoload.cpp`.
+
+## 2026-12-25: Arrow, and extensions loaded one by one (E27.7 to E27.14, E24.29, E24.30 in part) (cloud session)
+
+- `source/common/arrow/`: schemas, arrays and streams as objects, conversion of results (`arrow_appender.loup`), and
+  `connection.context.setResultCollector(Some(ArrowCollectors(n)))` for results that are Arrow arrays from the start.
+  `source/function/table/arrow.loup`: `arrow_scan`, with projection and filter pushdown to the producer. Extension
+  types: UUID, HUGEINT, JSON, BIT, BIGNUM, GEOMETRY, TIME_TZ, BOOL8 and those of a program. `docs/design/arrow.md` tells
+  what differs from the C interface.
+- Tests: `tests/unit/arrow/` with the schemas and buffers of the reference build. The structs of the C data interface
+  come with the C API (E27.15).
+- The extensions of the program (json, parquet, icu, tpch, tpcds, autocomplete) can be loaded one by one:
+  `database.setLoadsExtensions(false)` before opening, and then `LOAD`. A database opens with all of them unless told
+  so. The runner of upstream's tests loads those that `require` names, as upstream's.
+- Fixed from upstream's tests: ICU's calendar with negative microseconds, the time zone of each row in `strptime`,
+  TIMESTAMPTZ inside of nested values cast to text, columns without a type under the PEG parser.
+- A dropped table with a key or a foreign key gives its blocks back: two native leaks (`docs/conventions.md`: a method
+  named `add`, and a call's result compared with an object).

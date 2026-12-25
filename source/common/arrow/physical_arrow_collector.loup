@@ -1,0 +1,309 @@
+@mode(host.dual)
+
+# The sinks that gather the rows of a query as Arrow arrays.
+# Upstream: src/common/arrow/physical_arrow_collector.cpp, src/common/arrow/physical_arrow_batch_collector.cpp,
+# src/common/arrow/arrow_merge_event.cpp and their headers.
+# The tasks of the merge give their arrays to the event, which puts them into the result when all are done; upstream has
+# an empty array in the result for each of them to fill.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.arrow.arrow import (ArrowArray);
+from common.arrow.arrow_appender import (ArrowAppender);
+from common.arrow.arrow_query_result import (ArrowQueryResult);
+from common.arrow.arrow_type_extension import (extensionTypesOf);
+from common.arrow.arrow_util import (fetchArrowArray);
+from common.engine_enums import (SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT, TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.types.batched_data_collection import (BatchedDataCollection);
+from common.types.data_chunk import (DataChunk);
+from execution.operator.helper.physical_result_collector import (BatchGlobalState, PhysicalBatchCollector,
+    PhysicalResultCollector, ResultCollectorFactory);
+from execution.order_preservation import (preservesInsertionOrder, usesBatchIndex);
+from execution.physical_operator import (ExecutionContext, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorSinkInput);
+from main.chunk_scan_state import (BatchCollectionChunkScanState);
+from main.prepared_statement_data import (PreparedStatementData);
+from main.query_result import (QueryResult);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.interrupt import (InterruptState);
+from parallel.pipeline_event import (BasePipelineEvent);
+from parallel.task import (EngineTask);
+from platform.thread import (Lock);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+
+func resultWith(context: ClientContextBase, data: PreparedStatementData, batchSize: int,
+    arrays: list[ArrowArray]): ArrowQueryResult {
+    let client = context.clientProperties();
+    let out = ArrowQueryResult(data.statementType, data.properties, data.names, data.types, client, batchSize);
+    out.setArrays(arrays);
+    return out;
+}
+
+# ---- in the order in which the rows come
+
+class ArrowCollectorGlobalState : GlobalSinkState {
+    let lock: Lock;
+    pub var arrays: list[ArrowArray] = [];
+
+    pub func constructor() {
+        super();
+        this.lock = Lock();
+    }
+
+    pub safe func take(arrays: list[ArrowArray]) {
+        let me = this;
+        me.lock.acquire();
+        for (array in arrays) {
+            me.arrays.push(array);
+        }
+        me.lock.release();
+    }
+
+    pub safe func takeArrays(): list[ArrowArray] {
+        let me = this;
+        let out = me.arrays;
+        me.arrays = [];
+        return out;
+    }
+}
+
+class ArrowCollectorLocalState : LocalSinkState {
+    var appender: ArrowAppender? = None;
+    pub var finished: list[ArrowArray] = [];
+
+    pub func constructor() { super(); }
+
+    pub func openAppender(): ArrowAppender? { return this.appender; }
+
+    pub safe func setAppender(appender: ArrowAppender) { let me = this; me.appender = Some(appender); }
+
+    ## FinishArray
+    pub safe func finishArray() {
+        let me = this;
+        match (me.appender) {
+            Some(appender) => {
+                let array = appender.finish();
+                me.finished.push(array);
+            }
+            None => {}
+        }
+        me.appender = None;
+    }
+}
+
+pub class PhysicalArrowCollector : PhysicalResultCollector {
+    let isParallel: bool;
+    let batchSize: int;
+
+    pub func constructor(data: PreparedStatementData, isParallel: bool, batchSize: int) {
+        super(data);
+        this.isParallel = isParallel;
+        this.batchSize = batchSize;
+    }
+
+    pub override func parallelSink(): bool { return this.isParallel; }
+
+    pub override func sinkOrderDependent(): bool { return true; }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return ArrowCollectorGlobalState();
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return ArrowCollectorLocalState();
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let own: ArrowCollectorLocalState = input.localState as ArrowCollectorLocalState;
+        let size = this.batchSize;
+        let count = chunk.count;
+        var done = 0;
+        while (done < count) {
+            let left = count - done;
+            if (own.openAppender().is_none()) {
+                let client = context.client;
+                let options = client.clientProperties();
+                let extensions = extensionTypesOf(client, this.types);
+                let made = ArrowAppender(this.types, if (left < size) { left } else { size }, options, client,
+                    extensions);
+                own.setAppender(made);
+            }
+            let appender: ArrowAppender = own.openAppender()!;
+            let room = size - appender.count();
+            let taken = if (left < room) { left } else { room };
+            appender.append(chunk, done, done + taken, count);
+            done = done + taken;
+            if (appender.count() >= size) {
+                own.finishArray();
+            }
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: ArrowCollectorGlobalState = input.globalState as ArrowCollectorGlobalState;
+        let own: ArrowCollectorLocalState = input.localState as ArrowCollectorLocalState;
+        own.finishArray();
+        all.take(own.finished);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func result(context: ClientContextBase): QueryResult {
+        let state = this.sinkState();
+        let all: ArrowCollectorGlobalState = state as ArrowCollectorGlobalState;
+        return resultWith(context, this.data, this.batchSize, all.takeArrays());
+    }
+}
+
+# ---- in the order of batches that threads have worked on at the same time
+
+class ArrowBatchGlobalState : BatchGlobalState {
+    pub var arrays: list[ArrowArray] = [];
+
+    pub func constructor(batches: BatchedDataCollection) { super(batches); }
+
+    pub safe func setArrays(arrays: list[ArrowArray]) { let me = this; me.arrays = arrays; }
+
+    pub safe func takeArrays(): list[ArrowArray] {
+        let me = this;
+        let out = me.arrays;
+        me.arrays = [];
+        return out;
+    }
+}
+
+## ArrowBatchTask: the arrays of some batches.
+class ArrowBatchTask : EventTask {
+    let scan: BatchCollectionChunkScanState;
+    let batchSize: int;
+    pub var arrays: list[ArrowArray] = [];
+
+    pub func constructor(event: Event, scan: BatchCollectionChunkScanState, batchSize: int) {
+        super(event);
+        this.scan = scan;
+        this.batchSize = batchSize;
+    }
+
+    pub override func taskType(): string { return "ArrowBatchTask"; }
+
+    ## ProduceRecordBatches
+    pub override safe func executeTask(mode: int): int {
+        let me = this;
+        let context = me.event.executor.context;
+        let options = context.clientProperties();
+        let extensions = extensionTypesOf(context, me.scan.types);
+        var hasMore = true;
+        while (hasMore) {
+            match (fetchArrowArray(me.scan, options, me.batchSize, context, extensions)) {
+                Some(array) => { me.arrays.push(array); }
+                None => { hasMore = false; }
+            }
+        }
+        me.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
+
+class ArrowMergeEvent : BasePipelineEvent {
+    let state: ArrowBatchGlobalState;
+    let batchSize: int;
+    var parts: list[ArrowBatchTask] = [];
+
+    pub func constructor(pipeline: Pipeline, state: ArrowBatchGlobalState, batchSize: int) {
+        super(pipeline);
+        this.state = state;
+        this.batchSize = batchSize;
+    }
+
+    ## Each task gets batches with the rows of a row group or more.
+    pub override safe func schedule(): void {
+        let me = this;
+        let batches = me.state.batches;
+        let known = batches.batchCount();
+        var tasks: list[EngineTask] = [];
+        var begin = 0;
+        while (begin < known) {
+            var end = begin;
+            var rows = 0;
+            while (end < known and rows < DEFAULT_ROW_GROUP_SIZE) {
+                rows = rows + batches.batchSize(batches.batchIndexOf(end));
+                end = end + 1;
+            }
+            let scan = BatchCollectionChunkScanState(batches, begin, end);
+            let task = ArrowBatchTask(me, scan, me.batchSize);
+            me.parts.push(task);
+            tasks.push(task);
+            begin = end;
+        }
+        me.setTasks(tasks);
+    }
+
+    pub override safe func finishEvent(): void {
+        let me = this;
+        var arrays: list[ArrowArray] = [];
+        for (part in me.parts) {
+            for (array in part.arrays) {
+                arrays.push(array);
+            }
+        }
+        me.parts = [];
+        me.state.setArrays(arrays);
+    }
+}
+
+pub class PhysicalArrowBatchCollector : PhysicalBatchCollector {
+    let batchSize: int;
+
+    pub func constructor(data: PreparedStatementData, batchSize: int) {
+        super(data);
+        this.batchSize = batchSize;
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let batches = this.createBatches(context);
+        return ArrowBatchGlobalState(batches);
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase,
+        state: GlobalSinkState, interrupt: InterruptState): int {
+        let all: ArrowBatchGlobalState = state as ArrowBatchGlobalState;
+        if (all.batches.count() > 0) {
+            let merge = ArrowMergeEvent(pipeline, all, this.batchSize);
+            event.insertEvent(merge);
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    pub override func result(context: ClientContextBase): QueryResult {
+        let state = this.sinkState();
+        let all: ArrowBatchGlobalState = state as ArrowBatchGlobalState;
+        return resultWith(context, this.data, this.batchSize, all.takeArrays());
+    }
+}
+
+## PhysicalArrowCollector::Create, for `setResultCollector` of a connection.
+pub class ArrowCollectors : ResultCollectorFactory {
+    let batchSize: int;
+
+    pub func constructor(batchSize: int) {
+        super();
+        this.batchSize = batchSize;
+    }
+
+    pub override func create(context: ClientContextBase, data: PreparedStatementData): PhysicalResultCollector {
+        let root = data.physicalRoot();
+        if (not preservesInsertionOrder(context, root)) {
+            return PhysicalArrowCollector(data, true, this.batchSize);
+        }
+        if (not usesBatchIndex(context, root)) {
+            return PhysicalArrowCollector(data, false, this.batchSize);
+        }
+        return PhysicalArrowBatchCollector(data, this.batchSize);
+    }
+}

@@ -1,0 +1,399 @@
+@mode(host.dual)
+
+# arrow_scan and arrow_scan_dumb: the rows of an Arrow stream.
+# Upstream: src/function/table/arrow.cpp, src/include/duckdb/function/table/arrow.hpp.
+# The three pointers are one number, which the program got for an ArrowStreamFactory (arrow_streams.loup,
+# docs/design/arrow.md); arrowScanArguments makes them.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.arrow.arrow import (ArrowArray, ArrowArrayStream, ArrowSchema);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (ARROW_VARIABLE_SIZE_TYPE_VIEW);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE,
+    LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_POINTER,
+    LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_NS,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_MS, LOGICAL_TYPE_ID_TIMESTAMP_NS,
+    LOGICAL_TYPE_ID_TIMESTAMP_SEC, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_UNION, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UTINYINT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (BinderException, InternalException, InvalidInputException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_INT128);
+from common.types.value import (integerValue, Value);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.physical_operator_states import (OperatorPartitionData, OperatorPartitionInfo);
+from function.function import (FunctionData, TableFunctionData);
+from function.table.arrow.arrow_array_scan_state import (ArrowScanLocalState);
+from function.table.arrow.arrow_duck_schema import (arrowTypeOf);
+from function.table.arrow.arrow_streams import (ArrowStreamFactory, ArrowStreamParameters);
+from function.table.arrow.arrow_type_info import (ArrowTableSchema, ArrowType);
+from function.table.arrow_conversion import (arrowToDuckDB);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionBindInput, TableFunctionBinding, TableFunctionBody, TableFunctionInitInput, TableFunctionInput);
+from main.extension_callback_manager import (extensionCallbacksOf);
+from main.query_result import (deduplicateColumns);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID);
+from planner.table_filter_set import (TableFilterSet);
+from platform.thread import (Lock);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+## ArrowTableFunction::PopulateArrowTableSchema
+pub func tableSchemaOf(context: ClientContextBase, schema: ArrowSchema): ArrowTableSchema {
+    var names: list[string] = [];
+    for (i in 0..schema.children.length()) {
+        let child = schema.children[i];
+        if (child.isReleased) {
+            throw InvalidInputException("arrow_scan: released schema passed");
+        }
+        names.push(if (child.name == "") { "v" + i.to_string() } else { child.name });
+    }
+    let distinctNames = deduplicateColumns(names);
+    let out = ArrowTableSchema();
+    for (i in 0..schema.children.length()) {
+        let child = schema.children[i];
+        let column = arrowTypeOf(context, child);
+        out.addColumn(column, distinctNames[i]);
+    }
+    return out;
+}
+
+## ArrowScanFunctionData
+class ArrowScanData : TableFunctionData {
+    pub let factory: ArrowStreamFactory;
+    pub let schema: ArrowSchema;
+    pub let table: ArrowTableSchema;
+    pub let projectionPushdown: bool;
+
+    pub func constructor(factory: ArrowStreamFactory, schema: ArrowSchema, table: ArrowTableSchema,
+        projectionPushdown: bool) {
+        super();
+        this.factory = factory;
+        this.schema = schema;
+        this.table = table;
+        this.projectionPushdown = projectionPushdown;
+    }
+
+    ## ProduceArrowScan
+    pub func produce(columns: list[int], filters: TableFilterSet?): ArrowArrayStream {
+        let parameters = ArrowStreamParameters(filters);
+        for (i in 0..columns.length()) {
+            let column = columns[i];
+            if (column != COLUMN_IDENTIFIER_ROW_ID) {
+                let arrowType = this.table.columns[column];
+                arrowType.throwIfInvalid();
+                parameters.addColumn(i, this.schema.children[column].name, column);
+            }
+        }
+        let factory = this.factory;
+        return factory.produce(parameters);
+    }
+}
+
+func arrowDataOf(data: FunctionData): ArrowScanData { return data as ArrowScanData; }
+
+func columnNumbers(indexes: list[ColumnIndex]): list[int] {
+    var out: list[int] = [];
+    for (index in indexes) {
+        out.push(index.primaryIndex());
+    }
+    return out;
+}
+
+class ArrowScanGlobalState : GlobalTableFunctionState {
+    let stream: ArrowArrayStream;
+    let lock: Lock;
+    let threads: int;
+    var batchIndex: int = 0;
+    var isDone: bool = false;
+    pub let projectionIds: list[int];
+    ## The types of all columns that are read, when only some of them leave the scan.
+    pub let scannedTypes: list[LogicalType];
+
+    pub func constructor(stream: ArrowArrayStream, threads: int, projectionIds: list[int],
+        scannedTypes: list[LogicalType]) {
+        super();
+        this.stream = stream;
+        this.lock = Lock();
+        this.threads = threads;
+        this.projectionIds = projectionIds;
+        this.scannedTypes = scannedTypes;
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub func removesColumns(): bool { return this.projectionIds.length() > 0; }
+
+    ## The next array that has rows; None, for good, at the end.
+    func nextArray(): ArrowArray? {
+        while (true) {
+            match (this.stream.checkedNext()) {
+                Some(array) => {
+                    if (array.isReleased) {
+                        return None;
+                    }
+                    if (array.length > 0) {
+                        return Some(array);
+                    }
+                }
+                None => { return None; }
+            }
+        }
+        return None;
+    }
+
+    ## ArrowScanParallelStateNext
+    pub safe func next(local: ArrowScanLocalState): bool {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (not me.isDone) {
+                me.batchIndex = me.batchIndex + 1;
+                match (me.nextArray()) {
+                    Some(array) => { local.start(array, me.batchIndex); }
+                    None => { me.isDone = true; }
+                }
+            }
+            if (me.isDone) {
+                local.setDone();
+            }
+        } finally {
+            me.lock.release();
+        }
+        return not local.isDone;
+    }
+}
+
+class ArrowScanBody : TableFunctionBody {
+    pub func constructor() { super(); }
+
+    pub override func hasInitGlobal(): bool { return true; }
+
+    ## ArrowScanInitGlobal
+    pub override func initGlobal(context: ClientContextBase, input: TableFunctionInitInput): GlobalTableFunctionState {
+        let data = arrowDataOf(input.bindData);
+        let columns = columnNumbers(input.columnIndexes);
+        let stream = data.produce(columns, input.filters);
+        var scannedTypes: list[LogicalType] = [];
+        if (input.projectionIds.length() > 0) {
+            for (column in columns) {
+                scannedTypes.push(if (column == COLUMN_IDENTIFIER_ROW_ID) { LogicalType(LOGICAL_TYPE_ID_BIGINT) } else {
+                    data.table.types[column] });
+            }
+        }
+        let threads = context.taskScheduler().numberOfThreads();
+        return ArrowScanGlobalState(stream, threads, input.projectionIds, scannedTypes);
+    }
+
+    ## ArrowScanInitLocal
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        let all: ArrowScanGlobalState = globalState as ArrowScanGlobalState;
+        let data = arrowDataOf(input.bindData);
+        var columns: list[int] = [];
+        if (data.projectionPushdown) {
+            columns = columnNumbers(input.columnIndexes);
+        }
+        let out = ArrowScanLocalState(context, columns);
+        if (data.projectionPushdown and all.removesColumns()) {
+            out.allColumns.initialize(all.scannedTypes);
+        }
+        all.next(out);
+        return out;
+    }
+
+    ## ArrowScanFunction
+    pub override func execute(context: ClientContextBase, input: TableFunctionInput, output: DataChunk): void {
+        let local: ArrowScanLocalState = input.localState as ArrowScanLocalState;
+        let all: ArrowScanGlobalState = input.globalState as ArrowScanGlobalState;
+        if (local.isDone) {
+            return;
+        }
+        if (local.chunkOffset >= local.chunk.length and not all.next(local)) {
+            return;
+        }
+        let data = arrowDataOf(input.bindData);
+        let left = local.chunk.length - local.chunkOffset;
+        let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+        if (all.removesColumns()) {
+            let rows = local.allColumns;
+            rows.reset();
+            rows.setCardinality(count);
+            arrowToDuckDB(local, data.table.columns, rows);
+            output.referenceColumns(rows, all.projectionIds);
+        } else {
+            output.setCardinality(count);
+            arrowToDuckDB(local, data.table.columns, output);
+        }
+        local.advance(count);
+    }
+
+    pub override func hasPartitionData(): bool { return true; }
+
+    ## ArrowGetPartitionData
+    pub override func partitionData(context: ClientContextBase, bindData: FunctionData,
+        globalState: GlobalTableFunctionState, localState: LocalTableFunctionState,
+        wanted: OperatorPartitionInfo): OperatorPartitionData {
+        if (wanted.requiresPartitionColumns()) {
+            throw InternalException("ArrowTableFunction::GetPartitionData: partition columns not supported");
+        }
+        let local: ArrowScanLocalState = localState as ArrowScanLocalState;
+        return OperatorPartitionData(local.batchIndex);
+    }
+}
+
+## CanPushdown
+func canPushdown(arrowType: ArrowType): bool {
+    let duckType = arrowType.duckType();
+    let id = duckType.id;
+    if (id == LOGICAL_TYPE_ID_VARCHAR or id == LOGICAL_TYPE_ID_BLOB) {
+        return arrowType.stringInfo().sizeType != ARROW_VARIABLE_SIZE_TYPE_VIEW;
+    }
+    if (id == LOGICAL_TYPE_ID_DECIMAL) {
+        return duckType.internalType() == PHYSICAL_TYPE_INT128;
+    }
+    if (id == LOGICAL_TYPE_ID_STRUCT) {
+        let info = arrowType.structInfo();
+        for (child in info.children) {
+            if (not canPushdown(child)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return match (id) {
+        LOGICAL_TYPE_ID_BOOLEAN => true,
+        LOGICAL_TYPE_ID_TINYINT => true,
+        LOGICAL_TYPE_ID_SMALLINT => true,
+        LOGICAL_TYPE_ID_INTEGER => true,
+        LOGICAL_TYPE_ID_BIGINT => true,
+        LOGICAL_TYPE_ID_DATE => true,
+        LOGICAL_TYPE_ID_TIME => true,
+        LOGICAL_TYPE_ID_TIME_NS => true,
+        LOGICAL_TYPE_ID_TIMESTAMP => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_MS => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_NS => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_SEC => true,
+        LOGICAL_TYPE_ID_TIMESTAMP_TZ => true,
+        LOGICAL_TYPE_ID_UTINYINT => true,
+        LOGICAL_TYPE_ID_USMALLINT => true,
+        LOGICAL_TYPE_ID_UINTEGER => true,
+        LOGICAL_TYPE_ID_UBIGINT => true,
+        LOGICAL_TYPE_ID_FLOAT => true,
+        LOGICAL_TYPE_ID_DOUBLE => true,
+        _ => false
+    };
+}
+
+## HasViewType
+func hasViewType(arrowType: ArrowType): bool {
+    let id = arrowType.duckType().id;
+    if (id == LOGICAL_TYPE_ID_VARCHAR or id == LOGICAL_TYPE_ID_BLOB) {
+        return arrowType.stringInfo().sizeType == ARROW_VARIABLE_SIZE_TYPE_VIEW;
+    }
+    if (id == LOGICAL_TYPE_ID_STRUCT or id == LOGICAL_TYPE_ID_UNION) {
+        let info = arrowType.structInfo();
+        for (child in info.children) {
+            if (hasViewType(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (id == LOGICAL_TYPE_ID_LIST or id == LOGICAL_TYPE_ID_MAP) {
+        return hasViewType(arrowType.listInfo().child);
+    }
+    if (id == LOGICAL_TYPE_ID_ARRAY) {
+        return hasViewType(arrowType.arrayInfo().child);
+    }
+    return false;
+}
+
+class ArrowScanBinding : TableFunctionBinding {
+    let projectionPushdown: bool;
+
+    pub func constructor(projectionPushdown: bool) {
+        super(if (projectionPushdown) { "ArrowScanBind" } else { "ArrowScanBindDumb" });
+        this.projectionPushdown = projectionPushdown;
+    }
+
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        if (input.inputs[0].isNull or input.inputs[1].isNull or input.inputs[2].isNull) {
+            throw BinderException("arrow_scan: pointers cannot be null");
+        }
+        let factory = factoryOf(context, input.inputs[0].number);
+        let schema = factory.getSchema();
+        let table = tableSchemaOf(context, schema);
+        for (i in 0..table.names.length()) {
+            input.addColumn(table.names[i], table.types[i]);
+        }
+        if (table.types.length() == 0) {
+            throw InvalidInputException("Provided table/dataframe must have at least one column");
+        }
+        return ArrowScanData(factory, schema, table, this.projectionPushdown);
+    }
+
+    pub override func hasCardinality(): bool { return true; }
+
+    pub override func hasPushdownTypes(): bool { return this.projectionPushdown; }
+
+    ## ArrowPushdownType
+    pub override func supportsPushdownType(bindData: FunctionData, column: int): bool {
+        let table = arrowDataOf(bindData).table;
+        for (other in table.columns) {
+            if (hasViewType(other)) {
+                return false;
+            }
+        }
+        return canPushdown(table.columns[column]);
+    }
+}
+
+func factoryOf(context: ClientContextBase, handle: int): ArrowStreamFactory {
+    match (extensionCallbacksOf(context)) {
+        Some(callbacks) => {
+            match (callbacks.arrowStreams.find(handle)) {
+                Some(factory) => { return factory; }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    throw BinderException("arrow_scan: no stream is registered for the pointer " + handle.to_string());
+}
+
+## The arguments of arrow_scan for the number that ArrowStreamRegistry.add gave.
+pub func arrowScanArguments(handle: int): list[Value] {
+    let pointer = LogicalType(LOGICAL_TYPE_ID_POINTER);
+    var out: list[Value] = [];
+    for (i in 0..3) {
+        let value = integerValue(pointer, handle);
+        out.push(value);
+    }
+    return out;
+}
+
+func scanPointerTypes(): list[LogicalType] {
+    return [LogicalType(LOGICAL_TYPE_ID_POINTER), LogicalType(LOGICAL_TYPE_ID_POINTER),
+        LogicalType(LOGICAL_TYPE_ID_POINTER)];
+}
+
+pub func arrowScanFunction(): TableFunction {
+    let body = ArrowScanBody();
+    let binding = ArrowScanBinding(true);
+    let types = scanPointerTypes();
+    let out = TableFunction("arrow_scan", types, body, binding);
+    safe {
+        out.projectionPushdown = true;
+        out.filterPushdown = true;
+        out.filterPrune = true;
+    }
+    return out;
+}
+
+pub func arrowScanDumbFunction(): TableFunction {
+    let body = ArrowScanBody();
+    let binding = ArrowScanBinding(false);
+    let types = scanPointerTypes();
+    return TableFunction("arrow_scan_dumb", types, body, binding);
+}
