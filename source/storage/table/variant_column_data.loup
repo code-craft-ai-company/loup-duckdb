@@ -1,0 +1,477 @@
+@mode(host.dual)
+
+# A column of VARIANTs: its validity, the parts of the unshredded values, and, after a checkpoint that found a structure
+# in them, a column with the shredded values.
+# Upstream: src/storage/table/variant_column_data.cpp, whose checkpoint is in variant_checkpoint.loup.
+
+from common.column_index import (ColumnIndex);
+from common.enum_util import (LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (InternalException, NotImplementedException);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType, structInfo, variantType);
+from common.types.variant.variant_lookup import (extractFromVariant, VariantPathStep);
+from common.types.vector import (structChild, Vector, vectorReferring);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.variant_stats import (isFullyShredded, isShredded, markAsNotShredded, shreddedStats);
+from storage.storage_index import (StorageIndex, storageIndexOf);
+from storage.table.column_data import (ColumnData, SegmentInfoList);
+from storage.table.column_scan import (initializeColumnScan, initializeScanOf);
+from storage.table.column_segment import (BlockIdVisitor, ColumnAppendState, ColumnFetchState, ColumnScanState,
+    PrefetchState);
+from storage.table.data_table_info import (DataTableInfo, StoredTable);
+from storage.table.standard_column_data import (pathOf);
+from storage.table.struct_column_data import (StructColumnData);
+from storage.table.validity_column_data import (ValidityColumnData);
+from storage.table.variant.variant_shredding import (shreddedPairType);
+from storage.table.variant.variant_unshredding import (unshredVariants);
+from transaction.transaction_data import (TransactionData);
+
+## The typed values in the STRUCT of a shredded part.
+const TYPED_VALUE_INDEX: int = 0;
+
+## What reads the parts of the column: Scan or ScanCount.
+abstract class PartScan {
+    pub func constructor() {}
+    pub abstract func read(column: ColumnData, state: ColumnScanState, target: Vector, count: int): int;
+}
+
+class VectorScan : PartScan {
+    let transaction: TransactionData;
+    let vectorIndex: int;
+
+    pub func constructor(transaction: TransactionData, vectorIndex: int) {
+        super();
+        this.transaction = transaction;
+        this.vectorIndex = vectorIndex;
+    }
+
+    pub override func read(column: ColumnData, state: ColumnScanState, target: Vector, count: int): int {
+        return column.scan(this.transaction, this.vectorIndex, state, target, count);
+    }
+}
+
+class CountScan : PartScan {
+    let resultOffset: int;
+
+    pub func constructor(resultOffset: int) {
+        super();
+        this.resultOffset = resultOffset;
+    }
+
+    pub override func read(column: ColumnData, state: ColumnScanState, target: Vector, count: int): int {
+        return column.scanCount(state, target, count, this.resultOffset);
+    }
+}
+
+## Which column of the shredded part has the values that a path leads to, and their statistics.
+class FoundColumn {
+    pub let index: ColumnIndex?;
+    pub let stats: BaseStatistics;
+    pub let step: StorageIndex;
+
+    pub func constructor(index: ColumnIndex?, stats: BaseStatistics, step: StorageIndex) {
+        this.index = index;
+        this.stats = stats;
+        this.step = step;
+    }
+}
+
+## FindShreddedColumnInternal: what comes below the part `shredded`. None when it cannot be read from there.
+func findShredded(shredded: ColumnData, stats: BaseStatistics, step: StorageIndex): FoundColumn? {
+    let isStruct = shredded.valueType.id == LOGICAL_TYPE_ID_STRUCT;
+    if (not isFullyShredded(stats)) {
+        return None;
+    }
+    if (not step.hasChildren()) {
+        if (not isStruct) {
+            return Some(FoundColumn(None, stats, step));
+        }
+        let typed = stats.child(TYPED_VALUE_INDEX);
+        return Some(FoundColumn(Some(ColumnIndex(TYPED_VALUE_INDEX)), typed, step));
+    }
+    if (not isStruct) {
+        return None;
+    }
+    let part: StructColumnData = shredded as StructColumnData;
+    let typed = part.fields[TYPED_VALUE_INDEX];
+    if (typed.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        return None;
+    }
+    let object: StructColumnData = typed as StructColumnData;
+    let info = structInfo(typed.valueType);
+    for ((i, name) in info.childNames.enumerate()) {
+        if (ciEquals(step.field, name)) {
+            let memberStats = stats.child(TYPED_VALUE_INDEX).child(i);
+            match (findShredded(object.fields[i], memberStats, step.children[0])) {
+                Some(found) => {
+                    var below: list[ColumnIndex] = [];
+                    match (found.index) {
+                        Some(index) => { below.push(index); }
+                        None => {}
+                    }
+                    let member = ColumnIndex(i, below);
+                    let whole = ColumnIndex(TYPED_VALUE_INDEX, [member]);
+                    return Some(FoundColumn(Some(whole), found.stats, found.step));
+                }
+                None => { return None; }
+            }
+        }
+    }
+    return None;
+}
+
+## The names on the way to the value.
+func stepsOf(index: StorageIndex): list[VariantPathStep] {
+    var out: list[VariantPathStep] = [];
+    var at = index;
+    while (true) {
+        out.push(VariantPathStep(-1, at.field));
+        if (not at.hasChildren()) {
+            return out;
+        }
+        let below = at.children[0];
+        at = below;
+    }
+}
+
+pub class VariantColumnData : ColumnData {
+    pub let validity: ValidityColumnData;
+    pub let unshredded: ColumnData;
+    pub var shredded: ColumnData?;
+
+    pub func constructor(info: DataTableInfo, columnIndex: int, valueType: LogicalType, dataType: int, isPart: bool,
+        validity: ValidityColumnData, unshredded: ColumnData, shredded: ColumnData? = None) {
+        super(info, columnIndex, valueType, dataType, isPart);
+        this.validity = validity;
+        this.unshredded = unshredded;
+        this.shredded = shredded;
+    }
+
+    pub safe func setShredded(shredded: ColumnData) {
+        let me = this;
+        me.shredded = Some(shredded);
+    }
+
+    pub override safe func setDataType(dataType: int) {
+        let me = this;
+        me.dataType = dataType;
+        this.validity.setDataType(dataType);
+        for (part in this.parts()) {
+            part.setDataType(dataType);
+        }
+    }
+
+    ## sub_columns
+    func parts(): list[ColumnData] {
+        match (this.shredded) {
+            Some(shredded) => { return [this.unshredded, shredded]; }
+            None => { return [this.unshredded]; }
+        }
+    }
+
+    pub override func maxEntry(): int { return this.unshredded.maxEntry(); }
+
+    ## PushdownShreddedFieldExtract: the field of the shredded part that has all the values of a path.
+    func fieldOfPath(shredded: ColumnData, path: StorageIndex): StorageIndex? {
+        let stats = this.statistics();
+        if (not isShredded(stats)) {
+            return None;
+        }
+        match (findShredded(shredded, shreddedStats(stats), path)) {
+            Some(found) => {
+                if (found.stats.valueType.isNested()) {
+                    return None;
+                }
+                match (found.index) {
+                    Some(below) => {
+                        let index = ColumnIndex(0, [below]);
+                        index.setPushdownExtractType(shredded.valueType, Some(found.step.valueType));
+                        return Some(storageIndexOf(index));
+                    }
+                    # the shredded part cannot be a plain column when it has members
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    # ---- scans
+
+    ## CreateScanStates: the column may have another form in each row group.
+    safe func resetState(state: ColumnScanState) {
+        let target = state;
+        target.children = [];
+        let validityState = ColumnScanState();
+        validityState.fetchesRows = state.fetchesRows;
+        target.children.push(validityState);
+        let unshreddedState = ColumnScanState();
+        unshreddedState.fetchesRows = state.fetchesRows;
+        initializeColumnScan(unshreddedState, this.unshredded.valueType);
+        target.children.push(unshreddedState);
+        match (this.shredded) {
+            Some(shredded) => {
+                let shreddedState = ColumnScanState();
+                shreddedState.fetchesRows = state.fetchesRows;
+                target.children.push(shreddedState);
+                let index = state.storageIndex;
+                let scanType = index.scanType();
+                if (index.isPushdownExtract() and index.hasType() and scanType.id != LOGICAL_TYPE_ID_VARIANT) {
+                    match (this.fieldOfPath(shredded, index.children[0])) {
+                        Some(field) => {
+                            initializeScanOf(shreddedState, shredded.valueType, field, state.casts);
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+                initializeColumnScan(shreddedState, shredded.valueType);
+            }
+            None => {}
+        }
+    }
+
+    pub override func initializePrefetch(prefetch: PrefetchState, state: ColumnScanState, rows: int) {
+        this.validity.initializePrefetch(prefetch, state.children[0], rows);
+        for ((i, part) in this.parts().enumerate()) {
+            part.initializePrefetch(prefetch, state.children[i + 1], rows);
+        }
+    }
+
+    pub override func initializeScan(state: ColumnScanState) {
+        this.resetState(state);
+        state.moveTo(None, 0, 0);
+        this.validity.initializeScan(state.children[0]);
+        for ((i, part) in this.parts().enumerate()) {
+            part.initializeScan(state.children[i + 1]);
+        }
+    }
+
+    pub override func initializeScanWithOffset(state: ColumnScanState, row: int) {
+        this.resetState(state);
+        state.moveTo(None, row, row);
+        this.validity.initializeScanWithOffset(state.children[0], row);
+        for ((i, part) in this.parts().enumerate()) {
+            part.initializeScanWithOffset(state.children[i + 1], row);
+        }
+    }
+
+    ## All of the values.
+    func readWhole(state: ColumnScanState, result: Vector, count: int, how: PartScan): int {
+        match (this.shredded) {
+            Some(shredded) => {
+                let pair = Vector(shreddedPairType(shredded.valueType), true, false, count);
+                how.read(this.unshredded, state.children[1], structChild(pair, 0), count);
+                how.read(shredded, state.children[2], structChild(pair, 1), count);
+                let scanned = how.read(this.validity, state.children[0], pair, count);
+                unshredVariants(pair, result, count);
+                return scanned;
+            }
+            None => {
+                let scanned = how.read(this.validity, state.children[0], result, count);
+                how.read(this.unshredded, state.children[1], result, count);
+                return scanned;
+            }
+        }
+    }
+
+    ## ScanWithCallback
+    func readParts(state: ColumnScanState, result: Vector, count: int, how: PartScan): int {
+        if (not state.storageIndex.isPushdownExtract()) {
+            return this.readWhole(state, result, count, how);
+        }
+        match (this.shredded) {
+            Some(shredded) => {
+                let shreddedState = state.children[2];
+                if (shreddedState.storageIndex.isPushdownExtract()) {
+                    return how.read(shredded, shreddedState, result, count);
+                }
+            }
+            None => {}
+        }
+        let whole = Vector(variantType(), true, false, count);
+        let scanned = this.readWhole(state, whole, count, how);
+        let extracted = Vector(variantType(), true, false, count);
+        extractFromVariant(whole, stepsOf(state.storageIndex.children[0]), extracted, count);
+        match (state.expression) {
+            Some(expression) => {
+                let input = expression.input();
+                input.reference(extracted);
+                expression.execute(scanned, result);
+            }
+            None => { result.reference(extracted); }
+        }
+        return scanned;
+    }
+
+    pub override func scan(transaction: TransactionData, vectorIndex: int, state: ColumnScanState, result: Vector,
+        count: int): int {
+        let how = VectorScan(transaction, vectorIndex);
+        return this.readParts(state, result, count, how);
+    }
+
+    pub override func scanCount(state: ColumnScanState, result: Vector, count: int, resultOffset: int = 0): int {
+        let how = CountScan(resultOffset);
+        return this.readParts(state, result, count, how);
+    }
+
+    pub override func skip(state: ColumnScanState, count: int) {
+        this.validity.skip(state.children[0], count);
+        for ((i, part) in this.parts().enumerate()) {
+            part.skip(state.children[i + 1], count);
+        }
+    }
+
+    # ---- changes
+
+    pub override func initializeAppend(state: ColumnAppendState) {
+        let validityState = ColumnAppendState();
+        this.validity.initializeAppend(validityState);
+        state.addChild(validityState);
+        for (part in this.parts()) {
+            let child = ColumnAppendState();
+            part.initializeAppend(child);
+            state.addChild(child);
+        }
+    }
+
+    pub override func append(stats: BaseStatistics, state: ColumnAppendState, vector: Vector, count: int) {
+        if (not vector.isFlat()) {
+            let flat = vectorReferring(vector);
+            flat.flatten(count);
+            this.append(stats, state, flat, count);
+            return;
+        }
+        this.validity.append(stats, state.children[0], vector, count);
+        if (this.shredded.is_some()) {
+            throw InternalException("Can't append to a shredded VariantColumnData");
+        }
+        this.unshredded.append(stats.child(0), state.children[1], vector, count);
+        markAsNotShredded(stats);
+        this.setCount(this.count + count);
+    }
+
+    pub override func revertAppend(newCount: int) {
+        this.validity.revertAppend(newCount);
+        for (part in this.parts()) {
+            part.revertAppend(newCount);
+        }
+        this.setCount(newCount);
+    }
+
+    pub override func fetch(state: ColumnScanState, row: int, result: Vector): int {
+        throw NotImplementedException("VARIANT Fetch");
+    }
+
+    ## The whole value of a row, as the first of a new vector.
+    func fetchWhole(transaction: TransactionData, state: ColumnFetchState, index: StorageIndex, row: int): Vector {
+        let whole = Vector(variantType(), true, false, 1);
+        this.validity.fetchRow(transaction, state, index, row, whole, 0);
+        match (this.shredded) {
+            Some(shredded) => {
+                let pair = Vector(shreddedPairType(shredded.valueType), true, false, 1);
+                let all = StorageIndex(0);
+                this.unshredded.fetchRow(transaction, state, all, row, structChild(pair, 0), 0);
+                shredded.fetchRow(transaction, state, all, row, structChild(pair, 1), 0);
+                let out = Vector(variantType(), true, false, 1);
+                unshredVariants(pair, out, 1);
+                return out;
+            }
+            None => {
+                let all = StorageIndex(0);
+                this.unshredded.fetchRow(transaction, state, all, row, whole, 0);
+                return whole;
+            }
+        }
+    }
+
+    pub override func fetchRow(transaction: TransactionData, state: ColumnFetchState, index: StorageIndex, row: int,
+        result: Vector, resultIndex: int) {
+        if (index.isPushdownExtract()) {
+            match (this.shredded) {
+                Some(shredded) => {
+                    match (this.fieldOfPath(shredded, index.children[0])) {
+                        Some(field) => {
+                            shredded.fetchRow(transaction, state, field, row, result, resultIndex);
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        let whole = this.fetchWhole(transaction, state, index, row);
+        if (not index.isPushdownExtract()) {
+            let value = whole.getValue(0);
+            result.setValue(resultIndex, value);
+            return;
+        }
+        let extracted = Vector(variantType(), true, false, 1);
+        extractFromVariant(whole, stepsOf(index.children[0]), extracted, 1);
+        let value = extracted.getValue(0);
+        if (result.valueType.id == LOGICAL_TYPE_ID_VARIANT) {
+            result.setValue(resultIndex, value);
+            return;
+        }
+        match (transaction.transaction) {
+            Some(owner) => {
+                let wanted = owner.castValue(value, result.valueType);
+                result.setValue(resultIndex, wanted);
+            }
+            None => { throw InternalException("A cast of a fetched field needs a transaction"); }
+        }
+    }
+
+    pub override func update(transaction: TransactionData, table: StoredTable, columnIndex: int, values: Vector,
+        ids: int, count: int, rowGroupStart: int) {
+        throw NotImplementedException("VARIANT Update is not supported.");
+    }
+
+    pub override func updateColumn(transaction: TransactionData, table: StoredTable, path: list[int], values: Vector,
+        ids: int, count: int, depth: int, rowGroupStart: int) {
+        throw NotImplementedException("VARIANT Update Column is not supported");
+    }
+
+    pub override func updateStatistics(): BaseStatistics? { return None; }
+
+    # ---- about the column
+
+    pub override func visitBlockIds(visitor: BlockIdVisitor) {
+        this.validity.visitBlockIds(visitor);
+        for (part in this.parts()) {
+            part.visitBlockIds(visitor);
+        }
+    }
+
+    pub override func isPersistent(): bool {
+        if (not this.validity.isPersistent()) {
+            return false;
+        }
+        for (part in this.parts()) {
+            if (not part.isPersistent()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub override func hasAnyChanges(): bool {
+        if (this.validity.hasAnyChanges()) {
+            return true;
+        }
+        for (part in this.parts()) {
+            if (part.hasAnyChanges()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub override func addSegmentInfo(rowGroupIndex: int, path: list[int], out: SegmentInfoList) {
+        this.validity.addSegmentInfo(rowGroupIndex, pathOf(path, 0), out);
+        for ((i, part) in this.parts().enumerate()) {
+            part.addSegmentInfo(rowGroupIndex, pathOf(path, i + 1), out);
+        }
+    }
+}

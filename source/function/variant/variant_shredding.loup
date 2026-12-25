@@ -1,0 +1,194 @@
+@mode(host.dual)
+
+# Shredding: writes the values of a VARIANT that have the type of a column into that column. What becomes of the others
+# is for the subclasses to say: tables and Parquet files keep them in different ways.
+# Upstream: src/function/variant/variant_shredding.cpp, src/include/duckdb/function/variant/variant_shredding.hpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_LIST,
+    LOGICAL_TYPE_ID_STRUCT, VARIANT_LOGICAL_TYPE_BOOL_TRUE);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.value import (variantTypeOf);
+from common.types.variant.variant import (behindVarint, decodeVarint);
+from common.types.variant.variant_lookup import (findChildValues, NestedRows, VariantPathStep);
+from common.types.variant.variant_vector import (VariantReader);
+from common.types.vector import (addString, flatSetNull, listBuffer, structChild, structChildCount, Vector);
+from os.memory import (copyMemory, load32, store32, store64, store8);
+
+## Values to write: of which rows of the VARIANT, which of their values, and to which rows of the result.
+pub class ShreddedRows {
+    pub var count: int;
+    pub let rows: SelectionVector;
+    pub let values: SelectionVector;
+    pub let results: SelectionVector;
+
+    pub func constructor(room: int) {
+        let n = if (room > 0) { room } else { 1 };
+        this.count = 0;
+        this.rows = selectionWithRoom(n);
+        this.values = selectionWithRoom(n);
+        this.results = selectionWithRoom(n);
+    }
+
+    ## SetShredded
+    pub safe func add(row: int, value: int, result: int) {
+        let me = this;
+        let at = this.count * 4;
+        store32(this.rows.rows + at, row);
+        store32(this.values.rows + at, value);
+        store32(this.results.rows + at, result);
+        me.count = this.count + 1;
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.count = 0;
+    }
+
+    pub func row(i: int): int { return load32(this.rows.rows + i * 4); }
+    pub func value(i: int): int { return load32(this.values.rows + i * 4); }
+    pub func result(i: int): int { return load32(this.results.rows + i * 4); }
+}
+
+## The first value of each of the first rows.
+pub func rootRows(count: int): ShreddedRows {
+    let out = ShreddedRows(count);
+    for (i in 0..count) {
+        out.add(i, 0, i);
+    }
+    return out;
+}
+
+pub abstract class VariantShredding {
+    ## Where the two parts of a shredded value are in their STRUCT.
+    pub let typedIndex: int;
+    pub let untypedIndex: int;
+
+    pub func constructor(typedIndex: int, untypedIndex: int) {
+        this.typedIndex = typedIndex;
+        this.untypedIndex = untypedIndex;
+    }
+
+    pub abstract func writeVariantValues(reader: VariantReader, result: Vector, rows: ShreddedRows);
+
+    ## WriteMissingField: an object has no member of this name.
+    pub func writeMissingField(untyped: Vector, index: int) { store32(untyped.data + index * 4, 0); }
+
+    ## WriteTypedValues: all of the values have the type of the result.
+    pub func writeTypedValues(reader: VariantReader, result: Vector, rows: ShreddedRows) {
+        let id = result.valueType.id;
+        if (id == LOGICAL_TYPE_ID_STRUCT) {
+            this.writeObjects(reader, result, rows);
+        } else if (id == LOGICAL_TYPE_ID_LIST) {
+            this.writeArrays(reader, result, rows);
+        } else {
+            writePrimitives(reader, result, rows);
+        }
+    }
+
+    func writeObjects(reader: VariantReader, result: Vector, rows: ShreddedRows) {
+        let count = rows.count;
+        let nested = nestedRowsOf(reader, rows);
+        let info = structInfo(result.valueType);
+        let room = if (count > 0) { count } else { 1 };
+        let everyone = ValidityMask(room);
+        let places = selectionWithRoom(room);
+        let present = ShreddedRows(count);
+        for ((field, name) in info.childNames.enumerate()) {
+            let child = structChild(result, field);
+            let found = ValidityMask(room);
+            let step = VariantPathStep(-1, name);
+            findChildValues(reader, step, rows.rows.rows, places.rows, found, nested, everyone, count);
+            present.clear();
+            for (i in 0..count) {
+                if (found.rowIsValid(i)) {
+                    present.add(rows.row(i), places.get(i), rows.result(i));
+                } else {
+                    this.setMissing(child, rows.result(i));
+                }
+            }
+            if (present.count > 0) {
+                this.writeVariantValues(reader, child, present);
+            }
+        }
+    }
+
+    func setMissing(child: Vector, index: int) {
+        if (child.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+            flatSetNull(child, index);
+            throw InternalException("Field is missing but untyped_value_index is not set");
+        }
+        let parts = structChildCount(child);
+        if (this.typedIndex < parts) {
+            flatSetNull(structChild(child, this.typedIndex), index);
+        }
+        if (this.untypedIndex >= parts) {
+            throw InternalException("Field is missing but untyped_value_index is not set");
+        }
+        this.writeMissingField(structChild(child, this.untypedIndex), index);
+    }
+
+    func writeArrays(reader: VariantReader, result: Vector, rows: ShreddedRows) {
+        let nested = nestedRowsOf(reader, rows);
+        var total = 0;
+        for (i in 0..rows.count) {
+            let entry = result.data + rows.result(i) * 16;
+            store64(entry, total);
+            store64(entry + 8, nested.count(i));
+            total = total + nested.count(i);
+        }
+        let holder = listBuffer(result);
+        holder.reserve(total);
+        holder.setSize(total);
+        let elements = ShreddedRows(total);
+        for (i in 0..rows.count) {
+            let row = rows.row(i);
+            for (element in 0..nested.count(i)) {
+                elements.add(row, reader.getValuesIndex(row, nested.first(i) + element), elements.count);
+            }
+        }
+        this.writeVariantValues(reader, holder.child, elements);
+    }
+}
+
+## DecodeNestedData of all values.
+func nestedRowsOf(reader: VariantReader, rows: ShreddedRows): NestedRows {
+    let out = NestedRows(rows.count);
+    for (i in 0..rows.count) {
+        let row = rows.row(i);
+        let value = rows.value(i);
+        out.set(i, reader.elementCount(row, value), reader.firstElement(row, value));
+    }
+    return out;
+}
+
+## WriteTypedPrimitiveValues
+func writePrimitives(reader: VariantReader, result: Vector, rows: ShreddedRows) {
+    let t = result.valueType;
+    let isBoolean = t.id == LOGICAL_TYPE_ID_BOOLEAN;
+    let isDecimal = t.id == LOGICAL_TYPE_ID_DECIMAL;
+    if (not isBoolean and not isDecimal and variantTypeOf(t.id) < 0) {
+        throw InvalidInputException("Can't shred on type: " + t.toString());
+    }
+    let isText = t.internalType() == PHYSICAL_TYPE_VARCHAR;
+    let size = physicalTypeSize(t.internalType());
+    for (i in 0..rows.count) {
+        let row = rows.row(i);
+        let value = rows.value(i);
+        let target = result.data + rows.result(i) * size;
+        if (isBoolean) {
+            store8(target, if (reader.getTypeId(row, value) == VARIANT_LOGICAL_TYPE_BOOL_TRUE) { 1 } else { 0 });
+        } else {
+            let content = reader.contentOf(row, value);
+            if (isText) {
+                addString(result, target, behindVarint(content), decodeVarint(content));
+            } else if (isDecimal) {
+                copyMemory(target, behindVarint(behindVarint(content)), size);
+            } else {
+                copyMemory(target, content, size);
+            }
+        }
+    }
+}

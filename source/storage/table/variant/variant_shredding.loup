@@ -1,0 +1,466 @@
+@mode(host.dual)
+
+# Shredding of the VARIANT columns of tables: how the values of a row group are best kept apart, and doing it. A value
+# becomes a "typed_value" and an "untyped_value_index": the place, from 1, of what does not fit among the unshredded
+# values of the row; 0 for a member that is missing, NULL when all of it is in the typed value.
+# Upstream: src/storage/table/variant/variant_shredding.cpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BIGNUM, LOGICAL_TYPE_ID_BIT,
+    LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_HUGEINT,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_SMALLINT,
+    LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_NS, LOGICAL_TYPE_ID_TIME_TZ,
+    LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_MS, LOGICAL_TYPE_ID_TIMESTAMP_NS,
+    LOGICAL_TYPE_ID_TIMESTAMP_SEC, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UTINYINT,
+    LOGICAL_TYPE_ID_UUID, LOGICAL_TYPE_ID_VARCHAR, VARIANT_LOGICAL_TYPE_ARRAY, VARIANT_LOGICAL_TYPE_BOOL_FALSE,
+    VARIANT_LOGICAL_TYPE_BOOL_TRUE, VARIANT_LOGICAL_TYPE_DECIMAL, VARIANT_LOGICAL_TYPE_GEOMETRY,
+    VARIANT_LOGICAL_TYPE_OBJECT, VARIANT_LOGICAL_TYPE_VARIANT_NULL, variantLogicalTypeToChars);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException, InvalidInputException, NotImplementedException);
+from common.string_util import (lower);
+from common.types.logical_type import (decimalType, listType, LogicalType, physicalTypeSize, structInfo, structType);
+from common.types.string_type import (stringAt);
+from common.types.value import (variantTypeOf);
+from common.types.variant.variant import (behindVarint, decodeVarint, variantDecimalSize);
+from common.types.variant.variant_vector import (VariantReader, variantReader);
+from common.types.vector import (flatSetNull, structChild, structChildCount, Vector);
+from common.unordered_order import (standardHash, unorderedOrder);
+from function.cast.variant.variant_target import (VariantTarget);
+from function.scalar.variant.variant_normalize import (VariantNormalizer);
+from function.variant.variant_shredding import (rootRows, ShreddedRows, VariantShredding);
+from os.memory import (store32);
+from storage.statistics.base_statistics import (unshreddedVariantType);
+
+# ---- the choice of a type
+
+## VariantColumnStatsData: the values that were seen at one place of the structure.
+class ShapeCounts {
+    ## By VARIANT_LOGICAL_TYPE_...
+    pub var types: list[int] = [];
+    pub var total: int = 0;
+    pub var width: int = 0;
+    pub var scale: int = 0;
+    pub var isDecimalConsistent: bool = false;
+    ## The names of the members, in the order they came, and where their counts are.
+    pub var names: list[string] = [];
+    pub var places: dict[string, int] = {};
+    ## Where the counts of the elements are; -1 for no array.
+    pub var element: int = -1;
+
+    pub func constructor() {
+        for (i in 0..VARIANT_LOGICAL_TYPE_GEOMETRY + 1) {
+            this.types.push(0);
+        }
+    }
+
+    safe func add(typeId: int) {
+        let me = this;
+        me.types[typeId] = me.types[typeId] + 1;
+        me.total = me.total + 1;
+    }
+
+    safe func addDecimal(width: int, scale: int) {
+        let me = this;
+        if (me.types[VARIANT_LOGICAL_TYPE_DECIMAL] == 1) {
+            me.width = width;
+            me.scale = scale;
+            me.isDecimalConsistent = true;
+        } else if (width != me.width or scale != me.scale) {
+            me.isDecimalConsistent = false;
+        }
+    }
+
+    safe func setElement(place: int) {
+        let me = this;
+        me.element = place;
+    }
+
+    safe func addMember(name: string, place: int) {
+        let me = this;
+        me.names.push(name);
+        me.places[name] = place;
+    }
+}
+
+func typeOfVariantType(typeId: int): LogicalType {
+    if (typeId == VARIANT_LOGICAL_TYPE_BOOL_TRUE or typeId == VARIANT_LOGICAL_TYPE_BOOL_FALSE) {
+        return LogicalType(LOGICAL_TYPE_ID_BOOLEAN);
+    }
+    for (id in [LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_SMALLINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_BIGINT,
+        LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UINTEGER,
+        LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_FLOAT, LOGICAL_TYPE_ID_DOUBLE,
+        LOGICAL_TYPE_ID_VARCHAR, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_UUID, LOGICAL_TYPE_ID_DATE,
+        LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_NS, LOGICAL_TYPE_ID_TIMESTAMP_SEC, LOGICAL_TYPE_ID_TIMESTAMP_MS,
+        LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_TIMESTAMP_NS, LOGICAL_TYPE_ID_TIME_TZ,
+        LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_BIGNUM, LOGICAL_TYPE_ID_BIT,
+        LOGICAL_TYPE_ID_GEOMETRY]) {
+        if (variantTypeOf(id) == typeId) {
+            return LogicalType(id);
+        }
+    }
+    throw NotImplementedException("Shredding on VariantLogicalType::" + variantLogicalTypeToChars(typeId)
+        + " not supported yet");
+}
+
+## SetShreddedType: a plain type stands alone when all values have it.
+func wrappedType(typed: LogicalType, isConsistent: bool): LogicalType {
+    if (isConsistent and not typed.isNested()) {
+        return typed;
+    }
+    if (isConsistent) {
+        return structType(["typed_value"], [typed]);
+    }
+    pub let index = LogicalType(LOGICAL_TYPE_ID_UINTEGER);
+    return structType(["typed_value", "untyped_value_index"], [typed, index]);
+}
+
+## VariantShreddingStats
+pub class ShapeOfVariants {
+    let places: list[ShapeCounts];
+
+    pub func constructor() {
+        let root = ShapeCounts();
+        this.places = [root];
+    }
+
+    safe func newPlace(): int {
+        let me = this;
+        me.places.push(ShapeCounts());
+        return me.places.length() - 1;
+    }
+
+    pub func update(input: Vector, count: int) {
+        let reader = variantReader(input, count);
+        for (row in 0..count) {
+            if (reader.isValid(row)) {
+                this.visit(reader, row, 0, 0);
+            }
+        }
+    }
+
+    func visit(reader: VariantReader, row: int, value: int, place: int) {
+        let counts = this.places[place];
+        let typeId = reader.getTypeId(row, value);
+        counts.add(typeId);
+        if (typeId == VARIANT_LOGICAL_TYPE_DECIMAL) {
+            let a = reader.contentOf(row, value);
+            counts.addDecimal(decodeVarint(a), decodeVarint(behindVarint(a)));
+        } else if (typeId == VARIANT_LOGICAL_TYPE_ARRAY) {
+            if (counts.element < 0) {
+                counts.setElement(this.newPlace());
+            }
+            let first = reader.firstElement(row, value);
+            for (child in first..first + reader.elementCount(row, value)) {
+                this.visit(reader, row, reader.getValuesIndex(row, child), counts.element);
+            }
+        } else if (typeId == VARIANT_LOGICAL_TYPE_OBJECT) {
+            let first = reader.firstElement(row, value);
+            for (child in first..first + reader.elementCount(row, value)) {
+                let name = stringAt(reader.keyOfChild(row, child));
+                let member = this.placeOfMember(counts, name);
+                this.visit(reader, row, reader.getValuesIndex(row, child), member);
+            }
+        }
+    }
+
+    ## GetOrCreateField
+    func placeOfMember(counts: ShapeCounts, name: string): int {
+        match (counts.places.get(name)) {
+            Some(place) => { return place; }
+            None => {
+                let place = this.newPlace();
+                counts.addMember(name, place);
+                return place;
+            }
+        }
+    }
+
+    ## GetShreddedTypeInternal: None when there is nothing to shred on. `parentCount` is -1 for the root and for
+    ## elements.
+    func typeAt(place: int, parentCount: int): LogicalType? {
+        let counts = this.places[place];
+        let total = if (parentCount >= 0) { parentCount } else { counts.total };
+        let nulls = counts.types[VARIANT_LOGICAL_TYPE_VARIANT_NULL];
+        if (nulls == counts.total) {
+            return Some(wrappedType(LogicalType(LOGICAL_TYPE_ID_INTEGER), nulls == total));
+        }
+        var most = 0;
+        var typeId = 0;
+        for (i in 1..counts.types.length()) {
+            if (i != VARIANT_LOGICAL_TYPE_DECIMAL or counts.isDecimalConsistent) {
+                let count = counts.types[i] + nulls;
+                if (most == 0 or count > most) {
+                    most = count;
+                    typeId = i;
+                }
+            }
+        }
+        if (most == 0) {
+            return None;
+        }
+        if (typeId == VARIANT_LOGICAL_TYPE_OBJECT) {
+            return this.objectType(counts, total);
+        }
+        if (typeId == VARIANT_LOGICAL_TYPE_ARRAY) {
+            match (this.typeAt(counts.element, -1)) {
+                Some(element) => { return Some(wrappedType(listType(element), most == total)); }
+                None => { return None; }
+            }
+        }
+        let typed: LogicalType = if (typeId == VARIANT_LOGICAL_TYPE_DECIMAL) {
+            decimalType(counts.width, counts.scale)
+        } else { typeOfVariantType(typeId) };
+        return Some(wrappedType(typed, most == total));
+    }
+
+    ## The members come in the order of a hash table.
+    func objectType(counts: ShapeCounts, total: int): LogicalType? {
+        var hashes: list[int] = [];
+        for (name in counts.names) {
+            hashes.push(standardHash(name));
+        }
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        for (i in unorderedOrder(hashes)) {
+            let name = counts.names[i];
+            if (name != "") {
+                match (this.typeAt(counts.places[name], total)) {
+                    Some(member) => {
+                        names.push(name);
+                        types.push(member);
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (names.length() == 0) {
+            return None;
+        }
+        return Some(wrappedType(structType(names, types), false));
+    }
+
+    ## GetShreddedType: of the second part, the one that is shredded.
+    pub func shreddedType(): LogicalType? { return this.typeAt(0, -1); }
+}
+
+# ---- shredding
+
+## UnshreddedValue: a value that has no place in the typed ones, or an object of which some members have none.
+class LeftValue {
+    pub let value: int;
+    ## Where its place among the unshredded values of the row goes.
+    pub let target: int;
+    ## The members that are left, by their places in the object. None: all of the value.
+    pub let members: list[int];
+
+    pub func constructor(value: int, target: int, members: list[int]) {
+        this.value = value;
+        this.target = target;
+        this.members = members;
+    }
+}
+
+class LeftValues {
+    pub var items: list[LeftValue] = [];
+    pub func constructor() {}
+    safe func add(item: LeftValue) {
+        let me = this;
+        me.items.push(item);
+    }
+}
+
+## GetVariantType: whether a type of the values is that of the column.
+func isOfType(typeId: int, t: LogicalType): bool {
+    pub let id = t.id;
+    if (id == LOGICAL_TYPE_ID_ANY) {
+        return false;
+    }
+    if (id == LOGICAL_TYPE_ID_STRUCT) {
+        return typeId == VARIANT_LOGICAL_TYPE_OBJECT;
+    }
+    if (id == LOGICAL_TYPE_ID_LIST) {
+        return typeId == VARIANT_LOGICAL_TYPE_ARRAY;
+    }
+    if (id == LOGICAL_TYPE_ID_BOOLEAN) {
+        return typeId == VARIANT_LOGICAL_TYPE_BOOL_TRUE or typeId == VARIANT_LOGICAL_TYPE_BOOL_FALSE;
+    }
+    if (id == LOGICAL_TYPE_ID_DECIMAL) {
+        return typeId == VARIANT_LOGICAL_TYPE_DECIMAL;
+    }
+    pub let wanted = variantTypeOf(id);
+    if (wanted < 0) {
+        throw BinderException("Type '" + t.toString() + "' can't be translated to a VARIANT type");
+    }
+    return typeId == wanted;
+}
+
+## ValueIsShredded
+pub func hasShreddedType(reader: VariantReader, row: int, value: int, t: LogicalType): bool {
+    pub let typeId = reader.getTypeId(row, value);
+    if (not isOfType(typeId, t)) {
+        return false;
+    }
+    if (typeId == VARIANT_LOGICAL_TYPE_DECIMAL) {
+        return variantDecimalSize(decodeVarint(reader.contentOf(row, value))) == physicalTypeSize(t.internalType());
+    }
+    return true;
+}
+
+## ObjectFields: the names of the fields in lower case.
+pub func fieldNamesOf(t: LogicalType): dict[string, bool] {
+    pub var out: dict[string, bool] = {};
+    pub let info = structInfo(t);
+    for (name in info.childNames) {
+        out[lower(name)] = true;
+    }
+    return out;
+}
+
+## UnshreddedObjectChildren
+pub func leftMembers(reader: VariantReader, row: int, value: int, fields: dict[string, bool]): list[int] {
+    pub let first = reader.firstElement(row, value);
+    pub var out: list[int] = [];
+    for (i in 0..reader.elementCount(row, value)) {
+        let name = lower(stringAt(reader.keyOfChild(row, first + i)));
+        if (not fields.containsKey(name)) {
+            out.push(i);
+        }
+    }
+    return out;
+}
+
+class TableShredding : VariantShredding {
+    let left: list[LeftValues];
+
+    pub func constructor(count: int) {
+        super(0, 1);
+        var left: list[LeftValues] = [];
+        for (i in 0..count) {
+            left.push(LeftValues());
+        }
+        this.left = left;
+    }
+
+    func leave(row: int, value: int, untyped: Vector?, result: int, members: list[int]) {
+        match (untyped) {
+            Some(places) => {
+                let item = LeftValue(value, places.data + result * 4, members);
+                this.left[row].add(item);
+            }
+            None => {
+                throw InvalidInputException("Failed to shred variant value - untyped_value was not set but "
+                    + "inconsistent values were found");
+            }
+        }
+    }
+
+    func setNoneLeft(untyped: Vector?, result: int) {
+        match (untyped) {
+            Some(places) => { flatSetNull(places, result); }
+            None => {}
+        }
+    }
+
+    ## AnalyzeVariantValues: the values that are shredded; the others are remembered.
+    func shreddedAmong(reader: VariantReader, typed: LogicalType, untyped: Vector?, rows: ShreddedRows): ShreddedRows {
+        let out = ShreddedRows(rows.count);
+        let isObject = typed.id == LOGICAL_TYPE_ID_STRUCT;
+        var fields: dict[string, bool] = {};
+        if (isObject) {
+            fields = fieldNamesOf(typed);
+        }
+        for (i in 0..rows.count) {
+            let row = rows.row(i);
+            let value = rows.value(i);
+            let result = rows.result(i);
+            if (not reader.isValid(row)) {
+                this.setNoneLeft(untyped, result);
+            } else if (hasShreddedType(reader, row, value, typed)) {
+                out.add(row, value, result);
+                var members: list[int] = [];
+                if (isObject) {
+                    members = leftMembers(reader, row, value, fields);
+                }
+                if (members.length() == 0) {
+                    this.setNoneLeft(untyped, result);
+                } else {
+                    this.leave(row, value, untyped, result, members);
+                }
+            } else if (reader.getTypeId(row, value) == VARIANT_LOGICAL_TYPE_VARIANT_NULL) {
+                this.setNoneLeft(untyped, result);
+            } else {
+                this.leave(row, value, untyped, result, []);
+            }
+        }
+        return out;
+    }
+
+    pub override func writeVariantValues(reader: VariantReader, result: Vector, rows: ShreddedRows) {
+        var typed = result;
+        var untyped: Vector? = None;
+        if (result.valueType.id == LOGICAL_TYPE_ID_STRUCT) {
+            typed = structChild(result, this.typedIndex);
+            if (structChildCount(result) > 1) {
+                untyped = Some(structChild(result, this.untypedIndex));
+            }
+        }
+        let shredded = this.shreddedAmong(reader, typed.valueType, untyped, rows);
+        if (shredded.count > 0) {
+            this.writeTypedValues(reader, typed, shredded);
+        }
+        var next = 0;
+        for (i in 0..rows.count) {
+            let index = rows.result(i);
+            if (next < shredded.count and shredded.result(next) == index) {
+                next = next + 1;
+            } else {
+                flatSetNull(typed, index);
+            }
+        }
+    }
+
+    ## Writes what is left of the first rows.
+    func addLeft(normalizer: VariantNormalizer, target: VariantTarget) {
+        for ((row, values) in this.left.enumerate()) {
+            if (values.items.length() == 0) {
+                target.addNull(row, 0, 0, true);
+            }
+            for (item in values.items) {
+                if (target.isWriting) {
+                    store32(item.target, target.valueCount(row) + 1);
+                }
+                if (item.members.length() > 0) {
+                    normalizer.addSomeMembers(row, item.value, item.members);
+                } else {
+                    normalizer.addValue(row, item.value);
+                }
+            }
+        }
+    }
+}
+
+## VariantColumnData::ShredVariantData: `output` is a STRUCT of the unshredded values and the shredded ones.
+pub func shredVariants(input: Vector, output: Vector, count: int) {
+    let reader = variantReader(input, count);
+    let shredding = TableShredding(count);
+    let roots = rootRows(count);
+    shredding.writeVariantValues(reader, structChild(output, 1), roots);
+    let unshredded = structChild(output, 0);
+    let target = VariantTarget(unshredded, count);
+    let normalizer = VariantNormalizer(reader, target);
+    shredding.addLeft(normalizer, target);
+    target.startWriting();
+    shredding.addLeft(normalizer, target);
+    target.finish();
+    if (input.isConstant()) {
+        safe {
+            unshredded.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+}
+
+## The STRUCT that shredVariants writes and unshredVariants reads.
+pub func shreddedPairType(shredded: LogicalType): LogicalType {
+    return structType(["unshredded", "shredded"], [unshreddedVariantType(), shredded]);
+}

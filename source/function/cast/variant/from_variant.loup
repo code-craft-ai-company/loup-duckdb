@@ -1,0 +1,393 @@
+@mode(host.dual)
+
+# Casts of whole vectors from VARIANT. A value that has the target type already is copied; others are cast one by one.
+# Upstream: src/function/cast/variant/from_variant.cpp.
+
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DECIMAL,
+    LOGICAL_TYPE_ID_ENUM, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNION,
+    VARIANT_LOGICAL_TYPE_ARRAY, VARIANT_LOGICAL_TYPE_BOOL_FALSE, VARIANT_LOGICAL_TYPE_BOOL_TRUE,
+    VARIANT_LOGICAL_TYPE_DECIMAL, VARIANT_LOGICAL_TYPE_OBJECT, variantLogicalTypeToChars);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (BinderException);
+from common.types.logical_type import (arraySize, decimalScale, decimalWidth, physicalTypeSize, PHYSICAL_TYPE_VARCHAR,
+    structInfo);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (ValidityMask);
+from common.types.value import (Value, variantTypeOf);
+from common.types.variant.variant import (behindVarint, decodeVarint, isVariantContainer);
+from common.types.variant.variant_lookup import (collectNested, findChildValues, NestedRows, VariantPathStep);
+from common.types.variant.variant_vector import (primitiveValueAt, VariantReader, variantReader, variantValueAt);
+from common.types.vector import (addString, addText, arrayChild, flatIsNull, flatSetNull, listBuffer, structChild,
+    Vector);
+from common.vector_operations.unary_executor import (setInvalid);
+from function.cast.child_caster import (ChildCaster);
+from function.cast.default_casts import (CastParameters);
+from function.cast.variant.to_json import (variantToJson);
+from os.memory import (copyMemory, fillMemory, load32, store32, store64, store8);
+
+## A selection of `count` rows, all of them 0.
+func zeros(count: int): SelectionVector {
+    let n = if (count > 0) { count } else { 1 };
+    let out = selectionWithRoom(n);
+    fillMemory(out.rows, 0, n * 4);
+    return out;
+}
+
+func rowsWithValues(count: int): ValidityMask { return ValidityMask(if (count > 0) { count } else { 1 }); }
+
+## FromVariantConversionData. In all functions `values` is the address of the places of the values to cast, `offset` the
+## first row of the result, and `row` the row that all values are in; if it is -1, each row has one.
+class FromVariant {
+    let reader: VariantReader;
+    let caster: ChildCaster;
+    pub var error: string = "";
+
+    pub func constructor(reader: VariantReader, caster: ChildCaster) {
+        this.reader = reader;
+        this.caster = caster;
+    }
+
+    safe func fail(message: string): bool {
+        let me = this;
+        me.error = message;
+        return false;
+    }
+
+    ## Value::DefaultTryCastAs, strict: whether it worked; writes the value or a NULL.
+    func castValue(value: Value, result: Vector, at: int): bool {
+        let source = Vector(value.valueType, true, false, 1);
+        let one = Vector(result.valueType, true, false, 1);
+        safe {
+            source.setValue(0, value);
+        }
+        let parameters = CastParameters(true, true);
+        let isWhole = this.caster.cast(source, one, 1, parameters);
+        if (isWhole) {
+            let made = one.getValue(0);
+            safe {
+                result.setValue(at, made);
+            }
+        } else {
+            flatSetNull(result, at);
+        }
+        return isWhole;
+    }
+
+    ## CastVariantToPrimitive
+    func toPrimitive(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        let form = PrimitiveTarget(result);
+        var isWhole = true;
+        for (i in 0..count) {
+            let from_ = if (row >= 0) { row } else { i };
+            if (not this.reader.isValid(from_)) {
+                setInvalid(result.validity, offset + i);
+            } else if (result.validity.rowIsValid(offset + i)) {
+                let value = load32(values + i * 4);
+                let typeId = this.reader.getTypeId(from_, value);
+                let content = if (isVariantContainer(typeId)) { 0 } else { this.reader.contentOf(from_, value) };
+                if (content == 0 or not form.copy(typeId, content, offset + i)) {
+                    let whole: Value = if (content == 0) { variantValueAt(this.reader, from_, value) } else {
+                        primitiveValueAt(this.reader, from_, value) };
+                    if (not this.castValue(whole, result, offset + i)) {
+                        let name = variantLogicalTypeToChars(typeId);
+                        this.fail("Can't convert VARIANT(" + name + ") value '" + whole.toString() + "'");
+                        isWhole = false;
+                    }
+                }
+            }
+        }
+        return isWhole;
+    }
+
+    func toJsonText(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        for (i in 0..count) {
+            let from_ = if (row >= 0) { row } else { i };
+            if (this.reader.isValid(from_)) {
+                let whole = this.reader.rowOf(from_);
+                let json = variantToJson(whole, load32(values + i * 4));
+                let text = json.toString();
+                addText(result, result.data + (offset + i) * 16, text);
+            } else if (row < 0) {
+                flatSetNull(result, offset + i);
+            }
+        }
+        return true;
+    }
+
+    ## The validity of the rows of the result that are to be written: they may be NULL already.
+    func validityFrom(result: Vector, offset: int, count: int): ValidityMask {
+        let out = rowsWithValues(count);
+        for (i in 0..count) {
+            if (flatIsNull(result, offset + i)) {
+                setInvalid(out, i);
+            }
+        }
+        return out;
+    }
+
+    safe func isNoContainer(wanted: string, wrongType: int): bool {
+        let name = variantLogicalTypeToChars(wrongType);
+        return this.fail("Expected to find VARIANT(" + wanted + "), found VARIANT(" + name
+            + ") instead, can't convert");
+    }
+
+    ## FindValues
+    func childValues(row: int, first: int, count: int, out: int) {
+        for (i in 0..count) {
+            store32(out + i * 4, this.reader.getValuesIndex(row, first + i));
+        }
+    }
+
+    ## ConvertVariantToList
+    func toList(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        let validity = this.validityFrom(result, offset, count);
+        let nested = NestedRows(count);
+        let wrong = collectNested(this.reader, VARIANT_LOGICAL_TYPE_ARRAY, values, count, row, nested, validity);
+        if (wrong >= 0) {
+            return this.isNoContainer("ARRAY", wrong);
+        }
+        var most = 0;
+        var total = 0;
+        for (i in 0..count) {
+            if (validity.rowIsValid(i)) {
+                let n = nested.count(i);
+                total = total + n;
+                if (n > most) {
+                    most = n;
+                }
+            }
+        }
+        let places = zeros(most);
+        let holder = listBuffer(result);
+        var at = if (offset > 0) { holder.size } else { 0 };
+        holder.reserve(at + total);
+        for (i in 0..count) {
+            if (not validity.rowIsValid(i)) {
+                flatSetNull(result, offset + i);
+            } else {
+                let from_ = if (row >= 0) { row } else { i };
+                let n = nested.count(i);
+                let first = at;
+                store64(result.data + (offset + i) * 16, first);
+                store64(result.data + (offset + i) * 16 + 8, n);
+                at = at + n;
+                this.childValues(from_, nested.first(i), n, places.rows);
+                if (not this.cast(holder.child, places.rows, first, n, from_)) {
+                    return false;
+                }
+            }
+        }
+        holder.setSize(at);
+        return true;
+    }
+
+    ## ConvertVariantToArray
+    func toArray(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        let validity = this.validityFrom(result, offset, count);
+        let nested = NestedRows(count);
+        let wrong = collectNested(this.reader, VARIANT_LOGICAL_TYPE_ARRAY, values, count, row, nested, validity);
+        if (wrong >= 0) {
+            return this.isNoContainer("ARRAY", wrong);
+        }
+        let size = arraySize(result.valueType);
+        for (i in 0..count) {
+            if (validity.rowIsValid(i) and nested.count(i) != size) {
+                return this.fail("Array size '" + size.to_string() + "' was expected, found '"
+                    + nested.count(i).to_string() + "', can't convert VARIANT");
+            }
+        }
+        let places = zeros(size);
+        let child = arrayChild(result);
+        for (i in 0..count) {
+            if (not validity.rowIsValid(i)) {
+                flatSetNull(result, offset + i);
+            } else {
+                let from_ = if (row >= 0) { row } else { i };
+                this.childValues(from_, nested.first(i), size, places.rows);
+                if (not this.cast(child, places.rows, (offset + i) * size, size, from_)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    ## ConvertVariantToStruct
+    func toStruct(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        let validity = this.validityFrom(result, offset, count);
+        let nested = NestedRows(count);
+        let wrong = collectNested(this.reader, VARIANT_LOGICAL_TYPE_OBJECT, values, count, row, nested, validity);
+        if (wrong >= 0) {
+            return this.isNoContainer("OBJECT", wrong);
+        }
+        for (i in 0..count) {
+            if (not validity.rowIsValid(i)) {
+                flatSetNull(result, offset + i);
+            }
+        }
+        let places = zeros(count);
+        let rows = zeros(count);
+        for (i in 0..count) {
+            store32(rows.rows + i * 4, if (row >= 0) { row } else { i });
+        }
+        let info = structInfo(result.valueType);
+        for ((field, name) in info.childNames.enumerate()) {
+            let found = rowsWithValues(count);
+            let step = VariantPathStep(-1, name);
+            findChildValues(this.reader, step, rows.rows, places.rows, found, nested, validity, count);
+            for (i in 0..count) {
+                if (not found.rowIsValid(i)) {
+                    let from_ = if (row >= 0) { row } else { i };
+                    let keys = this.reader.objectKeys(from_, load32(values + i * 4));
+                    return this.fail("VARIANT(OBJECT(" + keys.join(",") + ")) is missing key '" + name + "'");
+                }
+            }
+            if (not this.cast(structChild(result, field), places.rows, offset, count, row)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ## Values of any form, one by one.
+    func toNestedSlowly(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        var isWhole = true;
+        for (i in 0..count) {
+            let from_ = if (row >= 0) { row } else { i };
+            if (not this.reader.isValid(from_)) {
+                flatSetNull(result, offset + i);
+            } else {
+                let value = variantValueAt(this.reader, from_, load32(values + i * 4));
+                if (not this.tryNested(value, result, offset + i)) {
+                    isWhole = false;
+                }
+            }
+        }
+        return isWhole;
+    }
+
+    func tryNested(value: Value, result: Vector, at: int): bool {
+        try {
+            return this.castValue(value, result, at);
+        } catch (BinderException as e) {
+            # types that do not fit together
+            flatSetNull(result, at);
+            return false;
+        }
+    }
+
+    func isImpossible(result: Vector, offset: int, count: int): bool {
+        for (i in 0..count) {
+            flatSetNull(result, offset + i);
+        }
+        return this.fail("Can't convert VARIANT");
+    }
+
+    ## CastVariant: false, with an error, when a value has no counterpart.
+    pub func cast(result: Vector, values: int, offset: int, count: int, row: int): bool {
+        let t = result.valueType;
+        if (t.id == LOGICAL_TYPE_ID_UNION or t.id == LOGICAL_TYPE_ID_ENUM) {
+            return this.isImpossible(result, offset, count);
+        }
+        if (not t.isNested()) {
+            if (t.isJson()) {
+                return this.toJsonText(result, values, offset, count, row);
+            }
+            if (t.id != LOGICAL_TYPE_ID_DECIMAL and variantTypeOf(t.id) < 0) {
+                return this.isImpossible(result, offset, count);
+            }
+            return this.toPrimitive(result, values, offset, count, row);
+        }
+        if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+            if (this.toStruct(result, values, offset, count, row)) {
+                return true;
+            }
+        } else if (t.id == LOGICAL_TYPE_ID_ARRAY) {
+            if (this.toArray(result, values, offset, count, row)) {
+                return true;
+            }
+        } else if (t.id == LOGICAL_TYPE_ID_LIST or t.id == LOGICAL_TYPE_ID_MAP) {
+            if (this.toList(result, values, offset, count, row)) {
+                return true;
+            }
+        } else {
+            for (i in 0..count) {
+                flatSetNull(result, offset + i);
+            }
+            return this.fail("Nested type: '" + t.toString() + "' not handled, can't convert VARIANT");
+        }
+        return this.toNestedSlowly(result, values, offset, count, row);
+    }
+}
+
+## VariantBooleanConversion, VariantDirectConversion and VariantDecimalConversion: takes over the values that have the
+## target type already.
+class PrimitiveTarget {
+    let result: Vector;
+    let typeId: int;
+    let size: int;
+    let isText: bool;
+    let width: int;
+    let scale: int;
+
+    pub func constructor(result: Vector) {
+        let t = result.valueType;
+        let isDecimal = t.id == LOGICAL_TYPE_ID_DECIMAL;
+        this.result = result;
+        this.typeId = if (isDecimal) { VARIANT_LOGICAL_TYPE_DECIMAL } else if (t.id == LOGICAL_TYPE_ID_BOOLEAN) {
+            VARIANT_LOGICAL_TYPE_BOOL_TRUE } else { variantTypeOf(t.id) };
+        this.isText = t.internalType() == PHYSICAL_TYPE_VARCHAR;
+        this.size = physicalTypeSize(t.internalType());
+        this.width = if (isDecimal) { decimalWidth(t) } else { 0 };
+        this.scale = if (isDecimal) { decimalScale(t) } else { 0 };
+    }
+
+    ## False when the value has another type.
+    pub func copy(typeId: int, content: int, at: int): bool {
+        let target = this.result.data + at * this.size;
+        if (this.typeId == VARIANT_LOGICAL_TYPE_BOOL_TRUE) {
+            if (typeId != VARIANT_LOGICAL_TYPE_BOOL_TRUE and typeId != VARIANT_LOGICAL_TYPE_BOOL_FALSE) {
+                return false;
+            }
+            store8(target, if (typeId == VARIANT_LOGICAL_TYPE_BOOL_TRUE) { 1 } else { 0 });
+            return true;
+        }
+        if (typeId != this.typeId) {
+            return false;
+        }
+        if (this.isText) {
+            addString(this.result, target, behindVarint(content), decodeVarint(content));
+            return true;
+        }
+        if (typeId == VARIANT_LOGICAL_TYPE_DECIMAL) {
+            let scaleAt = behindVarint(content);
+            if (decodeVarint(content) != this.width or decodeVarint(scaleAt) != this.scale) {
+                return false;
+            }
+            copyMemory(target, behindVarint(scaleAt), this.size);
+            return true;
+        }
+        copyMemory(target, content, this.size);
+        return true;
+    }
+}
+
+## CastFromVARIANT
+pub func castFromVariant(caster: ChildCaster, input: Vector, result: Vector, count: int,
+    parameters: CastParameters): bool {
+    let isConstant = input.isConstant();
+    let n = if (isConstant and count > 0) { 1 } else { count };
+    let reader = variantReader(input, n);
+    let cast = FromVariant(reader, caster);
+    let roots = zeros(n);
+    let isWhole = cast.cast(result, roots.rows, 0, n, -1);
+    if (isConstant) {
+        safe {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+    if (not isWhole) {
+        parameters.assignError(cast.error + " to '" + result.valueType.toString() + "'");
+    }
+    return isWhole;
+}

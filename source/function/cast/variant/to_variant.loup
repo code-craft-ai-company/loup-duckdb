@@ -1,0 +1,640 @@
+@mode(host.dual)
+
+# Casts of whole vectors to VARIANT. A nested vector is written level by level: first the arrays or objects of all rows,
+# then their children, a vector at a time. So the values of a row stand in another order than in a tree.
+# Upstream: src/function/cast/variant/to_variant.cpp and the *_to_variant.hpp in
+# src/include/duckdb/function/cast/variant.
+
+from common.allocator import (defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_CHAR,
+    LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_ENUM, LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_SQLNULL,
+    LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_TYPE, LOGICAL_TYPE_ID_UNION, LOGICAL_TYPE_ID_VARIANT, logicalTypeIdToChars,
+    VARIANT_LOGICAL_TYPE_ARRAY, VARIANT_LOGICAL_TYPE_BOOL_FALSE, VARIANT_LOGICAL_TYPE_BOOL_TRUE,
+    VARIANT_LOGICAL_TYPE_DECIMAL, VARIANT_LOGICAL_TYPE_DOUBLE, VARIANT_LOGICAL_TYPE_INT64, VARIANT_LOGICAL_TYPE_OBJECT,
+    VARIANT_LOGICAL_TYPE_UINT64, VARIANT_LOGICAL_TYPE_VARCHAR);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (ConversionException, InternalException, NotImplementedException);
+from common.operator.text_cast import (textCastKernel);
+from common.serializer.varint import (varintSize);
+from common.types.logical_type import (arraySize, decimalScale, decimalWidth, enumInfo, isUnnamedStruct,
+    PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.string_type import (setString, stringAt, stringData, StringHeap, stringSize);
+from common.types.value import (variantTypeOf);
+from common.types.variant.variant import (isVariantContainer, variantContentSize);
+from common.types.variant.variant_vector import (variantReader);
+from common.types.vector import (arrayChild, constantSetNull, listBuffer, structChild, structChildCount,
+    UnifiedVectorFormat, Vector, vectorReferring);
+from function.cast.default_casts import (CastParameters);
+from function.cast.variant.variant_target import (VariantTarget);
+from lib.yyjson.json_reader import (JsonMemory);
+from lib.yyjson.json_tags import (TAG_ARRAY, TAG_FALSE, TAG_NULL, TAG_OBJECT, TAG_RAW, TAG_REAL, TAG_SIGNED, TAG_TEXT,
+    TAG_TEXT_PLAIN, TAG_TRUE, TAG_UNSIGNED);
+from lib.yyjson.json_value import (jsonFirst, jsonLength, jsonNext, jsonTagOf, jsonTextAt);
+from os.memory import (fillMemory, load16, load32, load64, load8, loadString, store32);
+
+## ToVariantSourceData: a vector and which of its rows count; `rows` is 0 for the first ones.
+class VariantSource {
+    pub let vector: Vector;
+    pub let size: int;
+    pub let rows: SelectionVector;
+    pub let format: UnifiedVectorFormat;
+
+    pub func constructor(vector: Vector, size: int, rows: SelectionVector) {
+        this.vector = vector;
+        this.size = size;
+        this.rows = rows;
+        this.format = vector.toUnifiedFormat(size);
+    }
+
+    ## Where the value of row `i` is.
+    pub func place(i: int): int { return this.format.index(selectedRow(this.rows.rows, i)); }
+    pub func hasValue(place: int): bool { return this.format.validity.rowIsValid(place); }
+}
+
+## Which rows of the result the source's rows go to (0: the same ones), of which children they are the values (0: of
+## none), and whether they are the roots.
+class Goal {
+    pub let target: VariantTarget;
+    pub let count: int;
+    pub let rows: int;
+    pub let parents: int;
+    pub let isRoot: bool;
+    pub let ignoresNulls: bool;
+
+    pub func constructor(target: VariantTarget, count: int, rows: int, parents: int, isRoot: bool, ignoresNulls: bool) {
+        this.target = target;
+        this.count = count;
+        this.rows = rows;
+        this.parents = parents;
+        this.isRoot = isRoot;
+        this.ignoresNulls = ignoresNulls;
+    }
+
+    pub func row(i: int): int { return selectedRow(this.rows, i); }
+
+    pub func start(i: int, typeId: int) { this.target.startValue(this.row(i), typeId, this.parents, i); }
+
+    pub func addNull(i: int) {
+        if (not this.ignoresNulls) {
+            this.target.addNull(this.row(i), this.parents, i, this.isRoot);
+        }
+    }
+
+    ## The value of row `i` is the next one.
+    pub func linkParent(i: int) {
+        if (this.target.isWriting and this.parents != 0) {
+            this.target.setChildValue(load32(this.parents + i * 4), this.target.valueCount(this.row(i)));
+        }
+    }
+}
+
+func emptySelection(room: int): SelectionVector {
+    let out = selectionWithRoom(if (room > 0) { room } else { 1 });
+    fillMemory(out.rows, 0, room * 4);
+    return out;
+}
+
+## ContainerSelectionVectors: for every child of the containers, the row it belongs to, where its value comes from and
+## which place among the children it has.
+class ContainerRows {
+    pub let room: int;
+    pub var count: int = 0;
+    pub let results: SelectionVector;
+    pub let sources: SelectionVector;
+    pub let children: SelectionVector;
+
+    pub func constructor(room: int) {
+        this.room = room;
+        this.results = emptySelection(room);
+        this.sources = emptySelection(room);
+        this.children = emptySelection(room);
+    }
+
+    pub safe func add(row: int, source: int, child: int) {
+        let me = this;
+        let at = this.count * 4;
+        store32(this.results.rows + at, row);
+        store32(this.sources.rows + at, source);
+        store32(this.children.rows + at, child);
+        me.count = this.count + 1;
+    }
+
+    ## Converts the children; `size` is that of the vector with all of them, `slicedSize` that of the one with only
+    ## those that are left when some rows are NULL.
+    pub func convert(values: Vector, size: int, slicedSize: int, target: VariantTarget): bool {
+        let goal = Goal(target, this.count, this.results.rows, this.children.rows, false, false);
+        if (this.count == this.room) {
+            let source = VariantSource(values, size, this.sources);
+            return convertAny(source, goal);
+        }
+        let sliced = vectorReferring(values);
+        safe {
+            sliced.slice(this.sources, this.count);
+        }
+        let all = SelectionVector();
+        let source = VariantSource(sliced, slicedSize, all);
+        return convertAny(source, goal);
+    }
+}
+
+## WriteArrayChildren
+func addArray(goal: Goal, i: int, containers: ContainerRows, first: int, length: int) {
+    let target = goal.target;
+    let row = goal.row(i);
+    goal.start(i, VARIANT_LOGICAL_TYPE_ARRAY);
+    target.addContainer(row, length);
+    let child = if (target.isWriting) { target.nextChild(row) } else { 0 };
+    for (element in 0..length) {
+        if (target.isWriting) {
+            target.setChildKey(child + element, -1);
+        }
+        containers.add(row, first + element, child + element);
+    }
+    target.addChildren(row, length);
+}
+
+func convertList(source: VariantSource, goal: Goal): bool {
+    let entries = source.format.data;
+    var size = 0;
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            size = size + load64(entries + place * 16 + 8);
+        }
+    }
+    let containers = ContainerRows(size);
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            addArray(goal, i, containers, load64(entries + place * 16), load64(entries + place * 16 + 8));
+        } else {
+            goal.addNull(i);
+        }
+    }
+    let holder = listBuffer(source.vector);
+    return containers.convert(holder.child, holder.size, containers.count, goal.target);
+}
+
+func convertArray(source: VariantSource, goal: Goal): bool {
+    let length = arraySize(source.vector.valueType);
+    let size = goal.count * length;
+    let containers = ContainerRows(size);
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            addArray(goal, i, containers, place * length, length);
+        } else {
+            goal.addNull(i);
+        }
+    }
+    let child = arrayChild(source.vector);
+    var reached = size;
+    for (i in 0..containers.count) {
+        let at = load32(containers.sources.rows + i * 4);
+        if (at >= reached) {
+            reached = at + 1;
+        }
+    }
+    return containers.convert(child, reached, containers.count, goal.target);
+}
+
+## Writes the names of an object's fields into the row's keys. `known` has the places of the names once they are there.
+func addNames(target: VariantTarget, row: int, names: list[string], known: int): int {
+    let first = target.nextKey(row);
+    for ((field, name) in names.enumerate()) {
+        if (known < 0) {
+            target.setKey(first + field, name);
+        } else {
+            target.shareKey(first + field, known + field);
+        }
+    }
+    return if (known < 0) { first } else { known };
+}
+
+func convertStruct(source: VariantSource, goal: Goal): bool {
+    let t = source.vector.valueType;
+    let target = goal.target;
+    let fields = structChildCount(source.vector);
+    let info = structInfo(t);
+    let containers = ContainerRows(goal.count);
+    var known = -1;
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            let row = goal.row(i);
+            goal.start(i, VARIANT_LOGICAL_TYPE_OBJECT);
+            target.addContainer(row, fields);
+            var child = 0;
+            if (target.isWriting) {
+                if (known < 0 and isUnnamedStruct(t)) {
+                    throw ConversionException("Can't cast unnamed struct to VARIANT");
+                }
+                known = addNames(target, row, info.childNames, known);
+                child = target.nextChild(row);
+                for (field in 0..fields) {
+                    target.setChildKey(child + field, target.keyCount(row) + field);
+                }
+            }
+            containers.add(row, selectedRow(source.rows.rows, i), child);
+            target.addKeys(row, fields);
+            target.addChildren(row, fields);
+        } else {
+            goal.addNull(i);
+        }
+    }
+    for (field in 0..fields) {
+        let values = structChild(source.vector, field);
+        if (not containers.convert(values, source.size, containers.count, target)) {
+            return false;
+        }
+        for (i in 0..containers.count) {
+            let a = containers.children.rows + i * 4;
+            store32(a, load32(a) + 1);
+        }
+    }
+    return true;
+}
+
+## Every member writes the rows that it has a value for; then come the rows without any.
+func convertUnion(source: VariantSource, goal: Goal): bool {
+    let members = structChildCount(source.vector);
+    var sources: list[VariantSource] = [];
+    for (i in 1..members) {
+        let member = VariantSource(structChild(source.vector, i), source.size, source.rows);
+        let own = Goal(goal.target, goal.count, goal.rows, goal.parents, goal.isRoot, true);
+        if (not convertAny(member, own)) {
+            return false;
+        }
+        sources.push(member);
+    }
+    if (goal.ignoresNulls) {
+        return true;
+    }
+    for (i in 0..goal.count) {
+        var isNull = true;
+        for (member in sources) {
+            if (isNull and member.vector.valueType.id != LOGICAL_TYPE_ID_SQLNULL) {
+                # upstream does not look at the rows that are wanted here
+                isNull = not member.format.isValid(i);
+            }
+        }
+        if (isNull) {
+            goal.addNull(i);
+        }
+    }
+    return true;
+}
+
+func convertVariant(source: VariantSource, goal: Goal): bool {
+    let target = goal.target;
+    let reader = variantReader(source.vector, source.size);
+    for (i in 0..goal.count) {
+        let from_ = selectedRow(source.rows.rows, i);
+        let row = goal.row(i);
+        if (not reader.isValid(from_)) {
+            goal.addNull(i);
+        } else {
+            goal.linkParent(i);
+            let firstChild = target.childCount(row);
+            let children = reader.childCount(from_);
+            let firstValue = target.valueCount(row);
+            var names = 0;
+            for (child in 0..children) {
+                let isNamed = reader.keysIndexIsValid(from_, child);
+                if (target.isWriting) {
+                    let at = target.nextChild(row) + child;
+                    target.setChildValue(at, firstValue + reader.getValuesIndex(from_, child));
+                    if (isNamed) {
+                        let name = stringAt(reader.keyOfChild(from_, child));
+                        target.setChildKey(at, target.keyCount(row) + names);
+                        target.setKey(target.nextKey(row) + names, name);
+                    } else {
+                        target.setChildKey(at, -1);
+                    }
+                }
+                if (isNamed) {
+                    names = names + 1;
+                }
+            }
+            for (value in 0..reader.valueCount(from_)) {
+                let typeId = reader.getTypeId(from_, value);
+                target.startValue(row, typeId);
+                if (isVariantContainer(typeId)) {
+                    let length = reader.elementCount(from_, value);
+                    target.addVarint(row, length);
+                    if (length > 0) {
+                        target.addVarint(row, reader.firstElement(from_, value) + firstChild);
+                    }
+                } else {
+                    let a = reader.contentOf(from_, value);
+                    target.addContent(row, a, variantContentSize(typeId, a));
+                }
+            }
+            target.addKeys(row, names);
+            target.addChildren(row, children);
+        }
+    }
+    return true;
+}
+
+# ---- plain values
+
+func addText(target: VariantTarget, row: int, a: int): int {
+    let n = stringSize(a);
+    target.addVarint(row, n);
+    target.addContent(row, stringData(a), n);
+    return varintSize(n) + n;
+}
+
+func convertText(source: VariantSource, goal: Goal, typeId: int): bool {
+    var added = 0;
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            goal.start(i, typeId);
+            added = addText(goal.target, goal.row(i), source.format.data + place * 16);
+        } else {
+            goal.addNull(i);
+            # upstream leaves as much room as the last value took, with whatever is in it
+            goal.target.addBytes(goal.row(i), added);
+        }
+    }
+    return true;
+}
+
+func convertEnum(source: VariantSource, goal: Goal): bool {
+    let values = enumInfo(source.vector.valueType).values;
+    let size = physicalTypeSize(source.vector.valueType.internalType());
+    let texts = defaultAllocator().newData(values.length() * 16 + 16);
+    let heap = StringHeap(defaultAllocator());
+    for ((i, value) in values.enumerate()) {
+        heap.addString(texts.address + i * 16, value);
+    }
+    var added = 0;
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            let a = source.format.data + place * size;
+            let index = if (size == 1) { load8(a) } else if (size == 2) { load16(a) } else { load32(a) };
+            goal.start(i, VARIANT_LOGICAL_TYPE_VARCHAR);
+            added = addText(goal.target, goal.row(i), texts.address + index * 16);
+        } else {
+            goal.addNull(i);
+            goal.target.addBytes(goal.row(i), added);
+        }
+    }
+    return true;
+}
+
+func convertBoolean(source: VariantSource, goal: Goal): bool {
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (source.hasValue(place)) {
+            let isTrue = load8(source.format.data + place) != 0;
+            goal.start(i, if (isTrue) { VARIANT_LOGICAL_TYPE_BOOL_TRUE } else { VARIANT_LOGICAL_TYPE_BOOL_FALSE });
+        } else {
+            goal.addNull(i);
+        }
+    }
+    return true;
+}
+
+func convertNumber(source: VariantSource, goal: Goal, typeId: int): bool {
+    let t = source.vector.valueType;
+    let size = physicalTypeSize(t.internalType());
+    let isDecimal = typeId == VARIANT_LOGICAL_TYPE_DECIMAL;
+    let width = if (isDecimal) { decimalWidth(t) } else { 0 };
+    let scale = if (isDecimal) { decimalScale(t) } else { 0 };
+    let target = goal.target;
+    var added = 0;
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        let row = goal.row(i);
+        if (source.hasValue(place)) {
+            goal.start(i, typeId);
+            if (isDecimal) {
+                target.addVarint(row, width);
+                target.addVarint(row, scale);
+            }
+            target.addContent(row, source.format.data + place * size, size);
+            added = size + (if (isDecimal) { varintSize(width) + varintSize(scale) } else { 0 });
+        } else {
+            goal.addNull(i);
+            target.addBytes(row, added);
+        }
+    }
+    return true;
+}
+
+func convertPrimitive(source: VariantSource, goal: Goal): bool {
+    let t = source.vector.valueType;
+    let id = t.id;
+    if (id == LOGICAL_TYPE_ID_SQLNULL) {
+        for (i in 0..goal.count) {
+            goal.addNull(i);
+        }
+        return true;
+    }
+    if (id == LOGICAL_TYPE_ID_BOOLEAN) {
+        return convertBoolean(source, goal);
+    }
+    if (id == LOGICAL_TYPE_ID_ENUM) {
+        return convertEnum(source, goal);
+    }
+    if (id == LOGICAL_TYPE_ID_DECIMAL) {
+        return convertNumber(source, goal, VARIANT_LOGICAL_TYPE_DECIMAL);
+    }
+    if (id == LOGICAL_TYPE_ID_TYPE) {
+        throw NotImplementedException("Cannot convert TYPE to VARIANT");
+    }
+    let typeId = if (id == LOGICAL_TYPE_ID_CHAR) { VARIANT_LOGICAL_TYPE_VARCHAR } else { variantTypeOf(id) };
+    if (typeId < 0) {
+        let name = logicalTypeIdToChars(id);
+        throw NotImplementedException("Invalid LogicalType (" + name + ") for ConvertToVariant");
+    }
+    if (t.internalType() == PHYSICAL_TYPE_VARCHAR) {
+        return convertText(source, goal, typeId);
+    }
+    return convertNumber(source, goal, typeId);
+}
+
+# ---- JSON
+
+## A number with more digits than its type has: false when it is none of the DOUBLEs either.
+func addRawNumber(target: VariantTarget, row: int, value: int): bool {
+    if (target.isWriting) {
+        let room = defaultAllocator().newData(24);
+        setString(room.address, jsonTextAt(value), jsonLength(value));
+        let parameters = CastParameters(true, true);
+        let kernel = textCastKernel(PHYSICAL_TYPE_DOUBLE, parameters);
+        if (not kernel.row(room.address, room.address + 16)) {
+            return false;
+        }
+        target.addContent(row, room.address + 16, 8);
+        return true;
+    }
+    target.addBytes(row, 8);
+    return true;
+}
+
+func addJsonArray(target: VariantTarget, row: int, value: int): bool {
+    let length = jsonLength(value);
+    target.startValue(row, VARIANT_LOGICAL_TYPE_ARRAY);
+    let first = if (target.isWriting) { target.nextChild(row) } else { 0 };
+    target.addContainer(row, length);
+    target.addChildren(row, length);
+    var element = jsonFirst(value);
+    for (i in 0..length) {
+        if (target.isWriting) {
+            target.setChildKey(first + i, -1);
+            target.setChildValue(first + i, target.valueCount(row));
+        }
+        if (not addJsonValue(target, row, element, false)) {
+            return false;
+        }
+        element = jsonNext(element);
+    }
+    return true;
+}
+
+func addJsonObject(target: VariantTarget, row: int, value: int): bool {
+    let length = jsonLength(value);
+    target.startValue(row, VARIANT_LOGICAL_TYPE_OBJECT);
+    let first = if (target.isWriting) { target.nextChild(row) } else { 0 };
+    let firstKey = if (target.isWriting) { target.nextKey(row) } else { 0 };
+    let ownKey = target.keyCount(row);
+    target.addContainer(row, length);
+    target.addChildren(row, length);
+    target.addKeys(row, length);
+    var key = jsonFirst(value);
+    for (i in 0..length) {
+        if (target.isWriting) {
+            let name = jsonName(key);
+            target.setKey(firstKey + i, name);
+            target.setChildKey(first + i, ownKey + i);
+            target.setChildValue(first + i, target.valueCount(row));
+        }
+        let member = jsonNext(key);
+        if (not addJsonValue(target, row, member, false)) {
+            return false;
+        }
+        key = jsonNext(member);
+    }
+    return true;
+}
+
+func jsonName(key: int): string { return loadString(jsonTextAt(key), jsonLength(key)); }
+
+func addJsonValue(target: VariantTarget, row: int, value: int, isRoot: bool): bool {
+    let tag = jsonTagOf(value);
+    if (tag == TAG_NULL) {
+        target.addNull(row, 0, 0, isRoot);
+        return true;
+    }
+    if (tag == TAG_ARRAY) {
+        return addJsonArray(target, row, value);
+    }
+    if (tag == TAG_OBJECT) {
+        return addJsonObject(target, row, value);
+    }
+    if (tag == TAG_TEXT or tag == TAG_TEXT_PLAIN) {
+        let n = jsonLength(value);
+        target.startValue(row, VARIANT_LOGICAL_TYPE_VARCHAR);
+        target.addVarint(row, n);
+        target.addContent(row, jsonTextAt(value), n);
+        return true;
+    }
+    if (tag == TAG_TRUE or tag == TAG_FALSE) {
+        target.startValue(row, if (tag == TAG_TRUE) { VARIANT_LOGICAL_TYPE_BOOL_TRUE } else {
+            VARIANT_LOGICAL_TYPE_BOOL_FALSE });
+        return true;
+    }
+    if (tag == TAG_UNSIGNED or tag == TAG_SIGNED or tag == TAG_REAL) {
+        target.startValue(row, if (tag == TAG_UNSIGNED) { VARIANT_LOGICAL_TYPE_UINT64 } else if (tag == TAG_SIGNED) {
+            VARIANT_LOGICAL_TYPE_INT64 } else { VARIANT_LOGICAL_TYPE_DOUBLE });
+        target.addContent(row, value + 8, 8);
+        return true;
+    }
+    if (tag != TAG_RAW) {
+        throw InternalException("Unknown yyjson tag in ConvertJSON");
+    }
+    target.startValue(row, VARIANT_LOGICAL_TYPE_DOUBLE);
+    return addRawNumber(target, row, value);
+}
+
+func convertJson(source: VariantSource, goal: Goal): bool {
+    let memory = JsonMemory();
+    for (i in 0..goal.count) {
+        let place = source.place(i);
+        if (not source.hasValue(place)) {
+            goal.addNull(i);
+        } else {
+            goal.linkParent(i);
+            let text = source.format.data + place * 16;
+            let root = memory.read(stringData(text), stringSize(text));
+            if (root == 0) {
+                goal.addNull(i);
+            } else if (jsonTagOf(root) != TAG_NULL or not goal.ignoresNulls) {
+                if (not addJsonValue(goal.target, goal.row(i), root, goal.isRoot)) {
+                    return false;
+                }
+            }
+            memory.reset();
+        }
+    }
+    return true;
+}
+
+## ConvertToVariant: false when a number of a JSON text is out of range.
+func convertAny(source: VariantSource, goal: Goal): bool {
+    let t = source.vector.valueType;
+    if (t.id == LOGICAL_TYPE_ID_LIST or t.id == LOGICAL_TYPE_ID_MAP) {
+        return convertList(source, goal);
+    }
+    if (t.id == LOGICAL_TYPE_ID_ARRAY) {
+        return convertArray(source, goal);
+    }
+    if (t.id == LOGICAL_TYPE_ID_STRUCT) {
+        return convertStruct(source, goal);
+    }
+    if (t.id == LOGICAL_TYPE_ID_UNION) {
+        return convertUnion(source, goal);
+    }
+    if (t.id == LOGICAL_TYPE_ID_VARIANT) {
+        return convertVariant(source, goal);
+    }
+    return if (t.isJson()) { convertJson(source, goal) } else { convertPrimitive(source, goal) };
+}
+
+## CastToVARIANT
+pub func castToVariant(input: Vector, result: Vector, count: int): bool {
+    if (count == 0) {
+        return true;
+    }
+    let isConstant = input.isConstant();
+    let n = if (isConstant) { 1 } else { count };
+    let all = SelectionVector();
+    let source = VariantSource(input, n, all);
+    let target = VariantTarget(result, n);
+    let goal = Goal(target, n, 0, 0, true, false);
+    var isWhole = convertAny(source, goal);
+    if (isWhole) {
+        target.startWriting();
+        isWhole = convertAny(source, goal);
+        target.finish();
+    }
+    if (not isWhole) {
+        safe {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+        constantSetNull(result);
+        return false;
+    }
+    if (isConstant) {
+        safe {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
+    return true;
+}

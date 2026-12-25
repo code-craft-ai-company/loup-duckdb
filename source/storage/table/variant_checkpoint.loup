@@ -1,0 +1,198 @@
+@mode(host.dual)
+
+# Writes a column of VARIANTs, shredded if there are enough of them; and chooses between this and
+# geometry_checkpoint.loup for the columns whose way to be written depends on their values.
+# Upstream: the checkpoint of src/storage/table/variant_column_data.cpp.
+
+from common.constants import (MAX_TRANSACTION_ID);
+from common.engine_enums import (EXTRA_PERSISTENT_COLUMN_DATA_TYPE_VARIANT);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (structChild, Vector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from storage.partial_block_manager import (PartialBlockManager);
+from storage.statistics.base_statistics import (BaseStatistics, emptyStatistics);
+from storage.statistics.variant_stats import (emptyShreddedVariant, isShredded, setShreddedStats, shreddedStats);
+from storage.table.column_checkpoint_state import (ColumnCheckpointInfo, ColumnCheckpointState);
+from storage.table.column_data import (COLUMN_DATA_TYPE_MAIN_TABLE, ColumnData);
+from storage.table.column_data_checkpointer import (checkpointWith, SpecialColumns);
+from storage.table.column_data_factory import (createColumn);
+from storage.table.column_segment import (ColumnAppendState, ColumnScanState);
+from storage.table.geo_column_data import (GeoColumnData);
+from storage.table.geometry_checkpoint import (checkpointGeometry);
+from storage.table.persistent_column_data import (PersistentColumnData);
+from storage.table.validity_column_data import (ValidityColumnData);
+from storage.table.variant.variant_shredding import (ShapeOfVariants, shreddedPairType, shredVariants);
+from storage.table.variant_column_data import (VariantColumnData);
+from transaction.transaction_data import (TransactionData);
+
+## VariantColumnCheckpointState. Its children: the validity, the unshredded values and the shredded ones.
+class VariantCheckpointState : ColumnCheckpointState {
+    pub func constructor(original: VariantColumnData, partialBlocks: PartialBlockManager) {
+        super(original, partialBlocks);
+        this.isRewritten = true;
+    }
+
+    pub override func makeColumn(children: list[ColumnData]): ColumnData {
+        let old = this.original;
+        let first = children[0];
+        let validity: ValidityColumnData = first as ValidityColumnData;
+        let shredded: ColumnData? = if (children.length() > 2) { Some(children[2]) } else { None };
+        return VariantColumnData(old.info, old.columnIndex, old.valueType, COLUMN_DATA_TYPE_MAIN_TABLE, old.isPart(),
+            validity, children[1], shredded);
+    }
+
+    pub override func statistics(): BaseStatistics {
+        let out = this.withValidity();
+        let unshredded = this.children[1].statistics();
+        out.setChild(0, Some(unshredded));
+        if (this.children.length() > 2) {
+            let shredded = this.children[2].statistics();
+            setShreddedStats(out, shredded);
+        }
+        return out;
+    }
+
+    pub override func persistentData(): PersistentColumnData {
+        let out = PersistentColumnData(this.valueType);
+        if (this.children.length() > 2) {
+            let shreddedType = this.children[2].original.valueType;
+            out.setExtra(EXTRA_PERSISTENT_COLUMN_DATA_TYPE_VARIANT, 0, Some(shreddedType));
+        }
+        for (child in this.children) {
+            let data = child.persistentData();
+            out.addChild(data);
+        }
+        return out;
+    }
+}
+
+## What is done with the values of the column, a vector at a time.
+abstract class VariantRows {
+    pub func constructor() {}
+    pub abstract func take(values: Vector, count: int);
+}
+
+func scanVariants(column: VariantColumnData, rows: VariantRows) {
+    let state = ColumnScanState();
+    column.initializeScan(state);
+    let committed = TransactionData(0, MAX_TRANSACTION_ID);
+    var scanned = 0;
+    var vectorIndex = 0;
+    while (scanned < column.count) {
+        let left = column.count - scanned;
+        let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+        let values = Vector(column.valueType);
+        column.scan(committed, vectorIndex, state, values, count);
+        rows.take(values, count);
+        scanned = scanned + STANDARD_VECTOR_SIZE;
+        vectorIndex = vectorIndex + 1;
+    }
+}
+
+class ShapeRows : VariantRows {
+    pub let shape: ShapeOfVariants;
+
+    pub func constructor(shape: ShapeOfVariants) {
+        super();
+        this.shape = shape;
+    }
+
+    pub override func take(values: Vector, count: int) { this.shape.update(values, count); }
+}
+
+## VariantShreddedAppendInput with AppendShredded
+class ShreddedAppend : VariantRows {
+    let shreddedType: LogicalType;
+    pub let stats: BaseStatistics;
+    pub let unshredded: ColumnData;
+    pub let shredded: ColumnData;
+    let unshreddedState: ColumnAppendState;
+    let shreddedState: ColumnAppendState;
+
+    pub func constructor(column: VariantColumnData, shreddedType: LogicalType) {
+        super();
+        this.shreddedType = shreddedType;
+        this.stats = emptyShreddedVariant(shreddedType);
+        this.unshredded = createColumn(column.info, 1, column.unshredded.valueType, column.dataType, true);
+        this.shredded = createColumn(column.info, 2, shreddedType, column.dataType, true);
+        let unshreddedState = ColumnAppendState();
+        this.unshredded.initializeAppend(unshreddedState);
+        this.unshreddedState = unshreddedState;
+        let shreddedState = ColumnAppendState();
+        this.shredded.initializeAppend(shreddedState);
+        this.shreddedState = shreddedState;
+    }
+
+    pub override func take(values: Vector, count: int) {
+        let pair = Vector(shreddedPairType(this.shreddedType));
+        shredVariants(values, pair, count);
+        this.unshredded.append(this.stats.child(0), this.unshreddedState, structChild(pair, 0), count);
+        this.shredded.append(shreddedStats(this.stats), this.shreddedState, structChild(pair, 1), count);
+    }
+}
+
+## The type of the shredded part that a checkpoint makes, if it makes one.
+func newShreddedType(column: VariantColumnData, info: ColumnCheckpointInfo): LogicalType? {
+    let settings = info.info.settings;
+    let threshold = settings.variantShreddingSize;
+    if (not column.hasAnyChanges() or threshold == -1 or column.count < threshold) {
+        return None;
+    }
+    if (settings.forcedShredding.is_some()) {
+        return settings.forcedShredding;
+    }
+    let shape = ShapeOfVariants();
+    let rows = ShapeRows(shape);
+    scanVariants(column, rows);
+    return shape.shreddedType();
+}
+
+class GeometriesAndVariants : SpecialColumns {
+    pub func constructor() { super(); }
+
+    pub override func handles(column: ColumnData): bool {
+        return column is GeoColumnData or column is VariantColumnData;
+    }
+
+    pub override func checkpoint(column: ColumnData, info: ColumnCheckpointInfo,
+        stats: BaseStatistics): ColumnCheckpointState {
+        if (column is GeoColumnData) {
+            return checkpointGeometry(column as GeoColumnData, info, stats, this);
+        }
+        return this.checkpointVariant(column as VariantColumnData, info, stats);
+    }
+
+    ## VariantColumnData::Checkpoint
+    func checkpointVariant(column: VariantColumnData, info: ColumnCheckpointInfo,
+        stats: BaseStatistics): ColumnCheckpointState {
+        let out = VariantCheckpointState(column, info.partialBlocks());
+        out.addChild(checkpointWith(column.validity, info, stats, this));
+        match (newShreddedType(column, info)) {
+            Some(shreddedType) => {
+                let rows = ShreddedAppend(column, shreddedType);
+                scanVariants(column, rows);
+                out.addChild(checkpointWith(rows.unshredded, info, rows.stats.child(0), this));
+                out.addChild(checkpointWith(rows.shredded, info, shreddedStats(rows.stats), this));
+            }
+            None => {
+                out.addChild(checkpointWith(column.unshredded, info, stats.child(0), this));
+                match (column.shredded) {
+                    Some(shredded) => {
+                        let shreddedPart: BaseStatistics = if (isShredded(stats)) { shreddedStats(stats) } else {
+                            emptyStatistics(shredded.valueType) };
+                        out.addChild(checkpointWith(shredded, info, shreddedPart, this));
+                    }
+                    None => {}
+                }
+            }
+        }
+        return out;
+    }
+}
+
+## ColumnData::Checkpoint of a column of a row group.
+pub func checkpointColumn(column: ColumnData, info: ColumnCheckpointInfo): ColumnCheckpointState {
+    let stats = column.statistics();
+    let special = GeometriesAndVariants();
+    return checkpointWith(column, info, stats, special);
+}
