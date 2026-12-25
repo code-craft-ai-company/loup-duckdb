@@ -1,0 +1,357 @@
+@mode(host.dual)
+
+# EXPORT_STATE of an aggregate, whose result is the bytes of its state, and combine and finalize, which go on with them.
+# Upstream: src/function/scalar/system/aggregate_export.cpp and ExportAggregateFunctionBindData of
+# src/include/duckdb/function/scalar/generic_common.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.catalog_entry.aggregate_function_catalog_entry import (AggregateFunctionCatalogEntry);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, LOGICAL_TYPE_ID_AGGREGATE_STATE,
+    LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_INVALID, LOGICAL_TYPE_ID_POINTER);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
+from common.error_data import (errorOf);
+from common.exception import (BinderException, InternalException, IOException, NotImplementedException);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (aggregateStateType, AggregateStateTypeInfo, LogicalType);
+from common.types.string_type import (stringData, stringSize);
+from common.types.value import (typeValueOf);
+from common.types.vector import (addString, flatSetNull, Vector);
+from common.vector_operations.aggregate_executor import (AggregateInput);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor_state import (ExpressionState, FunctionLocalState);
+from function.aggregate_function import (AggregateBinding, AggregateBody, AggregateFunction);
+from function.aggregate_state import (constantState, StateFunctions);
+from function.function import (ArgumentList, FunctionData, NoFunctionData);
+from function.function_binder import (FunctionBinder);
+from function.scalar.generic.known_value import (withNulls);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from os.memory import (copyMemory, load64, store64);
+from planner.expression import (Expression);
+from planner.expression.bound_aggregate_expression import (BoundAggregateExpression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from storage.arena_allocator import (ArenaAllocator);
+
+# ---- EXPORT_STATE
+
+## The callbacks of the aggregate, but the result is the state itself.
+class ExportStateFunctions : StateFunctions {
+    let own: StateFunctions;
+    let stateSize: int;
+
+    pub func constructor(own: StateFunctions, stateSize: int) {
+        super();
+        this.own = own;
+        this.stateSize = stateSize;
+    }
+
+    pub override func initialize(state: int) { this.own.initialize(state); }
+
+    pub override func update(payload: list[Vector], first: int, inputCount: int, states: Vector, data: AggregateInput,
+        count: int) {
+        this.own.update(payload, first, inputCount, states, data, count);
+    }
+
+    pub override func updateOne(payload: list[Vector], first: int, inputCount: int, state: int, data: AggregateInput,
+        count: int) {
+        this.own.updateOne(payload, first, inputCount, state, data, count);
+    }
+
+    pub override func combine(source: Vector, target: Vector, data: AggregateInput, count: int) {
+        this.own.combine(source, target, data, count);
+    }
+
+    ## ExportAggregateFinalize
+    pub override func finish(states: Vector, data: AggregateInput, result: Vector, count: int, offset: int) {
+        if (states.isConstant()) {
+            result.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+            addString(result, result.data, load64(states.data), this.stateSize);
+            return;
+        }
+        result.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        for (i in 0..count) {
+            addString(result, result.data + (offset + i) * 16, load64(states.data + i * 8), this.stateSize);
+        }
+    }
+}
+
+class ExportAggregateBody : AggregateBody {
+    let own: AggregateBody;
+
+    pub func constructor(own: AggregateBody) {
+        super("aggregate_state_export " + own.key, own.stateSize);
+        this.own = own;
+    }
+
+    pub override func hasSimpleUpdate(): bool { return this.own.hasSimpleUpdate(); }
+
+    pub override func functions(bindInfo: FunctionData): StateFunctions {
+        return ExportStateFunctions(this.own.functions(NoFunctionData()), this.stateSize);
+    }
+}
+
+class ExportAggregateBinding : AggregateBinding {
+    pub func constructor() { super(); }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: AggregateFunction) {
+        throw NotImplementedException("FIXME: export state serialize");
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: AggregateFunction,
+        returnType: LogicalType): FunctionData {
+        throw NotImplementedException("FIXME: export state deserialize");
+    }
+}
+
+## ExportAggregateFunction::Bind
+pub func exportStateOf(call: BoundAggregateExpression): BoundAggregateExpression {
+    let function = call.function;
+    if (not function.body.canAggregate()) {
+        throw BinderException("Cannot use EXPORT_STATE for non-combinable function " + function.name);
+    }
+    if (function.binding.hasBind()) {
+        throw BinderException("Cannot use EXPORT_STATE on aggregate functions with custom binders");
+    }
+    if (function.body.hasDestructor()) {
+        throw BinderException("Cannot use EXPORT_STATE on aggregate functions with custom destructors");
+    }
+    let stateType = aggregateStateType(function.name, function.returnType, function.arguments);
+    let made = AggregateFunction("aggregate_state_export_" + function.name, function.arguments, stateType,
+        ExportAggregateBody(function.body), Some(ExportAggregateBinding()));
+    safe {
+        made.setNullHandling(FUNCTION_NULL_HANDLING_SPECIAL_HANDLING);
+    }
+    return BoundAggregateExpression(made, call.children, call.filter, NoFunctionData(), call.aggregateType);
+}
+
+# ---- combine and finalize
+
+## ExportAggregateBindData
+class StateFunctionData : FunctionData {
+    pub let aggregate: AggregateFunction;
+
+    pub func constructor(aggregate: AggregateFunction) {
+        super();
+        this.aggregate = aggregate;
+    }
+
+    pub override func copy(): FunctionData { return StateFunctionData(this.aggregate); }
+
+    pub override func equals(other: FunctionData): bool {
+        if (not (other is StateFunctionData)) {
+            return false;
+        }
+        let data: StateFunctionData = other as StateFunctionData;
+        return this.aggregate.equals(data.aggregate);
+    }
+}
+
+## CombineState and FinalizeState: room for states of `size` bytes, each at a multiple of 8.
+class StateRoom : FunctionLocalState {
+    pub let functions: StateFunctions;
+    pub let size: int;
+    pub let step: int;
+    pub let room: AllocatedData;
+    pub let arena: ArenaAllocator;
+
+    pub func constructor(aggregate: AggregateFunction, count: int) {
+        super();
+        let body = aggregate.body;
+        this.functions = body.functions(NoFunctionData());
+        this.size = body.stateSize;
+        this.step = (body.stateSize + 7) & -8;
+        this.room = defaultAllocator().newData(count * ((body.stateSize + 7) & -8));
+        this.arena = ArenaAllocator(defaultAllocator());
+    }
+
+    pub safe func clear() {
+        let me = this;
+        me.arena.reset();
+    }
+}
+
+class FinalizeStateBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    ## AggregateStateFinalize
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let room: StateRoom = state.localState as StateRoom;
+        room.clear();
+        let count = arguments.count;
+        let input = arguments.data[0].toUnifiedFormat(count);
+        let states = Vector(LogicalType(LOGICAL_TYPE_ID_POINTER));
+        for (i in 0..count) {
+            let row = input.index(i);
+            let target = room.room.address + room.step * i;
+            if (input.isValid(row)) {
+                copyMemory(target, stringData(input.data + row * 16), room.size);
+            } else {
+                room.functions.initialize(target);
+            }
+            store64(states.data + i * 8, target);
+        }
+        room.functions.finish(states, AggregateInput(room.arena), result, count, 0);
+        for (i in 0..count) {
+            if (not input.isValid(input.index(i))) {
+                flatSetNull(result, i, true);
+            }
+        }
+    }
+}
+
+class CombineStatesBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    ## AggregateStateCombine
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let room: StateRoom = state.localState as StateRoom;
+        room.clear();
+        let count = arguments.count;
+        let left = arguments.data[0].toUnifiedFormat(count);
+        let right = arguments.data[1].toUnifiedFormat(count);
+        let first = room.room.address;
+        let second = first + room.step;
+        let source = constantState(first);
+        let target = constantState(second);
+        source.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        target.setVectorType(VECTOR_TYPE_FLAT_VECTOR);
+        let input = AggregateInput(room.arena, true);
+        for (i in 0..count) {
+            let a = left.data + left.index(i) * 16;
+            let b = right.data + right.index(i) * 16;
+            let hasLeft = left.isValid(left.index(i));
+            let hasRight = right.isValid(right.index(i));
+            let out = result.data + i * 16;
+            if (not hasLeft and not hasRight) {
+                flatSetNull(result, i, true);
+            } else if (not hasRight) {
+                addString(result, out, stringData(a), room.size);
+            } else if (not hasLeft) {
+                addString(result, out, stringData(b), room.size);
+            } else {
+                if (stringSize(a) != room.size or stringSize(b) != room.size) {
+                    throw IOException("Aggregate state size mismatch, expect " + room.size.to_string() + ", got "
+                        + stringSize(a).to_string() + " and " + stringSize(b).to_string());
+                }
+                copyMemory(first, stringData(a), room.size);
+                copyMemory(second, stringData(b), room.size);
+                room.functions.combine(source, target, input, 1);
+                addString(result, out, second, room.size);
+            }
+        }
+    }
+}
+
+## The aggregate that a state is of, looked up and bound again.
+func reboundAggregate(context: ClientContextBase, stateType: LogicalType): AggregateFunction {
+    let info: AggregateStateTypeInfo = stateType.typeInfo! as AggregateStateTypeInfo;
+    let name = info.functionName;
+    let binder = FunctionBinder(context);
+    let entry: AggregateFunctionCatalogEntry = binder.systemEntry(CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY,
+        name) as AggregateFunctionCatalogEntry;
+    let choice = binder.bindFunctionFromTypes(entry.name, entry.functions.overloads(), info.argumentTypes);
+    match (choice.error) {
+        Some(error) => {
+            throw InternalException("Could not re-bind exported aggregate " + name + ": " + errorOf(error).message);
+        }
+        None => {}
+    }
+    let found = entry.functions.functionAt(choice.index);
+    let bound = found.copy();
+    if (bound.binding.hasBind()) {
+        var arguments: list[Expression] = [];
+        for (t in info.argumentTypes) {
+            let argument: Expression = BoundConstantExpression(typeValueOf(t));
+            arguments.push(argument);
+        }
+        let given = ArgumentList(arguments);
+        let bindInfo = bound.binding.bind(context, bound, given);
+        if (not (bindInfo is NoFunctionData)) {
+            throw BinderException("Aggregate function with bind info not supported yet in aggregate state export");
+        }
+    }
+    var isSame = bound.returnType.equals(info.returnType)
+        and bound.arguments.length() == info.argumentTypes.length();
+    if (isSame) {
+        for (i in 0..info.argumentTypes.length()) {
+            if (not bound.arguments[i].equals(info.argumentTypes[i])) {
+                isSame = false;
+            }
+        }
+    }
+    if (not isSame) {
+        throw InternalException("Type mismatch for exported aggregate " + name);
+    }
+    return bound;
+}
+
+## BindAggregateState
+class AggregateStateBinding : ScalarBinding {
+    let isCombine: bool;
+
+    pub func constructor(isCombine: bool) {
+        super("BindAggregateState");
+        this.isCombine = isCombine;
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let stateType = arguments.at(0).returnType;
+        let changed = function;
+        for (i in 0..function.arguments.length()) {
+            safe {
+                changed.setArgument(i, stateType);
+            }
+        }
+        if (stateType.id != LOGICAL_TYPE_ID_AGGREGATE_STATE) {
+            throw BinderException("Can only FINALIZE aggregate state, not " + stateType.toString());
+        }
+        if (this.isCombine) {
+            let other = arguments.at(1).returnType;
+            if (not stateType.equals(other) and other.id != LOGICAL_TYPE_ID_BLOB) {
+                throw BinderException("Cannot COMBINE aggregate states from different functions, "
+                    + stateType.toString() + " <> " + other.toString());
+            }
+        }
+        let aggregate = reboundAggregate(context, stateType);
+        safe {
+            changed.setReturnType(if (this.isCombine) { stateType } else { aggregate.returnType });
+        }
+        return StateFunctionData(aggregate);
+    }
+
+    pub override func initLocalState(state: ExpressionState, expr: Expression,
+        bindData: FunctionData): FunctionLocalState {
+        let data: StateFunctionData = bindData as StateFunctionData;
+        return StateRoom(data.aggregate, if (this.isCombine) { 2 } else { STANDARD_VECTOR_SIZE });
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: ScalarFunction) {
+        throw NotImplementedException("FIXME: export state serialize");
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: ScalarFunction,
+        returnType: LogicalType): FunctionData {
+        throw NotImplementedException("FIXME: export state deserialize");
+    }
+}
+
+## FinalizeFun
+pub func finalizeStateFunction(): ScalarFunction {
+    return withNulls(ScalarFunction("finalize", [LogicalType(LOGICAL_TYPE_ID_AGGREGATE_STATE)],
+        LogicalType(LOGICAL_TYPE_ID_INVALID), FinalizeStateBody(), Some(AggregateStateBinding(false))));
+}
+
+## CombineFun
+pub func combineStatesFunction(): ScalarFunction {
+    let state = LogicalType(LOGICAL_TYPE_ID_AGGREGATE_STATE);
+    return withNulls(ScalarFunction("combine", [state, LogicalType(LOGICAL_TYPE_ID_ANY)], state, CombineStatesBody(),
+        Some(AggregateStateBinding(true))));
+}

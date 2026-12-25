@@ -1,0 +1,328 @@
+@mode(host.dual)
+
+# Files in the gzip format (RFC 1952), of one member or several.
+# Upstream: src/common/gzip_file_system.cpp, src/include/duckdb/common/gzip_file_system.hpp.
+# Not ported here: UncompressGZIPString and CheckIsZip, which only extensions use. A file whose end falls together with
+# that of a full buffer is read whole; upstream leaves out the members after the first that end in this buffer.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.compressed_file_system import (CompressedFile, CompressedFileSystem, COMPRESSED_BUFFER_SIZE);
+from common.enums.file_compression_type import (FILE_COMPRESSION_GZIP);
+from common.exception import (InternalException, IOException);
+from common.file_system import (FileHandle, FileSystem);
+from lib.deflate.deflate import (writeGzipFooter, writeGzipHeader, Crc32, Deflater, DEFLATE_BLOCK_ROOM);
+from lib.deflate.inflate import (Inflater, INFLATE_BUFFER_ERROR, INFLATE_WINDOW);
+from os.memory import (copyMemory, load16, load8);
+
+const HEADER_SIZE: int = 10;
+const FOOTER_SIZE: int = 8;
+## GZIP_HEADER_MAXSIZE
+const LONGEST_HEADER: int = 32768;
+const DEFLATE_METHOD: int = 8;
+const FLAG_EXTRA: int = 4;
+const FLAG_NAME: int = 8;
+## Text, several parts, a comment, encryption.
+const FLAGS_UNSUPPORTED: int = 1 | 2 | 16 | 32;
+## Room behind the window: a buffer, and the longest match.
+const OUTPUT_ROOM: int = COMPRESSED_BUFFER_SIZE + 258;
+
+## VerifyGZIPHeader; `size` are the bytes there are, `path` is "" when it is not known.
+func verifyHeader(header: int, size: int, path: string) {
+    let ending = if (path == "") { "" } else { ": " + path };
+    if (size != HEADER_SIZE or load8(header) != 0x1F or load8(header + 1) != 0x8B) {
+        throw IOException("Input is not a GZIP stream" + ending);
+    }
+    if (load8(header + 2) != DEFLATE_METHOD) {
+        throw IOException("Unsupported GZIP compression method" + ending);
+    }
+    if ((load8(header + 3) & FLAGS_UNSUPPORTED) != 0) {
+        throw IOException("Unsupported GZIP archive" + ending);
+    }
+}
+
+func headerTooLong(what: string): InternalException {
+    return InternalException(what + " resulting in GZIP header larger than defined maximum ("
+        + LONGEST_HEADER.to_string() + ")");
+}
+
+class GzipReader : CompressedFile {
+    let inflater: Inflater;
+    ## What was read from the file; `inputEnd` is behind it.
+    let input: AllocatedData;
+    var inputEnd: int = 0;
+    var childEnded: bool = false;
+    var bytesRead: int = 0;
+    ## The window, then what comes out; `taken` is behind what was asked for already.
+    let output: AllocatedData;
+    var begin: int = 0;
+    var taken: int = 0;
+    ## Between two members, and behind the last one.
+    var memberEnded: bool = false;
+    var isFinished: bool = false;
+
+    pub func constructor(fileSystem: FileSystem, child: FileHandle) {
+        super(fileSystem, child, false);
+        this.inflater = Inflater();
+        this.input = defaultAllocator().newData(COMPRESSED_BUFFER_SIZE);
+        this.output = defaultAllocator().newData(INFLATE_WINDOW + OUTPUT_ROOM);
+    }
+
+    pub override func getFileCompressionType(): int { return FILE_COMPRESSION_GZIP; }
+
+    ## The compressed bytes that are done.
+    pub override func getProgress(): int { return this.bytesRead - (this.inputEnd - this.inflater.readUpTo()); }
+
+    pub override safe func beginStream(): void {
+        let me = this;
+        let child = me.child;
+        let input = me.input.address;
+        verifyHeader(input, child.read(input, HEADER_SIZE), me.path);
+        let flags = load8(input + 3);
+        var dataStart = HEADER_SIZE;
+        if ((flags & FLAG_EXTRA) != 0) {
+            child.seek(dataStart);
+            let _ = child.read(input, 2);
+            dataStart = dataStart + load16(input) + 2;
+        }
+        if ((flags & FLAG_NAME) != 0) {
+            child.seek(dataStart);
+            dataStart = dataStart + 1;
+            while (child.read(input, 1) == 1 and load8(input) != 0) {
+                dataStart = dataStart + 1;
+            }
+        }
+        child.seek(dataStart);
+        me.bytesRead = dataStart;
+        me.inputEnd = input;
+        me.childEnded = false;
+        me.memberEnded = false;
+        me.isFinished = false;
+        me.begin = me.output.address;
+        me.taken = me.begin;
+        let inflater = me.inflater;
+        inflater.setInput(input, 0, true);
+        inflater.setOutput(me.begin, me.begin, me.output.size);
+        inflater.beginStream();
+    }
+
+    pub override func endStream(): void { }
+
+    ## Moves what is left of the input to the front and reads behind it.
+    safe func refill() {
+        let me = this;
+        let input = me.input.address;
+        let at = me.inflater.readUpTo();
+        var end = input + me.inputEnd - at;
+        copyMemory(input, at, me.inputEnd - at);
+        while (not me.childEnded and end < input + COMPRESSED_BUFFER_SIZE) {
+            let child = me.child;
+            let count = child.read(end, input + COMPRESSED_BUFFER_SIZE - end);
+            if (count <= 0) {
+                me.childEnded = true;
+            } else {
+                end = end + count;
+                me.bytesRead = me.bytesRead + count;
+            }
+        }
+        me.inputEnd = end;
+        let inflater = me.inflater;
+        inflater.setInput(input, end - input, not me.childEnded);
+    }
+
+    ## Behind a member: its footer, which is not looked at, and the header of the next one if there is one.
+    safe func nextMember() {
+        let me = this;
+        me.refill();
+        let start = me.input.address;
+        let end = me.inputEnd;
+        if (end - start <= FOOTER_SIZE) {
+            me.isFinished = true;
+            return;
+        }
+        var body = start + FOOTER_SIZE;
+        verifyHeader(body, if (end - body < HEADER_SIZE) { end - body } else { HEADER_SIZE }, "");
+        let flags = load8(body + 3);
+        body = body + HEADER_SIZE;
+        if ((flags & FLAG_EXTRA) != 0) {
+            let size = load16(body) + 2;
+            body = body + size;
+            if (FOOTER_SIZE + HEADER_SIZE + size >= LONGEST_HEADER) {
+                throw headerTooLong("Extra field");
+            }
+        }
+        if ((flags & FLAG_NAME) != 0) {
+            while (body < end and load8(body) != 0) {
+                body = body + 1;
+            }
+            body = body + 1;
+            if (body - start >= LONGEST_HEADER) {
+                throw headerTooLong("Filename");
+            }
+        }
+        if (body >= end) {
+            me.isFinished = true;
+            return;
+        }
+        me.memberEnded = false;
+        let inflater = me.inflater;
+        me.begin = inflater.writtenTo();
+        inflater.setInput(body, end - body, not me.childEnded);
+        inflater.setOutput(me.begin, me.begin, me.output.address + me.output.size - me.begin);
+        inflater.beginStream();
+    }
+
+    ## Reads more into the output, all of which is taken.
+    safe func fill() {
+        let me = this;
+        if (me.memberEnded) {
+            me.nextMember();
+            return;
+        }
+        let inflater = me.inflater;
+        if (inflater.needsRoom()) {
+            let out = inflater.writtenTo();
+            let kept = if (out - me.begin < INFLATE_WINDOW) { out - me.begin } else { INFLATE_WINDOW };
+            let start = me.output.address;
+            copyMemory(start, out - kept, kept);
+            me.begin = start;
+            me.taken = start + kept;
+            inflater.setOutput(start, start + kept, me.output.size - kept);
+        }
+        if (inflater.needsInput()) {
+            me.refill();
+        }
+        inflater.run();
+        if (inflater.isDone()) {
+            me.memberEnded = true;
+        } else if (inflater.status == INFLATE_BUFFER_ERROR) {
+            # a file that was cut off: what there is of it counts
+            me.isFinished = true;
+        } else if (inflater.status != 0) {
+            throw IOException("Failed to decode gzip stream: data error");
+        }
+    }
+
+    pub override safe func readData(a: int, n: int): int {
+        let me = this;
+        var total = 0;
+        while (true) {
+            var count = me.inflater.writtenTo() - me.taken;
+            if (count > n - total) {
+                count = n - total;
+            }
+            if (count > 0) {
+                copyMemory(a + total, me.taken, count);
+                me.taken = me.taken + count;
+                total = total + count;
+            }
+            if (total == n or me.isFinished) {
+                return total;
+            }
+            me.fill();
+        }
+        return total;
+    }
+
+    pub override func writeData(a: int, n: int): void {
+        throw InternalException("Cannot write to a compressed file that is open for reading");
+    }
+}
+
+class GzipWriter : CompressedFile {
+    var deflater: Deflater? = None;
+    var sum: Crc32;
+    var totalSize: int = 0;
+    let output: AllocatedData;
+
+    pub func constructor(fileSystem: FileSystem, child: FileHandle) {
+        super(fileSystem, child, true);
+        this.sum = Crc32();
+        this.output = defaultAllocator().newData(COMPRESSED_BUFFER_SIZE + DEFLATE_BLOCK_ROOM);
+    }
+
+    pub override func getFileCompressionType(): int { return FILE_COMPRESSION_GZIP; }
+
+    ## Upstream counts here only what it reads.
+    pub override func getProgress(): int { return 0; }
+
+    pub override safe func beginStream(): void {
+        let me = this;
+        let output = me.output.address;
+        let child = me.child;
+        let _ = child.write(output, writeGzipHeader(output));
+        let deflater = Deflater();
+        deflater.writeTo(output);
+        me.deflater = Some(deflater);
+        me.sum = Crc32();
+        me.totalSize = 0;
+    }
+
+    ## Writes what came out, when it is a buffer full of it or `writesAll`.
+    safe func flush(deflater: Deflater, writesAll: bool) {
+        let me = this;
+        let output = me.output.address;
+        let count = deflater.writtenTo() - output;
+        if (count >= COMPRESSED_BUFFER_SIZE or (writesAll and count > 0)) {
+            let child = me.child;
+            let _ = child.write(output, count);
+            deflater.writeTo(output);
+        }
+    }
+
+    pub override safe func writeData(a: int, n: int): void {
+        let me = this;
+        match (me.deflater) {
+            Some(deflater) => {
+                me.sum.add(a, n);
+                me.totalSize = me.totalSize + n;
+                var done = 0;
+                while (done < n) {
+                    done = done + deflater.feed(a + done, n - done, false);
+                    me.flush(deflater, false);
+                }
+            }
+            None => { throw InternalException("Cannot write to a compressed file that is closed"); }
+        }
+    }
+
+    pub override func readData(a: int, n: int): int {
+        throw InternalException("Cannot read a compressed file that is open for writing");
+    }
+
+    pub override safe func endStream(): void {
+        let me = this;
+        match (me.deflater) {
+            Some(deflater) => {
+                while (not deflater.isFinished) {
+                    let _ = deflater.feed(0, 0, true);
+                    me.flush(deflater, false);
+                }
+                me.flush(deflater, true);
+                let output = me.output.address;
+                let child = me.child;
+                let _ = child.write(output, writeGzipFooter(output, me.sum.value(), me.totalSize));
+            }
+            None => { return; }
+        }
+        me.deflater = None;
+    }
+}
+
+pub class GzipFileSystem : CompressedFileSystem {
+    pub func constructor() {
+        super();
+    }
+
+    pub override func getName(): string { return "GZipFileSystem"; }
+
+    pub override func openCompressedFile(handle: FileHandle, writes: bool): FileHandle {
+        if (writes) {
+            let writer = GzipWriter(this, handle);
+            writer.beginStream();
+            return writer;
+        }
+        let reader = GzipReader(this, handle);
+        reader.beginStream();
+        return reader;
+    }
+}

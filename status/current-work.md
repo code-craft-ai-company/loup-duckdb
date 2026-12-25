@@ -864,3 +864,11 @@
   duckdb_secret_types. A secret file has the bytes of the reference's (`tests/unit/main/secret_test.lpscr`).
   Upstream's `test/sql/secrets` has not run yet.
 - Natively a list has no `isEmpty()`: the build of the test program stops there. Write `length() == 0`.
+
+## 2026-12-25: gzip files, exported aggregate states, `switch` (E21.28, E02, E19.17) (cloud session)
+
+- `.gz` files are read and written through `source/common/gzip_file_system.loup`: every gzip file of upstream's data is
+  read like `gzip -dc` does, and what is written has the bytes of the reference. `.zst` waits for ask A8.
+- `EXPORT_STATE`, `combine` and `finalize`: the states are laid out as in the reference, whose answers to 472 queries
+  are in `tests/unit/execution/state_queries.tsv` (not run natively yet). `switch` and `uuidv4`; with them no function
+  of the list of DuckDB v1.5.6 is missing.
