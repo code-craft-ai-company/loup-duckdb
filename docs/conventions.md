@@ -76,7 +76,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - `from`, `func`, `operator`, `macro`, `borrow`, `safe`, `unique`, `gen`, `del`, `portal` and `final`
   are keywords; `for (x in xs)` needs the parentheses; lists use `.length()`.
 - Natively a value taken with `x!` that is stored anywhere must be bound to a `let` with its type written
-  (`let c: T = x!;`); never assign a cast to an existing variable.
+  (`let c: T = x!;`); never assign a cast to an existing variable. `return this.x!.method(…)` leaks the object it
+  returns: put `this.x!` in a `let` first.
 - A method that writes a `var` field is a `modifier`; calling one on anything but `self` needs `safe { }`.
 - A module-level `let` initialised from an imported const sees `None`: build such tables lazily.
 - Natively every `Result`/`Option` return heap-allocates: keep them off per-row paths.
