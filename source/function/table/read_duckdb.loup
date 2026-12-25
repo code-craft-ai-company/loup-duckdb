@@ -1,0 +1,473 @@
+@mode(host.dual)
+
+# read_duckdb: the rows of a table in each of some DuckDB files, which nobody has to attach.
+# Upstream: src/function/table/read_duckdb.cpp, src/include/duckdb/function/table/read_duckdb.hpp.
+
+from catalog.catalog import (CatalogEntryRetriever, getEntryIn);
+from catalog.catalog_entry import (Catalog, ClientContextBase, HiddenDatabase);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry, TableScan);
+from catalog.entry_lookup_info import (EntryLookupInfo);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (ASYNC_RESULT_TYPE_FINISHED, ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT,
+    ASYNC_RESULT_TYPE_IMPLICIT, ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR);
+from common.enum_util import (CATALOG_TYPE_TABLE_ENTRY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FILE_GLOB_FALLBACK, FileGlobInput);
+from common.exception import (BinderException, InternalException, NotImplementedException);
+from common.file_system import (extractBaseName, hasGlob);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_data import (COLUMN_IDENTIFIER_FILE_INDEX, MultiFileColumnDefinition);
+from common.multi_file.multi_file_function import (fileFunctionSet, MultiFileBinding, multiFileFunction);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_reader import (bindFirstReader);
+from common.multi_file.multi_file_states import (FormatBindData, MultiFileBindData, MultiFileFormat);
+from common.open_file_info import (OpenFileInfo);
+from common.string_util import (candidatesErrorMessage, ciEquals, lower);
+from common.table_column import (VirtualColumns);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (Value, varcharValue);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunctionInfo,
+    TableFunctionInitInput, TableFunctionInput);
+from parser.column_list import (COLUMN_IDENTIFIER_ROW_ID);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.tableref import (TableRef);
+from parser.tableref.table_function_ref import (TableFunctionRef);
+from storage.data_table import (dataTableOf);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+## DuckDBFileReaderOptions
+class TableChoice : BaseFileReaderOptions {
+    pub var schemaName: string = "";
+    pub var tableName: string = "";
+
+    pub func constructor() { super(); }
+
+    ## HasSelection
+    pub func isGiven(): bool { return this.schemaName != "" or this.tableName != ""; }
+
+    ## PrintOptions
+    pub func describe(): string {
+        var out = "";
+        if (this.schemaName != "") {
+            out = "schema_name=\"" + this.schemaName + "\"";
+        }
+        if (out != "") {
+            out = out + ", ";
+        }
+        if (this.tableName != "") {
+            out = out + "table_name=\"" + this.tableName + "\"";
+        }
+        return out;
+    }
+
+    pub func matches(table: TableCatalogEntry): bool {
+        if (this.schemaName != "" and not ciEquals(table.parentSchemaName(), this.schemaName)) {
+            return false;
+        }
+        return this.tableName == "" or ciEquals(table.name, this.tableName);
+    }
+
+    ## GetCandidates: with their schemas when several have the name.
+    pub func candidates(tables: list[TableCatalogEntry]): string {
+        var names: list[string] = [];
+        for (table in tables) {
+            var count = 0;
+            for (other in tables) {
+                if (ciEquals(other.name, table.name)) {
+                    count = count + 1;
+                }
+            }
+            names.push(if (count > 1) { table.parentSchemaName() + "." + table.name } else { table.name });
+        }
+        if (names.length() == 0) {
+            return "";
+        }
+        let wanted = if (this.schemaName != "") { this.schemaName + "." } else { "" };
+        return candidatesErrorMessage(names, wanted + this.tableName, "Candidates");
+    }
+}
+
+## DuckDBReadBindData
+class DuckdbReadData : FormatBindData {
+    pub let options: TableChoice;
+    ## initial_file_cardinality, or -1.
+    pub var firstRows: int = -1;
+
+    pub func constructor(options: TableChoice) {
+        super();
+        this.options = options;
+    }
+
+    pub safe func setFirstRows(count: int) { let me = this; me.firstRows = count; }
+}
+
+func readDataOf(data: MultiFileBindData): DuckdbReadData { return data.formatData as DuckdbReadData; }
+
+## AttachedDatabaseWrapper: the database and its table.
+class OpenTable {
+    let database: HiddenDatabase;
+    pub let table: TableCatalogEntry;
+
+    pub func constructor(database: HiddenDatabase, table: TableCatalogEntry) {
+        this.database = database;
+        this.table = table;
+    }
+}
+
+## DuckDBReadLocalState
+class DuckdbReadLocalState : LocalTableFunctionState {
+    pub var state: LocalTableFunctionState? = None;
+    ## So that nobody closes the database while this thread reads.
+    var source: OpenTable? = None;
+
+    pub func constructor() { super(); }
+
+    pub safe func start(state: LocalTableFunctionState, source: OpenTable?) {
+        let me = this;
+        me.state = Some(state);
+        me.source = source;
+    }
+
+    pub safe func leave() {
+        let me = this;
+        me.state = None;
+        me.source = None;
+    }
+}
+
+func tablesToRead(context: ClientContextBase, catalog: Catalog): list[TableCatalogEntry] {
+    var out: list[TableCatalogEntry] = [];
+    let transaction = context.catalogTransaction(catalog);
+    let schemas = catalog.getSchemas(transaction);
+    for (schema in schemas) {
+        let entries = schema.scan(transaction, CATALOG_TYPE_TABLE_ENTRY);
+        for (entry in entries) {
+            if (entry.entryType == CATALOG_TYPE_TABLE_ENTRY) {
+                out.push(entry as TableCatalogEntry);
+            }
+        }
+    }
+    return out;
+}
+
+class DuckdbReader : BaseFileReader {
+    let context: ClientContextBase;
+    let columnCount: int;
+    let schemaName: string;
+    let tableName: string;
+    var source: OpenTable? = None;
+    ## scan_function and bind_data
+    var tableScan: TableScan? = None;
+    var globalState: GlobalTableFunctionState? = None;
+    var isFinished: bool = false;
+
+    pub func constructor(context: ClientContextBase, file: OpenFileInfo, options: TableChoice) {
+        super(file);
+        this.context = context;
+        let database = openDatabase(context, file.path);
+        let tables = tablesToRead(context, database.catalog());
+        var found: list[TableCatalogEntry] = [];
+        for (table in tables) {
+            if (options.matches(table)) {
+                found.push(table);
+            }
+        }
+        if (found.length() != 1) {
+            let problem = if (found.length() == 0) { "does not have any tables" } else { "has multiple tables" };
+            let more = if (options.isGiven()) {
+                " matching " + options.describe()
+            } else {
+                "\nSelect a table using `table_name='<name>'"
+            };
+            throw BinderException("Database \"" + file.path + "\" " + problem + more + options.candidates(tables));
+        }
+        let table: TableCatalogEntry = found[0];
+        var columns: list[MultiFileColumnDefinition] = [];
+        for (column in table.columns.columns) {
+            columns.push(MultiFileColumnDefinition(column.name, column.columnType));
+        }
+        this.columnCount = columns.length();
+        this.columns = columns;
+        this.schemaName = table.parentSchemaName();
+        this.tableName = table.name;
+        this.source = Some(OpenTable(database, table));
+    }
+
+    pub override func readerType(): string { return "duckdb"; }
+
+    ## GetTableEntry
+    safe func theTable(): TableCatalogEntry {
+        let me = this;
+        match (me.source) {
+            Some(known) => { return known.table; }
+            None => {}
+        }
+        let database = openDatabase(me.context, me.file.path);
+        let retriever = CatalogEntryRetriever(me.context);
+        let lookup = EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, me.tableName);
+        match (getEntryIn(retriever, database.catalog(), me.schemaName, lookup)) {
+            Some(entry) => {
+                let table: TableCatalogEntry = entry as TableCatalogEntry;
+                me.source = Some(OpenTable(database, table));
+                return table;
+            }
+            None => { throw InternalException("A lookup that throws found nothing"); }
+        }
+    }
+
+    ## NumRows
+    pub func rowCount(): int { return dataTableOf(this.theTable()).totalRows(); }
+
+    ## The rows of the table have numbers.
+    pub override func addVirtualColumn(column: int) {
+        if (column != COLUMN_IDENTIFIER_ROW_ID) {
+            throw InternalException("Unsupported virtual column id " + column.to_string() + " for duckdb reader");
+        }
+    }
+
+    func scanInput(scan: TableScan): TableFunctionInitInput {
+        return TableFunctionInitInput(scan.bindData, this.columnIndexes, [], this.filters);
+    }
+
+    safe func begin(context: ClientContextBase) {
+        let me = this;
+        let table = me.theTable();
+        let scan = table.getScan(context, EntryLookupInfo(CATALOG_TYPE_TABLE_ENTRY, me.tableName));
+        me.tableScan = Some(scan);
+        var indexes: list[ColumnIndex] = [];
+        for (index in me.columnIndexes) {
+            if (index.primaryIndex() >= me.columnCount) {
+                indexes.push(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID));
+            } else {
+                let column = table.columns.columnAt(index.primaryIndex());
+                if (column.isGenerated()) {
+                    throw NotImplementedException("Unsupported: read_duckdb cannot read generated column "
+                        + column.name);
+                }
+                indexes.push(index);
+            }
+        }
+        me.columnIndexes = indexes;
+        let body = scan.function.body;
+        let state = body.initGlobal(context, me.scanInput(scan));
+        me.globalState = Some(state);
+    }
+
+    ## TryInitializeScan
+    pub override safe func startScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState): bool {
+        let me = this;
+        let local: DuckdbReadLocalState = localState as DuckdbReadLocalState;
+        if (me.isFinished) {
+            local.leave();
+            return false;
+        }
+        if (me.globalState.is_none()) {
+            local.leave();
+            me.begin(context);
+        }
+        let scan = me.tableScan!;
+        let body = scan.function.body;
+        let state = body.initLocal(context, me.scanInput(scan), me.globalState!);
+        local.start(state, me.source);
+        return true;
+    }
+
+    pub override safe func scan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState, chunk: DataChunk): bool {
+        let me = this;
+        let local: DuckdbReadLocalState = localState as DuckdbReadLocalState;
+        let scan = me.tableScan!;
+        chunk.reset();
+        let input = TableFunctionInput(scan.bindData, local.state!, me.globalState!,
+            ASYNC_RESULTS_EXECUTION_MODE_TASK_EXECUTOR);
+        let body = scan.function.body;
+        body.execute(context, input, chunk);
+        let result = input.asyncResult.resultType();
+        if (result == ASYNC_RESULT_TYPE_HAVE_MORE_OUTPUT
+            or (result == ASYNC_RESULT_TYPE_IMPLICIT and chunk.count > 0)) {
+            return true;
+        }
+        if (result != ASYNC_RESULT_TYPE_IMPLICIT and result != ASYNC_RESULT_TYPE_FINISHED) {
+            throw InternalException("DuckDBReader call of scan_function.function returned unexpected return");
+        }
+        me.isFinished = true;
+        return false;
+    }
+
+    pub override safe func finishFile(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        let me = this;
+        me.source = None;
+    }
+
+    pub override func progressInFile(context: ClientContextBase): float {
+        match (this.globalState) {
+            Some(state) => {
+                let scan = this.tableScan!;
+                let body = scan.function.body;
+                return body.progress(context, scan.bindData, state);
+            }
+            None => { return 0.0; }
+        }
+    }
+
+    pub override func unionData(fileIndex: int): BaseUnionData {
+        let out = BaseUnionData(this.file);
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        for (column in this.columns) {
+            names.push(column.name);
+            types.push(column.columnType);
+        }
+        safe {
+            out.names = names;
+            out.types = types;
+            if (fileIndex == 0) {
+                out.reader = Some(this);
+            }
+        }
+        return out;
+    }
+}
+
+## GetAttachedDatabase
+func openDatabase(context: ClientContextBase, path: string): HiddenDatabase {
+    let database = context.openHiddenDatabase(path, "\u{80}__duckdb_reader_" + path);
+    let catalog = database.catalog();
+    if (not catalog.isDuckCatalog()) {
+        throw NotImplementedException("read_duckdb can only be used to read DuckDB files - \"" + path
+            + "\" is of type \"" + catalog.getCatalogType() + "\"");
+    }
+    return database;
+}
+
+## DuckDBMultiFileInfo
+class DuckdbFormat : MultiFileFormat {
+    pub func constructor() { super(); }
+
+    pub override func makeOptions(context: ClientContextBase, info: TableFunctionInfo?): BaseFileReaderOptions {
+        return TableChoice();
+    }
+
+    pub override func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        let own: TableChoice = options as TableChoice;
+        if (key != "schema_name" and key != "table_name") {
+            return false;
+        }
+        safe {
+            if (key == "schema_name") {
+                own.schemaName = value.toString();
+            } else {
+                own.tableName = value.toString();
+            }
+        }
+        return true;
+    }
+
+    pub override func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        return DuckdbReadData(options as TableChoice);
+    }
+
+    pub override func bindReader(context: ClientContextBase, data: MultiFileBindData) {
+        let own = readDataOf(data);
+        bindFirstReader(context, data, own.options);
+    }
+
+    pub override func finishBindData(data: MultiFileBindData) {
+        match (data.initialReader) {
+            Some(reader) => {
+                let first: DuckdbReader = reader as DuckdbReader;
+                let own = readDataOf(data);
+                own.setFirstRows(first.rowCount());
+            }
+            None => {}
+        }
+    }
+
+    pub override func makeLocalState(context: ClientContextBase, globalState: GlobalTableFunctionState):
+        LocalTableFunctionState {
+        return DuckdbReadLocalState();
+    }
+
+    pub override func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        union: BaseUnionData, data: MultiFileBindData): BaseFileReader {
+        let own = readDataOf(data);
+        return DuckdbReader(context, union.file, own.options);
+    }
+
+    pub override func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        file: OpenFileInfo, fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        let own = readDataOf(data);
+        return DuckdbReader(context, file, own.options);
+    }
+
+    pub override func readerToBind(context: ClientContextBase, file: OpenFileInfo, options: BaseFileReaderOptions,
+        files: MultiFileOptions): BaseFileReader {
+        return DuckdbReader(context, file, options as TableChoice);
+    }
+
+    pub override func finishReading(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState) {
+        let local: DuckdbReadLocalState = localState as DuckdbReadLocalState;
+        local.leave();
+    }
+
+    pub override func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int):
+        NodeStatistics {
+        let own = readDataOf(data);
+        return NodeStatistics(true, if (own.firstRows >= 0) { fileCount * own.firstRows } else { fileCount });
+    }
+
+    pub override func addVirtualColumns(context: ClientContextBase, data: MultiFileBindData, out: VirtualColumns) {
+        out.add(COLUMN_IDENTIFIER_ROW_ID, "rowid", LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    }
+
+    pub override func hasStatistics(): bool { return true; }
+
+    ## DuckDBGetRowIdColumns
+    pub override func rowIdColumns(): list[int] { return [COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_ROW_ID]; }
+
+    pub override func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_FALLBACK, "db"); }
+}
+
+## ReadDuckDBTableFunction::GetFunction
+pub func readDuckdbFunction(): TableFunctionSet {
+    let out = multiFileFunction("read_duckdb", MultiFileBinding("read_duckdb", DuckdbFormat()));
+    safe {
+        out.addNamedParameter("schema_name", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        out.addNamedParameter("table_name", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        out.projectionPushdown = true;
+        out.filterPushdown = true;
+        out.filterPrune = true;
+        out.lateMaterialization = true;
+    }
+    return fileFunctionSet(out);
+}
+
+func isDuckdbName(path: string): bool {
+    let name = lower(path);
+    for (ending in [".db", ".ddb", ".duckdb"]) {
+        if (name.ends_with(ending) or name.contains(ending + "?")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+## ReadDuckDBTableFunction::ReplacementScan
+pub func duckdbReplacement(context: ClientContextBase, path: string): TableRef? {
+    if (not isDuckdbName(path)) {
+        return None;
+    }
+    let call = FunctionExpression("", "", "read_duckdb", [ConstantExpression(varcharValue(path))]);
+    let out = TableFunctionRef(call);
+    safe {
+        if (not hasGlob(path)) {
+            out.alias = extractBaseName(path);
+        }
+    }
+    return Some(out);
+}

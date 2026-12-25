@@ -907,3 +907,12 @@
 - The run of all of `test/sql` at commit bba4212: 3224 pass, 130 fail, 1 crash, 41 skipped, 17 unsupported. About 60 of
   the failures wait for ICU (E31), Zstandard (ask A8), encryption (E33) and `read_duckdb` (E13.44). The reference's own
   runner passes all of them but `attach/attach_fsspec.test`.
+
+## 2026-12-25: read_duckdb, cache of file contents, bytes of files (E13.44, E13.48, part of E24.15) (cloud session)
+
+- `read_duckdb` and `FROM 'file.db'`: `source/function/table/read_duckdb.loup` scans tables of files that nobody has
+  attached, through hidden databases that go when the last reader is done.
+- `source/storage/external_file_cache.loup` and `caching_file_system.loup`: what is read ahead of Parquet files stays in
+  the memory of the buffer manager for the next query; `duckdb_external_file_cache()` shows it. The caching file system
+  for remote files waits for HTTP (E24.27).
+- The profiler counts the bytes that queries read from files and write to them (`source/common/byte_counts.loup`).

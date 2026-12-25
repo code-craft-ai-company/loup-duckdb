@@ -1,0 +1,344 @@
+@mode(host.dual)
+
+# A file whose contents go through the external file cache.
+# Upstream: src/storage/caching_file_system.cpp, src/include/duckdb/storage/caching_file_system.hpp.
+# Not ported here: src/storage/caching_file_system_wrapper.cpp and the reads from a position that it needs, which put
+# files behind the cache for readers that know nothing of it; only those of remote files do that (E24.27).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.byte_counts import (ByteCounts, countRead);
+from common.engine_enums import (MEMORY_TAG_EXTERNAL_FILE_CACHE);
+from common.exception import (InternalException);
+from common.file_open_flags import (FILE_FLAGS_READ, FileOpenFlags);
+from common.file_system import (FileHandle, FileSystem);
+from common.open_file_info import (OpenFileInfo);
+from common.types.datetime import (isFiniteTimestamp);
+from os.memory import (copyMemory);
+from storage.buffer.block_handle import (BufferHandle);
+from storage.external_file_cache import (CachedFile, CachedFileRange, ExternalFileCache, externalFileCacheOf,
+    RANGE_OVERLAP_FULL, RANGE_OVERLAP_NONE, RANGE_OVERLAP_PARTIAL);
+from storage.external_file_cache_util import (isSameFile, mustValidate);
+
+## MAX_BOUND_TO_BE_ADDED_LENGTH
+const LARGEST_GAP: int = 1048576;
+
+## Bytes of the file in memory, for as long as this is there.
+pub class FileSpan {
+    let pin: BufferHandle;
+    pub let address: int;
+
+    pub func constructor(pin: BufferHandle, address: int) {
+        this.pin = pin;
+        this.address = address;
+    }
+}
+
+## What the cache has of the bytes that are wanted.
+class CacheSearch {
+    pub var found: FileSpan? = None;
+    ## Those that have a part of them.
+    pub var parts: list[CachedFileRange] = [];
+    ## start_location_of_next_range, or -1.
+    pub var next: int = -1;
+
+    pub func constructor() {}
+
+    pub safe func setFound(span: FileSpan) { let me = this; me.found = Some(span); }
+    pub safe func add(range: CachedFileRange) { let me = this; me.parts.push(range); }
+    pub safe func setNext(location: int) { let me = this; me.next = location; }
+}
+
+## ShouldExpandToFillGap: reads up to the next range when that is not much more.
+func fillsGap(size: int, gap: int): bool { return gap <= LARGEST_GAP and gap <= size; }
+
+pub class CachingFileHandle {
+    pub let path: string;
+    let files: FileSystem;
+    let cache: ExternalFileCache;
+    ## context
+    let counts: ByteCounts?;
+    ## Whether to look if the file is still the one that was read before.
+    let validates: bool;
+    var cached: CachedFile;
+    ## Open only when it is needed.
+    var handle: FileHandle? = None;
+    var modified: int = 0;
+    var tag: string = "";
+
+    pub func constructor(context: ClientContextBase, file: OpenFileInfo) {
+        let buffers = match (context.bufferManager()) {
+            Some(own) => own,
+            None => { throw InternalException("reading a file needs a buffer manager"); }
+        };
+        this.path = file.path;
+        this.files = context.fileSystem();
+        this.counts = context.byteCounts();
+        this.cache = externalFileCacheOf(context.objectCache(), buffers);
+        this.validates = mustValidate(context, file);
+        this.cached = this.cache.fileAt(file.path);
+        let known = this.cached;
+        if (this.validates or not this.cache.isEnabled() or known.ranges.length() == 0) {
+            safe {
+                this.fileHandle();
+            }
+        }
+    }
+
+    ## GetFileHandle
+    pub safe func fileHandle(): FileHandle {
+        let me = this;
+        match (me.handle) {
+            Some(open) => { return open; }
+            None => {}
+        }
+        let files = me.files;
+        let made = files.openFile(me.path, FileOpenFlags(FILE_FLAGS_READ), None);
+        me.modified = made.fileSystem.getLastModifiedTime(made);
+        me.tag = made.fileSystem.getVersionTag(made);
+        let file = me.cached;
+        file.lock.acquire();
+        if (me.validates and not isSameFile(file.versionTag, file.lastModified, me.tag, me.modified)) {
+            file.setRanges([]);
+        }
+        file.setFile(made.getFileSize(), me.modified, me.tag, made.canSeek(), made.onDiskFile());
+        file.lock.release();
+        me.handle = Some(made);
+        return made;
+    }
+
+    ## Of the file itself.
+    pub safe func readFile(target: int, size: int, location: int) {
+        let me = this;
+        let handle = me.fileHandle();
+        countRead(me.counts, size);
+        handle.readAt(target, size, location);
+    }
+
+    ## EnsureCachedFileCurrent: the cache may have been switched off and on again.
+    safe func ensureCurrent() {
+        let me = this;
+        let cache = me.cache;
+        if (me.cached.generation == cache.generation()) {
+            return;
+        }
+        let wasOpen = me.handle != None;
+        me.handle = None;
+        me.cached = cache.fileAt(me.path);
+        if (wasOpen) {
+            me.fileHandle();
+        }
+    }
+
+    pub safe func getFileSize(): int {
+        let me = this;
+        if (me.validates) {
+            return me.fileHandle().getFileSize();
+        }
+        me.ensureCurrent();
+        return me.cached.fileSize;
+    }
+
+    pub safe func lastModifiedTime(): int {
+        let me = this;
+        if (me.validates) {
+            me.fileHandle();
+            return me.modified;
+        }
+        me.ensureCurrent();
+        return me.cached.lastModified;
+    }
+
+    pub safe func versionTag(): string {
+        let me = this;
+        if (me.validates) {
+            me.fileHandle();
+            return me.tag;
+        }
+        me.ensureCurrent();
+        return me.cached.versionTag;
+    }
+
+    pub safe func canSeek(): bool {
+        let me = this;
+        if (me.validates) {
+            return me.fileHandle().canSeek();
+        }
+        me.ensureCurrent();
+        return me.cached.canSeek;
+    }
+
+    pub safe func onDiskFile(): bool {
+        let me = this;
+        if (me.validates) {
+            return me.fileHandle().onDiskFile();
+        }
+        me.ensureCurrent();
+        return me.cached.isOnDisk;
+    }
+
+    ## TryReadFromFileRange: None when the memory was given back.
+    func spanOf(range: CachedFileRange, location: int): FileSpan? {
+        let buffers = this.cache.buffers;
+        match (buffers.pin(range.block)) {
+            Some(pin) => {
+                let address = pin.ptr() + location - range.location;
+                return Some(FileSpan(pin, address));
+            }
+            None => { return None; }
+        }
+    }
+
+    ## TryReadFromCache
+    func search(location: int, size: int): CacheSearch {
+        let out = CacheSearch();
+        let file = this.cached;
+        let end = location + size;
+        file.lock.acquire();
+        try {
+            let ranges = file.ranges;
+            var i = file.placeBefore(location);
+            var isDone = false;
+            while (i < ranges.length() and not isDone) {
+                let range = ranges[i];
+                let how = range.overlap(location, size);
+                if (range.location >= end) {
+                    out.setNext(range.location);
+                    isDone = true;
+                } else if (how == RANGE_OVERLAP_PARTIAL) {
+                    out.add(range);
+                } else if (how == RANGE_OVERLAP_FULL) {
+                    match (this.spanOf(range, location)) {
+                        Some(span) => { out.setFound(span); isDone = true; }
+                        None => {}
+                    }
+                }
+                i = i + 1;
+            }
+        } finally {
+            file.lock.release();
+        }
+        return out;
+    }
+
+    ## Read: the bytes, from the cache or into it.
+    pub safe func read(location: int, size: int): FileSpan {
+        let me = this;
+        let buffers = me.cache.buffers;
+        let isUnknown = me.validates and me.tag == "" and (me.modified == 0 or not isFiniteTimestamp(me.modified));
+        if (isUnknown or not me.cache.isEnabled()) {
+            let pin = buffers.allocate(MEMORY_TAG_EXTERNAL_FILE_CACHE, size, true);
+            me.readFile(pin.ptr(), size, location);
+            let address = pin.ptr();
+            return FileSpan(pin, address);
+        }
+        me.ensureCurrent();
+        let search = me.search(location, size);
+        match (search.found) {
+            Some(span) => { return span; }
+            None => {}
+        }
+        var readSize = size;
+        if (search.next >= 0 and fillsGap(size, search.next - location - size)) {
+            readSize = search.next - location;
+        }
+        let pin = buffers.allocate(MEMORY_TAG_EXTERNAL_FILE_CACHE, readSize, true);
+        let address = pin.ptr();
+        let block = pin.blockHandle();
+        let made = CachedFileRange(block, location, readSize);
+        let parts = search.parts;
+        # with several gaps in a file that is far away, one large read is faster
+        if (me.onDiskFile() or me.fillFrom(parts, address, readSize, location, false) <= 1) {
+            me.fillFrom(parts, address, readSize, location, true);
+        } else {
+            me.readFile(address, readSize, location);
+        }
+        let own = FileSpan(pin, address);
+        return me.insert(made, own);
+    }
+
+    ## TryInsertFileRange: `own` is the new range in memory, or what another thread has read in the meantime.
+    safe func insert(made: CachedFileRange, own: FileSpan): FileSpan {
+        let me = this;
+        let file = me.cached;
+        var out = own;
+        file.lock.acquire();
+        try {
+            let ranges = file.ranges;
+            let first = file.placeBefore(made.location);
+            var kept: list[CachedFileRange] = [];
+            var isPlaced = false;
+            for (i in 0..ranges.length()) {
+                let range = ranges[i];
+                var stays = true;
+                if (not isPlaced and i >= first and range.location < made.end()) {
+                    if (range.overlap(made.location, made.size) == RANGE_OVERLAP_FULL) {
+                        match (me.spanOf(range, made.location)) {
+                            Some(span) => { out = span; isPlaced = true; }
+                            None => { stays = false; }
+                        }
+                    }
+                }
+                if (stays and range.location >= made.location and range.location < made.end()
+                    and made.overlap(range.location, range.size) == RANGE_OVERLAP_FULL
+                    and range.overlap(made.location, made.size) != RANGE_OVERLAP_FULL) {
+                    stays = false;
+                }
+                if (not isPlaced and range.location > made.location) {
+                    kept.push(made);
+                    isPlaced = true;
+                }
+                if (stays) {
+                    kept.push(range);
+                }
+            }
+            if (not isPlaced) {
+                kept.push(made);
+            }
+            file.setRanges(kept);
+        } finally {
+            file.lock.release();
+        }
+        return out;
+    }
+
+    ## ReadAndCopyInterleaved: takes from the cache what it has, and the rest from the file; how many reads that is.
+    ## Only that unless it `copies`.
+    safe func fillFrom(parts: list[CachedFileRange], target: int, size: int, location: int, copies: bool): int {
+        let me = this;
+        let buffers = me.cache.buffers;
+        let end = location + size;
+        var count = 0;
+        var next = location;
+        for (part in parts) {
+            if (next < end) {
+                if (part.location > next) {
+                    let until = if (part.location < end) { part.location } else { end };
+                    if (copies) {
+                        me.readFile(target + next - location, until - next, next);
+                    }
+                    next = until;
+                    count = count + 1;
+                }
+                if (next < end and part.overlap(next, end - next) != RANGE_OVERLAP_NONE) {
+                    match (buffers.pin(part.block)) {
+                        Some(pin) => {
+                            let until = if (part.end() < end) { part.end() } else { end };
+                            if (copies) {
+                                copyMemory(target + next - location, pin.ptr() + next - part.location, until - next);
+                            }
+                            next = until;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if (next < end) {
+            if (copies) {
+                me.readFile(target + next - location, end - next, next);
+            }
+            count = count + 1;
+        }
+        return count;
+    }
+}
