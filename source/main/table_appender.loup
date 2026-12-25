@@ -1,0 +1,726 @@
+@mode(host.dual)
+
+# Rows of a program that go into a table, or into a statement that takes them, many at a time.
+# Upstream: BaseAppender, Appender and QueryAppender of src/main/appender.cpp, src/include/duckdb/main/appender.hpp;
+# ClientContext::Append of src/main/client_context.cpp. InternalAppender, for the extensions, is in main/appender.loup.
+#
+# `close` has to be called: what was not flushed when the object goes is lost. Upstream's destructor of an Appender
+# flushes, but not that of a QueryAppender, and it says nothing of an error.
+
+from common.enum_util import (CTE_MATERIALIZE_NEVER, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_FLOAT,
+    LOGICAL_TYPE_ID_HUGEINT, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_SMALLINT,
+    LOGICAL_TYPE_ID_TIME, LOGICAL_TYPE_ID_TIME_NS, LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_TIMESTAMP,
+    LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_TINYINT, LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT,
+    LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_UTINYINT, LOGICAL_TYPE_ID_VARCHAR,
+    STATEMENT_TYPE_DELETE_STATEMENT, STATEMENT_TYPE_INSERT_STATEMENT, STATEMENT_TYPE_MERGE_INTO_STATEMENT,
+    STATEMENT_TYPE_UPDATE_STATEMENT);
+from common.exception import (CatalogException, ConversionException, DuckDBException, InvalidInputException,
+    NotImplementedException);
+from common.string_util import (ciEquals);
+from common.types.column.column_data_collection import (ColumnDataCollection, inMemoryCollection);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, physicalTypeToString);
+from common.types.value import (booleanValue, integerValue, nullValue, realValue, Value, varcharValue);
+from common.types.vector import (addText);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (evaluateScalar);
+from function.cast.default_casts import (CastParameters);
+from function.cast.value_cast import (castOneValue, castValueAs, castVector, tryCastValue);
+from main.client_context import (ClientContext, TransactionTask);
+from main.connection import (Connection);
+from main.table_description import (TableDescription);
+from os.memory import (store32, store64);
+from parser.expression.star_expression import (StarExpression);
+from parser.keyword_helper import (sqlIdentifier);
+from parser.parsed_expression import (ParsedExpression);
+from parser.parser import (Parser);
+from parser.parser_options import (ParserOptions);
+from parser.qualified_name import (DEFAULT_SCHEMA);
+from parser.query_node import (CommonTableExpression, CommonTableExpressionInfo, SelectStatement);
+from parser.query_node.select_node import (SelectNode);
+from parser.sql_statement import (SQLStatement);
+from parser.statement.delete_statement import (DeleteStatement);
+from parser.statement.insert_statement import (InsertStatement);
+from parser.statement.merge_into_statement import (MergeIntoStatement);
+from parser.statement.update_statement import (UpdateStatement);
+from parser.tableref import (TableRef);
+from parser.tableref.column_data_ref import (ColumnDataRef);
+from planner.binder import (Binder);
+from planner.expression import (Expression);
+
+## DEFAULT_FLUSH_COUNT
+pub const DEFAULT_FLUSH_COUNT: int = 204800;
+const APPENDED_DATA: string = "appended_data";
+const INTERNAL_APPENDED_DATA: string = "__duckdb_internal_appended_data";
+
+## GetColumnDataTableRef
+pub func appendedRows(collection: ColumnDataCollection, tableName: string, names: list[string]): TableRef {
+    let ref = ColumnDataRef(collection, names);
+    safe { ref.alias = if (tableName == "") { APPENDED_DATA } else { tableName }; }
+    return ref;
+}
+
+func withCte(ctes: list[CommonTableExpression], name: string, info: CommonTableExpressionInfo):
+    list[CommonTableExpression] {
+    var out: list[CommonTableExpression] = [];
+    var isThere = false;
+    for (cte in ctes) {
+        isThere = isThere or ciEquals(cte.name, name);
+        out.push(cte);
+    }
+    if (not isThere) {
+        let made = CommonTableExpression(name, info);
+        out.push(made);
+    }
+    return out;
+}
+
+## GetCTEMap, and the insertion into it.
+safe func addCte(statement: SQLStatement, name: string, info: CommonTableExpressionInfo) {
+    let kind = statement.statementType;
+    if (kind == STATEMENT_TYPE_INSERT_STATEMENT) {
+        let own: InsertStatement = statement as InsertStatement;
+        let ctes = withCte(own.cteMap, name, info);
+        own.cteMap = ctes;
+    } else if (kind == STATEMENT_TYPE_DELETE_STATEMENT) {
+        let own: DeleteStatement = statement as DeleteStatement;
+        let ctes = withCte(own.cteMap, name, info);
+        own.cteMap = ctes;
+    } else if (kind == STATEMENT_TYPE_UPDATE_STATEMENT) {
+        let own: UpdateStatement = statement as UpdateStatement;
+        let ctes = withCte(own.cteMap, name, info);
+        own.cteMap = ctes;
+    } else if (kind == STATEMENT_TYPE_MERGE_INTO_STATEMENT) {
+        let own: MergeIntoStatement = statement as MergeIntoStatement;
+        let ctes = withCte(own.cteMap, name, info);
+        own.cteMap = ctes;
+    } else {
+        throw InvalidInputException(
+            "Unsupported statement type for appender: expected INSERT, DELETE, UPDATE or MERGE INTO");
+    }
+}
+
+## ParseStatement: the statement, which reads the rows as a CTE.
+pub func parseAppendStatement(context: ClientContext, rows: TableRef, query: string, tableName: string):
+    SQLStatement {
+    let options = ParserOptions();
+    let parser = Parser(context.parserMatcher(), options);
+    safe { parser.parseQuery(query); }
+    if (parser.statements.length() != 1) {
+        throw InvalidInputException("Expected exactly one query for appending data.");
+    }
+    let statement: SQLStatement = parser.statements[0];
+    let node = SelectNode();
+    let star = StarExpression();
+    safe {
+        node.selectList.push(star);
+        node.fromTable = Some(rows);
+    }
+    let chosen = SelectStatement(node);
+    let info = CommonTableExpressionInfo(chosen, [], [], CTE_MATERIALIZE_NEVER);
+    safe { addCte(statement, if (tableName == "") { APPENDED_DATA } else { tableName }, info); }
+    return statement;
+}
+
+## ClientContext::Append
+func runAppend(context: ClientContext, statement: SQLStatement) {
+    let result = context.runStatement(statement);
+    if (result.hasError()) {
+        result.throwError("Failed to append: ");
+    }
+}
+
+## Appender::ConstructQuery
+pub func appendQuery(table: TableDescription, tableName: string, names: list[string]): string {
+    var out = "INSERT INTO ";
+    if (table.database != "") {
+        out = out + sqlIdentifier(table.database) + ".";
+    }
+    if (table.schema != "") {
+        out = out + sqlIdentifier(table.schema) + ".";
+    }
+    out = out + sqlIdentifier(table.table);
+    if (names.length() > 0) {
+        var parts: list[string] = [];
+        for (name in names) {
+            let part = sqlIdentifier(name);
+            parts.push(part);
+        }
+        let joined: string = parts.join(", ");
+        out = out + "(" + joined + ")";
+    }
+    return out + " FROM " + tableName;
+}
+
+## Append of rows that are in a collection, into all columns of the table.
+pub func appendCollection(connection: Connection, table: TableDescription, collection: ColumnDataCollection) {
+    let query = appendQuery(table, INTERNAL_APPENDED_DATA, []);
+    let rows = appendedRows(collection, INTERNAL_APPENDED_DATA, []);
+    let context = connection.context;
+    let statement = parseAppendStatement(context, rows, query, INTERNAL_APPENDED_DATA);
+    runAppend(context, statement);
+}
+
+func isTimeColumn(id: int): bool {
+    return id == LOGICAL_TYPE_ID_DATE or id == LOGICAL_TYPE_ID_TIMESTAMP or id == LOGICAL_TYPE_ID_TIMESTAMP_TZ
+        or id == LOGICAL_TYPE_ID_TIME or id == LOGICAL_TYPE_ID_TIME_NS or id == LOGICAL_TYPE_ID_TIME_TZ;
+}
+
+## The types that AppendValueInternal knows; for the others it makes a Value.
+func isPlainColumn(id: int): bool {
+    return id == LOGICAL_TYPE_ID_BOOLEAN or id == LOGICAL_TYPE_ID_UTINYINT or id == LOGICAL_TYPE_ID_TINYINT
+        or id == LOGICAL_TYPE_ID_USMALLINT or id == LOGICAL_TYPE_ID_SMALLINT or id == LOGICAL_TYPE_ID_UINTEGER
+        or id == LOGICAL_TYPE_ID_INTEGER or id == LOGICAL_TYPE_ID_UBIGINT or id == LOGICAL_TYPE_ID_BIGINT
+        or id == LOGICAL_TYPE_ID_HUGEINT or id == LOGICAL_TYPE_ID_UHUGEINT or id == LOGICAL_TYPE_ID_FLOAT
+        or id == LOGICAL_TYPE_ID_DOUBLE or id == LOGICAL_TYPE_ID_DECIMAL or id == LOGICAL_TYPE_ID_INTERVAL
+        or id == LOGICAL_TYPE_ID_VARCHAR or isTimeColumn(id);
+}
+
+## BaseAppender
+pub abstract class BaseAppender {
+    let connection: Connection;
+    var types: list[LogicalType];
+    ## Of the columns that were chosen; without a choice it is `types`.
+    var activeTypes: list[LogicalType] = [];
+    var chunk: DataChunk;
+    var collection: ColumnDataCollection;
+    ## CurrentColumn
+    pub var column: int = 0;
+    let flushCount: int;
+    ## Bytes, or -1.
+    let flushMemoryThreshold: int;
+
+    pub func constructor(connection: Connection, types: list[LogicalType], flushMemoryThreshold: int,
+        flushCount: int = DEFAULT_FLUSH_COUNT) {
+        this.connection = connection;
+        this.types = types;
+        this.flushMemoryThreshold = flushMemoryThreshold;
+        this.flushCount = flushCount;
+        let chunk = DataChunk();
+        chunk.initialize(types);
+        this.chunk = chunk;
+        let collection = inMemoryCollection(types);
+        this.collection = collection;
+    }
+
+    ## FlushInternal
+    abstract func flushCollection(context: ClientContext, collection: ColumnDataCollection): void;
+
+    ## What the error says of rows for a connection that is closed.
+    abstract func closedMessage(): int;
+
+    ## GetActiveTypes
+    pub func currentTypes(): list[LogicalType] {
+        return if (this.activeTypes.length() == 0) { this.types } else { this.activeTypes };
+    }
+
+    ## InitializeChunk, and the collection with the same types.
+    safe func startAnew() {
+        let me = this;
+        let types = me.currentTypes();
+        let chunk = DataChunk();
+        chunk.initialize(types);
+        me.chunk = chunk;
+        let collection = inMemoryCollection(types);
+        me.collection = collection;
+    }
+
+    # ---- rows
+
+    pub func beginRow() {}
+
+    pub safe func endRow() {
+        let me = this;
+        if (me.column != me.chunk.columnCount()) {
+            throw InvalidInputException("Call to EndRow before all columns have been appended to!");
+        }
+        me.column = 0;
+        me.chunk.setCardinality(me.chunk.count + 1);
+        if (me.chunk.count >= STANDARD_VECTOR_SIZE or me.isOverThreshold()) {
+            me.flushChunk();
+        }
+    }
+
+    func isOverThreshold(): bool {
+        return this.flushMemoryThreshold >= 0 and this.collection.allocationSize() >= this.flushMemoryThreshold;
+    }
+
+    func shouldFlush(): bool { return this.collection.count >= this.flushCount or this.isOverThreshold(); }
+
+    func checkColumn() {
+        if (this.column >= this.chunk.columnCount()) {
+            throw InvalidInputException("Too many appends for chunk!");
+        }
+    }
+
+    safe func put(value: Value) {
+        let me = this;
+        me.chunk.setValue(me.column, me.chunk.count, value);
+        me.column = me.column + 1;
+    }
+
+    ## Append<Value>
+    pub safe func append(value: Value) {
+        this.checkColumn();
+        let wanted: LogicalType = this.chunk.data[this.column].valueType;
+        if (value.valueType.equals(wanted)) {
+            this.put(value);
+        } else {
+            let casted = castValueAs(value, wanted);
+            this.put(casted);
+        }
+    }
+
+    ## AppendValueInternal<T>, whose error is that of the cast.
+    safe func appendCasted(value: Value, wanted: LogicalType) {
+        let isPlain = isPlainColumn(wanted.id);
+        if (not isPlain) {
+            let casted = castValueAs(value, wanted);
+            this.put(casted);
+            return;
+        }
+        if (wanted.id == LOGICAL_TYPE_ID_INTERVAL
+            or (isTimeColumn(wanted.id) and value.valueType.id != LOGICAL_TYPE_ID_VARCHAR)) {
+            let given = physicalTypeToString(value.valueType.internalType());
+            let to = physicalTypeToString(wanted.internalType());
+            throw ConversionException("Unimplemented type for cast (" + given + " -> " + to + ")");
+        }
+        let throws = wanted.id == LOGICAL_TYPE_ID_DECIMAL or isTimeColumn(wanted.id);
+        let parameters = CastParameters(false, not throws);
+        match (castOneValue(value, wanted, parameters)) {
+            Some(casted) => { this.put(casted); }
+            None => { throw InvalidInputException(parameters.errorMessage); }
+        }
+    }
+
+    ## Append<int32_t>, Append<int64_t> and so on: `kind` is the type that the number has.
+    pub safe func appendInteger(number: int, kind: int = LOGICAL_TYPE_ID_BIGINT) {
+        this.checkColumn();
+        let me = this;
+        let vector = me.chunk.data[me.column];
+        let wanted: LogicalType = vector.valueType;
+        if (wanted.id == kind and kind == LOGICAL_TYPE_ID_BIGINT) {
+            store64(vector.data + me.chunk.count * 8, number);
+            me.column = me.column + 1;
+            return;
+        }
+        if (wanted.id == kind and kind == LOGICAL_TYPE_ID_INTEGER) {
+            store32(vector.data + me.chunk.count * 4, number);
+            me.column = me.column + 1;
+            return;
+        }
+        let value = integerValue(LogicalType(kind), number);
+        me.appendCasted(value, wanted);
+    }
+
+    pub safe func appendBoolean(value: bool) {
+        this.checkColumn();
+        let wanted: LogicalType = this.chunk.data[this.column].valueType;
+        let made = booleanValue(value);
+        this.appendCasted(made, wanted);
+    }
+
+    ## Append<double>, or Append<float> with the type FLOAT.
+    pub safe func appendDouble(value: float, kind: int = LOGICAL_TYPE_ID_DOUBLE) {
+        this.checkColumn();
+        let wanted: LogicalType = this.chunk.data[this.column].valueType;
+        let made = realValue(LogicalType(kind), value);
+        this.appendCasted(made, wanted);
+    }
+
+    pub safe func appendText(text: string) {
+        this.checkColumn();
+        let me = this;
+        let vector = me.chunk.data[me.column];
+        let wanted: LogicalType = vector.valueType;
+        if (wanted.id == LOGICAL_TYPE_ID_VARCHAR) {
+            addText(vector, vector.data + me.chunk.count * 16, text);
+            me.column = me.column + 1;
+            return;
+        }
+        let value = varcharValue(text);
+        me.appendCasted(value, wanted);
+    }
+
+    ## Append(nullptr)
+    pub safe func appendNull() {
+        this.checkColumn();
+        let wanted: LogicalType = this.chunk.data[this.column].valueType;
+        let value = nullValue(wanted);
+        this.put(value);
+    }
+
+    ## A row of values, with BeginRow and EndRow.
+    pub safe func appendRow(values: list[Value]) {
+        for (i in 0..values.length()) {
+            let value: Value = values[i];
+            this.append(value);
+        }
+        this.endRow();
+    }
+
+    ## Append(chunk, value, column, row): into a chunk of the caller, for appendDataChunk.
+    pub func appendTo(target: DataChunk, value: Value, column: int, row: int) {
+        if (column >= target.columnCount()) {
+            throw InvalidInputException("Too many appends for chunk!");
+        }
+        if (row >= target.capacity) {
+            throw InvalidInputException("Too many rows for chunk!");
+        }
+        let wanted: LogicalType = target.data[column].valueType;
+        if (value.valueType.equals(wanted)) {
+            target.setValue(column, row, value);
+            return;
+        }
+        match (tryCastValue(value, wanted)) {
+            Some(casted) => { target.setValue(column, row, casted); }
+            None => {
+                throw InvalidInputException("type mismatch in Append, expected " + wanted.toString() + ", got "
+                    + value.valueType.toString() + " for column " + column.to_string());
+            }
+        }
+    }
+
+    # ---- whole chunks
+
+    pub safe func appendDataChunk(input: DataChunk) {
+        let me = this;
+        let wanted = me.currentTypes();
+        let given = input.getTypes();
+        var isSame = given.length() == wanted.length();
+        if (isSame) {
+            for (i in 0..given.length()) {
+                isSame = isSame and given[i].equals(wanted[i]);
+            }
+        }
+        if (isSame) {
+            me.collection.append(input);
+        } else {
+            let casted = castedInput(input, given, wanted);
+            me.collection.append(casted);
+        }
+        if (me.shouldFlush()) {
+            me.flush();
+        }
+    }
+
+    # ---- the end
+
+    safe func flushChunk() {
+        let me = this;
+        if (me.chunk.count == 0) {
+            return;
+        }
+        me.collection.append(me.chunk);
+        me.chunk.reset();
+        if (me.shouldFlush()) {
+            me.flush();
+        }
+    }
+
+    pub safe func flush() {
+        let me = this;
+        if (me.column != 0) {
+            throw InvalidInputException("Failed to Flush appender: incomplete append to row!");
+        }
+        me.flushChunk();
+        if (me.collection.count == 0) {
+            return;
+        }
+        if (not me.connection.isOpen()) {
+            throw InvalidInputException(if (me.closedMessage() == 0) {
+                "Appender: Attempting to flush data to a closed connection"
+            } else {
+                "Attempting to flush query appender data on a closed connection"
+            });
+        }
+        me.flushCollection(me.connection.context, me.collection);
+        me.collection.reset();
+        me.column = 0;
+    }
+
+    ## Flushes, but for a row that is not complete.
+    pub safe func close() {
+        let count = this.currentTypes().length();
+        if (this.column == 0 or this.column == count) {
+            this.flush();
+        }
+    }
+
+    ## Forgets what was not flushed.
+    pub safe func clear() {
+        let me = this;
+        me.chunk.reset();
+        me.collection.reset();
+        me.column = 0;
+    }
+
+    # ---- what only a table has
+
+    pub func appendDefault(): void {
+        throw NotImplementedException("AppendDefault is only supported when directly appending to a table");
+    }
+
+    pub func appendDefaultTo(target: DataChunk, column: int, row: int): void {
+        throw NotImplementedException("AppendDefault is only supported when directly appending to a table");
+    }
+
+    pub func addColumn(name: string): void {
+        throw NotImplementedException("AddColumn is only supported when directly appending to a table");
+    }
+
+    pub func clearColumns(): void {
+        throw NotImplementedException("ClearColumns is only supported when directly appending to a table");
+    }
+}
+
+func castedInput(input: DataChunk, given: list[LogicalType], wanted: list[LogicalType]): DataChunk {
+    if (given.length() != wanted.length()) {
+        throw InvalidInputException("incorrect column count in AppendDataChunk, expected "
+            + wanted.length().to_string() + ", got " + given.length().to_string());
+    }
+    let out = DataChunk();
+    out.initialize(wanted);
+    out.setCardinality(input.count);
+    for (i in 0..given.length()) {
+        let source = input.data[i];
+        let target = out.data[i];
+        if (given[i].equals(wanted[i])) {
+            target.reference(source);
+            continue;
+        }
+        let parameters = CastParameters(false, true);
+        if (not castVector(source, target, input.count, parameters)) {
+            throw InvalidInputException("type mismatch in AppendDataChunk, expected " + wanted[i].toString()
+                + ", got " + given[i].toString() + " for column " + i.to_string());
+        }
+    }
+    return out;
+}
+
+# ---- Appender
+
+## The values of DEFAULT; None for one that is no constant.
+class DefaultValuesTask : TransactionTask {
+    let types: list[LogicalType];
+    let defaults: list[ParsedExpression?];
+    pub var values: list[Value?] = [];
+
+    pub func constructor(types: list[LogicalType], defaults: list[ParsedExpression?]) {
+        super();
+        this.types = types;
+        this.defaults = defaults;
+    }
+
+    pub override safe func run(context: ClientContext, isInside: bool) {
+        let me = this;
+        let binder = Binder(context);
+        try {
+            for (i in 0..me.types.length()) {
+                let value = defaultValue(context, binder, me.types[i], me.defaults[i]);
+                me.values.push(value);
+            }
+        } finally {
+            binder.globalState.release();
+        }
+    }
+}
+
+func defaultValue(context: ClientContext, binder: Binder, wanted: LogicalType, written: ParsedExpression?): Value? {
+    match (written) {
+        None => { return Some(nullValue(wanted)); }
+        Some(expression) => {
+            let copied = expression.copy();
+            let bound = boundDefault(binder, copied, wanted);
+            if (not bound.isFoldable()) {
+                return None;
+            }
+            try {
+                let value = evaluateScalar(bound, Some(context));
+                return Some(value);
+            } catch (DuckDBException as e) {
+                return None;
+            }
+        }
+    }
+}
+
+func boundDefault(binder: Binder, written: ParsedExpression, wanted: LogicalType): Expression {
+    let clause = binder.constantBinder("DEFAULT value");
+    var bound: Expression? = None;
+    try {
+        clause.setTargetType(wanted);
+        bound = Some(clause.bind(written));
+    } finally {
+        clause.close();
+    }
+    return bound!;
+}
+
+func describedTable(connection: Connection, database: string, schema: string, table: string): TableDescription {
+    match (connection.tableInfo(table, schema, database)) {
+        Some(found) => {
+            if (found.isReadOnly) {
+                throw InvalidInputException("Cannot append to a readonly database.");
+            }
+            return found;
+        }
+        None => {
+            throw CatalogException("Table \"" + database + "." + schema + "." + table + "\" could not be found");
+        }
+    }
+}
+
+func appendedTypes(table: TableDescription): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (column in table.columns) {
+        if (not column.isGenerated()) {
+            out.push(column.columnType);
+        }
+    }
+    return out;
+}
+
+pub class Appender : BaseAppender {
+    let description: TableDescription;
+    ## One for each column that is not generated.
+    var defaultValues: list[Value?] = [];
+    ## The columns that were chosen, by their places in the table.
+    var columnIds: list[int] = [];
+
+    pub func constructor(connection: Connection, table: TableDescription, flushMemoryThreshold: int = -1) {
+        let types = appendedTypes(table);
+        super(connection, types, flushMemoryThreshold);
+        this.description = table;
+        var defaults: list[ParsedExpression?] = [];
+        for (column in table.columns) {
+            if (not column.isGenerated()) {
+                defaults.push(column.expression);
+            }
+        }
+        let task = DefaultValuesTask(types, defaults);
+        connection.context.runInTransaction(task);
+        let values = task.values;
+        this.defaultValues = values;
+    }
+
+    ## GetExpectedNames
+    func expectedNames(): list[string] {
+        var out: list[string] = [];
+        for (id in this.columnIds) {
+            let name = this.description.columns[id].name;
+            out.push(name);
+        }
+        return out;
+    }
+
+    override func closedMessage(): int { return 0; }
+
+    override func flushCollection(context: ClientContext, collection: ColumnDataCollection): void {
+        let names = this.expectedNames();
+        let query = appendQuery(this.description, INTERNAL_APPENDED_DATA, names);
+        let rows = appendedRows(collection, INTERNAL_APPENDED_DATA, names);
+        let statement = parseAppendStatement(context, rows, query, INTERNAL_APPENDED_DATA);
+        runAppend(context, statement);
+    }
+
+    ## GetDefaultValue. The place in the table is used as that among the columns that are not generated, as upstream has
+    ## it: with a generated column before the one that was chosen it is the default of another.
+    func defaultOf(column: int): Value {
+        var index = column;
+        if (this.columnIds.length() > 0) {
+            if (column >= this.columnIds.length()) {
+                throw InvalidInputException("Column index out of bounds");
+            }
+            index = this.columnIds[column];
+        }
+        if (index < this.defaultValues.length()) {
+            match (this.defaultValues[index]) {
+                Some(value) => { return value; }
+                None => {}
+            }
+        }
+        if (index >= this.description.columns.length()) {
+            throw InvalidInputException("Too many appends for chunk!");
+        }
+        throw NotImplementedException("AppendDefault is not supported for column \""
+            + this.description.columns[index].name + "\": not a foldable default expressions.");
+    }
+
+    pub override func appendDefault(): void {
+        let value = this.defaultOf(this.column);
+        this.append(value);
+    }
+
+    pub override func appendDefaultTo(target: DataChunk, column: int, row: int): void {
+        let value = this.defaultOf(column);
+        this.appendTo(target, value, column, row);
+    }
+
+    ## Chooses a column: the rows that follow have values for the chosen ones alone.
+    pub override safe func addColumn(name: string): void {
+        let me = this;
+        me.flush();
+        var found = -1;
+        for (i in 0..me.description.columns.length()) {
+            if (found < 0 and me.description.columns[i].name == name) {
+                found = i;
+            }
+        }
+        if (found < 0) {
+            throw InvalidInputException("the column must exist in the table");
+        }
+        let column = me.description.columns[found];
+        if (column.isGenerated()) {
+            throw InvalidInputException("cannot add a generated column to the appender");
+        }
+        if (me.columnIds.contains(found)) {
+            throw InvalidInputException("cannot add the same column twice");
+        }
+        me.activeTypes.push(column.columnType);
+        me.columnIds.push(found);
+        me.startAnew();
+    }
+
+    ## All columns again.
+    pub override safe func clearColumns(): void {
+        let me = this;
+        me.flush();
+        me.columnIds = [];
+        me.activeTypes = [];
+        me.startAnew();
+    }
+}
+
+## An appender of the table. `schema` and `database` as in Connection.tableInfo.
+pub func openAppender(connection: Connection, table: string, schema: string = DEFAULT_SCHEMA, database: string = "",
+    flushMemoryThreshold: int = -1): Appender {
+    let described = describedTable(connection, database, schema, table);
+    return Appender(connection, described, flushMemoryThreshold);
+}
+
+# ---- QueryAppender
+
+## Rows for an INSERT, UPDATE, DELETE or MERGE INTO, which reads them from the table `tableName`, or `appended_data`.
+pub class QueryAppender : BaseAppender {
+    let query: string;
+    let names: list[string];
+    let tableName: string;
+
+    pub func constructor(connection: Connection, query: string, types: list[LogicalType], names: list[string] = [],
+        tableName: string = "", flushMemoryThreshold: int = -1) {
+        super(connection, types, flushMemoryThreshold);
+        this.query = query;
+        this.names = names;
+        this.tableName = tableName;
+    }
+
+    override func closedMessage(): int { return 1; }
+
+    override func flushCollection(context: ClientContext, collection: ColumnDataCollection): void {
+        let rows = appendedRows(collection, this.tableName, this.names);
+        let statement = parseAppendStatement(context, rows, this.query, this.tableName);
+        runAppend(context, statement);
+    }
+}

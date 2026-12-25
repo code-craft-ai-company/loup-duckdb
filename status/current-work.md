@@ -940,3 +940,21 @@
   options of the reference; `duckdb_extensions()` reads the `.info` files.
 - Sums and averages in 128 bits no longer make objects per row. One thread is typically 4 to 6 times slower than the
   reference.
+
+## 2026-12-25: The interface for programs (E24.10, E24.11, E24.33 to E24.36, E24.41) (cloud session)
+
+- `source/main/db_config.loup`: `DuckDB(path, config)` and `DBConfig`, the way for a program to open a database;
+  `source/main/connection.loup`: `query`, `queryWith` (values for parameters), `sendQuery` (streams), `prepare`,
+  `pendingQuery`, relations, tables, functions of the program.
+- `source/main/relation.loup` and `source/main/relation/`: the relation API; `table_appender.loup`: Appender and
+  QueryAppender; `pending_query_result.loup`, `client_prepared_statement.loup`: queries that run step by step, prepared
+  statements; `source/function/udf_function.loup`: functions and aggregates of the program (a `RowFunction` gets values,
+  a `ScalarBody` whole vectors).
+- A client runs one query at a time behind a lock, and a result that streams knows its query, as upstream.
+- `examples/embedded` and `examples/standalone-window` show it. `duckdb_table_sample` is there (without rows, as
+  upstream).
+- Tests with values from C++ programs on the reference build: `tests/unit/main/{relation,appender,client_api,udf,
+  db_config}_test.lpscr`; `tests/harness/embedded.loup` has what they share.
+- The CSV sniffer no longer takes a cast for good that leaves a message; the temporary directory goes when the database
+  closes. `test_batch_limit_filters` wants the batch limit, which upstream only takes with several threads (ask A14).
+- Not yet: the instance cache, C API and Arrow (E27); the C++ tests of `test/api` one by one (E24.37).
