@@ -1,25 +1,143 @@
 @mode(host.dual)
 
 # What a database keeps for later queries, by a key.
-# Upstream: src/include/duckdb/storage/object_cache.hpp. Not ported here yet: the memory that entries take and that the
-# buffer pool gets back by throwing some away, as only the metadata of parquet files has any (E23).
+# Upstream: src/include/duckdb/storage/object_cache.hpp, src/include/duckdb/common/lru_cache.hpp.
+#
+# An entry may say how much memory it takes. Those entries count as memory of the database, and the ones that were not
+# used for the longest time go when the buffer manager needs memory and has no blocks left to unload.
 
+from common.enums.memory_tag import (MEMORY_TAG_OBJECT_CACHE);
 from platform.thread import (Lock);
+from storage.buffer.memory_usage import (MemoryUsage);
+
+## DEFAULT_MAX_MEMORY: 8 GiB
+pub const OBJECT_CACHE_MEMORY: int = 8589934592;
 
 ## ObjectCacheEntry
 pub class ObjectCacheEntry {
     pub func constructor() {}
+
+    ## GetEstimatedCacheMemory: about how many bytes it takes; -1 for one that must stay.
+    pub func estimatedMemory(): int { return -1; }
+}
+
+class KeptObject {
+    pub let value: ObjectCacheEntry;
+    ## -1 for one that must stay.
+    pub let weight: int;
+    ## Grows with every use of the cache.
+    pub var lastUse: int = 0;
+
+    pub func constructor(value: ObjectCacheEntry, weight: int, lastUse: int) {
+        this.value = value;
+        this.weight = weight;
+        this.lastUse = lastUse;
+    }
 }
 
 pub class ObjectCache {
-    var entries: dict[string, ObjectCacheEntry] = {};
+    let usage: MemoryUsage;
+    let capacity: int;
     let lock: Lock;
+    var entries: dict[string, KeptObject] = {};
+    var uses: int = 0;
+    ## The bytes of all entries that may go.
+    var weight: int = 0;
 
-    pub func constructor() { this.lock = Lock(); }
+    pub func constructor(usage: MemoryUsage, capacity: int = OBJECT_CACHE_MEMORY) {
+        this.usage = usage;
+        this.capacity = capacity;
+        this.lock = Lock();
+    }
 
-    pub func get(key: string): ObjectCacheEntry? {
+    ## The entry of this key, which is now the last one used. With the lock held.
+    safe func find(key: string): ObjectCacheEntry? {
+        let me = this;
+        if (not me.entries.containsKey(key)) {
+            return None;
+        }
+        let kept = me.entries[key];
+        me.uses = me.uses + 1;
+        kept.lastUse = me.uses;
+        return Some(kept.value);
+    }
+
+    ## With the lock held.
+    safe func take(key: string) {
+        let me = this;
+        if (not me.entries.containsKey(key)) {
+            return;
+        }
+        let kept = me.entries[key];
+        me.entries.remove(key);
+        if (kept.weight >= 0) {
+            me.weight = me.weight - kept.weight;
+            me.usage.update(MEMORY_TAG_OBJECT_CACHE, 0 - kept.weight);
+        }
+    }
+
+    ## EvictToReduceAtLeast, with the lock held: the oldest go until so many bytes are free. The bytes that they had.
+    safe func evict(bytes: int): int {
+        let me = this;
+        if (bytes <= 0) {
+            return 0;
+        }
+        # the times of the last uses are all different
+        var uses: list[int] = [];
+        var byUse: dict[int, string] = {};
+        let keys = me.entries.keys();
+        for (key in keys) {
+            let kept = me.entries[key];
+            if (kept.weight >= 0) {
+                uses.push(kept.lastUse);
+                byUse[kept.lastUse] = key;
+            }
+        }
+        uses.sort(func(a: int, b: int): int { return a - b; });
+        var freed = 0;
+        for (use in uses) {
+            if (freed >= bytes) {
+                break;
+            }
+            let key = byUse[use];
+            freed = freed + me.entries[key].weight;
+            me.take(key);
+        }
+        return freed;
+    }
+
+    ## With the lock held.
+    safe func add(key: string, entry: ObjectCacheEntry) {
+        let me = this;
+        let weight = entry.estimatedMemory();
+        if (weight >= 0) {
+            me.usage.update(MEMORY_TAG_OBJECT_CACHE, weight);
+        }
+        me.take(key);
+        if (weight > 0) {
+            me.evict(me.weight + weight - me.capacity);
+        }
+        me.uses = me.uses + 1;
+        let kept = KeptObject(entry, weight, me.uses);
+        me.entries[key] = kept;
+        if (weight >= 0) {
+            me.weight = me.weight + weight;
+        }
+    }
+
+    ## GetObject
+    pub safe func get(key: string): ObjectCacheEntry? {
+        let me = this;
+        me.lock.acquire();
+        let out = me.find(key);
+        me.lock.release();
+        return out;
+    }
+
+    ## Whether there is an entry, which does not count as a use of it.
+    pub func has(key: string): bool {
         this.lock.acquire();
-        let out: ObjectCacheEntry? = if (this.entries.containsKey(key)) { Some(this.entries[key]) } else { None };
+        let out = this.entries.containsKey(key);
         this.lock.release();
         return out;
     }
@@ -28,7 +146,7 @@ pub class ObjectCache {
     pub safe func put(key: string, entry: ObjectCacheEntry) {
         let me = this;
         me.lock.acquire();
-        me.entries[key] = entry;
+        me.add(key, entry);
         me.lock.release();
     }
 
@@ -36,11 +154,55 @@ pub class ObjectCache {
     pub safe func getOrPut(key: string, made: ObjectCacheEntry): ObjectCacheEntry {
         let me = this;
         me.lock.acquire();
-        if (not me.entries.containsKey(key)) {
-            me.entries[key] = made;
+        let known = me.find(key);
+        if (known.is_none()) {
+            me.add(key, made);
         }
-        let out = me.entries[key];
         me.lock.release();
+        let out: ObjectCacheEntry = known ?? made;
         return out;
     }
+
+    ## Delete
+    pub safe func delete(key: string) {
+        let me = this;
+        me.lock.acquire();
+        me.take(key);
+        me.lock.release();
+    }
+
+    ## EvictToReduceMemory: the bytes that are free now; 0 when nothing may go.
+    pub safe func evictAtLeast(bytes: int): int {
+        let me = this;
+        me.lock.acquire();
+        let freed = me.evict(bytes);
+        me.lock.release();
+        return freed;
+    }
+
+    ## Everything goes, when the database is closed: entries may have the buffer manager, which has this cache.
+    pub safe func clear() {
+        let me = this;
+        me.lock.acquire();
+        let keys = me.entries.keys();
+        for (key in keys) {
+            me.take(key);
+        }
+        me.lock.release();
+    }
+
+    ## GetMaxMemory
+    pub func maxMemory(): int { return this.capacity; }
+
+    ## GetCurrentMemory
+    pub func currentMemory(): int { return this.weight; }
+
+    ## GetEntryCount
+    pub func entryCount(): int {
+        let keys = this.entries.keys();
+        return keys.length();
+    }
+
+    ## IsEmpty
+    pub func hasNothing(): bool { return this.entryCount() == 0; }
 }
