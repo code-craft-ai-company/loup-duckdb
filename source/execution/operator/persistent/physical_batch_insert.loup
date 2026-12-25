@@ -1,0 +1,545 @@
+@mode(host.dual)
+
+# INSERT and CREATE TABLE AS by several threads that keep the order of the rows: each writes whole batches, and
+# neighbours that are small are put together.
+# Upstream: src/execution/operator/persistent/physical_batch_insert.cpp,
+# src/include/duckdb/execution/operator/persistent/physical_batch_insert.hpp.
+
+from catalog.catalog_entry import (ClientContextBase, SchemaCatalogEntry);
+from catalog.catalog_entry.table_catalog_entry import (TableCatalogEntry);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_BATCH_CREATE_TABLE_AS, PHYSICAL_OPERATOR_TYPE_BATCH_INSERT,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_NEXT_BATCH_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT);
+from common.exception import (InternalException);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from execution.operator.persistent.batch_memory_manager import (BatchMemoryManager, BatchTask, BatchTaskManager);
+from execution.operator.persistent.changed_rows import (PhysicalTableChange);
+from execution.operator.persistent.physical_insert import (InsertGlobalState, scanWritten, tableToInsertInto);
+from execution.physical_operator import (ExecutionContext, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorPartitionInfo,
+    OperatorSinkInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.bound_constraint import (BoundConstraint);
+from planner.parsed_data.bound_create_table_info import (BoundCreateTableInfo);
+from storage.local_storage import (ConstraintState, LocalTableStorage);
+from storage.optimistic_data_writer import (createWriteCollection, OptimisticDataWriter, OptimisticWriteCollection);
+from storage.table.row_group_collection import (TableAppendState);
+from transaction.duck_transaction import (DuckTransaction, duckTransactionOf);
+from transaction.transaction_data import (TransactionData);
+
+const MINIMUM_MEMORY_PER_COLUMN: int = 4194304;
+
+## RowGroupBatchEntry: the rows of one batch, or of several neighbours.
+class BatchEntry {
+    pub let batchIndex: int;
+    pub var totalRows: int;
+    pub let unflushedMemory: int;
+    ## The number of the collection in the local storage; -1 while a task writes it.
+    pub var place: int;
+    ## It has at least a row group, which is written, or is being written.
+    pub var isFlushed: bool;
+
+    pub func constructor(batchIndex: int, totalRows: int, unflushedMemory: int, place: int, isFlushed: bool) {
+        this.batchIndex = batchIndex;
+        this.totalRows = totalRows;
+        this.unflushedMemory = unflushedMemory;
+        this.place = place;
+        this.isFlushed = isFlushed;
+    }
+
+    pub safe func setPlace(place: int) { let me = this; me.place = place; }
+
+    pub safe func beginFlush(totalRows: int) {
+        let me = this;
+        me.totalRows = totalRows;
+        me.isFlushed = true;
+        me.place = -1;
+    }
+}
+
+## MergeCollectionTask
+class MergeBatchesTask : BatchTask {
+    ## The numbers of the collections.
+    pub let places: list[int];
+    pub let unflushedMemory: int;
+    pub let batchIndex: int;
+
+    pub func constructor(places: list[int], unflushedMemory: int, batchIndex: int) {
+        super();
+        this.places = places;
+        this.unflushedMemory = unflushedMemory;
+        this.batchIndex = batchIndex;
+    }
+}
+
+## BatchMergeTask: which entries go together; before `after`.
+class MergeRange {
+    pub let start: int;
+    pub let after: int;
+    pub let rows: int;
+
+    pub func constructor(start: int, after: int, rows: int) {
+        this.start = start;
+        this.after = after;
+        this.rows = rows;
+    }
+}
+
+## CollectionMerger::Flush: the rows of the first collection with those of the others behind them; its number.
+func mergeBatches(context: ClientContextBase, all: BatchInsertGlobal, places: list[int], isFlushed: bool,
+    writer: OptimisticDataWriter): int {
+    let first = all.local.collectionAt(places[0]);
+    if (places.length() == 1) {
+        if (not isFlushed) {
+            writer.writeAll(first);
+        }
+        return places[0];
+    }
+    let appending = TableAppendState();
+    let everyone = TransactionData(0, 0);
+    first.collection.initializeAppend(appending, everyone);
+    let chunk = DataChunk();
+    chunk.initialize(all.storage.types);
+    for (i in 1..places.length()) {
+        let other = all.local.collectionAt(places[i]);
+        let scan = scanWritten(context, all.storage, other);
+        while (true) {
+            chunk.reset();
+            scan.tableState.scan(everyone, chunk);
+            if (chunk.count == 0) {
+                break;
+            }
+            if (first.collection.append(chunk, appending)) {
+                writer.rowGroupIsFull(first);
+            }
+        }
+        all.local.resetCollection(places[i]);
+    }
+    first.collection.finalizeAppend(appending);
+    writer.writeAll(first);
+    return places[0];
+}
+
+## BatchInsertGlobalState
+class BatchInsertGlobal : InsertGlobalState {
+    pub let memory: BatchMemoryManager;
+    pub let tasks: BatchTaskManager;
+    pub let local: LocalTableStorage;
+    pub let rowGroupSize: int;
+    let memoryPerThread: int;
+    ## By their batches.
+    pub var entries: list[BatchEntry] = [];
+    ## All entries before this one are written.
+    var nextStart: int = 0;
+    ## Whether rows have been put together and written.
+    pub var hasMerged: bool = false;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], table: TableCatalogEntry) {
+        super(context, types, table);
+        this.memoryPerThread = table.columns.physicalColumnCount() * MINIMUM_MEMORY_PER_COLUMN;
+        this.memory = BatchMemoryManager(context, this.memoryPerThread);
+        this.tasks = BatchTaskManager();
+        let transaction = duckTransactionOf(context, table.catalog);
+        this.local = transaction.localStorage.storageToWrite(this.storage);
+        this.rowGroupSize = this.storage.info.rowGroupSize;
+    }
+
+    pub override func maxThreads(sourceMaxThreads: int): int {
+        this.memory.setMemorySize(sourceMaxThreads * this.memoryPerThread);
+        let most = this.memory.availableMemory() / this.memoryPerThread + 1;
+        return if (most < sourceMaxThreads) { most } else { sourceMaxThreads };
+    }
+
+    pub override safe func forgetTasks() {
+        super.forgetTasks();
+        this.memory.forgetTasks();
+    }
+
+    ## ReadyToMerge: the rows fill one, two or three row groups almost, or more than that.
+    func isReadyToMerge(rows: int): bool {
+        let tenth = this.rowGroupSize / 10;
+        for (groups in 1..4) {
+            if (rows >= tenth * 9 * groups and rows <= this.rowGroupSize * groups) {
+                return true;
+            }
+        }
+        return rows >= tenth * 36;
+    }
+
+    ## The ranges of entries that ScheduleMergeTasks finds before the lowest batch that is still read.
+    safe func rangesToMerge(minBatchIndex: int): list[MergeRange] {
+        let me = this;
+        var out: list[MergeRange] = [];
+        var start = me.nextStart;
+        var rows = 0;
+        var i = start;
+        while (i < me.entries.length()) {
+            let entry = me.entries[i];
+            if (entry.batchIndex > minBatchIndex) {
+                if (me.isReadyToMerge(rows)) {
+                    out.push(MergeRange(start, i, rows));
+                }
+                break;
+            }
+            if (entry.isFlushed) {
+                if (rows > 0) {
+                    out.push(MergeRange(start, i, rows));
+                }
+                start = i + 1;
+                if (start > me.nextStart) {
+                    me.nextStart = start;
+                }
+                rows = 0;
+            } else {
+                rows = rows + entry.totalRows;
+                if (me.isReadyToMerge(rows)) {
+                    out.push(MergeRange(start, i + 1, rows));
+                    start = i + 1;
+                    rows = 0;
+                }
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    ## ScheduleMergeTasks. The caller has the lock.
+    safe func scheduleMerges(minBatchIndex: int) {
+        let me = this;
+        let ranges = me.rangesToMerge(minBatchIndex);
+        if (ranges.length() == 0) {
+            return;
+        }
+        var kept: list[BatchEntry] = [];
+        var next = 0;
+        for (range in ranges) {
+            let first = me.entries[range.start];
+            var places: list[int] = [];
+            var memory = 0;
+            while (next < range.start) {
+                kept.push(me.entries[next]);
+                next = next + 1;
+            }
+            while (next < range.after) {
+                let entry = me.entries[next];
+                if (entry.place < 0 or entry.isFlushed) {
+                    throw InternalException("Adding a row group collection that should not be flushed");
+                }
+                places.push(entry.place);
+                memory = memory + entry.unflushedMemory;
+                next = next + 1;
+            }
+            first.beginFlush(range.rows);
+            kept.push(first);
+            me.tasks.add(MergeBatchesTask(places, memory, first.batchIndex));
+        }
+        while (next < me.entries.length()) {
+            kept.push(me.entries[next]);
+            next = next + 1;
+        }
+        me.entries = kept;
+    }
+
+    ## AddCollection: a thread has read a batch. `writer`: None at the end of the thread, when no work is planned.
+    pub safe func addBatch(batchIndex: int, minBatchIndex: int, place: int, writer: OptimisticDataWriter?) {
+        let me = this;
+        if (batchIndex < minBatchIndex) {
+            throw InternalException("Batch index of the added collection (" + batchIndex.to_string()
+                + ") is smaller than the min batch index (" + minBatchIndex.to_string() + ")");
+        }
+        let rows = me.local.collectionAt(place);
+        let count = rows.collection.totalRows;
+        let isFlushed = count >= me.rowGroupSize;
+        match (writer) {
+            Some(own) => {
+                if (isFlushed) {
+                    own.writeAll(rows);
+                }
+            }
+            None => {}
+        }
+        me.changeLock.acquire();
+        try {
+            me.addCount(count);
+            let memory = if (isFlushed) { 0 } else { rows.collection.allocationSize };
+            if (not isFlushed) {
+                me.memory.addUnflushed(memory);
+            }
+            let entry = BatchEntry(batchIndex, count, memory, place, isFlushed);
+            me.insertEntry(entry);
+            if (not writer.is_none()) {
+                me.scheduleMerges(minBatchIndex);
+            }
+        } finally {
+            me.changeLock.release();
+        }
+    }
+
+    safe func insertEntry(entry: BatchEntry) {
+        let me = this;
+        me.entries.push(entry);
+        var at = me.entries.length() - 1;
+        while (at > 0 and me.entries[at - 1].batchIndex >= entry.batchIndex) {
+            if (me.entries[at - 1].batchIndex == entry.batchIndex) {
+                throw InternalException("PhysicalBatchInsert::AddCollection error: batch index "
+                    + entry.batchIndex.to_string() + " is present in multiple collections. This occurs when batch "
+                    + "indexes are not uniquely distributed over threads");
+            }
+            let before = me.entries[at - 1];
+            me.entries[at] = before;
+            at = at - 1;
+        }
+        me.entries[at] = entry;
+    }
+
+    ## MergeCollectionTask::Execute, with MergeCollections
+    pub safe func merge(context: ClientContextBase, task: MergeBatchesTask, writer: OptimisticDataWriter) {
+        let me = this;
+        me.hasMerged = true;
+        me.memory.removeUnflushed(task.unflushedMemory);
+        let place = mergeBatches(context, me, task.places, false, writer);
+        me.changeLock.acquire();
+        try {
+            for (entry in me.entries) {
+                if (entry.batchIndex == task.batchIndex) {
+                    entry.setPlace(place);
+                    return;
+                }
+            }
+            throw InternalException("Merged batch index was no longer present in collection");
+        } finally {
+            me.changeLock.release();
+        }
+    }
+
+    pub safe func takeEntries(): list[BatchEntry] {
+        let me = this;
+        let out = me.entries;
+        me.entries = [];
+        return out;
+    }
+}
+
+## BatchInsertLocalState
+class BatchInsertLocal : LocalSinkState {
+    pub let constraints: ConstraintState;
+    pub let writer: OptimisticDataWriter;
+    pub var appending: TableAppendState;
+    ## The batch whose rows are gathered, and the number of their collection; -1 without one.
+    pub var current: int = 0;
+    pub var place: int = -1;
+    pub var written: OptimisticWriteCollection? = None;
+
+    pub func constructor(constraints: ConstraintState, writer: OptimisticDataWriter) {
+        super();
+        this.constraints = constraints;
+        this.writer = writer;
+        this.appending = TableAppendState();
+    }
+
+    pub safe func setCurrent(batchIndex: int) { let me = this; me.current = batchIndex; }
+
+    ## CreateNewCollection
+    pub safe func begin(all: BatchInsertGlobal) {
+        let me = this;
+        let made = createWriteCollection(all.storage.info, all.storage.types, true);
+        me.appending = TableAppendState();
+        made.collection.initializeEmpty();
+        made.collection.initializeAppend(me.appending, TransactionData(0, 0));
+        me.place = all.local.createCollection(made);
+        me.written = Some(made);
+    }
+
+    pub safe func forget() {
+        let me = this;
+        me.place = -1;
+        me.written = None;
+    }
+}
+
+pub class PhysicalBatchInsert : PhysicalTableChange {
+    ## None for CREATE TABLE AS, which has the two after it.
+    pub let table: TableCatalogEntry?;
+    pub let schema: SchemaCatalogEntry?;
+    pub let info: BoundCreateTableInfo?;
+    pub let constraints: list[BoundConstraint];
+
+    pub func constructor(types: list[LogicalType], table: TableCatalogEntry?, constraints: list[BoundConstraint],
+        estimatedCardinality: int, schema: SchemaCatalogEntry? = None, info: BoundCreateTableInfo? = None) {
+        super(if (table.is_none()) { PHYSICAL_OPERATOR_TYPE_BATCH_CREATE_TABLE_AS } else {
+            PHYSICAL_OPERATOR_TYPE_BATCH_INSERT
+        }, types, estimatedCardinality, false);
+        this.table = table;
+        this.schema = schema;
+        this.info = info;
+        this.constraints = constraints;
+    }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func requiredPartitionInfo(): OperatorPartitionInfo { return OperatorPartitionInfo(true); }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let table = tableToInsertInto(context, this.table, this.schema, this.info);
+        return BatchInsertGlobal(context, this.types, table);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        let state = this.sinkState();
+        let all: BatchInsertGlobal = state as BatchInsertGlobal;
+        return BatchInsertLocal(ConstraintState(all.table, this.constraints), OptimisticDataWriter(all.storage));
+    }
+
+    ## ExecuteTasks
+    func runTasks(context: ClientContextBase, all: BatchInsertGlobal, own: BatchInsertLocal) {
+        var next = all.tasks.take();
+        while (not next.is_none()) {
+            let task = next!;
+            all.merge(context, task as MergeBatchesTask, own.writer);
+            next = all.tasks.take();
+        }
+    }
+
+    pub override func nextBatch(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: BatchInsertGlobal = input.globalState as BatchInsertGlobal;
+        let own: BatchInsertLocal = input.localState as BatchInsertLocal;
+        let next = own.partitionInfo.batchIndex;
+        if (own.place >= 0) {
+            if (own.current == next) {
+                throw InternalException("NextBatch called with the same batch index?");
+            }
+            own.written!.collection.finalizeAppend(own.appending);
+            all.addBatch(own.current, own.partitionInfo.minBatchIndex, own.place, Some(own.writer));
+            if (not all.memory.wakeTasks()) {
+                this.runTasks(context.client, all, own);
+            }
+            own.forget();
+        }
+        own.setCurrent(next);
+        all.memory.wakeTasks();
+        return SINK_NEXT_BATCH_TYPE_READY;
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: BatchInsertGlobal = input.globalState as BatchInsertGlobal;
+        let own: BatchInsertLocal = input.localState as BatchInsertLocal;
+        let memory = all.memory;
+        chunk.flatten();
+        let batchIndex = own.partitionInfo.batchIndex;
+        if (not memory.isMinimumBatchIndex(batchIndex)) {
+            memory.updateMinBatchIndex(own.partitionInfo.minBatchIndex);
+            if (memory.isOutOfMemory(batchIndex)) {
+                this.runTasks(context.client, all, own);
+                memory.acquire();
+                try {
+                    if (not memory.isMinimumBatchIndex(batchIndex)) {
+                        return memory.blockSink(input.interrupt);
+                    }
+                } finally {
+                    memory.release();
+                }
+            }
+        }
+        if (own.place < 0) {
+            own.begin(all);
+        }
+        if (own.current != batchIndex) {
+            throw InternalException("Current batch differs from batch - but NextBatch was not called!?");
+        }
+        all.verify(context.client, own.constraints, chunk);
+        let written = own.written!;
+        if (written.collection.append(chunk, own.appending)) {
+            own.writer.rowGroupIsFull(written);
+        }
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: BatchInsertGlobal = input.globalState as BatchInsertGlobal;
+        let own: BatchInsertLocal = input.localState as BatchInsertLocal;
+        let minBatchIndex = own.partitionInfo.minBatchIndex;
+        all.memory.updateMinBatchIndex(minBatchIndex);
+        if (own.place >= 0) {
+            let written = own.written!;
+            written.collection.finalizeAppend(own.appending);
+            if (written.collection.totalRows > 0) {
+                all.addBatch(own.current, minBatchIndex, own.place, None);
+                own.forget();
+            }
+        }
+        all.changeLock.acquire();
+        all.local.writer.merge(own.writer);
+        all.changeLock.release();
+        all.memory.wakeTasks();
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    ## The small batches between two large ones go together, and then all rows in their order to the transaction.
+    func finishWritten(context: ClientContextBase, transaction: DuckTransaction, all: BatchInsertGlobal,
+        entries: list[BatchEntry]) {
+        let writer = OptimisticDataWriter(all.storage);
+        var made: list[int] = [];
+        var small: list[int] = [];
+        for (entry in entries) {
+            if (not entry.isFlushed) {
+                small.push(entry.place);
+                all.memory.removeUnflushed(entry.unflushedMemory);
+                continue;
+            }
+            if (small.length() > 0) {
+                made.push(mergeBatches(context, all, small, false, writer));
+                small = [];
+            }
+            made.push(entry.place);
+        }
+        if (small.length() > 0) {
+            made.push(mergeBatches(context, all, small, false, writer));
+        }
+        for (place in made) {
+            let rows = all.local.collectionAt(place);
+            transaction.localStorage.merge(transaction, all.storage, rows);
+            all.local.resetCollection(place);
+        }
+        all.local.writer.merge(writer);
+        all.local.writer.flush();
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: BatchInsertGlobal = state as BatchInsertGlobal;
+        let storage = all.storage;
+        let transaction = duckTransactionOf(context, all.table.catalog);
+        let entries = all.takeEntries();
+        if (all.hasMerged or all.count >= all.rowGroupSize) {
+            this.finishWritten(context, transaction, all, entries);
+            all.memory.finalCheck();
+            return SINK_FINALIZE_TYPE_READY;
+        }
+        # few rows: they go to those of the transaction
+        let appending = storage.initializeLocalAppend(transaction, all.table, this.constraints);
+        let chunk = DataChunk();
+        chunk.initialize(storage.types);
+        for (entry in entries) {
+            if (entry.isFlushed) {
+                throw InternalException("Encountered a flushed batch");
+            }
+            all.memory.removeUnflushed(entry.unflushedMemory);
+            let rows = all.local.collectionAt(entry.place);
+            let scan = scanWritten(context, storage, rows);
+            while (true) {
+                chunk.reset();
+                scan.tableState.scan(transaction.data(), chunk);
+                if (chunk.count == 0) {
+                    break;
+                }
+                storage.localAppend(transaction, appending, context, chunk);
+            }
+            all.local.resetCollection(entry.place);
+        }
+        storage.finalizeLocalAppend(transaction, appending);
+        all.memory.finalCheck();
+        return SINK_FINALIZE_TYPE_READY;
+    }
+}

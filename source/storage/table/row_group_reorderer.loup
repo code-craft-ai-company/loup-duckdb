@@ -1,0 +1,360 @@
+@mode(host.dual)
+
+# The order in which ORDER BY … LIMIT reads the row groups of a table, and which of them it can leave out: the
+# statistics say where the values of each are.
+# Upstream: src/storage/table/row_group_reorderer.cpp, src/include/duckdb/storage/table/row_group_reorderer.hpp.
+# Upstream's multimap is a sorted list here, turned around for DESC.
+
+from common.engine_enums import (ORDER_BY_COLUMN_TYPE_NUMERIC, ORDER_BY_STATISTICS_MAX, ORDER_BY_STATISTICS_MIN);
+from common.enum_util import (LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_SQLNULL, ORDER_BY_NULL_TYPE_NULLS_FIRST,
+    ORDER_BY_NULL_TYPE_NULLS_LAST, ORDER_TYPE_ASCENDING);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (bytesValue, nullValue, Value);
+from function.partition_stats import (PartitionStatistics);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.numeric_stats import (hasMinMax, maxOf, minOf, numbersAreConstant);
+from storage.statistics.string_stats import (maxBytes, minBytes);
+from storage.storage_index import (StorageIndex);
+from storage.table.row_group import (RowGroupList, RowGroupNode);
+from storage.table.row_group_order_options import (RowGroupOrderOptions);
+from transaction.transaction_data import (TransactionData);
+
+## A row group with what counts of its statistics.
+class OrderedGroup {
+    ## The smallest value, or the largest one for DESC.
+    pub let key: Value;
+    pub let stats: BaseStatistics;
+    pub let count: int;
+    ## None when only the statistics are known.
+    pub let node: RowGroupNode?;
+
+    pub func constructor(key: Value, stats: BaseStatistics, count: int, node: RowGroupNode? = None) {
+        this.key = key;
+        this.stats = stats;
+        this.count = count;
+        this.node = node;
+    }
+}
+
+## OffsetPruningResult
+pub class OffsetPruning {
+    pub let offsetRemainder: int;
+    pub let prunedRowGroupCount: int;
+    pub let leadingNullGroupOffset: int;
+
+    pub func constructor(offsetRemainder: int, prunedRowGroupCount: int, leadingNullGroupOffset: int) {
+        this.offsetRemainder = offsetRemainder;
+        this.prunedRowGroupCount = prunedRowGroupCount;
+        this.leadingNullGroupOffset = leadingNullGroupOffset;
+    }
+}
+
+func isNullOnly(stats: BaseStatistics): bool { return not stats.hasNoNull; }
+
+func isLess(a: Value, b: Value): bool { return b.greaterThan(a); }
+
+## CompareValues: whether the first one comes after the second one, for the smallest and for the largest values.
+func isBehind(a: Value, b: Value, orderBy: int): bool {
+    return if (orderBy == ORDER_BY_STATISTICS_MAX) { isLess(a, b) } else { isLess(b, a) };
+}
+
+func opposite(orderBy: int): int {
+    return if (orderBy == ORDER_BY_STATISTICS_MAX) { ORDER_BY_STATISTICS_MIN } else { ORDER_BY_STATISTICS_MAX };
+}
+
+## RetrieveStat: NULL when it is not known.
+func statOf(stats: BaseStatistics, orderBy: int, columnType: int): Value {
+    if (columnType == ORDER_BY_COLUMN_TYPE_NUMERIC) {
+        if (not hasMinMax(stats)) {
+            return nullValue(LogicalType(LOGICAL_TYPE_ID_SQLNULL));
+        }
+        return if (orderBy == ORDER_BY_STATISTICS_MIN) { minOf(stats) } else { maxOf(stats) };
+    }
+    if (not stats.hasNoNull) {
+        return nullValue(LogicalType(LOGICAL_TYPE_ID_SQLNULL));
+    }
+    let bytes = if (orderBy == ORDER_BY_STATISTICS_MIN) { minBytes(stats) } else { maxBytes(stats) };
+    return bytesValue(LogicalType(LOGICAL_TYPE_ID_BLOB), bytes);
+}
+
+## GetMinimumQualifyingTupleCount: how many rows with a value it has at least.
+func leastRowCount(group: OrderedGroup, columnType: int, transaction: TransactionData): int {
+    if (not group.stats.hasNull) {
+        let node = group.node!;
+        let rowGroup = node.rowGroup;
+        return rowGroup.visibleCount(transaction);
+    }
+    if (columnType == ORDER_BY_COLUMN_TYPE_NUMERIC) {
+        if (not hasMinMax(group.stats)) {
+            return 0;
+        }
+        return if (numbersAreConstant(group.stats)) { 1 } else { 2 };
+    }
+    # nobody can tell whether the least and the largest text were set, and they may be cut off
+    return 0;
+}
+
+## The groups by their keys, those with the same one in the order in which they came; the other way round for DESC.
+func sortedGroups(groups: list[OrderedGroup], orderType: int): list[OrderedGroup] {
+    var kept: list[OrderedGroup] = groups;
+    let n = groups.length();
+    var width = 1;
+    while (width < n) {
+        var merged: list[OrderedGroup] = [];
+        var start = 0;
+        while (start < n) {
+            let middle = if (start + width < n) { start + width } else { n };
+            let end = if (middle + width < n) { middle + width } else { n };
+            var a = start;
+            var b = middle;
+            while (a < middle or b < end) {
+                if (b == end or (a < middle and not isLess(kept[b].key, kept[a].key))) {
+                    merged.push(kept[a]);
+                    a = a + 1;
+                } else {
+                    merged.push(kept[b]);
+                    b = b + 1;
+                }
+            }
+            start = end;
+        }
+        kept = merged;
+        width = width * 2;
+    }
+    if (orderType == ORDER_TYPE_ASCENDING) {
+        return kept;
+    }
+    var turned: list[OrderedGroup] = [];
+    for (i in 0..n) {
+        turned.push(kept[n - 1 - i]);
+    }
+    return turned;
+}
+
+## FindOffsetPrunableChunks: the first groups whose rows all come before the first one that is wanted.
+func prunableGroups(groups: list[OrderedGroup], orderBy: int, columnType: int, rowOffset: int): (int, int) {
+    let n = groups.length();
+    if (n == 0) {
+        return (rowOffset, 0);
+    }
+    let other = opposite(orderBy);
+    var unresolved = 0;
+    var boundary = statOf(groups[0].stats, other, columnType);
+    var seen = 0;
+    var remainder = rowOffset;
+    var pruned = 0;
+    for (i in 0..n) {
+        let key = groups[i].key;
+        seen = seen + groups[i].count;
+        while (unresolved != i) {
+            if (not isBehind(key, boundary, orderBy)) {
+                break;
+            }
+            if (groups[unresolved].stats.hasNull) {
+                # only the first groups can go, and this one may have a NULL among its rows
+                return (remainder, pruned);
+            }
+            pruned = pruned + 1;
+            remainder = remainder - groups[unresolved].count;
+            unresolved = unresolved + 1;
+            boundary = statOf(groups[unresolved].stats, other, columnType);
+        }
+        if (seen > rowOffset) {
+            break;
+        }
+    }
+    return (remainder, pruned);
+}
+
+## GetOffsetAfterPruning: how many row groups an OFFSET skips, and what is left of it.
+pub func offsetAfterPruning(orderBy: int, columnType: int, orderType: int, nullOrder: int, column: StorageIndex,
+    rowOffset: int, partitions: list[PartitionStatistics]): OffsetPruning {
+    var groups: list[OrderedGroup] = [];
+    var remainder = rowOffset;
+    var leadingNulls = 0;
+    var mayHaveNulls = false;
+    let nullsFirst = nullOrder == ORDER_BY_NULL_TYPE_NULLS_FIRST;
+    for (partition in partitions) {
+        if (not partition.isExactCount or partition.rowGroup.is_none()) {
+            return OffsetPruning(rowOffset, 0, 0);
+        }
+        let rowGroup = partition.rowGroup!;
+        let known = rowGroup.getColumnStatistics(column);
+        if (known.is_none()) {
+            return OffsetPruning(remainder, 0, leadingNulls);
+        }
+        let stats = known!;
+        if (nullsFirst and isNullOnly(stats)) {
+            if (remainder < partition.count) {
+                return OffsetPruning(remainder, 0, leadingNulls);
+            }
+            remainder = remainder - partition.count;
+            leadingNulls = leadingNulls + 1;
+            continue;
+        }
+        let key = statOf(stats, orderBy, columnType);
+        if (key.isNull) {
+            if (nullOrder == ORDER_BY_NULL_TYPE_NULLS_LAST and isNullOnly(stats)) {
+                # it is read after all others
+                continue;
+            }
+            if (nullsFirst) {
+                mayHaveNulls = true;
+                continue;
+            }
+            return OffsetPruning(remainder, 0, leadingNulls);
+        }
+        if (nullsFirst and stats.hasNull) {
+            # it is read before those without NULLs, and nobody knows how many NULLs it has
+            mayHaveNulls = true;
+            continue;
+        }
+        groups.push(OrderedGroup(key, stats, partition.count));
+    }
+    if (nullsFirst and mayHaveNulls) {
+        return OffsetPruning(remainder, 0, leadingNulls);
+    }
+    let sorted = sortedGroups(groups, orderType);
+    let found = prunableGroups(sorted, orderBy, columnType, remainder);
+    return OffsetPruning(found.0, found.1, leadingNulls);
+}
+
+pub class RowGroupReorderer {
+    let options: RowGroupOrderOptions;
+    let transaction: TransactionData;
+    var ordered: list[RowGroupNode] = [];
+    var offset: int = 0;
+    var isInitialized: bool = false;
+
+    pub func constructor(options: RowGroupOrderOptions, transaction: TransactionData) {
+        this.options = options;
+        this.transaction = transaction;
+    }
+
+    ## AddRowGroups: up to the one before which there are enough rows.
+    func enoughGroups(groups: list[OrderedGroup], first: int): list[RowGroupNode] {
+        let orderBy = if (this.options.orderType == ORDER_TYPE_ASCENDING) { ORDER_BY_STATISTICS_MIN } else {
+            ORDER_BY_STATISTICS_MAX };
+        let columnType = this.options.columnType;
+        let other = opposite(orderBy);
+        var out: list[RowGroupNode] = [];
+        var unresolved = first;
+        var boundary = statOf(groups[first].stats, other, columnType);
+        var qualifying = 0;
+        var later = 0;
+        var unresolvedSum = leastRowCount(groups[first], columnType, this.transaction);
+        for (i in first..groups.length()) {
+            let key = groups[i].key;
+            while (unresolved != i) {
+                if (not isBehind(key, boundary, orderBy)) {
+                    let before = groups[i - 1].key;
+                    if (isLess(before, key) or isLess(key, before)) {
+                        # they overlap: one more row is certain
+                        qualifying = qualifying + later + 1;
+                        later = 0;
+                    } else {
+                        # they begin with the same value: the row counts later
+                        later = later + 1;
+                    }
+                    break;
+                }
+                # they do not overlap: all rows count
+                qualifying = unresolvedSum;
+                unresolved = unresolved + 1;
+                unresolvedSum = unresolvedSum + leastRowCount(groups[unresolved], columnType, this.transaction);
+                boundary = statOf(groups[unresolved].stats, other, columnType);
+            }
+            if (qualifying >= this.options.rowLimit) {
+                return out;
+            }
+            out.push(groups[i].node!);
+        }
+        return out;
+    }
+
+    ## SetRowGroupVector
+    func wantedGroups(groups: list[OrderedGroup]): list[RowGroupNode] {
+        let first = this.options.rowGroupOffset;
+        let sorted = sortedGroups(groups, this.options.orderType);
+        if (first >= sorted.length()) {
+            return [];
+        }
+        if (this.options.rowLimit >= 0) {
+            return this.enoughGroups(sorted, first);
+        }
+        var out: list[RowGroupNode] = [];
+        for (i in first..sorted.length()) {
+            out.push(sorted[i].node!);
+        }
+        return out;
+    }
+
+    ## GetRootSegment
+    pub safe func first(rowGroups: RowGroupList): RowGroupNode? {
+        let me = this;
+        if (not me.isInitialized) {
+            me.isInitialized = true;
+            me.order(rowGroups);
+        }
+        return if (me.ordered.length() == 0) { None } else { Some(me.ordered[0]) };
+    }
+
+    safe func order(rowGroups: RowGroupList) {
+        let me = this;
+        let options = me.options;
+        let nullsFirst = options.nullOrder == ORDER_BY_NULL_TYPE_NULLS_FIRST;
+        var nullOnly: list[RowGroupNode] = [];
+        # those without statistics, or which may have NULLs that come first
+        var unclear: list[RowGroupNode] = [];
+        var groups: list[OrderedGroup] = [];
+        let nodes = rowGroups.all();
+        for (node in nodes) {
+            let rowGroup = node.rowGroup;
+            let known = rowGroup.statistics(options.columnIndex);
+            if (known.is_none()) {
+                unclear.push(node);
+                continue;
+            }
+            let stats = known!;
+            if (isNullOnly(stats)) {
+                nullOnly.push(node);
+                continue;
+            }
+            let key = statOf(stats, options.orderBy, options.columnType);
+            if (key.isNull or (nullsFirst and stats.hasNull)) {
+                unclear.push(node);
+                continue;
+            }
+            groups.push(OrderedGroup(key, stats, rowGroup.count, Some(node)));
+        }
+        let wanted = me.wantedGroups(groups);
+        var out: list[RowGroupNode] = [];
+        if (nullsFirst) {
+            for (i in options.leadingNullGroupOffset..nullOnly.length()) {
+                out.push(nullOnly[i]);
+            }
+            out = nodesWith(nodesWith(out, unclear), wanted);
+        } else {
+            out = nodesWith(nodesWith(wanted, unclear), nullOnly);
+        }
+        me.ordered = out;
+    }
+
+    ## GetNextRowGroup
+    pub safe func following(): RowGroupNode? {
+        let me = this;
+        if (me.offset + 1 >= me.ordered.length()) {
+            return None;
+        }
+        me.offset = me.offset + 1;
+        return Some(me.ordered[me.offset]);
+    }
+}
+
+func nodesWith(first: list[RowGroupNode], rest: list[RowGroupNode]): list[RowGroupNode] {
+    var out = first;
+    for (node in rest) {
+        out.push(node);
+    }
+    return out;
+}

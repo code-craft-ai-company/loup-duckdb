@@ -2,21 +2,26 @@
 
 # Lets a scan read the row groups of a table in the order of ORDER BY … LIMIT, so that it can stop early.
 # Upstream: src/optimizer/row_group_pruner.cpp, src/include/duckdb/optimizer/row_group_pruner.hpp.
-# Not ported here yet: leaving out row groups because of an OFFSET, which needs their statistics (E13).
 
-from common.engine_enums import (LIMIT_NODE_TYPE_CONSTANT_VALUE, LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY,
-    LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT, LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT,
-    LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, ORDER_BY_COLUMN_TYPE_NUMERIC,
-    ORDER_BY_COLUMN_TYPE_STRING, ORDER_BY_STATISTICS_MAX, ORDER_BY_STATISTICS_MIN);
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (LIMIT_NODE_TYPE_UNSET, LIMIT_NODE_TYPE_CONSTANT_VALUE,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_AGGREGATE_AND_GROUP_BY, LOGICAL_OPERATOR_TYPE_LOGICAL_DISTINCT,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_FILTER, LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT, LOGICAL_OPERATOR_TYPE_LOGICAL_ORDER_BY,
+    LOGICAL_OPERATOR_TYPE_LOGICAL_PROJECTION, ORDER_BY_COLUMN_TYPE_NUMERIC, ORDER_BY_COLUMN_TYPE_STRING,
+    ORDER_BY_STATISTICS_MAX, ORDER_BY_STATISTICS_MIN);
 from common.enum_util import (EXPRESSION_TYPE_BOUND_COLUMN_REF, LOGICAL_TYPE_ID_VARCHAR, ORDER_TYPE_ASCENDING);
 from common.numeric import (addWrap);
 from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownColumn);
 from optimizer.join_filter_pushdown_optimizer import (PushdownTargets);
+from planner.bound_result_modifier import (BoundLimitNode, BoundOrderByNode);
 from planner.expression.bound_columnref_expression import (BoundColumnRefExpression);
 from planner.logical_operator import (LogicalOperator);
+from planner.operator.logical_get import (LogicalGet);
 from planner.operator.logical_limit import (LogicalLimit);
 from planner.operator.logical_order import (LogicalOrder);
+from storage.storage_index import (StorageIndex);
 from storage.table.row_group_order_options import (RowGroupOrderOptions);
+from storage.table.row_group_reorderer import (offsetAfterPruning);
 
 ## FindLogicalOrder
 func orderBelow(limit: LogicalLimit): LogicalOrder? {
@@ -64,32 +69,58 @@ func hasOtherCount(op: LogicalOperator): bool {
     return hasOtherCount(below);
 }
 
-## The first rows that are needed, -1 for all.
-func neededRows(limit: LogicalLimit): int {
-    if (limit.limit.nodeType != LIMIT_NODE_TYPE_CONSTANT_VALUE) {
-        return -1;
+## The rows of a LIMIT, -1 for all; or those of an OFFSET, -1 when they are not known yet.
+func constantRows(node: BoundLimitNode, unset: int): int {
+    if (node.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE) {
+        return node.constantValue();
     }
-    let skipped = if (limit.offset.nodeType == LIMIT_NODE_TYPE_CONSTANT_VALUE) {
-        limit.offset.constantValue()
-    } else {
-        0
-    };
-    return addWrap(limit.limit.constantValue(), skipped);
+    return if (node.nodeType == LIMIT_NODE_TYPE_UNSET) { unset } else { -1 };
+}
+
+## CreateRowGroupReordererOptions. The row groups that an OFFSET skips are left out, and then `limit` skips less.
+func orderOptions(context: ClientContextBase, limit: LogicalLimit, get: LogicalGet, column: StorageIndex,
+    first: BoundOrderByNode, countsRows: bool): RowGroupOrderOptions {
+    let rows = if (countsRows) { constantRows(limit.limit, -1) } else { -1 };
+    let skipped = if (countsRows) { constantRows(limit.offset, 0) } else { -1 };
+    let orderBy = if (first.orderType == ORDER_TYPE_ASCENDING) { ORDER_BY_STATISTICS_MIN } else {
+        ORDER_BY_STATISTICS_MAX };
+    let columnType = if (first.expression.returnType.id == LOGICAL_TYPE_ID_VARCHAR) { ORDER_BY_COLUMN_TYPE_STRING }
+        else { ORDER_BY_COLUMN_TYPE_NUMERIC };
+    var needed = if (rows < 0) { -1 } else { addWrap(rows, if (skipped < 0) { 0 } else { skipped }) };
+    if (skipped > 0 and get.function.binding.hasPartitionStatistics()) {
+        let partitions = get.function.binding.partitionStatistics(context, get.bindData);
+        if (partitions.length() > 0) {
+            let pruned = offsetAfterPruning(orderBy, columnType, first.orderType, first.nullOrder, column, skipped,
+                partitions);
+            if (pruned.prunedRowGroupCount > 0 or pruned.leadingNullGroupOffset > 0) {
+                safe {
+                    let changed = limit;
+                    changed.offset = BoundLimitNode(LIMIT_NODE_TYPE_CONSTANT_VALUE, pruned.offsetRemainder);
+                }
+                if (needed >= 0) {
+                    needed = addWrap(rows, pruned.offsetRemainder);
+                }
+                return RowGroupOrderOptions(column, orderBy, first.orderType, first.nullOrder, columnType, needed,
+                    pruned.prunedRowGroupCount, pruned.leadingNullGroupOffset);
+            }
+        }
+    }
+    return RowGroupOrderOptions(column, orderBy, first.orderType, first.nullOrder, columnType, needed);
 }
 
 ## TryOptimize
-func ordersScan(op: LogicalOperator): bool {
+func ordersScan(context: ClientContextBase, op: LogicalOperator): bool {
     if (op.operatorType != LOGICAL_OPERATOR_TYPE_LOGICAL_LIMIT) {
         return false;
     }
     let limit: LogicalLimit = op as LogicalLimit;
     match (orderBelow(limit)) {
-        Some(order) => { return isPlainBelow(order) and ordersScanOf(limit, order); }
+        Some(order) => { return isPlainBelow(order) and ordersScanOf(context, limit, order); }
         None => { return false; }
     }
 }
 
-func ordersScanOf(limit: LogicalLimit, order: LogicalOrder): bool {
+func ordersScanOf(context: ClientContextBase, limit: LogicalLimit, order: LogicalOrder): bool {
     let first = order.orders[0];
     let column: BoundColumnRefExpression = first.expression as BoundColumnRefExpression;
     let wanted = JoinFilterPushdownColumn(column.binding, column.returnType);
@@ -108,16 +139,9 @@ func ordersScanOf(limit: LogicalLimit, order: LogicalOrder): bool {
     let index = get.columnIds.ids[target.columns[0].binding.columnIndex];
     match (get.storageIndexOf(index)) {
         Some(storageIndex) => {
-            let isUnknown = hasOtherCount(order) or not get.tableFilters.isEmpty();
-            let rows = if (isUnknown) { -1 } else { neededRows(limit) };
-            let isAscending = first.orderType == ORDER_TYPE_ASCENDING;
-            let options = RowGroupOrderOptions(storageIndex,
-                if (isAscending) { ORDER_BY_STATISTICS_MIN } else { ORDER_BY_STATISTICS_MAX }, first.orderType,
-                first.nullOrder, if (column.returnType.id == LOGICAL_TYPE_ID_VARCHAR) {
-                    ORDER_BY_COLUMN_TYPE_STRING
-                } else {
-                    ORDER_BY_COLUMN_TYPE_NUMERIC
-                }, rows);
+            # with filters the row groups are read in order, but nobody knows how many of them are needed
+            let countsRows = not hasOtherCount(order) and get.tableFilters.isEmpty();
+            let options = orderOptions(context, limit, get, storageIndex, first, countsRows);
             get.setScanOrder(options);
             return true;
         }
@@ -126,12 +150,12 @@ func ordersScanOf(limit: LogicalLimit, order: LogicalOrder): bool {
 }
 
 ## Optimize
-pub func orderRowGroups(op: LogicalOperator) {
-    if (ordersScan(op)) {
+pub func orderRowGroups(context: ClientContextBase, op: LogicalOperator) {
+    if (ordersScan(context, op)) {
         return;
     }
     for (i in 0..op.children.length()) {
         let child = op.children[i];
-        orderRowGroups(child);
+        orderRowGroups(context, child);
     }
 }

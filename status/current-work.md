@@ -898,3 +898,12 @@
 - The first run of all 3413 files of `test/sql` with a native engine (commit cfbc0d3): 2926 pass, 415 fail, 15 crash, 40
   skipped, 17 with loops our runner cannot run. Most failures of that run that need no new part (ICU, encryption,
   Zstandard, batch index) are fixed since; the next run will tell.
+
+## 2026-12-25: batch inserts, order of row groups, second and third run of `test/sql` (E21.25, E15, E10.11, E24, E35) (cloud session)
+
+- `PhysicalBatchInsert` and `PhysicalBatchCopyToFile`: rows keep their order when several threads insert or copy.
+- `PhysicalPartitionedAggregate`; `RowGroupReorderer` with the row groups that an OFFSET skips; values of the type TYPE
+  in vectors; the ids of deleted rows are in the memory of the buffer manager, where `duckdb_memory()` counts them.
+- The run of all of `test/sql` at commit bba4212: 3224 pass, 130 fail, 1 crash, 41 skipped, 17 unsupported. About 60 of
+  the failures wait for ICU (E31), Zstandard (ask A8), encryption (E33) and `read_duckdb` (E13.44). The reference's own
+  runner passes all of them but `attach/attach_fsspec.test`.

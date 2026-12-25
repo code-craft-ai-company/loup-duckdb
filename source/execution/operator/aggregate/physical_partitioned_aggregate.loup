@@ -1,0 +1,231 @@
+@mode(host.dual)
+
+# Aggregates of rows that come partitioned by the groups, as those of files in hive partitions do: every batch of the
+# source has one value for each group, so that no hash table is needed.
+# Upstream: src/execution/operator/aggregate/physical_partitioned_aggregate.cpp,
+# src/include/duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp.
+# The partitions come out in the order in which they were found; upstream's order is that of a hash map.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (PHYSICAL_OPERATOR_TYPE_PARTITIONED_AGGREGATE, SINK_COMBINE_RESULT_TYPE_FINISHED,
+    SINK_FINALIZE_TYPE_READY, SINK_NEXT_BATCH_TYPE_READY, SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED,
+    SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT);
+from common.insertion_order_preserving_map import (TextMap);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (structValue, Value);
+from common.types.value_map import (ValueMap);
+from execution.memory_configuration import (managerOf);
+from execution.operator.aggregate.physical_hash_aggregate import (aggregateNames);
+from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedExecution,
+    UngroupedStates);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, GlobalSourceState, LocalSinkState,
+    OperatorPartitionInfo, OperatorSinkInput, OperatorSourceInput);
+from parallel.event import (Event);
+from parallel.interrupt import (InterruptState);
+from planner.expression import (Expression);
+from platform.thread import (Lock);
+
+## PartitionedAggregateGlobalSinkState
+class PartitionedGlobalSink : GlobalSinkState {
+    let guard: Lock;
+    let op: PhysicalPartitionedAggregate;
+    ## The place of each partition, a struct of the values of the groups, in the lists after it.
+    let places: ValueMap;
+    pub var partitions: list[Value] = [];
+    pub var states: list[GlobalUngroupedStates] = [];
+    pub let result: ColumnDataCollection;
+
+    pub func constructor(op: PhysicalPartitionedAggregate, context: ClientContextBase) {
+        super();
+        this.guard = Lock();
+        this.op = op;
+        this.places = ValueMap();
+        this.result = clientCollection(context, op.types);
+    }
+
+    ## GetOrCreatePartition
+    pub safe func statesOf(context: ClientContextBase, partition: Value): GlobalUngroupedStates {
+        let me = this;
+        me.guard.acquire();
+        try {
+            let known = me.places.find(partition);
+            if (known >= 0) {
+                return me.states[known];
+            }
+            let manager = managerOf(context);
+            let made = GlobalUngroupedStates(me.op.aggregates, manager.bufferAllocator());
+            me.places.put(partition, me.states.length());
+            me.partitions.push(partition);
+            me.states.push(made);
+            return made;
+        } finally {
+            me.guard.release();
+        }
+    }
+
+    ## Combine
+    pub func take(context: ClientContextBase, local: PartitionedLocalSink) {
+        match (local.states) {
+            Some(states) => {
+                let whole = this.statesOf(context, local.partition!);
+                whole.combine(states, false);
+                local.forget();
+            }
+            None => {}
+        }
+    }
+}
+
+## PartitionedAggregateLocalSinkState
+class PartitionedLocalSink : LocalSinkState {
+    pub var partition: Value? = None;
+    pub var states: UngroupedStates? = None;
+    pub let execution: UngroupedExecution;
+
+    pub func constructor(op: PhysicalPartitionedAggregate, context: ExecutionContext) {
+        super();
+        this.execution = UngroupedExecution(context.client, op.aggregates, op.children[0].types);
+    }
+
+    pub safe func begin(partition: Value, states: UngroupedStates) {
+        let me = this;
+        me.partition = Some(partition);
+        me.states = Some(states);
+    }
+
+    pub safe func forget() {
+        let me = this;
+        me.states = None;
+    }
+}
+
+## PartitionedAggregateGlobalSourceState
+class PartitionedSource : GlobalSourceState {
+    pub let scan: ColumnDataScanState;
+
+    pub func constructor(whole: PartitionedGlobalSink) {
+        super();
+        this.scan = ColumnDataScanState();
+        whole.result.initializeScan(this.scan);
+    }
+}
+
+pub class PhysicalPartitionedAggregate : PhysicalOperator {
+    ## The columns of the source that it is partitioned by.
+    pub let partitions: list[int];
+    pub let groups: list[Expression];
+    pub let aggregates: list[Expression];
+
+    pub func constructor(types: list[LogicalType], aggregates: list[Expression], groups: list[Expression],
+        partitions: list[int], estimatedCardinality: int) {
+        super(PHYSICAL_OPERATOR_TYPE_PARTITIONED_AGGREGATE, types, estimatedCardinality);
+        this.partitions = partitions;
+        this.groups = groups;
+        this.aggregates = aggregates;
+    }
+
+    # ---- sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func requiredPartitionInfo(): OperatorPartitionInfo {
+        return OperatorPartitionInfo(false, this.partitions);
+    }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        return PartitionedGlobalSink(this, context);
+    }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState {
+        return PartitionedLocalSink(this, context);
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let local: PartitionedLocalSink = input.localState as PartitionedLocalSink;
+        if (local.states.is_none()) {
+            let whole: PartitionedGlobalSink = input.globalState as PartitionedGlobalSink;
+            let found = local.partitionInfo.partitionData;
+            var names: list[string] = [];
+            var values: list[Value] = [];
+            for (i in 0..this.groups.length()) {
+                let value = found[i].minimum;
+                names.push(i.to_string());
+                values.push(value);
+            }
+            let partition = structValue(names, values);
+            let states = whole.statesOf(context.client, partition);
+            local.begin(partition, states.makeLocal());
+        }
+        local.execution.sink(local.states!, chunk);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    pub override func nextBatch(context: ExecutionContext, input: OperatorSinkInput): int {
+        this.takeLocal(context, input);
+        return SINK_NEXT_BATCH_TYPE_READY;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        this.takeLocal(context, input);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    func takeLocal(context: ExecutionContext, input: OperatorSinkInput) {
+        let whole: PartitionedGlobalSink = input.globalState as PartitionedGlobalSink;
+        let local: PartitionedLocalSink = input.localState as PartitionedLocalSink;
+        whole.take(context.client, local);
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let whole: PartitionedGlobalSink = state as PartitionedGlobalSink;
+        let chunk = DataChunk();
+        chunk.initialize(this.types);
+        for (i in 0..whole.states.length()) {
+            chunk.reset();
+            let values = whole.partitions[i].children;
+            for (k in 0..values.length()) {
+                chunk.data[k].referenceValue(values[k]);
+            }
+            whole.states[i].states.finish(chunk, values.length());
+            whole.result.append(chunk);
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func makeGlobalSourceState(context: ClientContextBase): GlobalSourceState {
+        let state = this.sinkState();
+        let whole: PartitionedGlobalSink = state as PartitionedGlobalSink;
+        return PartitionedSource(whole);
+    }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let state = this.sinkState();
+        let whole: PartitionedGlobalSink = state as PartitionedGlobalSink;
+        let source: PartitionedSource = input.globalState as PartitionedSource;
+        whole.result.scan(source.scan, chunk);
+        return if (chunk.count == 0) { SOURCE_RESULT_TYPE_FINISHED } else { SOURCE_RESULT_TYPE_HAVE_MORE_OUTPUT };
+    }
+
+    pub override func paramsToString(): TextMap {
+        let out = TextMap();
+        var groups: list[string] = [];
+        for (i in 0..this.groups.length()) {
+            groups.push(this.groups[i].getName());
+        }
+        out.put("Groups", groups.join("\n"));
+        out.put("Aggregates", aggregateNames(this.aggregates));
+        return out;
+    }
+}

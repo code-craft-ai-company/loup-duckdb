@@ -2,18 +2,21 @@
 
 # Which transactions inserted and deleted the rows of one vector of a row group: one id for all rows, or one for each.
 # Upstream: src/storage/table/chunk_info.cpp, src/include/duckdb/storage/table/chunk_info.hpp.
-# The ids of the rows are in memory of their own, where upstream has a FixedSizeAllocator on the buffer manager.
+# The ids of the rows are in segments of a FixedSizeAllocator (VersionIds), so that duckdb_memory() counts them. Its
+# buffers stay in memory, so a segment is known by its address too.
 
 from common.constants import (MAX_TRANSACTION_ID, NOT_DELETED_ID, TRANSACTION_ID_START);
+from common.engine_enums import (MEMORY_TAG_BASE_TABLE);
 from common.exception import (SerializationException, TransactionException);
 from common.serializer.memory_stream import (ByteStream, readSmall, readWord, writeSmall, writeWord);
 from common.types.selection_vector import (SelectionVector);
 from common.types.validity_mask import (ValidityMask);
 from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.index.fixed_size_allocator import (FixedSizeAllocator);
 from os.memory import (load16, load64, store64);
-from platform.allocator import (allocateBytes, freeBytes);
-from storage.table.scan_options import (DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED,
-    DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES, INSERTED_SCAN_TYPE_ALL_ROWS, ScanOptions);
+from storage.buffer.block_handle import (BufferManager);
+from storage.table.scan_options import (DELETED_SCAN_TYPE_INCLUDE_ALL_DELETED, DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES,
+    INSERTED_SCAN_TYPE_ALL_ROWS, ScanOptions);
 from transaction.transaction_data import (TransactionData);
 
 # ChunkInfoType
@@ -49,12 +52,54 @@ func isDeletedFor(deleteType: int, startTime: int, transactionId: int, id: int):
     return id < startTime or (id == transactionId and deleteType != DELETED_SCAN_TYPE_OMIT_COMMITTED_DELETES);
 }
 
-func filledIds(id: int): int {
-    let out = allocateBytes(IDS_SIZE);
+## The ids of the vectors of one row group; the allocator is made when it is needed first. Whoever uses it has the lock
+## of the row group's versions.
+pub class VersionIds {
+    let buffers: BufferManager;
+    var allocator: FixedSizeAllocator? = None;
+
+    pub func constructor(buffers: BufferManager) { this.buffers = buffers; }
+
+    safe func segments(): FixedSizeAllocator {
+        let me = this;
+        match (me.allocator) {
+            Some(made) => { return made; }
+            None => {}
+        }
+        let blocks = me.buffers.temporaryBlockManager();
+        let made = FixedSizeAllocator(IDS_SIZE, blocks, MEMORY_TAG_BASE_TABLE);
+        me.allocator = Some(made);
+        return made;
+    }
+
+    safe func take(): int {
+        let segments = this.segments();
+        return segments.newSegment();
+    }
+
+    safe func give(pointer: int) {
+        let segments = this.segments();
+        segments.freeSegment(pointer);
+    }
+
+    safe func addressOf(pointer: int): int {
+        let segments = this.segments();
+        return segments.address(pointer, false);
+    }
+
+    pub safe func removeEmptyBuffers() {
+        let me = this;
+        match (me.allocator) {
+            Some(segments) => { segments.removeEmptyBuffers(); }
+            None => {}
+        }
+    }
+}
+
+func fillIds(out: int, id: int) {
     for (i in 0..STANDARD_VECTOR_SIZE) {
         store64(out + 8 * i, id);
     }
-    return out;
 }
 
 func deletesWholeVector(rows: int, count: int): bool {
@@ -69,11 +114,14 @@ func deletesWholeVector(rows: int, count: int): bool {
 pub class ChunkVectorInfo implements Finalizable {
     ## The first row, in the row group.
     let start: int;
+    let ids: VersionIds;
     ## The ids by which the rows were inserted, 0 when there is only one.
     var inserted: int = 0;
+    var insertedSegment: int = 0;
     var constantInsertId: int;
     ## The ids by which the rows were deleted, in the state DELETES_ARRAY.
     var deleted: int = 0;
+    var deletedSegment: int = 0;
     var constantDeleteId: int;
     ## In the state DELETES_MASKED: a set bit is a deleted row.
     let deletedMask: ValidityMask;
@@ -83,7 +131,8 @@ pub class ChunkVectorInfo implements Finalizable {
     ## Whether something changed since the ids were looked at.
     var rechecks: bool = true;
 
-    pub func constructor(start: int, insertId: int = 0, deleteId: int = NOT_DELETED_ID) {
+    pub func constructor(ids: VersionIds, start: int, insertId: int = 0, deleteId: int = NOT_DELETED_ID) {
+        this.ids = ids;
         this.start = start;
         this.constantInsertId = insertId;
         this.constantDeleteId = deleteId;
@@ -91,11 +140,36 @@ pub class ChunkVectorInfo implements Finalizable {
     }
 
     pub func finalize() {
-        if (this.inserted != 0) {
-            freeBytes(this.inserted, IDS_SIZE);
+        safe {
+            this.freeInserted();
+            this.freeDeleted();
         }
-        if (this.deleted != 0) {
-            freeBytes(this.deleted, IDS_SIZE);
+    }
+
+    safe func makeInserted(id: int) {
+        let me = this;
+        let ids = me.ids;
+        me.insertedSegment = ids.take();
+        me.inserted = ids.addressOf(me.insertedSegment);
+        fillIds(me.inserted, id);
+    }
+
+    safe func freeInserted() {
+        let me = this;
+        if (me.inserted != 0) {
+            let ids = me.ids;
+            ids.give(me.insertedSegment);
+            me.inserted = 0;
+        }
+    }
+
+    ## FreeDeleteData
+    safe func freeDeleted() {
+        let me = this;
+        if (me.deleted != 0) {
+            let ids = me.ids;
+            ids.give(me.deletedSegment);
+            me.deleted = 0;
         }
     }
 
@@ -198,7 +272,10 @@ pub class ChunkVectorInfo implements Finalizable {
         if (me.deleteState == DELETES_ARRAY) {
             return;
         }
-        let made = filledIds(if (me.deleteState == DELETES_MASKED) { NOT_DELETED_ID } else { me.constantDeleteId });
+        let ids = me.ids;
+        me.deletedSegment = ids.take();
+        let made = ids.addressOf(me.deletedSegment);
+        fillIds(made, if (me.deleteState == DELETES_MASKED) { NOT_DELETED_ID } else { me.constantDeleteId });
         if (me.deleteState == DELETES_MASKED) {
             for (i in 0..STANDARD_VECTOR_SIZE) {
                 if (me.deletedMask.rowIsValid(i)) {
@@ -212,13 +289,10 @@ pub class ChunkVectorInfo implements Finalizable {
         me.deleteState = DELETES_ARRAY;
     }
 
-    ## FreeDeleteData, and all rows have this id now.
+    ## All rows have this id now.
     safe func setConstantDeleteId(id: int) {
         let me = this;
-        if (me.deleted != 0) {
-            freeBytes(me.deleted, IDS_SIZE);
-            me.deleted = 0;
-        }
+        me.freeDeleted();
         me.deletedMask.reset();
         me.deleteState = DELETES_CONSTANT;
         me.constantDeleteId = id;
@@ -233,8 +307,7 @@ pub class ChunkVectorInfo implements Finalizable {
                 me.deletedMask.setInvalid(i);
             }
         }
-        freeBytes(me.deleted, IDS_SIZE);
-        me.deleted = 0;
+        me.freeDeleted();
         me.maskDeleteId = id;
         me.deleteState = DELETES_MASKED;
     }
@@ -316,7 +389,7 @@ pub class ChunkVectorInfo implements Finalizable {
             if (me.constantInsertId == commitId) {
                 return;
             }
-            me.inserted = filledIds(me.constantInsertId);
+            me.makeInserted(me.constantInsertId);
         }
         me.setInserted(start, end, commitId);
     }
@@ -382,8 +455,7 @@ pub class ChunkVectorInfo implements Finalizable {
                 }
             }
             if (canCompress) {
-                freeBytes(me.inserted, IDS_SIZE);
-                me.inserted = 0;
+                me.freeInserted();
                 me.constantInsertId = 0;
             } else {
                 isPending = true;
@@ -544,7 +616,7 @@ func idList(ids: int, count: int): string {
 }
 
 ## Read: None when no row is deleted.
-pub func readChunkInfo(source: ByteStream): ChunkVectorInfo? {
+pub func readChunkInfo(ids: VersionIds, source: ByteStream): ChunkVectorInfo? {
     let infoType = readSmall(source, 1);
     if (infoType == EMPTY_INFO) {
         return None;
@@ -553,7 +625,7 @@ pub func readChunkInfo(source: ByteStream): ChunkVectorInfo? {
         throw SerializationException("Could not deserialize Chunk Info Type: unrecognized type");
     }
     let start = readWord(source);
-    let out = ChunkVectorInfo(start, 0, if (infoType == CONSTANT_INFO) { 0 } else { NOT_DELETED_ID });
+    let out = ChunkVectorInfo(ids, start, 0, if (infoType == CONSTANT_INFO) { 0 } else { NOT_DELETED_ID });
     if (infoType == VECTOR_INFO) {
         out.readMask(source);
     }

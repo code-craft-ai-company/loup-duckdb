@@ -1,0 +1,670 @@
+@mode(host.dual)
+
+# COPY … TO by several threads that keep the order of the rows: each makes the bytes of whole batches, which one after
+# the other goes to the file.
+# Upstream: src/execution/operator/persistent/physical_batch_copy_to_file.cpp,
+# src/include/duckdb/execution/operator/persistent/physical_batch_copy_to_file.hpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST,
+    COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS, PHYSICAL_OPERATOR_TYPE_BATCH_COPY_TO_FILE,
+    SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_READY, SINK_NEXT_BATCH_TYPE_READY,
+    SINK_RESULT_TYPE_NEED_MORE_INPUT, SOURCE_RESULT_TYPE_FINISHED, TASK_EXECUTION_RESULT_TASK_FINISHED);
+from common.enum_util import (LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InternalException);
+from common.numeric import (INT64_MAX);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue, listValue, Value, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.memory_configuration import (threadsOf);
+from execution.operator.persistent.batch_memory_manager import (BatchMemoryManager, BatchTask, BatchTaskManager);
+from execution.operator.persistent.physical_copy_to_file import (CopiedFile, showFileStatistics, withoutTmp);
+from execution.physical_operator import (ExecutionContext, PhysicalOperator, Pipeline);
+from execution.physical_operator_states import (GlobalSinkState, LocalSinkState, OperatorPartitionInfo,
+    OperatorSinkInput, OperatorSourceInput);
+from function.copy_function import (CopyFileStatistics, CopyFunction, CopyGlobalData, PreparedBatch);
+from function.function import (FunctionData);
+from parallel.event import (Event);
+from parallel.executor_task import (EventTask);
+from parallel.interrupt import (InterruptState);
+from parallel.pipeline_event import (BasePipelineEvent);
+from parallel.task import (EngineTask);
+from planner.operator.logical_copy_to_file import (LogicalCopyToFile);
+from platform.thread import (AtomicWord, Lock);
+
+const MINIMUM_MEMORY_PER_COLUMN: int = 4194304;
+
+## FixedRawBatchData: rows with the memory that they take.
+class RawBatch {
+    pub let batchIndex: int;
+    pub var memory: int;
+    pub let rows: ColumnDataCollection;
+
+    pub func constructor(batchIndex: int, memory: int, rows: ColumnDataCollection) {
+        this.batchIndex = batchIndex;
+        this.memory = memory;
+        this.rows = rows;
+    }
+
+    pub safe func addMemory(size: int) { let me = this; me.memory = me.memory + size; }
+}
+
+## FixedPreparedBatchData
+class ReadyBatch {
+    pub let number: int;
+    pub let memory: int;
+    pub let prepared: PreparedBatch;
+
+    pub func constructor(number: int, memory: int, prepared: PreparedBatch) {
+        this.number = number;
+        this.memory = memory;
+        this.prepared = prepared;
+    }
+}
+
+## PrepareBatchTask; without rows a RepartitionedFlushTask.
+class CopyTask : BatchTask {
+    pub let number: int;
+    pub let batch: RawBatch?;
+
+    pub func constructor(number: int, batch: RawBatch?) {
+        super();
+        this.number = number;
+        this.batch = batch;
+    }
+}
+
+func newRows(context: ClientContextBase, types: list[LogicalType]): ColumnDataCollection {
+    let out = clientCollection(context, types);
+    # so that the buffer manager writes these out last
+    out.setPartitionIndex(0);
+    return out;
+}
+
+## CorrectSizeForBatch
+func hasRightSize(count: int, wanted: int): bool {
+    let difference = if (count > wanted) { count - wanted } else { wanted - count };
+    return wanted == 0 or difference < STANDARD_VECTOR_SIZE;
+}
+
+## FixedBatchCopyGlobalState
+class BatchCopyGlobal : GlobalSinkState {
+    pub let memory: BatchMemoryManager;
+    pub let tasks: BatchTaskManager;
+    let lock: Lock;
+    pub let rowsCopied: AtomicWord;
+    pub var data: CopyGlobalData? = None;
+    pub var written: CopiedFile? = None;
+    ## 0: batches stay as they come.
+    let batchSize: int;
+    let memoryPerThread: int;
+    let types: list[LogicalType];
+    ## By their batches.
+    var raw: list[RawBatch] = [];
+    ## By their numbers.
+    var ready: list[ReadyBatch] = [];
+    var scheduled: int = 0;
+    var flushed: int = 0;
+    var isFlushing: bool = false;
+    var anyFinished: bool = false;
+
+    pub func constructor(context: ClientContextBase, types: list[LogicalType], batchSize: int) {
+        super();
+        this.memoryPerThread = types.length() * MINIMUM_MEMORY_PER_COLUMN;
+        this.memory = BatchMemoryManager(context, this.memoryPerThread);
+        this.tasks = BatchTaskManager();
+        this.lock = Lock();
+        this.rowsCopied = AtomicWord();
+        this.types = types;
+        this.batchSize = batchSize;
+    }
+
+    pub override func maxThreads(sourceMaxThreads: int): int {
+        this.memory.setMemorySize(sourceMaxThreads * this.memoryPerThread);
+        let most = this.memory.availableMemory() / this.memoryPerThread + 1;
+        return if (most < sourceMaxThreads) { most } else { sourceMaxThreads };
+    }
+
+    pub override safe func forgetTasks() {
+        super.forgetTasks();
+        this.memory.forgetTasks();
+    }
+
+    ## Initialize: begins the file.
+    pub safe func initialize(context: ClientContextBase, op: PhysicalBatchCopyToFile) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (not me.data.is_none()) {
+                return;
+            }
+            let data = op.function.body.initGlobal(context, op.bindData, op.filePath);
+            let log = op.operatorLog(context);
+            if (log.isActive) {
+                op.function.body.setLog(data, log);
+            }
+            if (op.returnType == COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS) {
+                let statistics = CopyFileStatistics();
+                op.function.body.setWrittenStatistics(context, op.bindData, data, statistics);
+                me.written = Some(CopiedFile(op.filePath, Some(statistics)));
+            }
+            me.data = Some(data);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    pub safe func finishThread() {
+        let me = this;
+        me.lock.acquire();
+        me.anyFinished = true;
+        me.lock.release();
+    }
+
+    ## AddRawBatchData
+    pub safe func addRaw(batch: RawBatch) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            me.insertRaw(batch);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    safe func insertRaw(batch: RawBatch) {
+        let me = this;
+        me.raw.push(batch);
+        var at = me.raw.length() - 1;
+        while (at > 0 and me.raw[at - 1].batchIndex >= batch.batchIndex) {
+            let before = me.raw[at - 1];
+            if (before.batchIndex == batch.batchIndex) {
+                throw InternalException("Duplicate batch index " + batch.batchIndex.to_string()
+                    + " encountered in PhysicalFixedBatchCopy");
+            }
+            me.raw[at] = before;
+            at = at - 1;
+        }
+        me.raw[at] = batch;
+    }
+
+    ## AddBatchData: whether it is the next one of the file.
+    pub safe func addReady(batch: ReadyBatch): bool {
+        let me = this;
+        me.lock.acquire();
+        try {
+            me.ready.push(batch);
+            var at = me.ready.length() - 1;
+            while (at > 0 and me.ready[at - 1].number > batch.number) {
+                let before = me.ready[at - 1];
+                me.ready[at] = before;
+                at = at - 1;
+            }
+            me.ready[at] = batch;
+            return batch.number == me.flushed;
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    safe func schedule(batch: RawBatch) {
+        let me = this;
+        let number = me.scheduled;
+        me.scheduled = number + 1;
+        me.tasks.add(CopyTask(number, Some(batch)));
+    }
+
+    ## The batches before `minIndex`, which leave `raw`; none as long as they are too few.
+    safe func takeRaw(minIndex: int, isFinal: bool): list[RawBatch] {
+        let me = this;
+        var out: list[RawBatch] = [];
+        var kept: list[RawBatch] = [];
+        var rows = 0;
+        for (batch in me.raw) {
+            if (batch.batchIndex >= minIndex) {
+                kept.push(batch);
+            } else {
+                rows = rows + batch.rows.count;
+                out.push(batch);
+            }
+        }
+        if (not isFinal and (me.anyFinished or rows < me.batchSize)) {
+            let none: list[RawBatch] = [];
+            return none;
+        }
+        me.raw = kept;
+        return out;
+    }
+
+    ## RepartitionBatches: makes batches of the size that the format wants, and work for each.
+    pub safe func repartition(context: ClientContextBase, minIndex: int, isFinal: bool) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            let batches = me.takeRaw(minIndex, isFinal);
+            if (batches.length() == 0) {
+                return;
+            }
+            let last = batches[batches.length() - 1].batchIndex;
+            var open: RawBatch? = None;
+            var appending = ColumnDataAppendState();
+            for (batch in batches) {
+                let count = batch.rows.count;
+                if (open.is_none()) {
+                    if (hasRightSize(count, me.batchSize)) {
+                        me.schedule(batch);
+                        continue;
+                    }
+                    appending = ColumnDataAppendState();
+                    if (count < me.batchSize) {
+                        batch.rows.initializeAppend(appending);
+                        open = Some(batch);
+                        continue;
+                    }
+                    let made = RawBatch(last, 0, newRows(context, me.types));
+                    made.rows.initializeAppend(appending);
+                    open = Some(made);
+                }
+                open!.addMemory(batch.memory);
+                let chunk = DataChunk();
+                batch.rows.initializeChunk(chunk);
+                for (i in 0..batch.rows.chunkCount()) {
+                    batch.rows.fetchChunk(i, chunk);
+                    let target = open!;
+                    target.rows.appendTo(appending, chunk);
+                    if (target.rows.count >= me.batchSize) {
+                        me.schedule(target);
+                        let made = RawBatch(last, 0, newRows(context, me.types));
+                        appending = ColumnDataAppendState();
+                        made.rows.initializeAppend(appending);
+                        open = Some(made);
+                    }
+                }
+            }
+            match (open) {
+                Some(rest) => {
+                    if (rest.rows.count > 0) {
+                        if (isFinal or hasRightSize(rest.rows.count, me.batchSize)) {
+                            me.schedule(rest);
+                        } else {
+                            # it goes on with the batches after it
+                            me.insertRaw(RawBatch(last, rest.memory, rest.rows));
+                        }
+                    }
+                }
+                None => {}
+            }
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    ## The next batch for the file: None when it is not ready, or another thread writes.
+    pub safe func beginFlush(): ReadyBatch? {
+        let me = this;
+        me.lock.acquire();
+        try {
+            if (me.isFlushing or me.ready.length() == 0) {
+                return None;
+            }
+            let next = me.ready[0];
+            if (next.number < me.flushed) {
+                throw InternalException("Batch index was out of order!?");
+            }
+            if (next.number != me.flushed) {
+                return None;
+            }
+            var rest: list[ReadyBatch] = [];
+            for (i in 1..me.ready.length()) {
+                rest.push(me.ready[i]);
+            }
+            me.ready = rest;
+            me.isFlushing = true;
+            return Some(next);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    pub safe func endFlush(isWritten: bool) {
+        let me = this;
+        me.lock.acquire();
+        me.isFlushing = false;
+        if (isWritten) {
+            me.flushed = me.flushed + 1;
+        }
+        me.lock.release();
+    }
+
+    pub func checkAllFlushed() {
+        if (this.scheduled != this.flushed) {
+            throw InternalException("Not all batches were flushed to disk - incomplete file?");
+        }
+    }
+}
+
+## FixedBatchCopyLocalState
+class BatchCopyLocal : LocalSinkState {
+    pub var rows: ColumnDataCollection? = None;
+    var appending: ColumnDataAppendState;
+    pub var batchIndex: int = -1;
+    pub var rowCount: int = 0;
+    pub var memory: int = 0;
+    ## FixedBatchCopyState::PROCESSING_TASKS: there was no memory for more rows.
+    pub var isWorking: bool = false;
+
+    pub func constructor() {
+        super();
+        this.appending = ColumnDataAppendState();
+    }
+
+    pub safe func setWorking(isWorking: bool) { let me = this; me.isWorking = isWorking; }
+
+    ## InitializeCollection
+    pub safe func begin(context: ClientContextBase, types: list[LogicalType], batchIndex: int) {
+        let me = this;
+        let rows = newRows(context, types);
+        me.appending = ColumnDataAppendState();
+        rows.initializeAppend(me.appending);
+        me.rows = Some(rows);
+        me.memory = 0;
+        me.batchIndex = batchIndex;
+    }
+
+    pub safe func forget() { let me = this; me.rows = None; }
+
+    pub safe func append(chunk: DataChunk, manager: BatchMemoryManager) {
+        let me = this;
+        let rows = me.rows!;
+        me.rowCount = me.rowCount + chunk.count;
+        rows.appendTo(me.appending, chunk);
+        let size = rows.allocationSize();
+        if (size < me.memory) {
+            throw InternalException("PhysicalFixedBatchCopy - memory usage decreased somehow?");
+        }
+        manager.addUnflushed(size - me.memory);
+        me.memory = size;
+    }
+}
+
+pub class PhysicalBatchCopyToFile : PhysicalOperator {
+    pub let function: CopyFunction;
+    pub let bindData: FunctionData;
+    pub let filePath: string;
+    pub let useTmpFile: bool;
+    ## COPY_FUNCTION_RETURN_TYPE_*
+    pub let returnType: int;
+    pub let writeEmptyFile: bool;
+
+    pub func constructor(op: LogicalCopyToFile, filePath: string) {
+        super(PHYSICAL_OPERATOR_TYPE_BATCH_COPY_TO_FILE, op.types, op.estimatedCardinality);
+        this.function = op.function;
+        this.bindData = op.bindData;
+        this.filePath = filePath;
+        this.useTmpFile = op.useTmpFile;
+        this.returnType = op.returnType;
+        this.writeEmptyFile = op.writeEmptyFile;
+        if (not op.function.body.hasBatches()) {
+            throw InternalException("PhysicalFixedBatchCopy created for copy function that does not have "
+                + "prepare_batch/flush_batch defined");
+        }
+    }
+
+    # ---- as a sink
+
+    pub override func isSink(): bool { return true; }
+
+    pub override func parallelSink(): bool { return true; }
+
+    pub override func requiredPartitionInfo(): OperatorPartitionInfo { return OperatorPartitionInfo(true); }
+
+    pub override func makeLocalSinkState(context: ExecutionContext): LocalSinkState { return BatchCopyLocal(); }
+
+    pub override func makeGlobalSinkState(context: ClientContextBase): GlobalSinkState {
+        let size = this.function.body.desiredBatchSize(context, this.bindData);
+        let out = BatchCopyGlobal(context, this.children[0].types, size);
+        if (this.writeEmptyFile) {
+            out.initialize(context, this);
+        }
+        return out;
+    }
+
+    pub override func sink(context: ExecutionContext, chunk: DataChunk, input: OperatorSinkInput): int {
+        let all: BatchCopyGlobal = input.globalState as BatchCopyGlobal;
+        let own: BatchCopyLocal = input.localState as BatchCopyLocal;
+        let memory = all.memory;
+        let batchIndex = own.partitionInfo.batchIndex;
+        while (true) {
+            if (own.isWorking) {
+                this.runTasks(context.client, all);
+                this.flushBatches(context.client, all);
+                if (not memory.isMinimumBatchIndex(batchIndex) and memory.isOutOfMemory(batchIndex)) {
+                    memory.acquire();
+                    try {
+                        if (not memory.isMinimumBatchIndex(batchIndex)) {
+                            return memory.blockSink(input.interrupt);
+                        }
+                    } finally {
+                        memory.release();
+                    }
+                }
+                own.setWorking(false);
+            }
+            if (memory.isMinimumBatchIndex(batchIndex)) {
+                break;
+            }
+            memory.updateMinBatchIndex(own.partitionInfo.minBatchIndex);
+            if (not memory.isOutOfMemory(batchIndex)) {
+                break;
+            }
+            own.setWorking(true);
+        }
+        if (not this.writeEmptyFile) {
+            all.initialize(context.client, this);
+        }
+        if (own.rows.is_none()) {
+            own.begin(context.client, this.children[0].types, batchIndex);
+        }
+        own.append(chunk, memory);
+        return SINK_RESULT_TYPE_NEED_MORE_INPUT;
+    }
+
+    ## AddLocalBatch
+    func addLocalBatch(context: ClientContextBase, all: BatchCopyGlobal, own: BatchCopyLocal) {
+        match (own.rows) {
+            Some(rows) => {
+                if (rows.count == 0) {
+                    return;
+                }
+                let batch = RawBatch(own.batchIndex, own.memory, rows);
+                own.forget();
+                all.addRaw(batch);
+            }
+            None => { return; }
+        }
+        all.repartition(context, own.partitionInfo.minBatchIndex, false);
+        if (not all.memory.wakeTasks()) {
+            this.runTask(context, all);
+            this.flushBatches(context, all);
+        }
+    }
+
+    pub override func nextBatch(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: BatchCopyGlobal = input.globalState as BatchCopyGlobal;
+        let own: BatchCopyLocal = input.localState as BatchCopyLocal;
+        this.addLocalBatch(context.client, all, own);
+        all.memory.updateMinBatchIndex(own.partitionInfo.minBatchIndex);
+        own.begin(context.client, this.children[0].types, own.partitionInfo.batchIndex);
+        return SINK_NEXT_BATCH_TYPE_READY;
+    }
+
+    pub override func combine(context: ExecutionContext, input: OperatorSinkInput): int {
+        let all: BatchCopyGlobal = input.globalState as BatchCopyGlobal;
+        let own: BatchCopyLocal = input.localState as BatchCopyLocal;
+        all.rowsCopied.add(own.rowCount);
+        this.addLocalBatch(context.client, all, own);
+        # from now on batches stay for the end
+        all.finishThread();
+        all.memory.updateMinBatchIndex(own.partitionInfo.minBatchIndex);
+        this.runTasks(context.client, all);
+        return SINK_COMBINE_RESULT_TYPE_FINISHED;
+    }
+
+    # ---- the work
+
+    ## ExecuteTask: whether there was any.
+    pub func runTask(context: ClientContextBase, all: BatchCopyGlobal): bool {
+        let next = all.tasks.take();
+        if (next.is_none()) {
+            return false;
+        }
+        let any: BatchTask = next!;
+        let task: CopyTask = any as CopyTask;
+        match (task.batch) {
+            Some(batch) => {
+                let prepared = this.function.body.prepareBatch(context, this.bindData, all.data!, batch.rows);
+                if (all.addReady(ReadyBatch(task.number, batch.memory, prepared))) {
+                    all.tasks.add(CopyTask(task.number, None));
+                }
+            }
+            None => { this.flushBatches(context, all); }
+        }
+        return true;
+    }
+
+    func runTasks(context: ClientContextBase, all: BatchCopyGlobal) {
+        while (this.runTask(context, all)) {}
+    }
+
+    ## FlushBatchData: only one thread at a time.
+    pub func flushBatches(context: ClientContextBase, all: BatchCopyGlobal) {
+        var next = all.beginFlush();
+        while (not next.is_none()) {
+            let batch = next!;
+            var isWritten = false;
+            try {
+                this.function.body.flushBatch(context, this.bindData, all.data!, batch.prepared);
+                all.memory.removeUnflushed(batch.memory);
+                isWritten = true;
+            } finally {
+                all.endFlush(isWritten);
+            }
+            next = all.beginFlush();
+        }
+    }
+
+    ## FinalFlush
+    pub func finishFile(context: ClientContextBase, all: BatchCopyGlobal) {
+        if (all.tasks.count() != 0) {
+            throw InternalException("Unexecuted tasks are remaining in PhysicalFixedBatchCopy::FinalFlush!?");
+        }
+        this.flushBatches(context, all);
+        all.checkAllFlushed();
+        match (all.data) {
+            Some(data) => {
+                this.function.body.finish(context, this.bindData, data);
+                if (this.useTmpFile) {
+                    let files = context.fileSystem();
+                    files.moveFile(this.filePath, withoutTmp(this.filePath), None);
+                }
+            }
+            None => {}
+        }
+        all.memory.finalCheck();
+    }
+
+    pub override func finalizeSink(pipeline: Pipeline, event: Event, context: ClientContextBase, state: GlobalSinkState,
+        interrupt: InterruptState): int {
+        let all: BatchCopyGlobal = state as BatchCopyGlobal;
+        all.repartition(context, INT64_MAX, true);
+        if (all.tasks.count() <= 1) {
+            this.runTasks(context, all);
+            this.finishFile(context, all);
+        } else {
+            let next = RemainingBatchesEvent(pipeline, this, all);
+            event.insertEvent(next);
+        }
+        return SINK_FINALIZE_TYPE_READY;
+    }
+
+    # ---- as a source
+
+    pub override func isSource(): bool { return true; }
+
+    pub override func getData(context: ExecutionContext, chunk: DataChunk, input: OperatorSourceInput): int {
+        let state = this.sinkState();
+        let all: BatchCopyGlobal = state as BatchCopyGlobal;
+        let path = if (this.useTmpFile) { withoutTmp(this.filePath) } else { this.filePath };
+        if (this.returnType == COPY_FUNCTION_RETURN_TYPE_WRITTEN_FILE_STATISTICS) {
+            match (all.written) {
+                Some(file) => {
+                    showFileStatistics(chunk, 0, path, file);
+                    chunk.setCardinality(1);
+                }
+                None => {}
+            }
+            return SOURCE_RESULT_TYPE_FINISHED;
+        }
+        chunk.setValue(0, 0, integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), all.rowsCopied.load()));
+        if (this.returnType == COPY_FUNCTION_RETURN_TYPE_CHANGED_ROWS_AND_FILE_LIST) {
+            var names: list[Value] = [];
+            if (not all.data.is_none()) {
+                names.push(varcharValue(path));
+            }
+            chunk.setValue(1, 0, listValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR), names));
+        }
+        chunk.setCardinality(1);
+        return SOURCE_RESULT_TYPE_FINISHED;
+    }
+}
+
+## ProcessRemainingBatchesEvent
+class RemainingBatchesEvent : BasePipelineEvent {
+    let op: PhysicalBatchCopyToFile;
+    let state: BatchCopyGlobal;
+
+    pub func constructor(pipeline: Pipeline, op: PhysicalBatchCopyToFile, state: BatchCopyGlobal) {
+        super(pipeline);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override safe func schedule(): void {
+        let me = this;
+        var tasks: list[EngineTask] = [];
+        for (i in 0..threadsOf(me.executor.context)) {
+            let task = RemainingBatchesTask(me, me.op, me.state);
+            tasks.push(task);
+        }
+        me.setTasks(tasks);
+    }
+
+    pub override func finishEvent(): void { this.op.finishFile(this.executor.context, this.state); }
+}
+
+## ProcessRemainingBatchesTask
+class RemainingBatchesTask : EventTask {
+    let op: PhysicalBatchCopyToFile;
+    let state: BatchCopyGlobal;
+
+    pub func constructor(event: Event, op: PhysicalBatchCopyToFile, state: BatchCopyGlobal) {
+        super(event);
+        this.op = op;
+        this.state = state;
+    }
+
+    pub override func taskType(): string { return "ProcessRemainingBatchesTask"; }
+
+    pub override func executeTask(mode: int): int {
+        let context = this.executor.context;
+        while (this.op.runTask(context, this.state)) {
+            this.op.flushBatches(context, this.state);
+        }
+        this.event.finishTask();
+        return TASK_EXECUTION_RESULT_TASK_FINISHED;
+    }
+}
