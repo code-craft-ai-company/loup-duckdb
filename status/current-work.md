@@ -931,3 +931,12 @@
 - `source/platform/host/os/process.lphc` starts commands, holds back interrupts and sets the terminal.
 - Tests: `tests/unit/shell`, with lines coloured by the reference build. Upstream's `tools/shell/tests` run with
   `--shell-binary build/duckdb`.
+
+## 2026-12-25: Shell compared with the reference build, faster 128-bit sums (E25, E19) (cloud session)
+
+- TPC-H 1-22 and TPC-DS 1-99 at scale 0.01 and 121 EXPLAIN plans give the same output as the reference shell; so do 994
+  CSV, 120 JSON and 366 Parquet files of upstream's `data/`, but for Zstandard, Brotli and encrypted Parquet files.
+- `source/main/system_limits.loup`: the memory limit follows control groups and SLURM. Setting defaults follow the build
+  options of the reference; `duckdb_extensions()` reads the `.info` files.
+- Sums and averages in 128 bits no longer make objects per row. One thread is typically 4 to 6 times slower than the
+  reference.
