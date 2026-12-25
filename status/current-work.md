@@ -899,7 +899,8 @@
   skipped, 17 with loops our runner cannot run. Most failures of that run that need no new part (ICU, encryption,
   Zstandard, batch index) are fixed since; the next run will tell.
 
-## 2026-12-25: batch inserts, order of row groups, second and third run of `test/sql` (E21.25, E15, E10.11, E24, E35) (cloud session)
+## 2026-12-25: batch inserts, order of row groups, second and third run of `test/sql` (E21.25, E15, E10.11, E24, E35)
+## (cloud session)
 
 - `PhysicalBatchInsert` and `PhysicalBatchCopyToFile`: rows keep their order when several threads insert or copy.
 - `PhysicalPartitionedAggregate`; `RowGroupReorderer` with the row groups that an OFFSET skips; values of the type TYPE
@@ -957,4 +958,25 @@
   db_config}_test.lpscr`; `tests/harness/embedded.loup` has what they share.
 - The CSV sniffer no longer takes a cast for good that leaves a message; the temporary directory goes when the database
   closes. `test_batch_limit_filters` wants the batch limit, which upstream only takes with several threads (ask A14).
-- Not yet: the instance cache, C API and Arrow (E27); the C++ tests of `test/api` one by one (E24.37).
+- Not yet: C API and Arrow (E27).
+
+## 2026-12-25: Extensions, states of a client, upstream's API tests (E24.2, .4, .29, .37, .40) (cloud session)
+
+- `source/main/extension/extension_loader.loup`, `extension_manager.loup`, `extension_callback_manager.loup`: a program
+  links extensions (classes) to its database, and `LOAD` finds them by name or by the path of a library of that name.
+  They add functions, types with parameters, casts, settings, secrets, parsers, planners, optimizers, operators, kinds of
+  databases and callbacks. `docs/extending.md` tells how. Not there: catalogs and transactions of an extension's own.
+- `tests/harness/extensions/loadable_extension_demo.loup`: upstream's demo extension in Loup, linked to the runner of
+  upstream's test files, so that `test/extension/*.test` can use it. The other demo, whose optimizer sends plans over a
+  socket, is not ported.
+- `source/main/db_instance_cache.loup`: one instance per path (E24.4). `source/main/client_context_state.loup`: states
+  registered with a connection hear of queries, transactions and tasks (E24.2). The object cache counts its memory in
+  the buffer pool (E13.40, E13.48).
+- The C++ tests of `test/api`, `test/logging`, `test/secrets` and some of `test/common` are in `tests/unit/main`,
+  `tests/unit/logging`, `tests/unit/storage` and `tests/unit/types`. Not ported, with the reason:
+  - need several threads (ask A14): `test_threads.cpp`, `test_partial_executor.cpp`, the interrupt latency of
+    `test_api.cpp`, the logger of a thread in `test_logging.cpp`;
+  - of Windows or its paths: `test_windows_header_compatibility.cpp`, `test_windows_unicode_path.cpp`;
+  - about C++ lifetimes or allocators that Loup does not have: results used after their connection was destroyed,
+    `test_custom_allocator.cpp`, `test_block_allocator_tls.cpp`, `test_insertion_order_preserving_map.cpp`;
+  - need a repository of native extensions: `test_extension_setting_autoload.cpp`.
