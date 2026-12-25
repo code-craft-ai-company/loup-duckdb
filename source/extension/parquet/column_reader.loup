@@ -1,0 +1,1056 @@
+@mode(host.dual)
+
+# Reads the pages of one column of a Parquet file.
+# Upstream: extension/parquet/column_reader.cpp, extension/parquet/include/column_reader.hpp and the decoders of
+# extension/parquet/decoder. Upstream has an object for each encoding, which calls the reader back; here the reader has
+# what they keep. A page that the file could not read twice is a new ByteBuffer, for strings point into it.
+# Not ported here yet: encrypted pages (E33), pages compressed with ZSTD or brotli (E23.47).
+#
+# Levels are bytes: a value is there when its definition level is the highest one. An address of 0 for them says that
+# all values are there.
+
+from common.engine_enums import (TABLE_FILTER_TYPE_CONJUNCTION_AND, TABLE_FILTER_TYPE_CONJUNCTION_OR,
+    TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_EXPRESSION_FILTER, TABLE_FILTER_TYPE_IS_NOT_NULL);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN);
+from common.exception import (DuckDBException, InternalException, InvalidInputException, IOException,
+    NotImplementedException);
+from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_VARCHAR);
+from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.uuid import (randomUuidText);
+from common.types.vector import (copyVector, createReusableDictionary, Vector, VectorChildBuffer);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from extension.parquet.byte_buffer import (ByteBuffer);
+from extension.parquet.file_transport import (ParquetTransport);
+from extension.parquet.format.parquet_types import (PARQUET_CODEC_BROTLI, PARQUET_CODEC_GZIP, PARQUET_CODEC_LZ4_RAW,
+    PARQUET_CODEC_SNAPPY, PARQUET_CODEC_UNCOMPRESSED, PARQUET_CODEC_ZSTD, PARQUET_ENCODING_BYTE_STREAM_SPLIT,
+    PARQUET_ENCODING_DELTA_BINARY_PACKED, PARQUET_ENCODING_DELTA_BYTE_ARRAY, PARQUET_ENCODING_DELTA_LENGTH_BYTE_ARRAY,
+    PARQUET_ENCODING_PLAIN, PARQUET_ENCODING_PLAIN_DICTIONARY, PARQUET_ENCODING_RLE, PARQUET_ENCODING_RLE_DICTIONARY,
+    PARQUET_PAGE_DATA_PAGE, PARQUET_PAGE_DATA_PAGE_V2, PARQUET_PAGE_DICTIONARY_PAGE, PARQUET_TYPE_DOUBLE,
+    PARQUET_TYPE_FIXED_LEN_BYTE_ARRAY, PARQUET_TYPE_FLOAT, PARQUET_TYPE_INT32, PARQUET_TYPE_INT64,
+    ParquetColumnMetaData, parquetCompressionCodecName, ParquetPageHeader, ParquetRowGroup);
+from extension.parquet.parquet_bss_decoder import (BssDecoder);
+from extension.parquet.parquet_column_schema import (ParquetColumnSchema);
+from extension.parquet.parquet_dbp_decoder import (DbpDecoder);
+from extension.parquet.parquet_file import (ParquetFile);
+from extension.parquet.parquet_rle_bp_decoder import (levelWidth, RleBpDecoder);
+from lib.deflate.inflate import (gzipDecompress);
+from lib.lz4.lz4_block import (lz4Decompress);
+from lib.snappy.snappy import (snappyDecompress, snappyLength);
+from os.memory import (copyMemory, fillMemory, load32, load8, store32, store8);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_state import (ConjunctionFilterState, TableFilterState);
+from planner.table_filter_states import (ExpressionFilterState);
+from storage.table.filter_selection import (filterSelection, passesNull);
+
+# ColumnEncoding
+const ENCODING_INVALID: int = 0;
+const ENCODING_DICTIONARY: int = 1;
+const ENCODING_DELTA_BINARY_PACKED: int = 2;
+const ENCODING_RLE: int = 3;
+const ENCODING_DELTA_LENGTH_BYTE_ARRAY: int = 4;
+const ENCODING_DELTA_BYTE_ARRAY: int = 5;
+const ENCODING_BYTE_STREAM_SPLIT: int = 6;
+const ENCODING_PLAIN: int = 7;
+
+## A filter with what a thread keeps for it.
+pub class ParquetScanFilter {
+    ## The place of its column in the chunk.
+    pub let column: int;
+    pub let filter: TableFilter;
+    pub let state: TableFilterState;
+
+    pub func constructor(column: int, filter: TableFilter, state: TableFilterState) {
+        this.column = column;
+        this.filter = filter;
+        this.state = state;
+    }
+}
+
+pub class ParquetColumnReader {
+    pub let schema: ParquetColumnSchema;
+    pub let file: ParquetFile;
+    pub var pendingSkips: int = 0;
+    ## The filter leaves none of the values of the page.
+    var isFilteredOut: bool = false;
+    var chunk: ParquetColumnMetaData? = None;
+    var transport: ParquetTransport? = None;
+    var pageRows: int = 0;
+    var groupRows: int = 0;
+    var readOffset: int = 0;
+    ## What is left of the page.
+    var block: ByteBuffer;
+    ## ENCODING_...
+    var encoding: int = ENCODING_INVALID;
+    var defined: RleBpDecoder? = None;
+    var repeated: RleBpDecoder? = None;
+    ## encoding_buffers
+    let firstBuffer: ByteBuffer;
+    let secondBuffer: ByteBuffer;
+
+    # of the dictionary
+    var dictionary: VectorChildBuffer? = None;
+    var dictionarySize: int = 0;
+    ## A byte for each value of the dictionary: whether it passes the filter.
+    var passes: ByteBuffer? = None;
+    var passingCount: int = 0;
+    var validRows: SelectionVector;
+    var dictionaryRows: SelectionVector;
+    ## The numbers in the dictionary, or the bits of an RLE page.
+    var numbers: RleBpDecoder? = None;
+
+    var deltas: DbpDecoder? = None;
+    var streams: BssDecoder? = None;
+    ## DELTA_LENGTH_BYTE_ARRAY: how many lengths are in the first buffer and which comes next.
+    var lengthCount: int = 0;
+    var nextLength: int = 0;
+    ## DELTA_BYTE_ARRAY: the values as a plain page.
+    var plainData: ByteBuffer;
+
+    pub func constructor(file: ParquetFile, schema: ParquetColumnSchema) {
+        this.file = file;
+        this.schema = schema;
+        this.block = ByteBuffer();
+        this.plainData = ByteBuffer();
+        this.firstBuffer = ByteBuffer();
+        this.secondBuffer = ByteBuffer();
+        this.validRows = SelectionVector();
+        this.dictionaryRows = SelectionVector();
+    }
+
+    pub func valueType(): LogicalType { return this.schema.valueType; }
+    pub func columnIndex(): int { return this.schema.columnIndex; }
+    pub func maxDefine(): int { return this.schema.maxDefine; }
+    pub func maxRepeat(): int { return this.schema.maxRepeat; }
+    func hasDefines(): bool { return this.schema.maxDefine > 0; }
+    func hasRepeats(): bool { return this.schema.maxRepeat > 0; }
+
+    ## An error of a file that is not as it should be.
+    func fails(message: string): InvalidInputException {
+        return InvalidInputException("Failed to read file \"" + this.file.path + "\": " + message);
+    }
+
+    # ---- what the kinds of readers do
+
+    ## Plain: `count` values of `data` to the rows from `offset` on. The levels of row r are at defines + r.
+    pub safe func plain(data: ByteBuffer, defines: int, count: int, offset: int, result: Vector) {
+        throw NotImplementedException("Plain not implemented");
+    }
+
+    ## PlainSkip, for the rows from `offset` on.
+    pub safe func plainSkip(data: ByteBuffer, defines: int, count: int, offset: int) {
+        throw NotImplementedException("PlainSkip not implemented");
+    }
+
+    ## PlainSelect: only the selected of the `count` rows.
+    pub safe func plainSelect(data: ByteBuffer, defines: int, count: int, result: Vector, sel: SelectionVector,
+        selected: int) {
+        throw NotImplementedException("PlainSelect not implemented");
+    }
+
+    ## VerifyString, of readers of strings.
+    pub func verifyText(data: int, size: int) {}
+
+    ## Of readers of strings: the text becomes the value of the row.
+    pub func placeText(result: Vector, row: int, data: int, size: int) {}
+
+    pub func referenceBlock(result: Vector, data: ByteBuffer) {}
+
+    pub func supportsDirectFilter(): bool { return false; }
+    pub func supportsDirectSelect(): bool { return false; }
+
+    ## ResetPage: a new page begins.
+    pub safe func resetPage() {}
+
+    # ---- the column in the file
+
+    ## InitializeRead
+    pub safe func beginGroup(group: int, transport: ParquetTransport) {
+        let me = this;
+        let groups = me.file.metadata().rowGroups;
+        let columns = groups[group].columns;
+        let column = columns[me.columnIndex()];
+        me.transport = Some(transport);
+        if (column.hasFilePath) {
+            throw me.fails("Only inlined data files are supported (no references)");
+        }
+        let chunk = column.metaData!;
+        me.chunk = Some(chunk);
+        # sometimes there is an extra offset for the dictionary, and sometimes it is wrong
+        me.readOffset = chunk.dataPageOffset;
+        if (chunk.hasDictionaryPageOffset and chunk.dictionaryPageOffset >= 4) {
+            # this assumes that the data pages follow the dictionary directly
+            me.readOffset = chunk.dictionaryPageOffset;
+        }
+        me.groupRows = chunk.numValues;
+    }
+
+    pub func compressedSize(): int {
+        return match (this.chunk) { Some(chunk) => chunk.totalCompressedSize, None => 0 };
+    }
+
+    ## FileOffset: the least of all offsets, for it is not clear where the data of a column begins.
+    pub func fileOffset(): int {
+        return match (this.chunk) {
+            Some(chunk) => { firstOffset(chunk) }
+            None => { throw DuckDBException("FileOffset called on ColumnReader with no chunk"); }
+        };
+    }
+
+    pub func groupRowsAvailable(): int { return this.groupRows; }
+
+    pub safe func registerPrefetch(transport: ParquetTransport, canMerge: bool) {
+        match (this.chunk) {
+            Some(chunk) => { transport.registerPrefetch(firstOffset(chunk), chunk.totalCompressedSize, canMerge); }
+            None => {}
+        }
+    }
+
+    func way(): ParquetTransport { return this.transport!; }
+    func codec(): int { return this.chunk!.codec; }
+
+    # ---- pages
+
+    ## PageIsFilteredOut
+    safe func skipsPage(header: ParquetPageHeader): bool {
+        let me = this;
+        if (me.passes == None or me.passingCount != 0) {
+            return false;
+        }
+        if (header.kind != PARQUET_PAGE_DATA_PAGE and header.kind != PARQUET_PAGE_DATA_PAGE_V2) {
+            return false;
+        }
+        let encoding = me.encodingOf(header);
+        if (encoding != PARQUET_ENCODING_PLAIN_DICTIONARY and encoding != PARQUET_ENCODING_RLE_DICTIONARY) {
+            return false;
+        }
+        let transport = me.way();
+        transport.skip(header.compressedPageSize);
+        me.pageRows = me.valuesOf(header);
+        me.encoding = ENCODING_DICTIONARY;
+        me.isFilteredOut = true;
+        return true;
+    }
+
+    func encodingOf(header: ParquetPageHeader): int {
+        if (header.kind == PARQUET_PAGE_DATA_PAGE) {
+            return match (header.dataPageHeader) { Some(v1) => v1.encoding, None => 0 };
+        }
+        return match (header.dataPageHeaderV2) { Some(v2) => v2.encoding, None => 0 };
+    }
+
+    func valuesOf(header: ParquetPageHeader): int {
+        if (header.kind == PARQUET_PAGE_DATA_PAGE) {
+            return match (header.dataPageHeader) { Some(v1) => v1.numValues, None => 0 };
+        }
+        return match (header.dataPageHeaderV2) { Some(v2) => v2.numValues, None => 0 };
+    }
+
+    ## PrepareRead: the next page.
+    safe func nextPage(filter: ParquetScanFilter?) {
+        let me = this;
+        me.encoding = ENCODING_INVALID;
+        me.defined = None;
+        me.isFilteredOut = false;
+        me.block = ByteBuffer();
+        let transport = me.way();
+        let begin = transport.location;
+        let reader = transport.structReader();
+        let header = ParquetPageHeader();
+        header.read(reader);
+        transport.passStruct(reader, begin);
+        if (header.compressedPageSize < 0 or header.uncompressedPageSize < 0) {
+            throw me.fails("Page sizes must be >= 0");
+        }
+        if (me.skipsPage(header)) {
+            return;
+        }
+        if (header.kind == PARQUET_PAGE_DATA_PAGE_V2) {
+            me.loadPageV2(header);
+            me.beginDataPage(header);
+        } else if (header.kind == PARQUET_PAGE_DATA_PAGE) {
+            me.loadPage(header);
+            me.beginDataPage(header);
+        } else if (header.kind == PARQUET_PAGE_DICTIONARY_PAGE) {
+            me.loadPage(header);
+            let size = match (header.dictionaryPageHeader) { Some(own) => own.numValues, None => 0 };
+            if (size < 0) {
+                throw me.fails("Invalid dictionary page header (num_values < 0)");
+            }
+            me.beginDictionary(size, filter);
+        }
+        me.resetPage();
+    }
+
+    ## AllocateBlock
+    safe func newBlock(size: int) {
+        let me = this;
+        let made = ByteBuffer();
+        made.allocate(size);
+        me.block = made;
+    }
+
+    ## PreparePageV2
+    safe func loadPageV2(header: ParquetPageHeader) {
+        let me = this;
+        let transport = me.way();
+        me.newBlock(header.uncompressedPageSize + 1);
+        var levels = 0;
+        var isPlain = false;
+        match (header.dataPageHeaderV2) {
+            Some(v2) => {
+                isPlain = v2.hasIsCompressed and not v2.isCompressed;
+                levels = v2.repetitionLevelsByteLength + v2.definitionLevelsByteLength;
+            }
+            None => {}
+        }
+        if (me.codec() == PARQUET_CODEC_UNCOMPRESSED) {
+            if (header.compressedPageSize != header.uncompressedPageSize) {
+                throw me.fails("Page size mismatch");
+            }
+            isPlain = true;
+        }
+        if (isPlain) {
+            me.block.require(header.compressedPageSize);
+            transport.read(me.block.at, header.compressedPageSize);
+            return;
+        }
+        # the levels are not compressed
+        match (header.dataPageHeaderV2) {
+            Some(v2) => {
+                if (v2.repetitionLevelsByteLength < 0 or v2.definitionLevelsByteLength < 0) {
+                    throw me.fails("header inconsistency, repetition_levels_byte_length and "
+                        + "definition_levels_byte_length must be >= 0");
+                }
+            }
+            None => {}
+        }
+        if (levels > header.uncompressedPageSize) {
+            throw me.fails("header inconsistency, uncompressed_page_size needs to be larger than "
+                + "repetition_levels_byte_length + definition_levels_byte_length");
+        }
+        if (header.compressedPageSize < levels) {
+            throw me.fails("header inconsistency, compressed_page_size is smaller than "
+                + "repetition_levels_byte_length + definition_levels_byte_length");
+        }
+        transport.read(me.block.at, levels);
+        let compressed = header.compressedPageSize - levels;
+        if (compressed == 0 and header.uncompressedPageSize > levels) {
+            throw me.fails("header inconsistency, compressed_page_size is too small for the declared value region");
+        }
+        if (compressed > 0) {
+            let source = ByteBuffer();
+            source.allocate(compressed);
+            transport.read(source.at, compressed);
+            me.decompress(source.at, compressed, me.block.at + levels, header.uncompressedPageSize - levels);
+        }
+    }
+
+    ## PreparePage
+    safe func loadPage(header: ParquetPageHeader) {
+        let me = this;
+        let transport = me.way();
+        me.newBlock(header.uncompressedPageSize + 1);
+        let size = header.compressedPageSize;
+        if (me.codec() == PARQUET_CODEC_UNCOMPRESSED) {
+            if (size != header.uncompressedPageSize) {
+                throw DuckDBException("Page size mismatch");
+            }
+            transport.read(me.block.at, size);
+            return;
+        }
+        let source = ByteBuffer();
+        source.allocate(size + 1);
+        transport.read(source.at, size);
+        me.decompress(source.at, size, me.block.at, header.uncompressedPageSize);
+    }
+
+    ## DecompressInternal
+    func decompress(source: int, sourceSize: int, target: int, targetSize: int) {
+        let codec = this.codec();
+        if (codec == PARQUET_CODEC_SNAPPY) {
+            let size = snappyLength(source, sourceSize);
+            if (size < 0) {
+                throw this.fails("Snappy decompression failure");
+            }
+            if (size != targetSize) {
+                throw this.fails("Snappy decompression failure: Uncompressed data size mismatch");
+            }
+            if (not snappyDecompress(source, sourceSize, target)) {
+                throw this.fails("Snappy decompression failure");
+            }
+        } else if (codec == PARQUET_CODEC_GZIP) {
+            gzipDecompress(source, sourceSize, target, targetSize);
+        } else if (codec == PARQUET_CODEC_LZ4_RAW) {
+            if (lz4Decompress(source, sourceSize, target, targetSize) != targetSize) {
+                throw this.fails("LZ4 decompression failure");
+            }
+        } else if (codec == PARQUET_CODEC_ZSTD or codec == PARQUET_CODEC_BROTLI) {
+            throw NotImplementedException("not ported yet: Parquet pages compressed with "
+                + parquetCompressionCodecName(codec));
+        } else {
+            throw this.fails("Unsupported compression codec \"" + parquetCompressionCodecName(codec)
+                + "\". Supported options are uncompressed, brotli, gzip, lz4_raw, snappy or zstd");
+        }
+    }
+
+    ## The levels of a page: `size` bytes of the block, or as many as the first four say.
+    safe func levelsOf(size: int, highest: int): RleBpDecoder {
+        let me = this;
+        let block = me.block;
+        let length = if (size < 0) { block.readWord() } else { size };
+        block.require(length);
+        let out = RleBpDecoder(block.at, length, levelWidth(highest));
+        block.advance(length);
+        return out;
+    }
+
+    ## PrepareDataPage
+    safe func beginDataPage(header: ParquetPageHeader) {
+        let me = this;
+        let isV1 = header.kind == PARQUET_PAGE_DATA_PAGE;
+        if (isV1 and header.dataPageHeader == None) {
+            throw me.fails("Missing data page header from data page");
+        }
+        if (not isV1 and header.dataPageHeaderV2 == None) {
+            throw me.fails("Missing data page header from data page v2");
+        }
+        me.pageRows = me.valuesOf(header);
+        var repeatSize = -1;
+        var defineSize = -1;
+        match (header.dataPageHeaderV2) {
+            Some(v2) => {
+                if (not isV1) {
+                    repeatSize = v2.repetitionLevelsByteLength & 4294967295;
+                    defineSize = v2.definitionLevelsByteLength & 4294967295;
+                }
+            }
+            None => {}
+        }
+        if (me.hasRepeats()) {
+            let levels = me.levelsOf(repeatSize, me.maxRepeat());
+            me.repeated = Some(levels);
+        } else if (repeatSize > 0) {
+            me.block.advance(repeatSize);
+        }
+        if (me.hasDefines()) {
+            let levels = me.levelsOf(defineSize, me.maxDefine());
+            me.defined = Some(levels);
+        } else if (defineSize > 0) {
+            me.block.advance(defineSize);
+        }
+        let encoding = me.encodingOf(header);
+        if (encoding == PARQUET_ENCODING_RLE_DICTIONARY or encoding == PARQUET_ENCODING_PLAIN_DICTIONARY) {
+            me.encoding = ENCODING_DICTIONARY;
+            let width = me.block.readByte();
+            me.numbers = Some(RleBpDecoder(me.block.at, me.block.left, width));
+            me.block.advance(me.block.left);
+        } else if (encoding == PARQUET_ENCODING_RLE) {
+            me.encoding = ENCODING_RLE;
+            if (me.valueType().id != LOGICAL_TYPE_ID_BOOLEAN) {
+                throw DuckDBException("RLE encoding is only supported for boolean data");
+            }
+            me.block.advance(4);
+            me.numbers = Some(RleBpDecoder(me.block.at, me.block.left, 1));
+        } else if (encoding == PARQUET_ENCODING_DELTA_BINARY_PACKED) {
+            me.encoding = ENCODING_DELTA_BINARY_PACKED;
+            me.deltas = Some(DbpDecoder(me.block.at, me.block.left));
+            me.block.advance(me.block.left);
+        } else if (encoding == PARQUET_ENCODING_DELTA_LENGTH_BYTE_ARRAY) {
+            me.encoding = ENCODING_DELTA_LENGTH_BYTE_ARRAY;
+            me.beginLengths();
+        } else if (encoding == PARQUET_ENCODING_DELTA_BYTE_ARRAY) {
+            me.encoding = ENCODING_DELTA_BYTE_ARRAY;
+            me.beginPrefixes();
+        } else if (encoding == PARQUET_ENCODING_BYTE_STREAM_SPLIT) {
+            me.encoding = ENCODING_BYTE_STREAM_SPLIT;
+            # the block has one byte more than the page
+            me.streams = Some(BssDecoder(me.block.at, me.block.left - 1));
+            me.block.advance(me.block.left);
+        } else if (encoding == PARQUET_ENCODING_PLAIN) {
+            me.encoding = ENCODING_PLAIN;
+        } else {
+            throw me.fails("Unsupported page encoding");
+        }
+    }
+
+    ## ReadDbpData: packed numbers of the block to four bytes each; gives how many.
+    safe func unpackNumbers(target: ByteBuffer): int {
+        let me = this;
+        let decoder = DbpDecoder(me.block.at, me.block.left);
+        let count = decoder.totalValues;
+        target.allocate(4 * count);
+        decoder.read(target.at, 4, count);
+        decoder.readToEnd();
+        me.block.advance(me.block.left - decoder.buffer.left);
+        return count;
+    }
+
+    ## DeltaLengthByteArrayDecoder::InitializePage
+    safe func beginLengths() {
+        let me = this;
+        if (me.valueType().internalType() != PHYSICAL_TYPE_VARCHAR) {
+            throw DuckDBException("Delta Length Byte Array encoding is only supported for string/blob data");
+        }
+        me.lengthCount = me.unpackNumbers(me.firstBuffer);
+        var total = 0;
+        for (i in 0..me.lengthCount) {
+            total = total + load32(me.firstBuffer.at + 4 * i);
+        }
+        me.block.require(total);
+        me.nextLength = 0;
+    }
+
+    ## DeltaByteArrayDecoder::InitializePage: makes a plain page of the values.
+    safe func beginPrefixes() {
+        let me = this;
+        let block = me.block;
+        let prefixes = me.firstBuffer;
+        let suffixes = me.secondBuffer;
+        let count = me.unpackNumbers(prefixes);
+        if (count != me.unpackNumbers(suffixes)) {
+            throw DuckDBException("DELTA_BYTE_ARRAY - prefix and suffix counts are different - corrupt file?");
+        }
+        let made = ByteBuffer();
+        me.plainData = made;
+        if (count == 0) {
+            return;
+        }
+        let isFixed = me.schema.parquetType == PARQUET_TYPE_FIXED_LEN_BYTE_ARRAY;
+        var total = 0;
+        for (i in 0..count) {
+            let length = load32(prefixes.at + 4 * i) + load32(suffixes.at + 4 * i);
+            if (isFixed and length != me.schema.typeLength) {
+                throw DuckDBException("DELTA_BYTE_ARRAY on FIXED_LEN_BYTE_ARRAY: decoded length does not match "
+                    + "type length");
+            }
+            total = total + length;
+        }
+        if (not isFixed) {
+            total = total + 4 * count;
+        }
+        made.allocate(total);
+        var out = made.at;
+        var last = 0;
+        var lastSize = 0;
+        for (i in 0..count) {
+            let prefix = load32(prefixes.at + 4 * i);
+            let suffix = load32(suffixes.at + 4 * i);
+            if (prefix > lastSize) {
+                throw DuckDBException("DELTA_BYTE_ARRAY - prefix is out of range - corrupt file?");
+            }
+            if (not isFixed) {
+                store32(out, prefix + suffix);
+                out = out + 4;
+            }
+            if (prefix > 0) {
+                copyMemory(out, last, prefix);
+            }
+            block.require(suffix);
+            copyMemory(out + prefix, block.at, suffix);
+            block.advance(suffix);
+            last = out;
+            lastSize = prefix + suffix;
+            out = out + lastSize;
+        }
+    }
+
+    # ---- the dictionary
+
+    ## InitializeDictionary
+    safe func beginDictionary(size: int, filter: ParquetScanFilter?) {
+        let me = this;
+        let hasNull = me.hasDefines();
+        # the last entry is a NULL, for a dictionary vector has no validity of its own
+        let entries = if (hasNull) { size + 1 } else { size };
+        me.dictionarySize = size;
+        me.passes = None;
+        me.passingCount = 0;
+        let made = createReusableDictionary(me.valueType(), entries, randomUuidText());
+        let values = made.child;
+        if (hasNull) {
+            values.validity.resize(entries);
+            values.validity.setInvalid(size);
+        }
+        me.dictionary = Some(made);
+        me.plain(me.block, 0, size, 0, values);
+        match (filter) {
+            Some(own) => {
+                if (size > 0 and dictionarySupports(own.filter, own.state, me.valueType())) {
+                    let passes = ByteBuffer();
+                    passes.allocate(entries);
+                    passes.zero();
+                    let sel = SelectionVector();
+                    let data = values.toUnifiedFormat(entries);
+                    let count = filterSelection(sel, values, data, own.filter, own.state, entries, entries);
+                    for (i in 0..count) {
+                        store8(passes.at + sel.get(i), 1);
+                    }
+                    me.passes = Some(passes);
+                    me.passingCount = count;
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## How many of the rows have a value.
+    func validCount(defines: int, count: int, offset: int): int {
+        if (defines == 0) {
+            return count;
+        }
+        let highest = this.schema.maxDefine;
+        var out = 0;
+        for (at in defines + offset..defines + offset + count) {
+            if (load8(at) == highest) {
+                out = out + 1;
+            }
+        }
+        return out;
+    }
+
+    ## DictionaryDecoder::Read: gives how many of the rows have a value.
+    safe func readDictionary(defines: int, count: int, result: Vector, offset: int): int {
+        let me = this;
+        if (me.dictionary == None) {
+            throw DuckDBException("Parquet file is likely corrupted, missing dictionary");
+        }
+        let size = me.dictionarySize;
+        if (not me.dictionaryRows.isSet()) {
+            me.dictionaryRows = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            me.validRows = selectionWithRoom(STANDARD_VECTOR_SIZE + 1);
+        }
+        let rows = me.dictionaryRows.rows;
+        let validRows = me.validRows.rows;
+        var valid = count;
+        if (defines != 0) {
+            let highest = me.schema.maxDefine;
+            valid = 0;
+            for (i in 0..count) {
+                store32(validRows + 4 * valid, i);
+                store32(rows + 4 * i, size);
+                if (load8(defines + offset + i) == highest) {
+                    valid = valid + 1;
+                }
+            }
+        }
+        let numbers = me.numbers!;
+        if (valid == count) {
+            numbers.read(rows, 4, count);
+            for (i in 0..count) {
+                if (load32(rows + 4 * i) >= size) {
+                    throw DuckDBException("Parquet file is likely corrupted, dictionary offset out of range");
+                }
+            }
+        } else if (valid > 0) {
+            me.firstBuffer.allocate(4 * valid);
+            let found = me.firstBuffer.at;
+            numbers.read(found, 4, valid);
+            for (i in 0..valid) {
+                let number = load32(found + 4 * i);
+                if (number >= size) {
+                    throw DuckDBException("Parquet file is likely corrupted, dictionary offset out of range");
+                }
+                store32(rows + 4 * load32(validRows + 4 * i), number);
+            }
+        }
+        let values = me.dictionary!;
+        if (offset == 0) {
+            result.useDictionary(values, me.dictionaryRows);
+        } else {
+            copyVector(values.child, result, me.dictionaryRows, count, 0, offset, count);
+        }
+        return valid;
+    }
+
+    ## DictionaryDecoder::Filter: gives how many rows are left.
+    safe func filterDictionary(defines: int, count: int, result: Vector, sel: SelectionVector): int {
+        let me = this;
+        let valid = me.readDictionary(defines, count, result, 0);
+        if (valid == 0) {
+            return 0;
+        }
+        let isDense = valid == count;
+        let found = if (isDense) { me.dictionaryRows.rows } else { me.firstBuffer.at };
+        let passes = me.passes!;
+        let left = selectionWithRoom(valid);
+        var out = 0;
+        for (i in 0..valid) {
+            if (load8(passes.at + load32(found + 4 * i)) != 0) {
+                left.set(out, if (isDense) { i } else { me.validRows.get(i) });
+                out = out + 1;
+            }
+        }
+        if (out < count) {
+            let target = sel;
+            target.initializeFrom(left);
+        }
+        return out;
+    }
+
+    # ---- the other encodings
+
+    func lengthsFail(read: int) {
+        throw IOException("DELTA_LENGTH_BYTE_ARRAY - length mismatch between values and byte array lengths (attempted "
+            + "read of " + read.to_string() + " from " + this.lengthCount.to_string() + " entries) - corrupt file?");
+    }
+
+    ## DeltaLengthByteArrayDecoder::Read
+    safe func readLengths(defines: int, count: int, result: Vector, offset: int) {
+        let me = this;
+        let block = me.block;
+        let lengths = me.firstBuffer.at;
+        let highest = me.schema.maxDefine;
+        let checksEach = me.valueType().isJson();
+        if (defines == 0 and me.nextLength + count > me.lengthCount) {
+            me.lengthsFail(me.nextLength + count);
+        }
+        let begin = block.at;
+        var next = me.nextLength;
+        var at = begin;
+        for (row in offset..offset + count) {
+            if (defines != 0) {
+                if (load8(defines + row) != highest) {
+                    result.validity.setInvalid(row);
+                    continue;
+                }
+                if (next >= me.lengthCount) {
+                    me.lengthsFail(next);
+                }
+            }
+            let size = load32(lengths + 4 * next);
+            next = next + 1;
+            me.placeText(result, row, at, size);
+            if (checksEach) {
+                me.verifyText(at, size);
+            }
+            at = at + size;
+        }
+        me.nextLength = next;
+        if (not checksEach) {
+            me.verifyText(begin, at - begin);
+        }
+        me.referenceBlock(result, block);
+        block.advance(at - begin);
+    }
+
+    safe func skipLengths(defines: int, count: int) {
+        let me = this;
+        let lengths = me.firstBuffer.at;
+        let highest = me.schema.maxDefine;
+        if (defines == 0 and me.nextLength + count > me.lengthCount) {
+            me.lengthsFail(me.nextLength + count);
+        }
+        var bytes = 0;
+        for (row in 0..count) {
+            if (defines != 0) {
+                if (load8(defines + row) != highest) {
+                    continue;
+                }
+                if (me.nextLength >= me.lengthCount) {
+                    me.lengthsFail(me.nextLength);
+                }
+            }
+            bytes = bytes + load32(lengths + 4 * me.nextLength);
+            me.nextLength = me.nextLength + 1;
+        }
+        me.block.advance(bytes);
+    }
+
+    ## The size of the numbers that DELTA_BINARY_PACKED and BYTE_STREAM_SPLIT are for.
+    func sizeOfDeltas(): int {
+        let kind = this.schema.parquetType;
+        if (kind != PARQUET_TYPE_INT32 and kind != PARQUET_TYPE_INT64) {
+            throw DuckDBException("DELTA_BINARY_PACKED should only be INT32 or INT64");
+        }
+        return if (kind == PARQUET_TYPE_INT32) { 4 } else { 8 };
+    }
+
+    func sizeOfStreams(): int {
+        let kind = this.schema.parquetType;
+        if (kind != PARQUET_TYPE_FLOAT and kind != PARQUET_TYPE_DOUBLE) {
+            throw DuckDBException("BYTE_STREAM_SPLIT encoding is only supported for FLOAT or DOUBLE data");
+        }
+        return if (kind == PARQUET_TYPE_FLOAT) { 4 } else { 8 };
+    }
+
+    ## RLEDecoder::Read
+    safe func readBits(defines: int, count: int, result: Vector, offset: int) {
+        let me = this;
+        let valid = me.validCount(defines, count, offset);
+        me.firstBuffer.allocate(valid);
+        let numbers = me.numbers!;
+        numbers.read(me.firstBuffer.at, 1, valid);
+        var from_ = me.firstBuffer.at;
+        for (row in offset..offset + count) {
+            if (defines != 0 and load8(defines + row) != me.schema.maxDefine) {
+                result.validity.setInvalid(row);
+                continue;
+            }
+            store8(result.data + row, load8(from_));
+            from_ = from_ + 1;
+        }
+    }
+
+    ## `count` rows of the page, whose levels are read.
+    safe func readEncoded(defines: int, count: int, result: Vector, offset: int) {
+        let me = this;
+        let encoding = me.encoding;
+        if (encoding == ENCODING_DICTIONARY) {
+            me.readDictionary(defines, count, result, offset);
+        } else if (encoding == ENCODING_DELTA_BINARY_PACKED) {
+            let valid = me.validCount(defines, count, offset);
+            let size = me.sizeOfDeltas();
+            me.firstBuffer.allocate(size * valid);
+            let deltas = me.deltas!;
+            deltas.read(me.firstBuffer.at, size, valid);
+            me.plain(me.firstBuffer, defines, count, offset, result);
+        } else if (encoding == ENCODING_RLE) {
+            me.readBits(defines, count, result, offset);
+        } else if (encoding == ENCODING_DELTA_LENGTH_BYTE_ARRAY) {
+            me.readLengths(defines, count, result, offset);
+        } else if (encoding == ENCODING_DELTA_BYTE_ARRAY) {
+            me.plain(me.plainData, defines, count, offset, result);
+        } else if (encoding == ENCODING_BYTE_STREAM_SPLIT) {
+            let valid = me.validCount(defines, count, offset);
+            let size = me.sizeOfStreams();
+            me.firstBuffer.allocate(size * valid);
+            let streams = me.streams!;
+            streams.read(me.firstBuffer.at, size, valid);
+            me.plain(me.firstBuffer, defines, count, offset, result);
+        } else {
+            me.plain(me.block, defines, count, offset, result);
+        }
+    }
+
+    safe func skipEncoded(defines: int, count: int) {
+        let me = this;
+        let encoding = me.encoding;
+        if (encoding == ENCODING_DICTIONARY) {
+            if (me.dictionary == None) {
+                throw DuckDBException("Parquet file is likely corrupted, missing dictionary");
+            }
+            let numbers = me.numbers!;
+            numbers.skip(me.validCount(defines, count, 0));
+        } else if (encoding == ENCODING_DELTA_BINARY_PACKED) {
+            let deltas = me.deltas!;
+            deltas.read(0, me.sizeOfDeltas(), me.validCount(defines, count, 0));
+        } else if (encoding == ENCODING_RLE) {
+            let numbers = me.numbers!;
+            numbers.skip(me.validCount(defines, count, 0));
+        } else if (encoding == ENCODING_DELTA_LENGTH_BYTE_ARRAY) {
+            me.skipLengths(defines, count);
+        } else if (encoding == ENCODING_DELTA_BYTE_ARRAY) {
+            me.plainSkip(me.plainData, defines, count, 0);
+        } else if (encoding == ENCODING_BYTE_STREAM_SPLIT) {
+            let streams = me.streams!;
+            streams.read(0, me.sizeOfStreams(), me.validCount(defines, count, 0));
+        } else {
+            me.plainSkip(me.block, defines, count, 0);
+        }
+    }
+
+    # ---- reading
+
+    ## BeginRead
+    safe func beginRead(defines: int, repeats: int) {
+        let me = this;
+        # several readers share the transport
+        let transport = me.way();
+        transport.setLocation(me.readOffset);
+        if (defines != 0 and repeats != 0) {
+            me.applyPendingSkips(defines, repeats);
+        }
+    }
+
+    ## ReadPageHeaders: how many rows can be read at once.
+    safe func rowsReady(most: int, filter: ParquetScanFilter?): int {
+        let me = this;
+        while (me.pageRows == 0) {
+            me.nextPage(filter);
+        }
+        let n = if (me.pageRows < most) { me.pageRows } else { most };
+        return if (n < STANDARD_VECTOR_SIZE) { n } else { STANDARD_VECTOR_SIZE };
+    }
+
+    ## PrepareRead: reads the levels; whether all values are there.
+    safe func readLevels(count: int, defines: int, repeats: int, offset: int): bool {
+        let me = this;
+        if (me.hasRepeats()) {
+            let repeated = me.repeated!;
+            repeated.read(repeats + offset, 1, count);
+        }
+        if (me.hasDefines()) {
+            let defined = me.defined!;
+            if (not me.hasRepeats() and defined.hasRepeats(count, me.maxDefine())) {
+                defined.takeRepeats(count);
+                return true;
+            }
+            defined.read(defines + offset, 1, count);
+            return false;
+        }
+        return true;
+    }
+
+    ## ReadData
+    safe func readRows(count: int, defines: int, repeats: int, result: Vector, offset: int) {
+        let me = this;
+        if (offset != 0 and not result.isFlat()) {
+            result.flatten(offset);
+            result.resize(offset, STANDARD_VECTOR_SIZE);
+        }
+        if (me.isFilteredOut) {
+            for (i in 0..count) {
+                result.validity.setInvalid(offset + i);
+            }
+            me.pageRows = me.pageRows - count;
+            return;
+        }
+        let allValid = me.readLevels(count, defines, repeats, offset);
+        me.readEncoded(if (allValid) { 0 } else { defines }, count, result, offset);
+        me.pageRows = me.pageRows - count;
+    }
+
+    ## FinishRead
+    safe func finishRead(count: int) {
+        let me = this;
+        me.readOffset = me.way().location;
+        me.groupRows = me.groupRows - count;
+    }
+
+    ## ReadInternal
+    safe func readAll(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        var offset = 0;
+        while (offset < count) {
+            let now = me.rowsReady(count - offset, None);
+            me.readRows(now, defines, repeats, result, offset);
+            offset = offset + now;
+        }
+        me.finishRead(count);
+        return count;
+    }
+
+    ## Read: gives how many rows there were.
+    pub safe func read(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        me.beginRead(defines, repeats);
+        return me.readAll(count, defines, repeats, result);
+    }
+
+    ## Select: `selected` of the rows are wanted.
+    pub safe func select(count: int, defines: int, repeats: int, result: Vector, sel: SelectionVector, selected: int) {
+        let me = this;
+        if (not me.supportsDirectSelect() or selected >= count) {
+            me.read(count, defines, repeats, result);
+            return;
+        }
+        # DirectSelect
+        me.beginRead(defines, repeats);
+        let now = me.rowsReady(count, None);
+        # only if all rows are read at once
+        if (now == count and me.encoding == ENCODING_PLAIN) {
+            let allValid = me.readLevels(now, defines, repeats, 0);
+            me.plainSelect(me.block, if (allValid) { 0 } else { defines }, now, result, sel, selected);
+            me.pageRows = me.pageRows - now;
+            me.finishRead(count);
+            return;
+        }
+        me.readAll(count, defines, repeats, result);
+    }
+
+    ## Filter: of `selected` rows; gives how many are left, which are in `sel` then.
+    pub safe func filter(count: int, defines: int, repeats: int, result: Vector, filter: ParquetScanFilter,
+        sel: SelectionVector, selected: int, isFirst: bool): int {
+        let me = this;
+        if (not me.supportsDirectFilter() or not isFirst) {
+            me.select(count, defines, repeats, result, sel, selected);
+            return filterRows(result, filter, count, sel, selected);
+        }
+        # DirectFilter
+        me.beginRead(defines, repeats);
+        let now = me.rowsReady(count, Some(filter));
+        if (me.encoding == ENCODING_DICTIONARY and now == count and me.passes != None) {
+            var left = 0;
+            if (not me.isFilteredOut) {
+                let allValid = me.readLevels(now, defines, repeats, 0);
+                left = me.filterDictionary(if (allValid) { 0 } else { defines }, now, result, sel);
+            }
+            me.pageRows = me.pageRows - now;
+            me.finishRead(count);
+            return left;
+        }
+        me.readAll(count, defines, repeats, result);
+        return filterRows(result, filter, count, sel, selected);
+    }
+
+    pub safe func skip(count: int) {
+        let me = this;
+        me.pendingSkips = me.pendingSkips + count;
+    }
+
+    ## ApplyPendingSkips
+    pub safe func applyPendingSkips(defines: int, repeats: int) {
+        let me = this;
+        if (me.pendingSkips == 0) {
+            return;
+        }
+        let count = me.pendingSkips;
+        me.pendingSkips = 0;
+        let levels = ByteBuffer();
+        levels.allocate(2 * STANDARD_VECTOR_SIZE);
+        fillMemory(levels.at, 0, 2 * STANDARD_VECTOR_SIZE);
+        let skipDefines = if (me.hasDefines()) { levels.at } else { defines };
+        let skipRepeats = if (me.hasRepeats()) { levels.at + STANDARD_VECTOR_SIZE } else { repeats };
+        me.beginRead(0, 0);
+        var left = count;
+        while (left > 0) {
+            let now = me.rowsReady(left, None);
+            if (not me.isFilteredOut) {
+                let allValid = me.readLevels(now, skipDefines, skipRepeats, 0);
+                me.skipEncoded(if (allValid) { 0 } else { skipDefines }, now);
+            }
+            me.pageRows = me.pageRows - now;
+            left = left - now;
+        }
+        me.finishRead(count);
+    }
+}
+
+## The least of the offsets of a column.
+pub func firstOffset(chunk: ParquetColumnMetaData): int {
+    var out = chunk.dataPageOffset;
+    if (chunk.hasDictionaryPageOffset and chunk.dictionaryPageOffset < out) {
+        out = chunk.dictionaryPageOffset;
+    }
+    return if (chunk.hasIndexPageOffset and chunk.indexPageOffset < out) { chunk.indexPageOffset } else { out };
+}
+
+## ApplyFilter
+pub safe func filterRows(values: Vector, filter: ParquetScanFilter, count: int, sel: SelectionVector,
+    selected: int): int {
+    let data = values.toUnifiedFormat(count);
+    return filterSelection(sel, values, data, filter.filter, filter.state, count, selected);
+}
+
+## DictionarySupportsFilter: only filters that remove NULL can be put to the dictionary.
+func dictionarySupports(filter: TableFilter, state: TableFilterState, valueType: LogicalType): bool {
+    let kind = filter.filterType;
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_AND or kind == TABLE_FILTER_TYPE_CONJUNCTION_OR) {
+        let conjunction: ConjunctionFilter = filter as ConjunctionFilter;
+        let states: ConjunctionFilterState = state as ConjunctionFilterState;
+        for (i in 0..conjunction.children.length()) {
+            let child = conjunction.children[i];
+            let childState = states.children[i];
+            if (not dictionarySupports(child, childState, valueType)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (kind == TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        let own: ExpressionFilterState = state as ExpressionFilterState;
+        return not passesNull(valueType, own);
+    }
+    return kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON or kind == TABLE_FILTER_TYPE_IS_NOT_NULL;
+}

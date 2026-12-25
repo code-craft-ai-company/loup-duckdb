@@ -1,0 +1,332 @@
+@mode(host.dual)
+
+# Makes the columns of a file out of its schema, which is a tree written as a list.
+# Upstream: ParseSchemaRecursive, ParseSchema, ParseColumnDefinition, IsGeometryType and IsVariantType of
+# extension/parquet/parquet_reader.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.coordinate_systems import (tryIdentifyCrs);
+from common.enum_util import (LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (BinderException, InvalidInputException, IOException, NotImplementedException);
+from common.multi_file.multi_file_data import (MultiFileColumnDefinition, ORDINAL_FIELD_ID);
+from common.string_util import (ciEquals, lower);
+from common.types.logical_type import (listType, LogicalType, mapType, nestedChildType, structType, variantType);
+from common.types.value import (integerValue, Value);
+from extension.parquet.format.parquet_types import (PARQUET_CONVERTED_LIST, PARQUET_CONVERTED_MAP,
+    PARQUET_CONVERTED_MAP_KEY_VALUE, PARQUET_TYPE_BYTE_ARRAY, ParquetSchemaElement);
+from extension.parquet.parquet_column_schema import (PARQUET_SCHEMA_COLUMN, PARQUET_SCHEMA_FILE_ROW_NUMBER,
+    PARQUET_SCHEMA_GEOMETRY, PARQUET_SCHEMA_VARIANT, ParquetColumnSchema, schemaOfChildren, schemaOfElement,
+    schemaOfRowNumber);
+from extension.parquet.parquet_file import (ParquetFile);
+
+# FieldRepetitionType
+const REPEATED: int = 2;
+const REQUIRED: int = 0;
+
+## The coordinate system of a geometry; what is not a geometry has none.
+class GeometryMark {
+    pub let isGeometry: bool;
+    pub let crs: string;
+
+    pub func constructor(isGeometry: bool, crs: string = "") {
+        this.isGeometry = isGeometry;
+        this.crs = crs;
+    }
+}
+
+## IsVariantType: the way in which another writer marks a VARIANT, by the names of two columns.
+func looksLikeVariant(children: list[ParquetColumnSchema]): bool {
+    if (children.length() < 2) {
+        return false;
+    }
+    let first = children[0];
+    let second = children[1];
+    if (first.name != "metadata" and second.name != "metadata" or first.name != "value" and second.name != "value"
+        or first.parquetType != PARQUET_TYPE_BYTE_ARRAY or second.parquetType != PARQUET_TYPE_BYTE_ARRAY) {
+        return false;
+    }
+    if (children.length() == 3) {
+        if (children[2].name != "typed_value") {
+            return false;
+        }
+        throw NotImplementedException("Shredded Variants are not supported yet");
+    }
+    return children.length() == 2;
+}
+
+func isConvertedTo(element: ParquetSchemaElement, converted: int): bool {
+    return element.hasConvertedType and element.convertedType == converted;
+}
+
+## Appends _1, _2 to names that are there already.
+func renameDuplicates(children: list[ParquetColumnSchema]) {
+    var counts: dict[string, int] = {};
+    for (child in children) {
+        var name = child.name;
+        while (counts.containsKey(lower(name))) {
+            let key = lower(name);
+            let count = counts[key] + 1;
+            counts[key] = count;
+            name = name + "_" + count.to_string();
+        }
+        child.setName(name);
+        counts[lower(name)] = 0;
+    }
+}
+
+class SchemaParser {
+    let context: ClientContextBase;
+    let file: ParquetFile;
+    let elements: list[ParquetSchemaElement];
+    var next: int = 0;
+    pub var nextColumn: int = 0;
+
+    pub func constructor(context: ClientContextBase, file: ParquetFile) {
+        this.context = context;
+        this.file = file;
+        this.elements = file.metadata().schema;
+    }
+
+    func fails(message: string): InvalidInputException {
+        return InvalidInputException("Failed to read Parquet file \"" + this.file.path + "\": " + message);
+    }
+
+    ## IsGeometryType
+    func geometryMark(element: ParquetSchemaElement, depth: int): GeometryMark {
+        if (not element.hasKind or element.kind != PARQUET_TYPE_BYTE_ARRAY) {
+            return GeometryMark(false);
+        }
+        match (element.logicalType) {
+            Some(logical) => {
+                match (logical.geometry) {
+                    Some(own) => { return GeometryMark(true, own.crs); }
+                    None => {}
+                }
+                match (logical.geography) {
+                    Some(own) => { return GeometryMark(true, own.crs); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        # GeoParquet knows columns of the first level only
+        if (depth != 1) {
+            return GeometryMark(false);
+        }
+        return match (this.file.footer.geo) {
+            Some(geo) => {
+                match (geo.columnNamed(element.name)) {
+                    Some(column) => { GeometryMark(true, column.projjson) }
+                    None => { GeometryMark(false) }
+                }
+            }
+            None => { GeometryMark(false) }
+        };
+    }
+
+    safe func leaf(element: ParquetSchemaElement, maxDefine: int, maxRepeat: int, index: int): ParquetColumnSchema {
+        let me = this;
+        let column = me.nextColumn;
+        me.nextColumn = column + 1;
+        return schemaOfElement(element, maxDefine, maxRepeat, index, column, me.file.options);
+    }
+
+    safe func geometry(element: ParquetSchemaElement, crs: string, maxDefine: int, maxRepeat: int, index: int):
+        ParquetColumnSchema {
+        let me = this;
+        let column = me.nextColumn;
+        let bytes = me.leaf(element, maxDefine, maxRepeat, index);
+        let known = tryIdentifyCrs(me.context, crs);
+        let target = match (known) {
+            Some(own) => { LogicalType(LOGICAL_TYPE_ID_GEOMETRY, Some(own)) }
+            None => { LogicalType(LOGICAL_TYPE_ID_GEOMETRY) }
+        };
+        return schemaOfChildren(element.name, target, maxDefine, maxRepeat, index, column, [bytes],
+            PARQUET_SCHEMA_GEOMETRY);
+    }
+
+    ## Whether an element is the entry of the MAP in front of it.
+    func isMapEntry(element: ParquetSchemaElement, index: int): bool {
+        if (isConvertedTo(element, PARQUET_CONVERTED_MAP_KEY_VALUE)) {
+            return true;
+        }
+        if (index == 0) {
+            return false;
+        }
+        let parent = this.elements[index - 1];
+        return isConvertedTo(parent, PARQUET_CONVERTED_MAP) and parent.hasNumChildren and parent.numChildren == 1;
+    }
+
+    func mapOf(element: ParquetSchemaElement, children: list[ParquetColumnSchema], isRepeated: bool, maxDefine: int,
+        maxRepeat: int, index: int): ParquetColumnSchema {
+        if (children.length() != 2) {
+            throw IOException("MAP_KEY_VALUE requires two children");
+        }
+        if (not isRepeated) {
+            throw IOException("MAP_KEY_VALUE needs to be repeated");
+        }
+        let whole = mapType(children[0].valueType, children[1].valueType);
+        let entry = schemaOfChildren(element.name, nestedChildType(whole, 0), maxDefine - 1, maxRepeat - 1, index,
+            this.nextColumn, children);
+        return schemaOfChildren(element.name, whole, maxDefine, maxRepeat, index, this.nextColumn, [entry]);
+    }
+
+    func groupOf(element: ParquetSchemaElement, children: list[ParquetColumnSchema], isRepeated: bool, maxDefine: int,
+        maxRepeat: int, index: int): ParquetColumnSchema {
+        let isListOrMap = isConvertedTo(element, PARQUET_CONVERTED_LIST)
+            or isConvertedTo(element, PARQUET_CONVERTED_MAP);
+        if (children.length() > 1 or not isListOrMap and not isRepeated) {
+            var isVariant = match (element.logicalType) { Some(own) => own.variant != None, None => false };
+            if (not isVariant and this.file.options.variantLegacyEncoding) {
+                isVariant = looksLikeVariant(children);
+            }
+            if (isVariant) {
+                return schemaOfChildren(element.name, variantType(), maxDefine, maxRepeat, index, this.nextColumn,
+                    children, PARQUET_SCHEMA_VARIANT);
+            }
+            var names: list[string] = [];
+            var types: list[LogicalType] = [];
+            for (child in children) {
+                names.push(child.name);
+                types.push(child.valueType);
+            }
+            return schemaOfChildren(element.name, structType(names, types), maxDefine, maxRepeat, index,
+                this.nextColumn, children, PARQUET_SCHEMA_COLUMN);
+        }
+        if (children.length() == 0) {
+            throw this.fails("schema element has no children");
+        }
+        # a struct of one field is that field
+        let only = children[0];
+        only.setName(element.name);
+        return only;
+    }
+
+    func listOf(element: ParquetSchemaElement, inner: ParquetColumnSchema, maxDefine: int, maxRepeat: int,
+        index: int): ParquetColumnSchema {
+        return schemaOfChildren(element.name, listType(inner.valueType), maxDefine, maxRepeat, index, this.nextColumn,
+            [inner]);
+    }
+
+    safe func inner(element: ParquetSchemaElement, depth: int, maxDefine: int, maxRepeat: int, index: int,
+        isRepeated: bool): ParquetColumnSchema {
+        let me = this;
+        if (element.hasNumChildren and element.numChildren < 0) {
+            throw me.fails("schema element has negative number of children");
+        }
+        var children: list[ParquetColumnSchema] = [];
+        for (_i in 0..(if (element.hasNumChildren) { element.numChildren } else { 0 })) {
+            me.next = me.next + 1;
+            let child = me.parse(depth + 1, maxDefine, maxRepeat);
+            children.push(child);
+        }
+        renameDuplicates(children);
+        if (me.isMapEntry(element, index)) {
+            return me.mapOf(element, children, isRepeated, maxDefine, maxRepeat, index);
+        }
+        var out: ParquetColumnSchema = me.groupOf(element, children, isRepeated, maxDefine, maxRepeat, index);
+        if (isRepeated) {
+            out = me.listOf(element, out, maxDefine, maxRepeat, index);
+        }
+        out.setParentSchemaIndex(index);
+        return out;
+    }
+
+    ## ParseSchemaRecursive, for the element `next`.
+    pub safe func parse(depth: int, outerDefine: int, outerRepeat: int): ParquetColumnSchema {
+        let me = this;
+        let index = me.next;
+        if (index >= me.elements.length()) {
+            throw InvalidInputException("Malformed Parquet schema in file \"" + me.file.path
+                + "\": invalid schema index " + index.to_string());
+        }
+        let element = me.elements[index];
+        let repetition = if (element.hasRepetitionType and index > 0) { element.repetitionType } else { REQUIRED };
+        let maxDefine = if (repetition != REQUIRED) { outerDefine + 1 } else { outerDefine };
+        let maxRepeat = if (repetition == REPEATED) { outerRepeat + 1 } else { outerRepeat };
+        let mark = me.geometryMark(element, depth);
+        if (mark.isGeometry) {
+            return me.geometry(element, mark.crs, maxDefine, maxRepeat, index);
+        }
+        # groups have no type, but there are files in which they have one
+        if (not element.hasKind or element.hasNumChildren and element.numChildren > 0) {
+            return me.inner(element, depth, maxDefine, maxRepeat, index, repetition == REPEATED);
+        }
+        let out = me.leaf(element, maxDefine, maxRepeat, index);
+        if (element.repetitionType == REPEATED) {
+            return me.listOf(element, out, maxDefine, maxRepeat, index);
+        }
+        return out;
+    }
+}
+
+## InitializeSchema and ParseSchema: the whole file as one column, a STRUCT.
+pub safe func parseParquetSchema(context: ClientContextBase, file: ParquetFile): ParquetColumnSchema {
+    let metadata = file.metadata();
+    match (metadata.encryptionAlgorithm) {
+        Some(algorithm) => {
+            if (algorithm.aesGcmCtrV1 != None) {
+                throw InvalidInputException("File '" + file.path
+                    + "' is encrypted with AES_GCM_CTR_V1, but only AES_GCM_V1 is supported");
+            }
+        }
+        None => {}
+    }
+    if (metadata.schema.length() < 2) {
+        throw InvalidInputException("Failed to read Parquet file '" + file.path
+            + "': Need at least one non-root column in the file");
+    }
+    let start = "Failed to read Parquet file \"" + file.path + "\": ";
+    if (metadata.schema[0].numChildren == 0) {
+        throw IOException(start + "root schema element has no children");
+    }
+    let parser = SchemaParser(context, file);
+    let root = parser.parse(0, 0, 0);
+    if (root.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw InvalidInputException(start + "Root element of Parquet file must be a struct");
+    }
+    if (metadata.rowGroups.length() > 0 and parser.nextColumn != metadata.rowGroups[0].columns.length()) {
+        throw InvalidInputException(start + "row group does not have enough columns");
+    }
+    if (file.options.fileRowNumber) {
+        for (column in root.children) {
+            if (ciEquals(column.name, "file_row_number")) {
+                throw BinderException(start + "Using file_row_number option on file with column named "
+                    + "file_row_number is not supported");
+            }
+        }
+        root.addChild(schemaOfRowNumber());
+    }
+    return root;
+}
+
+## ParseColumnDefinition
+pub func definitionOfSchema(elements: list[ParquetSchemaElement], schema: ParquetColumnSchema):
+    MultiFileColumnDefinition {
+    if (schema.schemaType == PARQUET_SCHEMA_FILE_ROW_NUMBER) {
+        let out = MultiFileColumnDefinition(schema.name, schema.valueType);
+        out.setIdentifier(integerIdentifier(ORDINAL_FIELD_ID));
+        return out;
+    }
+    var children: list[MultiFileColumnDefinition] = [];
+    # that a geometry is made of bytes concerns only its reader
+    if (schema.schemaType != PARQUET_SCHEMA_GEOMETRY) {
+        for (child in schema.children) {
+            let made = definitionOfSchema(elements, child);
+            children.push(made);
+        }
+    }
+    let out = MultiFileColumnDefinition(schema.name, schema.valueType, children);
+    let element = elements[schema.schemaIndex];
+    if (element.hasFieldId) {
+        out.setIdentifier(integerIdentifier(element.fieldId));
+    } else if (schema.parentSchemaIndex >= 0) {
+        let parent = elements[schema.parentSchemaIndex];
+        if (parent.hasFieldId) {
+            out.setIdentifier(integerIdentifier(parent.fieldId));
+        }
+    }
+    return out;
+}
+
+func integerIdentifier(number: int): Value { return integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), number); }

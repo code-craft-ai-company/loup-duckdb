@@ -1,0 +1,182 @@
+@mode(host.dual)
+
+# Reads the footer of a file, and keeps it for later scans when the setting parquet_metadata_cache is on.
+# Upstream: LoadMetadata, ParseParquetFooter, ShouldAndCanPrefetch and the constructor of ParquetReader in
+# extension/parquet/parquet_reader.cpp; IsValid(OpenFileInfo) of extension/parquet/parquet_file_metadata_cache.cpp.
+# Not ported here yet: encrypted footers (E33).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (defaultAllocator);
+from common.engine_enums import (CACHE_VALIDATION_MODE_NO_VALIDATION, CACHE_VALIDATION_MODE_VALIDATE_REMOTE);
+from common.exception import (InvalidInputException);
+from common.file_open_flags import (FILE_FLAGS_READ, FileOpenFlags);
+from common.file_system import (FileHandle, isRemoteFile);
+from common.numeric import (nextPowerOfTwo);
+from common.open_file_info import (OpenFileInfo);
+from extension.parquet.file_transport import (ParquetTransport);
+from extension.parquet.format.parquet_types import (ParquetFileMetaData);
+from extension.parquet.parquet_file import (ParquetFooter);
+from extension.parquet.parquet_geometry import (readGeoParquetMetadata);
+from extension.parquet.parquet_options import (settingIsOn);
+from os.memory import (load32);
+from storage.external_file_cache_util import (cacheValidationMode, isSameFile, mustValidate);
+
+# as words in memory
+const MAGIC_PLAIN: int = 827474256;
+const MAGIC_ENCRYPTED: int = 1163018576;
+
+## The length of the footer, and the magic bytes.
+const TAIL_SIZE: int = 8;
+const LEAST_FILE_SIZE: int = 12;
+## The footer is taken to be a thousandth of the file.
+const FOOTER_RATIO: int = 1000;
+const LEAST_PREFETCH: int = 16384;
+const MOST_PREFETCH: int = 262144;
+
+# ParquetCacheValidity
+pub const PARQUET_CACHE_VALID: int = 0;
+pub const PARQUET_CACHE_INVALID: int = 1;
+pub const PARQUET_CACHE_UNKNOWN: int = 2;
+
+## ShouldAndCanPrefetch
+pub func prefetchesParquet(context: ClientContextBase, handle: FileHandle): bool {
+    if (handle.onDiskFile() and not settingIsOn(context, "prefetch_all_parquet_files")) {
+        return false;
+    }
+    return handle.canSeek() and not settingIsOn(context, "disable_parquet_prefetching");
+}
+
+pub func openParquetFile(context: ClientContextBase, file: OpenFileInfo): FileHandle {
+    return context.fileSystem().openFile(file.path, FileOpenFlags(FILE_FLAGS_READ), context.fileOpener());
+}
+
+## ParseParquetFooter: the length of the footer, from the last eight bytes of the file.
+func footerLength(tail: int, path: string, fileSize: int): int {
+    let magic = load32(tail + 4);
+    if (magic == MAGIC_ENCRYPTED) {
+        throw InvalidInputException("File '" + path + "' is encrypted, but 'encryption_config' was not set");
+    }
+    if (magic != MAGIC_PLAIN) {
+        throw InvalidInputException("No magic bytes found at end of file '" + path + "'");
+    }
+    let length = load32(tail);
+    if (length == 0 or fileSize < LEAST_FILE_SIZE + length) {
+        throw InvalidInputException("Footer length error in file '" + path + "'");
+    }
+    return length;
+}
+
+## Goes to the footer and gives its length. `known`: what the opener of the file says of the length, -1 when nothing.
+func findFooter(context: ClientContextBase, handle: FileHandle, transport: ParquetTransport, known: int): int {
+    let path = handle.path;
+    let fileSize = transport.size;
+    let tail = defaultAllocator().newData(TAIL_SIZE);
+    if (known >= 0) {
+        if (known == 0 or fileSize < LEAST_FILE_SIZE + known) {
+            throw InvalidInputException("Invalid footer length provided for file '" + path + "'");
+        }
+        let begin = fileSize - known - TAIL_SIZE;
+        transport.prefetch(begin, known + TAIL_SIZE);
+        transport.setLocation(fileSize - TAIL_SIZE);
+        transport.read(tail.address, TAIL_SIZE);
+        if (footerLength(tail.address, path, fileSize) != known) {
+            throw InvalidInputException(
+                "Parquet footer length stored in file is not equal to footer length provided");
+        }
+        transport.setLocation(begin);
+        return known;
+    }
+    var ahead = TAIL_SIZE;
+    if (prefetchesParquet(context, handle)) {
+        let share = fileSize / FOOTER_RATIO;
+        let wanted = nextPowerOfTwo(if (share < LEAST_PREFETCH) { LEAST_PREFETCH } else if (share > MOST_PREFETCH) {
+            MOST_PREFETCH
+        } else {
+            share
+        });
+        ahead = if (wanted < fileSize) { wanted } else { fileSize };
+    }
+    transport.prefetch(fileSize - ahead, ahead);
+    transport.setLocation(fileSize - TAIL_SIZE);
+    transport.read(tail.address, TAIL_SIZE);
+    let length = footerLength(tail.address, path, fileSize);
+    let begin = fileSize - length - TAIL_SIZE;
+    transport.setLocation(begin);
+    if (length > ahead - TAIL_SIZE) {
+        transport.prefetch(begin, length);
+    }
+    return length;
+}
+
+func modifiedTime(handle: FileHandle): int { return handle.fileSystem.getLastModifiedTime(handle); }
+func versionTag(handle: FileHandle): string { return handle.fileSystem.getVersionTag(handle); }
+
+## LoadMetadata
+func loadFooter(context: ClientContextBase, handle: FileHandle, file: OpenFileInfo): ParquetFooter {
+    let path = handle.path;
+    if (handle.getFileSize() < LEAST_FILE_SIZE) {
+        throw InvalidInputException("File '" + path + "' too small to be a Parquet file");
+    }
+    let transport = ParquetTransport(handle, false);
+    let known = match (file.options.get("footer_size")) { Some(value) => value.number, None => -1 };
+    let length = findFooter(context, handle, transport, known);
+    let metadata = ParquetFileMetaData();
+    metadata.read(transport.structReader());
+    if (metadata.numRows < 0) {
+        throw InvalidInputException("Failed to read Parquet file \"" + path + "\": has negative number of rows");
+    }
+    let geo = readGeoParquetMetadata(context, metadata);
+    return ParquetFooter(metadata, geo, length, modifiedTime(handle), versionTag(handle), mustValidate(context, file));
+}
+
+func cacheKey(path: string): string { return "parquet_metadata-" + path; }
+
+## MetadataCacheEnabled
+pub func cachesFooters(context: ClientContextBase): bool { return settingIsOn(context, "parquet_metadata_cache"); }
+
+## GetMetadataCacheEntry
+pub func cachedFooter(context: ClientContextBase, path: string): ParquetFooter? {
+    return match (context.objectCache().get(cacheKey(path))) {
+        Some(entry) => { Some(entry as ParquetFooter) }
+        None => { None }
+    };
+}
+
+## The footer of an open file.
+pub func footerOf(context: ClientContextBase, handle: FileHandle, file: OpenFileInfo): ParquetFooter {
+    if (not cachesFooters(context)) {
+        return loadFooter(context, handle, file);
+    }
+    let known = cachedFooter(context, file.path);
+    match (known) {
+        Some(footer) => {
+            if (footer.isOf(modifiedTime(handle), versionTag(handle))) {
+                return footer;
+            }
+        }
+        None => {}
+    }
+    let made = loadFooter(context, handle, file);
+    context.objectCache().put(cacheKey(file.path), made);
+    return made;
+}
+
+## IsValid, with nothing but what a listing said of the file: PARQUET_CACHE_...
+pub func footerValidity(context: ClientContextBase, footer: ParquetFooter, file: OpenFileInfo): int {
+    let how = cacheValidationMode(context, file);
+    if (how == CACHE_VALIDATION_MODE_NO_VALIDATION
+        or how == CACHE_VALIDATION_MODE_VALIDATE_REMOTE and not isRemoteFile(file.path)) {
+        return PARQUET_CACHE_VALID;
+    }
+    match (file.options.get("last_modified")) {
+        Some(modified) => {
+            let tag = match (file.options.get("etag")) { Some(own) => own.text, None => "" };
+            return if (isSameFile(footer.versionTag, footer.lastModified, tag, modified.number)) {
+                PARQUET_CACHE_VALID
+            } else {
+                PARQUET_CACHE_INVALID
+            };
+        }
+        None => { return PARQUET_CACHE_UNKNOWN; }
+    }
+}

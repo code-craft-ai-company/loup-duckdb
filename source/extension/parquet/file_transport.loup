@@ -1,0 +1,213 @@
+@mode(host.dual)
+
+# Reads the parts of a Parquet file, and reads ahead where that is told.
+# Upstream: extension/parquet/include/thrift_tools.hpp.
+#
+# What was read ahead belongs to the transport of one scan: there is no cache of file contents that scans share
+# (storage/caching_file_system.cpp).
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.exception import (DuckDBException);
+from common.file_system import (FileHandle);
+from lib.thrift.compact_protocol import (ThriftReader, ThriftSource, ThriftWindow);
+from os.memory import (copyMemory);
+
+## ALLOW_GAP: parts that are nearer to each other are read together.
+const GAP: int = 16384;
+const FALLBACK_SIZE: int = 1000000;
+## How much of a header is read at once when nothing was read ahead.
+const HEADER_SIZE: int = 256;
+const WINDOW_SIZE: int = 4096;
+
+## ReadHead
+class ReadHead {
+    pub var location: int;
+    pub var size: int;
+    pub var data: AllocatedData? = None;
+
+    pub func constructor(location: int, size: int) {
+        this.location = location;
+        this.size = size;
+    }
+
+    pub func end(): int { return this.location + this.size; }
+    pub func address(): int { return match (this.data) { Some(own) => own.address, None => 0 }; }
+
+    pub safe func cover(location: int, end: int) {
+        let me = this;
+        let last = if (end > me.end()) { end } else { me.end() };
+        me.location = if (location < me.location) { location } else { me.location };
+        me.size = last - me.location;
+    }
+
+    pub safe func load(file: FileHandle) {
+        let me = this;
+        let data = defaultAllocator().newData(me.size);
+        file.readAt(data.address, me.size, me.location);
+        me.data = Some(data);
+    }
+}
+
+## ThriftFileTransport
+pub class ParquetTransport {
+    let file: FileHandle;
+    ## Where to read next.
+    pub var location: int = 0;
+    pub let size: int;
+    let readsAhead: bool;
+    ## The last one that was registered is found first.
+    var heads: list[ReadHead] = [];
+    ## How many of them, from the first, are not merged with anymore.
+    var fixed: int = 0;
+
+    pub func constructor(file: FileHandle, readsAhead: bool) {
+        this.file = file;
+        this.size = file.getFileSize();
+        this.readsAhead = readsAhead;
+    }
+
+    pub safe func setLocation(location: int) { let me = this; me.location = location; }
+    pub safe func skip(count: int) { let me = this; me.location = me.location + count; }
+    pub func hasPrefetch(): bool { return this.heads.length() > 0; }
+
+    ## GetReadHead
+    func headAt(location: int): ReadHead? {
+        var i = this.heads.length() - 1;
+        while (i >= 0) {
+            let head = this.heads[i];
+            if (location >= head.location and location < head.end()) {
+                return Some(head);
+            }
+            i = i - 1;
+        }
+        return None;
+    }
+
+    ## Whether there is something ahead that covers this place.
+    pub func isRegistered(location: int): bool { return this.headAt(location) != None; }
+
+    ## RegisterPrefetch, AddReadHead
+    pub safe func registerPrefetch(location: int, size: int, canMerge: bool = true) {
+        let me = this;
+        let end = location + size;
+        if (canMerge) {
+            for (i in me.fixed..me.heads.length()) {
+                let head = me.heads[i];
+                if (location <= head.end() + GAP and head.location <= end + GAP) {
+                    head.cover(location, end);
+                    return;
+                }
+            }
+        }
+        if (end > me.size) {
+            throw DuckDBException("Prefetch registered for bytes outside file: " + me.file.path
+                + ", attempted range: [" + location.to_string() + ", " + end.to_string() + "), file size: "
+                + me.size.to_string());
+        }
+        let made = ReadHead(location, size);
+        me.heads.push(made);
+    }
+
+    ## FinalizeRegistration
+    pub safe func finalizeRegistration() { let me = this; me.fixed = me.heads.length(); }
+
+    ## PrefetchRegistered
+    pub safe func prefetchRegistered() {
+        let me = this;
+        for (head in me.heads) {
+            if (head.end() > me.size) {
+                throw DuckDBException("Prefetch registered requested for bytes outside file");
+            }
+            head.load(me.file);
+        }
+    }
+
+    ## Prefetch
+    pub safe func prefetch(location: int, size: int) {
+        let me = this;
+        me.registerPrefetch(location, size, false);
+        me.finalizeRegistration();
+        me.prefetchRegistered();
+    }
+
+    pub safe func clearPrefetch() {
+        let me = this;
+        me.heads = [];
+        me.fixed = 0;
+    }
+
+    func copyOf(head: ReadHead, target: int, size: int) {
+        copyMemory(target, head.address() + this.location - head.location, size);
+    }
+
+    pub safe func read(target: int, size: int) {
+        let me = this;
+        let found = me.headAt(me.location);
+        var isDone = false;
+        match (found) {
+            Some(head) => {
+                if (me.location + size <= head.end()) {
+                    if (head.data == None) {
+                        head.load(me.file);
+                    }
+                    me.copyOf(head, target, size);
+                    isDone = true;
+                }
+            }
+            None => {}
+        }
+        if (not isDone and me.readsAhead and size < FALLBACK_SIZE and size > 0) {
+            let left = me.size - me.location;
+            me.prefetch(me.location, if (left < FALLBACK_SIZE) { left } else { FALLBACK_SIZE });
+            let ahead = me.headAt(me.location);
+            match (ahead) {
+                Some(head) => { me.copyOf(head, target, size); isDone = true; }
+                None => {}
+            }
+        }
+        if (not isDone) {
+            me.file.readAt(target, size, me.location);
+        }
+        me.location = me.location + size;
+    }
+
+    ## A reader of the struct at the location, to which `passStruct` goes behind it afterwards.
+    pub func structReader(): ThriftReader { return ThriftReader(0, 0, Some(TransportSource(this, this.location))); }
+
+    pub safe func passStruct(reader: ThriftReader, begin: int) {
+        let me = this;
+        me.location = begin + reader.position();
+    }
+}
+
+## The bytes of the file from a place on.
+class TransportSource : ThriftSource {
+    let transport: ParquetTransport;
+    var next: int;
+    let data: AllocatedData;
+
+    pub func constructor(transport: ParquetTransport, begin: int) {
+        super();
+        this.transport = transport;
+        this.next = begin;
+        this.data = defaultAllocator().newData(WINDOW_SIZE);
+    }
+
+    pub override safe func nextWindow(): ThriftWindow {
+        let me = this;
+        let left = me.transport.size - me.next;
+        # most headers end within the first part
+        let most = if (me.next == me.transport.location) { HEADER_SIZE } else { WINDOW_SIZE };
+        let n = if (left < most) { left } else { most };
+        if (n <= 0) {
+            return ThriftWindow(address = 0, size = 0);
+        }
+        let from_ = me.next;
+        let before = me.transport.location;
+        me.transport.setLocation(from_);
+        me.transport.read(me.data.address, n);
+        me.transport.setLocation(before);
+        me.next = from_ + n;
+        return ThriftWindow(address = me.data.address, size = n);
+    }
+}

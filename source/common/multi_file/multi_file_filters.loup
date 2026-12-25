@@ -1,0 +1,331 @@
+@mode(host.dual)
+
+# The filters of a scan in one of its files: on values that hold for the whole file they are decided at once, and the
+# others are made to fit the columns of the file.
+# Upstream: EvaluateConstantFilters, TryCastTableFilter and CreateFilters of
+# src/common/multi_file/multi_file_column_mapper.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (TABLE_FILTER_TYPE_BLOOM_FILTER, TABLE_FILTER_TYPE_CONJUNCTION_AND,
+    TABLE_FILTER_TYPE_CONJUNCTION_OR, TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_DYNAMIC_FILTER,
+    TABLE_FILTER_TYPE_EXPRESSION_FILTER, TABLE_FILTER_TYPE_IN_FILTER, TABLE_FILTER_TYPE_IS_NOT_NULL,
+    TABLE_FILTER_TYPE_IS_NULL, TABLE_FILTER_TYPE_OPTIONAL_FILTER, TABLE_FILTER_TYPE_STRUCT_EXTRACT,
+    tableFilterTypeToChars);
+from common.enum_util import (EXPRESSION_CLASS_BOUND_REF, EXPRESSION_TYPE_VALUE_CONSTANT, LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (InternalException, NotImplementedException);
+from common.multi_file.multi_file_states import (MultiFileReaderData);
+from common.string_util import (ciEquals);
+from common.types.logical_type import (LogicalType, structInfo);
+from common.types.value import (Value);
+from function.cast.value_cast import (tryCastValue);
+from optimizer.statistics.expression.propagate_cast import (canPropagateCast);
+from planner.expression import (Expression);
+from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.expression_iterator import (changeExpressionClass, ExpressionChange);
+from planner.filter.bloom_filter import (BloomTableFilter);
+from planner.filter.conjunction_filter import (ConjunctionFilter);
+from planner.filter.constant_filter import (ConstantFilter);
+from planner.filter.dynamic_filter import (DynamicFilter);
+from planner.filter.in_filter import (InFilter);
+from planner.filter.optional_filter import (OptionalFilter);
+from planner.filter.struct_filter import (StructFilter);
+from planner.table_filter import (TableFilter);
+from planner.table_filter_set import (TableFilterSet);
+from planner.table_filter_states import (ExpressionFilterState, tableFilterState);
+from storage.table.filter_selection import (passesValue);
+
+# FilterConversionType; CANNOT_CONVERT is for columns that the lakehouse extensions compute.
+pub const FILTER_COPIED: int = 0;
+pub const FILTER_BY_CAST: int = 1;
+
+## MultiFileIndexMapping: the number that a column has among those to read, or a field in the file.
+pub class FieldPlace {
+    pub let index: int;
+    var numbers: list[int] = [];
+    var fields: list[FieldPlace] = [];
+
+    pub func constructor(index: int) { this.index = index; }
+
+    pub safe func addField(number: int, place: FieldPlace) {
+        let me = this;
+        me.numbers.push(number);
+        me.fields.push(place);
+    }
+
+    pub func field(number: int): FieldPlace? {
+        for ((i, own) in this.numbers.enumerate()) {
+            if (own == number) {
+                return Some(this.fields[i]);
+            }
+        }
+        return None;
+    }
+}
+
+## MultiFileColumnMap: a column of the scan that the file has.
+pub class PlaceOfColumn {
+    ## Its number in the scan.
+    pub let column: int;
+    pub let place: FieldPlace;
+    pub let ownType: LogicalType;
+    pub let wantedType: LogicalType;
+    pub let how: int;
+
+    pub func constructor(column: int, place: FieldPlace, ownType: LogicalType, wantedType: LogicalType, how: int) {
+        this.column = column;
+        this.place = place;
+        this.ownType = ownType;
+        this.wantedType = wantedType;
+        this.how = how;
+    }
+}
+
+func passesField(context: ClientContextBase, filter: StructFilter, constant: Value): bool {
+    if (constant.isNull) {
+        return false;
+    }
+    if (constant.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw InternalException("Constant for this column is not of type struct, but used in a STRUCT_EXTRACT "
+            + "TableFilter");
+    }
+    let place = filter.childIndex;
+    if (place >= constant.children.length()) {
+        throw InternalException("STRUCT_EXTRACT looks for child_idx " + place.to_string() + ", but constant only has "
+            + constant.children.length().to_string() + " children");
+    }
+    let name = structInfo(constant.valueType).childNames[place];
+    if (not ciEquals(name, filter.childName)) {
+        throw InternalException("STRUCT_EXTRACT looks for a child with name '" + filter.childName + "' at index "
+            + place.to_string() + ", but constant has a field with '" + name + "' as the name for that index");
+    }
+    return passes(context, filter.child, constant.children[place]);
+}
+
+func passesConjunction(context: ClientContextBase, filter: ConjunctionFilter, constant: Value): bool {
+    let isAnd = filter.isAnd();
+    for (child in filter.children) {
+        if (passes(context, child, constant) != isAnd) {
+            return not isAnd;
+        }
+    }
+    return isAnd;
+}
+
+## EvaluateFilterAgainstConstant
+func passes(context: ClientContextBase, filter: TableFilter, constant: Value): bool {
+    let kind = filter.filterType;
+    if (kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+        let own: ConstantFilter = filter as ConstantFilter;
+        return not constant.isNull and own.compare(constant);
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NULL) {
+        return constant.isNull;
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NOT_NULL) {
+        return not constant.isNull;
+    }
+    if (kind == TABLE_FILTER_TYPE_IN_FILTER) {
+        let own: InFilter = filter as InFilter;
+        for (value in own.values) {
+            if (not constant.isNull and value.equals(constant)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_AND or kind == TABLE_FILTER_TYPE_CONJUNCTION_OR) {
+        return passesConjunction(context, filter as ConjunctionFilter, constant);
+    }
+    if (kind == TABLE_FILTER_TYPE_STRUCT_EXTRACT) {
+        return passesField(context, filter as StructFilter, constant);
+    }
+    if (kind == TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+        let own: OptionalFilter = filter as OptionalFilter;
+        return passes(context, own.child, constant);
+    }
+    if (kind == TABLE_FILTER_TYPE_DYNAMIC_FILTER) {
+        let own: DynamicFilter = filter as DynamicFilter;
+        let current: ConstantFilter? = match (own.filterData) { Some(data) => data.current(), None => None };
+        return match (current) {
+            Some(comparison) => { passes(context, comparison, constant) }
+            None => { true }
+        };
+    }
+    if (kind == TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        let state: ExpressionFilterState = tableFilterState(filter, Some(context)) as ExpressionFilterState;
+        return passesValue(constant, state);
+    }
+    if (kind == TABLE_FILTER_TYPE_BLOOM_FILTER) {
+        let own: BloomTableFilter = filter as BloomTableFilter;
+        return own.filterValue(constant);
+    }
+    throw NotImplementedException("Can't evaluate TableFilterType (" + tableFilterTypeToChars(kind)
+        + ") against a constant");
+}
+
+func castConjunction(filter: ConjunctionFilter, place: FieldPlace, target: LogicalType): TableFilter? {
+    let out = ConjunctionFilter(filter.filterType);
+    for (child in filter.children) {
+        match (castFilter(child, place, target)) {
+            Some(own) => { out.add(own); }
+            None => { return None; }
+        }
+    }
+    return Some(out);
+}
+
+func castFieldFilter(filter: StructFilter, place: FieldPlace, target: LogicalType): TableFilter? {
+    match (place.field(filter.childIndex)) {
+        Some(field) => {
+            let info = structInfo(target);
+            return match (castFilter(filter.child, field, info.childTypes[field.index])) {
+                Some(child) => { Some(StructFilter(field.index, info.childNames[field.index], child)) }
+                None => { None }
+            };
+        }
+        # it is the same in the whole file
+        None => { return None; }
+    }
+}
+
+func castInFilter(filter: InFilter, target: LogicalType): TableFilter? {
+    if (filter.values.length() > 0 and not canPropagateCast(filter.values[0].valueType, target)) {
+        return None;
+    }
+    var values: list[Value] = [];
+    for (value in filter.values) {
+        match (tryCastValue(value, target)) {
+            Some(own) => { values.push(own); }
+            None => { return None; }
+        }
+    }
+    return Some(InFilter(values));
+}
+
+func castConstantFilter(filter: ConstantFilter, target: LogicalType): TableFilter? {
+    if (not canPropagateCast(filter.constant.valueType, target)) {
+        return None;
+    }
+    return match (tryCastValue(filter.constant, target)) {
+        Some(value) => { Some(ConstantFilter(filter.comparison, value)) }
+        None => { None }
+    };
+}
+
+## TryCastTableFilter: the filter for the type that the file has; None when there is none that is the same.
+func castFilter(filter: TableFilter, place: FieldPlace, target: LogicalType): TableFilter? {
+    let kind = filter.filterType;
+    if (kind == TABLE_FILTER_TYPE_CONJUNCTION_AND or kind == TABLE_FILTER_TYPE_CONJUNCTION_OR) {
+        return castConjunction(filter as ConjunctionFilter, place, target);
+    }
+    if (kind == TABLE_FILTER_TYPE_STRUCT_EXTRACT) {
+        return castFieldFilter(filter as StructFilter, place, target);
+    }
+    if (kind == TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+        let own: OptionalFilter = filter as OptionalFilter;
+        return match (castFilter(own.child, place, target)) {
+            Some(child) => { Some(OptionalFilter(child)) }
+            None => { None }
+        };
+    }
+    if (kind == TABLE_FILTER_TYPE_DYNAMIC_FILTER) {
+        # what it is now
+        let own: DynamicFilter = filter as DynamicFilter;
+        let current: ConstantFilter? = match (own.filterData) { Some(data) => data.current(), None => None };
+        return match (current) {
+            Some(comparison) => { castFilter(comparison, place, target) }
+            None => { None }
+        };
+    }
+    if (kind == TABLE_FILTER_TYPE_IS_NULL or kind == TABLE_FILTER_TYPE_IS_NOT_NULL) {
+        return Some(filter.copy());
+    }
+    if (kind == TABLE_FILTER_TYPE_CONSTANT_COMPARISON) {
+        return castConstantFilter(filter as ConstantFilter, target);
+    }
+    if (kind == TABLE_FILTER_TYPE_IN_FILTER) {
+        return castInFilter(filter as InFilter, target);
+    }
+    if (kind == TABLE_FILTER_TYPE_EXPRESSION_FILTER) {
+        return None;
+    }
+    throw NotImplementedException("Can't convert TableFilterType (" + tableFilterTypeToChars(kind)
+        + ") from global to local indexes");
+}
+
+## SetIndexToZero
+class ToFirstColumn : ExpressionChange {
+    pub func constructor() { super(); }
+
+    pub override modifier func apply(expression: Expression): Expression {
+        let reference: BoundReferenceExpression = expression as BoundReferenceExpression;
+        safe {
+            reference.setIndex(0);
+        }
+        return reference;
+    }
+}
+
+func placeOfRead(places: list[PlaceOfColumn], column: int): PlaceOfColumn? {
+    for (place in places) {
+        if (place.column == column) {
+            return Some(place);
+        }
+    }
+    return None;
+}
+
+func constantOfColumn(data: MultiFileReaderData, column: int): Value {
+    let expression = data.expressions[column];
+    if (expression.exprType == EXPRESSION_TYPE_VALUE_CONSTANT) {
+        let constant: BoundConstantExpression = expression as BoundConstantExpression;
+        return constant.value;
+    }
+    return match (data.constantOf(column)) {
+        Some(value) => { value }
+        None => {
+            throw InternalException("Column '" + column.to_string() + "' is not present in the file, but no "
+                + "constant_map entry exists for it!");
+        }
+    };
+}
+
+## EvaluateConstantFilters and CreateFilters: gives the reader its filters; false when they leave no row of the file.
+pub func applyFilters(context: ClientContextBase, data: MultiFileReaderData, places: list[PlaceOfColumn],
+    filters: TableFilterSet): bool {
+    for (item in filters.filters) {
+        if (placeOfRead(places, item.column).is_none() and not passes(context, item.filter,
+            constantOfColumn(data, item.column))) {
+            return false;
+        }
+    }
+    let reader = data.reader!;
+    let out = TableFilterSet();
+    for (item in filters.filters) {
+        match (placeOfRead(places, item.column)) {
+            Some(own) => {
+                let place = own.place.index;
+                let fitting: TableFilter? = if (own.how == FILTER_COPIED) { Some(item.filter.copy()) } else {
+                    castFilter(item.filter, own.place, own.ownType)
+                };
+                match (fitting) {
+                    Some(filter) => { out.pushFilter(place, filter); }
+                    None => {
+                        # the reader computes the column first, and the filter stays as it is
+                        out.pushFilter(place, item.filter.copy());
+                        let expression = data.expressions[item.column];
+                        let ofFirst = changeExpressionClass(expression, EXPRESSION_CLASS_BOUND_REF, ToFirstColumn());
+                        reader.addExpression(reader.columnIds[place], ofFirst);
+                        data.setExpression(item.column, BoundReferenceExpression("", own.wantedType, place));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if (not out.isEmpty()) {
+        reader.setFilters(out);
+    }
+    return true;
+}

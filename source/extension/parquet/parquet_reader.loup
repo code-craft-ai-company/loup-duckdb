@@ -1,0 +1,591 @@
+@mode(host.dual)
+
+# Reads one Parquet file: a thread takes a row group and reads the chunks of its columns, first those with filters.
+# Upstream: extension/parquet/parquet_reader.cpp, extension/parquet/include/parquet_reader.hpp; the parts of
+# ParquetReader and ParquetUnionData that are in extension/parquet/parquet_multi_file_info.cpp. The footer is read in
+# parquet_footer_reader.loup, the schema in parquet_schema_parser.loup, and row groups are left out in
+# parquet_row_group_filter.loup.
+# Not ported here yet: encrypted files (E33), the log of row groups (E03), deleted rows (lakehouse extensions).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.column_index import (ColumnIndex);
+from common.engine_enums import (TABLE_FILTER_TYPE_OPTIONAL_FILTER);
+from common.exception import (InternalException, InvalidInputException, IOException, NotImplementedException);
+from common.file_system import (FileHandle);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseUnionData);
+from common.multi_file.multi_file_data import (COLUMN_IDENTIFIER_FILE_ROW_NUMBER, MultiFileColumnDefinition);
+from common.numeric import (INT64_MAX);
+from common.open_file_info import (OpenFileInfo);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.selection_vector import (SelectionVector);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.adaptive_filter import (AdaptiveFilter, filterOfScan);
+from extension.parquet.byte_buffer import (ByteBuffer);
+from extension.parquet.column_reader import (firstOffset, ParquetScanFilter);
+from extension.parquet.file_transport import (ParquetTransport);
+from extension.parquet.format.parquet_types import (ParquetRowGroup);
+from extension.parquet.parquet_column_schema import (PARQUET_SCHEMA_EXPRESSION, ParquetColumnSchema, schemaOfRowNumber,
+    schemaOverSchema);
+from extension.parquet.parquet_file import (ParquetFile, ParquetFooter);
+from extension.parquet.parquet_footer_reader import (footerOf, openParquetFile, prefetchesParquet);
+from extension.parquet.parquet_options import (ParquetOptions);
+from extension.parquet.parquet_row_group_filter import (excludesRowGroup);
+from extension.parquet.parquet_schema_parser import (definitionOfSchema, parseParquetSchema);
+from extension.parquet.parquet_statistics import (statisticsOfSchema);
+from extension.parquet.reader.make_column_reader import (makeColumnReader);
+from extension.parquet.reader.nested_column_reader import (ExpressionColumnReader, StructColumnReader);
+from function.partition_stats import (PartitionRowGroup, PartitionStatistics);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState);
+from planner.table_filter_states import (tableFilterState);
+from platform.thread import (AtomicWord);
+from storage.statistics.base_statistics import (BaseStatistics);
+from storage.statistics.statistics_operations import (mergeStatistics);
+from storage.storage_index import (StorageIndex);
+
+## WHOLE_GROUP_PREFETCH_MINIMUM_SCAN: from this part of a row group on it is read at once.
+const WHOLE_GROUP_SHARE: float = 0.95;
+
+## ParquetReadGlobalState
+pub class ParquetGlobalState : GlobalTableFunctionState {
+    ## The next row group of the file that is read.
+    pub var nextGroup: int = 0;
+    ## Of all files.
+    pub var groupCount: int = 0;
+
+    pub func constructor() { super(); }
+
+    pub safe func takeGroup(): int {
+        let me = this;
+        let group = me.nextGroup;
+        me.nextGroup = group + 1;
+        me.groupCount = me.groupCount + 1;
+        return group;
+    }
+
+    pub safe func beginFile() { let me = this; me.nextGroup = 0; }
+}
+
+## ParquetReadLocalState and ParquetReaderScanState: how far a thread is with its row groups.
+pub class ParquetScanState : LocalTableFunctionState {
+    pub var path: string = "";
+    pub var handle: FileHandle? = None;
+    ## prefetch_mode
+    pub var readsAhead: bool = false;
+    pub var groups: list[int] = [];
+    ## The place among them; -1 before the first.
+    pub var current: int = -1;
+    ## The rows of the row group that are read.
+    pub var offset: int = 0;
+    pub var isFinished: bool = false;
+    pub var transport: ParquetTransport? = None;
+    pub var root: StructColumnReader? = None;
+    pub var filters: list[ParquetScanFilter] = [];
+    pub var order: AdaptiveFilter? = None;
+    ## The levels, a byte for each row: first those of definition, then those of repetition.
+    pub let levels: ByteBuffer;
+    pub var groupsScanned: int = 0;
+
+    pub func constructor() {
+        super();
+        this.levels = ByteBuffer();
+        this.levels.allocate(2 * STANDARD_VECTOR_SIZE);
+    }
+
+    pub safe func setGroups(groups: list[int]) { let me = this; me.groups = groups; }
+
+    pub safe func setHandle(path: string, handle: FileHandle, readsAhead: bool) {
+        let me = this;
+        me.path = path;
+        me.handle = Some(handle);
+        me.readsAhead = readsAhead;
+    }
+
+    pub safe func begin(root: StructColumnReader, transport: ParquetTransport, filters: list[ParquetScanFilter],
+        order: AdaptiveFilter?) {
+        let me = this;
+        me.current = -1;
+        me.offset = 0;
+        me.isFinished = false;
+        me.root = Some(root);
+        me.transport = Some(transport);
+        me.filters = filters;
+        me.order = order;
+    }
+
+    pub func group(): int { return this.groups[this.current]; }
+
+    ## Goes to the next row group; false when there is none.
+    pub safe func nextGroup(): bool {
+        let me = this;
+        me.current = me.current + 1;
+        me.offset = 0;
+        if (me.current >= me.groups.length()) {
+            me.isFinished = true;
+            return false;
+        }
+        return true;
+    }
+
+    pub safe func pass(count: int) { let me = this; me.offset = me.offset + count; }
+    pub safe func finish() { let me = this; me.isFinished = true; }
+    pub safe func countGroup() { let me = this; me.groupsScanned = me.groupsScanned + 1; }
+}
+
+## GetGroupSpan and GetGroupOffset: where the chunks of a row group are.
+class GroupSpan {
+    pub var begin: int = INT64_MAX;
+    pub var end: int = 0;
+
+    pub func constructor(group: ParquetRowGroup) {
+        for (column in group.columns) {
+            match (column.metaData) {
+                Some(chunk) => {
+                    let first = firstOffset(chunk);
+                    let last = first + chunk.totalCompressedSize;
+                    this.begin = if (first < this.begin) { first } else { this.begin };
+                    this.end = if (last > this.end) { last } else { this.end };
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub func size(): int { return this.end - this.begin; }
+}
+
+## GetGroupCompressedSize, which only counts when the file does not say it.
+func groupHasData(group: ParquetRowGroup): bool {
+    if (group.totalCompressedSize != 0) {
+        return true;
+    }
+    for (column in group.columns) {
+        match (column.metaData) {
+            Some(chunk) => {
+                if (chunk.totalCompressedSize != 0) {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    return false;
+}
+
+## ReadStatisticsInternal: None when one of the row groups says nothing.
+func statisticsOfFile(file: ParquetFile, schema: ParquetColumnSchema): BaseStatistics? {
+    if (file.rowGroupCount() == 0) {
+        return None;
+    }
+    let first = statisticsOfSchema(schema, file, 0);
+    if (first == None) {
+        return None;
+    }
+    let out = first!;
+    for (group in 1..file.rowGroupCount()) {
+        let next = statisticsOfSchema(schema, file, group);
+        if (next == None) {
+            return None;
+        }
+        let own = next!;
+        mergeStatistics(out, own);
+    }
+    return Some(out);
+}
+
+## ParquetPartitionRowGroup
+class ParquetPartitionRowGroup : PartitionRowGroup {
+    let file: ParquetFile;
+    let root: ParquetColumnSchema;
+    let group: int;
+
+    pub func constructor(file: ParquetFile, root: ParquetColumnSchema, group: int) {
+        super();
+        this.file = file;
+        this.root = root;
+        this.group = group;
+    }
+
+    pub override func getColumnStatistics(column: StorageIndex): BaseStatistics? {
+        let i = column.index;
+        if (i < 0 or i >= this.root.children.length()) {
+            return None;
+        }
+        return statisticsOfSchema(this.root.children[i], this.file, this.group);
+    }
+
+    pub override func minMaxIsExact(stats: BaseStatistics, column: StorageIndex): bool {
+        let i = column.index;
+        if (i < 0 or i >= this.root.children.length()) {
+            return false;
+        }
+        let columns = this.file.metadata().rowGroups[this.group].columns;
+        if (i >= columns.length()) {
+            # file_row_number
+            return true;
+        }
+        let chunk = columns[i];
+        return match (chunk.metaData) {
+            Some(own) => {
+                match (own.statistics) {
+                    Some(given) => { given.isMinValueExact and given.isMaxValueExact }
+                    None => { false }
+                }
+            }
+            None => { false }
+        };
+    }
+}
+
+## GetPartitionStats: the row groups; without `root` nothing but how many rows they have.
+pub func partitionsOfFile(footer: ParquetFooter, file: ParquetFile?, root: ParquetColumnSchema?):
+    list[PartitionStatistics] {
+    var out: list[PartitionStatistics] = [];
+    var begin = 0;
+    for ((i, group) in footer.metadata.rowGroups.enumerate()) {
+        var part: PartitionRowGroup? = None;
+        if (file != None and root != None) {
+            let ownFile = file!;
+            let ownRoot = root!;
+            let made = ParquetPartitionRowGroup(ownFile, ownRoot, i);
+            part = Some(made);
+        }
+        out.push(PartitionStatistics(begin, group.numRows, true, part));
+        begin = begin + group.numRows;
+    }
+    return out;
+}
+
+## ParquetUnionData
+pub class ParquetUnionData : BaseUnionData {
+    pub let parquetFile: ParquetFile;
+    let root: ParquetColumnSchema;
+
+    pub func constructor(file: OpenFileInfo, parquetFile: ParquetFile, root: ParquetColumnSchema) {
+        super(file);
+        this.parquetFile = parquetFile;
+        this.root = root;
+    }
+
+    pub override func cardinalityEstimate(): int { return this.parquetFile.metadata().numRows; }
+
+    pub override func statistics(context: ClientContextBase, name: string): BaseStatistics? {
+        for ((i, own) in this.names.enumerate()) {
+            if (own == name) {
+                return statisticsOfFile(this.parquetFile, this.root.children[i]);
+            }
+        }
+        return None;
+    }
+}
+
+pub class ParquetReader : BaseFileReader {
+    pub let parquetFile: ParquetFile;
+    pub let root: ParquetColumnSchema;
+    pub let size: int;
+    let rowsRead: AtomicWord;
+
+    ## With `footer` when the file was open before.
+    pub func constructor(context: ClientContextBase, file: OpenFileInfo, options: ParquetOptions,
+        footer: ParquetFooter? = None) {
+        super(file);
+        this.rowsRead = AtomicWord(0);
+        let handle = openParquetFile(context, file);
+        if (not handle.canSeek()) {
+            throw NotImplementedException("Reading parquet files from a FIFO stream is not supported and cannot be "
+                + "efficiently supported since metadata is located at the end of the file. Write the stream to disk "
+                + "first and read from there instead.");
+        }
+        let known: ParquetFooter = match (footer) {
+            Some(own) => own,
+            None => { footerOf(context, handle, file) }
+        };
+        this.size = handle.getFileSize();
+        # the reader has its own, as options of the file count too
+        let own = ParquetOptions();
+        own.copyFrom(options);
+        this.parquetFile = ParquetFile(file.path, known, own);
+        this.root = parseParquetSchema(context, this.parquetFile);
+        var columns: list[MultiFileColumnDefinition] = [];
+        let elements = known.metadata.schema;
+        for (child in this.root.children) {
+            let made = definitionOfSchema(elements, child);
+            columns.push(made);
+        }
+        this.columns = columns;
+    }
+
+    pub override func readerType(): string { return "Parquet"; }
+
+    pub func rowCount(): int { return this.parquetFile.metadata().numRows; }
+
+    ## GetDataSize
+    pub func dataSize(): int {
+        var out = 0;
+        for (group in this.parquetFile.metadata().rowGroups) {
+            out = out + group.totalCompressedSize;
+        }
+        return out;
+    }
+
+    pub override func addVirtualColumn(column: int) {
+        if (column != COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+            throw InternalException("Unsupported virtual column id " + column.to_string() + " for parquet reader");
+        }
+        this.root.addChild(schemaOfRowNumber());
+    }
+
+    pub override func unionData(fileIndex: int): BaseUnionData {
+        let out = ParquetUnionData(this.file, this.parquetFile, this.root);
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        for (column in this.columns) {
+            names.push(column.name);
+            types.push(column.columnType);
+        }
+        safe {
+            out.names = names;
+            out.types = types;
+            if (fileIndex == 0) {
+                out.reader = Some(this);
+            }
+        }
+        return out;
+    }
+
+    ## ReadStatistics
+    pub override func statistics(context: ClientContextBase, name: string): BaseStatistics? {
+        for ((i, column) in this.columns.enumerate()) {
+            if (column.name == name) {
+                return statisticsOfFile(this.parquetFile, this.root.children[i]);
+            }
+        }
+        return None;
+    }
+
+    pub func partitions(): list[PartitionStatistics] {
+        return partitionsOfFile(this.parquetFile.footer, Some(this.parquetFile), Some(this.root));
+    }
+
+    pub override func progressInFile(context: ClientContextBase): float {
+        return 100.0 * (this.rowsRead.load() as float / (this.rowCount() as float));
+    }
+
+    # ---- scanning
+
+    pub override func startScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState): bool {
+        let all: ParquetGlobalState = globalState as ParquetGlobalState;
+        let mine: ParquetScanState = localState as ParquetScanState;
+        if (all.nextGroup >= this.parquetFile.rowGroupCount()) {
+            return false;
+        }
+        let group = all.takeGroup();
+        mine.setGroups([group]);
+        return true;
+    }
+
+    pub override func finishFile(context: ClientContextBase, globalState: GlobalTableFunctionState) {
+        let all: ParquetGlobalState = globalState as ParquetGlobalState;
+        all.beginFile();
+    }
+
+    ## CreateReader
+    func makeRoot(context: ClientContextBase): StructColumnReader {
+        var indexes: list[ColumnIndex] = [];
+        for ((i, column) in this.columnIds.enumerate()) {
+            indexes.push(ColumnIndex(column, this.columnIndexes[i].children));
+        }
+        let made = makeColumnReader(context, this.parquetFile, indexes, this.root);
+        let out: StructColumnReader = made as StructColumnReader;
+        for (own in this.expressions) {
+            let child = out.child(own.column);
+            let schema = schemaOverSchema(child.schema, own.expression.returnType, PARQUET_SCHEMA_EXPRESSION);
+            let over = ExpressionColumnReader(context, child, own.expression, schema);
+            out.setChild(own.column, over);
+        }
+        return out;
+    }
+
+    ## InitializeScan
+    pub override func prepareScan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState) {
+        let state: ParquetScanState = localState as ParquetScanState;
+        if (state.handle == None or state.path != this.file.path) {
+            let handle = openParquetFile(context, this.file);
+            state.setHandle(this.file.path, handle, prefetchesParquet(context, handle));
+        }
+        var filters: list[ParquetScanFilter] = [];
+        var order: AdaptiveFilter? = None;
+        match (this.filters) {
+            Some(own) => {
+                order = Some(filterOfScan(own));
+                for (entry in own.filters) {
+                    let entryState = tableFilterState(entry.filter, Some(context));
+                    filters.push(ParquetScanFilter(entry.column, entry.filter, entryState));
+                }
+            }
+            None => {}
+        }
+        let file = state.handle!;
+        let transport = ParquetTransport(file, state.readsAhead);
+        let root = this.makeRoot(context);
+        state.begin(root, transport, filters, order);
+    }
+
+    ## Whether the filters leave nothing of the row group.
+    func isExcluded(state: ParquetScanState): bool {
+        let root = state.root!;
+        let transport = state.transport!;
+        for (filter in state.filters) {
+            let reader = root.child(this.columnIds[filter.column]);
+            if (excludesRowGroup(this.parquetFile, state.group(), reader.schema, filter.filter, transport)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ## Reads ahead what is needed of the row group.
+    func readAhead(state: ParquetScanState, group: ParquetRowGroup) {
+        let root = state.root!;
+        let transport = state.transport!;
+        var wanted = 0;
+        for (column in this.columnIds) {
+            let reader = root.child(column);
+            wanted = wanted + reader.compressedSize();
+        }
+        let span = GroupSpan(group);
+        if (wanted > span.size()) {
+            throw IOException("The parquet file '" + this.fileName() + "' seems to have incorrectly set page offsets. "
+                + "This interferes with DuckDB's prefetching optimization. DuckDB may still be able to scan this file "
+                + "by manually disabling the prefetching mechanism using: 'SET disable_parquet_prefetching=true'.");
+        }
+        if (this.filters == None and wanted as float / (span.size() as float) > WHOLE_GROUP_SHARE) {
+            if (groupHasData(group)) {
+                transport.prefetch(span.begin, span.size());
+            }
+            return;
+        }
+        # what a filter may leave out is only read when it is needed
+        var isLazy = false;
+        for ((i, column) in this.columnIds.enumerate()) {
+            var hasFilter = false;
+            for (filter in state.filters) {
+                if (filter.column == i and filter.filter.filterType != TABLE_FILTER_TYPE_OPTIONAL_FILTER) {
+                    hasFilter = true;
+                    isLazy = true;
+                }
+            }
+            let reader = root.child(column);
+            reader.registerPrefetch(transport, not hasFilter);
+        }
+        transport.finalizeRegistration();
+        if (not isLazy) {
+            transport.prefetchRegistered();
+        }
+    }
+
+    ## False when there are no more row groups.
+    func beginGroup(state: ParquetScanState): bool {
+        let transport = state.transport!;
+        transport.clearPrefetch();
+        if (not state.nextGroup()) {
+            return false;
+        }
+        let index = state.group();
+        let group = this.parquetFile.metadata().rowGroups[index];
+        if (this.isExcluded(state)) {
+            state.pass(group.numRows);
+            return true;
+        }
+        if (this.columnIds.length() > 0) {
+            let root = state.root!;
+            root.beginGroup(index, transport);
+        }
+        if (group.numRows > 0) {
+            state.countGroup();
+            if (state.readsAhead) {
+                this.readAhead(state, group);
+            }
+        }
+        return true;
+    }
+
+    ## Reads the columns with filters first, and of the others only what is left then.
+    func readFiltered(state: ParquetScanState, chunk: DataChunk, count: int) {
+        let root = state.root!;
+        let defines = state.levels.at;
+        let repeats = defines + STANDARD_VECTOR_SIZE;
+        let sel = SelectionVector();
+        let order = state.order!;
+        var left = count;
+        var isRead: list[bool] = [];
+        for (_column in this.columnIds) {
+            isRead.push(false);
+        }
+        let started = order.beginFilter();
+        for (i in 0..state.filters.length()) {
+            if (left == 0) {
+                break;
+            }
+            let filter = state.filters[order.permutation[i]];
+            let place = filter.column;
+            let reader = root.child(this.columnIds[place]);
+            left = reader.filter(count, defines, repeats, chunk.data[place], filter, sel, left, i == 0);
+            isRead[place] = true;
+        }
+        order.endFilter(started);
+        for ((i, column) in this.columnIds.enumerate()) {
+            if (isRead[i]) {
+                continue;
+            }
+            let reader = root.child(column);
+            if (left == 0) {
+                reader.skip(count);
+            } else {
+                reader.select(count, defines, repeats, chunk.data[i], sel, left);
+            }
+        }
+        if (left != count) {
+            chunk.slice(sel, left);
+        }
+    }
+
+    func readPlain(state: ParquetScanState, chunk: DataChunk, count: int) {
+        let root = state.root!;
+        let defines = state.levels.at;
+        for ((i, column) in this.columnIds.enumerate()) {
+            let reader = root.child(column);
+            let found = reader.read(count, defines, defines + STANDARD_VECTOR_SIZE, chunk.data[i]);
+            if (found != count) {
+                throw InvalidInputException("Mismatch in parquet read for column " + column.to_string()
+                    + ", expected " + count.to_string() + " rows, got " + found.to_string());
+            }
+        }
+    }
+
+    pub override func scan(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        localState: LocalTableFunctionState, chunk: DataChunk): bool {
+        let state: ParquetScanState = localState as ParquetScanState;
+        chunk.reset();
+        if (state.isFinished) {
+            return false;
+        }
+        if (state.current < 0 or state.offset >= this.parquetFile.rowsOfGroup(state.group())) {
+            return this.beginGroup(state);
+        }
+        let left = this.parquetFile.rowsOfGroup(state.group()) - state.offset;
+        let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+        chunk.setCardinality(count);
+        state.levels.zero();
+        if (this.filters != None) {
+            this.readFiltered(state, chunk, count);
+        } else {
+            this.readPlain(state, chunk, count);
+        }
+        this.rowsRead.add(count);
+        state.pass(count);
+        return true;
+    }
+}

@@ -1,0 +1,299 @@
+@mode(host.dual)
+
+# The metadata of GeoParquet: which columns of a file are geometries, though the file has them as bytes only.
+# Upstream: extension/parquet/parquet_geometry.cpp, extension/parquet/include/parquet_geometry.hpp. The reader of the
+# columns is in reader/geometry_column_reader.loup.
+
+from catalog.catalog_entry import (ClientContextBase);
+from catalog.coordinate_systems import (crsOf, tryConvertCrs);
+from common.exception import (InvalidInputException, SerializationException);
+from common.string_util import (ciEquals);
+from common.types.geometry_crs import (CRS_PROJJSON, parseCrs);
+from common.types.logical_type import (GeoTypeInfo, LogicalType);
+from common.unordered_order import (standardHash, unorderedOrder);
+from extension.parquet.format.parquet_types import (ParquetFileMetaData, ParquetKeyValue);
+from extension.parquet.parquet_options import (settingIsOn);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.json.json_document import (jsonReal);
+from lib.yyjson.json_reader import (JsonMemory);
+from lib.yyjson.json_value import (jsonFirst, jsonIsArray, jsonIsNull, jsonIsObject, jsonIsText, jsonLength, jsonMember,
+    jsonNext, jsonTextAt);
+from lib.yyjson.json_writer import (writeJson, writeJsonText);
+from os.memory import (loadString);
+from storage.statistics.geometry_stats import (geometryTypeNames, GeometryStatsData);
+
+# WKB, and the encodings that are read as if they were WKB
+const ENCODINGS: list[string] = ["WKB", "point", "linestring", "polygon", "multipoint", "multilinestring",
+    "multipolygon"];
+
+## GeoParquetColumnMetadata
+pub class GeoParquetColumn {
+    pub let name: string;
+    ## The coordinate system as PROJJSON; "" for none.
+    pub let projjson: string;
+
+    pub func constructor(name: string, projjson: string) {
+        this.name = name;
+        this.projjson = projjson;
+    }
+}
+
+## GeoParquetFileMetadata
+pub class GeoParquetMetadata {
+    pub var columns: list[GeoParquetColumn] = [];
+
+    pub func constructor() {}
+
+    pub safe func addColumn(column: GeoParquetColumn) { let me = this; me.columns.push(column); }
+
+    ## GetColumnMeta: None for a column that is no geometry.
+    pub func columnNamed(name: string): GeoParquetColumn? {
+        for (column in this.columns) {
+            if (column.name == name) {
+                return Some(column);
+            }
+        }
+        return None;
+    }
+}
+
+func memberOf(object: int, name: string): int {
+    let key = TextBuffer();
+    key.addText(name);
+    return jsonMember(object, key.address, key.size);
+}
+
+func textOf(value: int): string { return loadString(jsonTextAt(value), jsonLength(value)); }
+
+func geoProblem(name: string, what: string): InvalidInputException {
+    return InvalidInputException("Geoparquet column '" + name + "' " + what);
+}
+
+func geoColumnOf(context: ClientContextBase, name: string, value: int): GeoParquetColumn {
+    if (not jsonIsObject(value)) {
+        throw geoProblem(name, "is not an object");
+    }
+    let encoding = memberOf(value, "encoding");
+    if (not jsonIsText(encoding)) {
+        throw geoProblem(name, "does not have an encoding");
+    }
+    if (not ENCODINGS.contains(textOf(encoding))) {
+        throw geoProblem(name, "has an unsupported encoding");
+    }
+    if (not jsonIsArray(memberOf(value, "geometry_types"))) {
+        throw geoProblem(name, "does not have geometry types");
+    }
+    let crs = memberOf(value, "crs");
+    if (crs == 0) {
+        # the default
+        let known = tryConvertCrs(context, parseCrs("OGC:CRS84"), CRS_PROJJSON);
+        return GeoParquetColumn(name, match (known) { Some(own) => own.definition, None => "" });
+    }
+    if (jsonIsNull(crs)) {
+        return GeoParquetColumn(name, "");
+    }
+    if (not jsonIsObject(crs)) {
+        throw geoProblem(name, "has invalid CRS");
+    }
+    let text = TextBuffer();
+    writeJson(crs, text);
+    return GeoParquetColumn(name, text.toString());
+}
+
+func readMetadata(context: ClientContextBase, root: int): GeoParquetMetadata {
+    if (not jsonIsObject(root)) {
+        throw InvalidInputException("Geoparquet metadata is not an object");
+    }
+    let version = memberOf(root, "version");
+    if (not jsonIsText(version)) {
+        throw InvalidInputException("Geoparquet metadata does not have a version");
+    }
+    let number = textOf(version);
+    if (number.starts_with("3")) {
+        throw InvalidInputException("Geoparquet version " + number + " is not supported");
+    }
+    let columns = memberOf(root, "columns");
+    if (not jsonIsObject(columns)) {
+        throw InvalidInputException("Geoparquet metadata does not have a columns object");
+    }
+    let out = GeoParquetMetadata();
+    var key = jsonFirst(columns);
+    for (_i in 0..jsonLength(columns)) {
+        let value = jsonNext(key);
+        out.addColumn(geoColumnOf(context, textOf(key), value));
+        key = jsonNext(value);
+    }
+    return out;
+}
+
+## TryRead: None for a file without such metadata.
+pub func readGeoParquetMetadata(context: ClientContextBase, metadata: ParquetFileMetaData): GeoParquetMetadata? {
+    if (not settingIsOn(context, "enable_geoparquet_conversion")) {
+        return None;
+    }
+    for (entry in metadata.keyValueMetadata) {
+        if (entry.key == "geo") {
+            let text = TextBuffer();
+            text.addText(entry.value);
+            let memory = JsonMemory();
+            let root = memory.read(text.address, text.size);
+            return if (root == 0) { None } else { Some(readMetadata(context, root)) };
+        }
+    }
+    return None;
+}
+
+# ---- writing
+
+# GeoParquetVersion
+pub const GEOPARQUET_V1: int = 0;
+pub const GEOPARQUET_V2: int = 1;
+## The metadata of version 1 and the geometry type of Parquet.
+pub const GEOPARQUET_BOTH: int = 2;
+pub const GEOPARQUET_NONE: int = 3;
+
+class GeoParquetWrittenColumn {
+    pub let name: string;
+    pub let crs: string;
+    pub let stats: GeometryStatsData;
+
+    pub func constructor(name: string, crs: string) {
+        this.name = name;
+        this.crs = crs;
+        this.stats = GeometryStatsData(false);
+    }
+}
+
+## ConvertCRS: the coordinate system as the metadata has it, "" for the usual one.
+func writtenCrs(context: ClientContextBase, name: string, crs: GeoTypeInfo, version: int): string {
+    if (ciEquals("OGC:CRS84", crs.identifier)) {
+        return "";
+    }
+    if (crs.crsType == CRS_PROJJSON) {
+        return crs.definition;
+    }
+    match (tryConvertCrs(context, crs, CRS_PROJJSON)) {
+        Some(known) => { return known.definition; }
+        None => {}
+    }
+    if (version != GEOPARQUET_V2) {
+        throw InvalidInputException("Cannot write GeoParquet V1 metadata for column '" + name
+            + "': GeoParquet V1 only supports PROJJSON CRS definitions");
+    }
+    return crs.definition;
+}
+
+func addJsonText(text: string, out: TextBuffer) {
+    let bytes = TextBuffer();
+    bytes.addText(text);
+    writeJsonText(bytes.address, bytes.size, out);
+}
+
+## GeoParquetFileMetadata of a file that is written.
+pub class GeoParquetWriter {
+    let version: int;
+    ## In the order in which they came.
+    var columns: list[GeoParquetWrittenColumn] = [];
+
+    ## `version`: GEOPARQUET_*
+    pub func constructor(version: int) { this.version = version; }
+
+    ## AddGeoParquetStats
+    pub safe func addStatistics(context: ClientContextBase, name: string, t: LogicalType, stats: GeometryStatsData) {
+        let me = this;
+        for (column in me.columns) {
+            if (column.name == name) {
+                column.stats.merge(stats);
+                return;
+            }
+        }
+        let crs = match (crsOf(t)) { Some(own) => writtenCrs(context, name, own, me.version), None => "" };
+        let column = GeoParquetWrittenColumn(name, crs);
+        column.stats.merge(stats);
+        me.columns.push(column);
+    }
+
+    func writeColumn(column: GeoParquetWrittenColumn, out: TextBuffer): void {
+        addJsonText(column.name, out);
+        out.addText(":{\"encoding\":\"WKB\",\"geometry_types\":[");
+        let types = geometryTypeNames(column.stats.types, false);
+        for ((i, name) in types.enumerate()) {
+            if (i > 0) {
+                out.addText(",");
+            }
+            addJsonText(name, out);
+        }
+        out.addText("]");
+        let extent = column.stats.extent;
+        if (extent.hasXY()) {
+            let bounds = if (extent.hasZ()) {
+                [extent.xMin, extent.yMin, extent.zMin, extent.xMax, extent.yMax, extent.zMax]
+            } else {
+                [extent.xMin, extent.yMin, extent.xMax, extent.yMax]
+            };
+            out.addText(",\"bbox\":[");
+            for ((i, bound) in bounds.enumerate()) {
+                if (i > 0) {
+                    out.addText(",");
+                }
+                out.addText(jsonReal(bound));
+            }
+            out.addText("]");
+        }
+        if (column.crs != "") {
+            let text = TextBuffer();
+            text.addText(column.crs);
+            let memory = JsonMemory();
+            let root = memory.read(text.address, text.size);
+            if (root != 0) {
+                out.addText(",\"crs\":");
+                writeJson(root, out);
+            } else if (this.version != GEOPARQUET_V2) {
+                throw SerializationException("Failed to parse CRS PROJJSON for column '" + column.name + "'");
+            }
+        }
+        out.addText("}");
+    }
+
+    ## Write
+    pub func write(metadata: ParquetFileMetaData): void {
+        # GeoParquet has no M coordinates
+        var hashes: list[int] = [];
+        var primary = "";
+        var hasPrimary = false;
+        for (column in this.columns) {
+            hashes.push(standardHash(column.name));
+            if (not hasPrimary and not column.stats.extent.hasM()) {
+                primary = column.name;
+                hasPrimary = true;
+            }
+        }
+        if (not hasPrimary) {
+            return;
+        }
+        let out = TextBuffer();
+        out.addText(if (this.version == GEOPARQUET_V2) {
+            "{\"version\":\"2.0.0\",\"primary_column\":"
+        } else {
+            "{\"version\":\"1.0.0\",\"primary_column\":"
+        });
+        addJsonText(primary, out);
+        out.addText(",\"columns\":{");
+        var isFirst = true;
+        for (place in unorderedOrder(hashes)) {
+            let column = this.columns[place];
+            if (not column.stats.extent.hasM()) {
+                if (not isFirst) {
+                    out.addText(",");
+                }
+                isFirst = false;
+                this.writeColumn(column, out);
+            }
+        }
+        out.addText("}}");
+        let entry = ParquetKeyValue();
+        entry.setKey("geo");
+        entry.setValue(out.toString());
+        metadata.addToKeyValueMetadata(entry);
+    }
+}

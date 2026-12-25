@@ -1,0 +1,736 @@
+@mode(host.dual)
+
+# parquet_metadata, parquet_schema, parquet_kv_metadata, parquet_file_metadata, parquet_bloom_probe and
+# parquet_full_metadata: what the footers of Parquet files say.
+# Upstream: extension/parquet/parquet_metadata.cpp, extension/parquet/include/parquet_metadata.hpp;
+# GeometryTypeSet::ToString of src/storage/statistics/geometry_stats.cpp.
+# Not ported here yet: the batches of a parallel scan (get_partition_data), encrypted files (E33).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL, LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT,
+    LOGICAL_TYPE_ID_BLOB, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VARCHAR);
+from common.enums.file_glob_options import (FILE_GLOB_FALLBACK, FileGlobInput);
+from common.exception import (InvalidInputException, NotImplementedException);
+from common.multi_file.multi_file_function import (fileFunctionSet);
+from common.multi_file.multi_file_list import (FILE_EXPAND_MULTIPLE_FILES, MultiFileList, MultiFileListScanData,
+    scanFileList);
+from common.multi_file.multi_file_reader import (fileListOf, parsePaths);
+from common.open_file_info import (OpenFileInfo);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (listType, LogicalType, mapType, structType);
+from common.types.value import (booleanValue, bytesValue, integerValue, listValue, mapValue, nullValue, realValue,
+    sqlNull, structValue, Value, valueBytesOf, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from extension.parquet.file_transport import (ParquetTransport);
+from extension.parquet.format.parquet_types import (ParquetColumnMetaData, parquetCompressionCodecName,
+    parquetConvertedTypeName, parquetEncodingName, parquetFieldRepetitionTypeName, ParquetFileMetaData,
+    ParquetGeospatialStatistics, ParquetKeyValue, ParquetLogicalType, ParquetStatistics, parquetTypeName);
+from extension.parquet.parquet_column_schema import (ParquetColumnSchema, schemaOfElement);
+from extension.parquet.parquet_footer_reader import (openParquetFile);
+from extension.parquet.parquet_options import (parquetOptionsOf);
+from extension.parquet.parquet_reader import (ParquetReader);
+from extension.parquet.parquet_statistics import (bloomFilterExcludes, parquetStatisticValue);
+from function.cast.value_cast import (castValueAs);
+from function.function import (FunctionData);
+from function.function_set import (TableFunctionSet);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionBinding, TableFunctionBindInput, TableFunctionBody, TableFunctionInitInput, TableFunctionInput);
+from lib.fmt.text_buffer import (TextBuffer);
+from planner.filter.constant_filter import (ConstantFilter);
+from platform.thread import (Lock);
+
+# ParquetMetadataOperatorType
+const SHOW_ROW_GROUPS: int = 0;
+const SHOW_SCHEMA: int = 1;
+const SHOW_KEY_VALUES: int = 2;
+const SHOW_FILE: int = 3;
+const SHOW_BLOOM: int = 4;
+const SHOW_ALL: int = 5;
+
+# ---- the columns: "name TYPE"
+
+const ROW_GROUP_COLUMNS: list[string] = ["file_name VARCHAR", "row_group_id BIGINT", "row_group_num_rows BIGINT",
+    "row_group_num_columns BIGINT", "row_group_bytes BIGINT", "column_id BIGINT", "file_offset BIGINT",
+    "num_values BIGINT", "path_in_schema VARCHAR", "type VARCHAR", "stats_min VARCHAR", "stats_max VARCHAR",
+    "stats_null_count BIGINT", "stats_distinct_count BIGINT", "stats_min_value VARCHAR", "stats_max_value VARCHAR",
+    "compression VARCHAR", "encodings VARCHAR", "index_page_offset BIGINT", "dictionary_page_offset BIGINT",
+    "data_page_offset BIGINT", "total_compressed_size BIGINT", "total_uncompressed_size BIGINT",
+    "key_value_metadata MAP", "bloom_filter_offset BIGINT", "bloom_filter_length BIGINT", "min_is_exact BOOLEAN",
+    "max_is_exact BOOLEAN", "row_group_compressed_bytes BIGINT", "geo_bbox BOX", "geo_types VARCHAR[]"];
+
+const SCHEMA_COLUMNS: list[string] = ["file_name VARCHAR", "name VARCHAR", "type VARCHAR", "type_length VARCHAR",
+    "repetition_type VARCHAR", "num_children BIGINT", "converted_type VARCHAR", "scale BIGINT", "precision BIGINT",
+    "field_id BIGINT", "logical_type VARCHAR", "duckdb_type VARCHAR", "column_id BIGINT"];
+
+const KEY_VALUE_COLUMNS: list[string] = ["file_name VARCHAR", "key BLOB", "value BLOB"];
+
+const FILE_COLUMNS: list[string] = ["file_name VARCHAR", "created_by VARCHAR", "num_rows BIGINT",
+    "num_row_groups BIGINT", "format_version BIGINT", "encryption_algorithm VARCHAR",
+    "footer_signing_key_metadata VARCHAR", "file_size_bytes UBIGINT", "footer_size UBIGINT",
+    "column_orders VARCHAR[]"];
+
+const BLOOM_COLUMNS: list[string] = ["file_name VARCHAR", "row_group_id BIGINT", "bloom_filter_excludes BOOLEAN"];
+
+const BOX_SIDES: list[string] = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax", "mmin", "mmax"];
+
+func boxType(): LogicalType {
+    var types: list[LogicalType] = [];
+    for (_side in BOX_SIDES) {
+        types.push(LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+    }
+    return structType(BOX_SIDES, types);
+}
+
+func typeOfColumn(text: string): LogicalType {
+    return match (text) {
+        "BIGINT" => { LogicalType(LOGICAL_TYPE_ID_BIGINT) }
+        "UBIGINT" => { LogicalType(LOGICAL_TYPE_ID_UBIGINT) }
+        "BOOLEAN" => { LogicalType(LOGICAL_TYPE_ID_BOOLEAN) }
+        "BLOB" => { LogicalType(LOGICAL_TYPE_ID_BLOB) }
+        "VARCHAR[]" => { listType(LogicalType(LOGICAL_TYPE_ID_VARCHAR)) }
+        "MAP" => { mapType(LogicalType(LOGICAL_TYPE_ID_BLOB), LogicalType(LOGICAL_TYPE_ID_BLOB)) }
+        "BOX" => { boxType() }
+        _ => { LogicalType(LOGICAL_TYPE_ID_VARCHAR) }
+    };
+}
+
+class ColumnsShown {
+    pub var names: list[string] = [];
+    pub var types: list[LogicalType] = [];
+
+    pub func constructor(columns: list[string]) {
+        for (column in columns) {
+            let parts = column.split(" ");
+            let columnType = typeOfColumn(parts[1]);
+            this.names.push(parts[0]);
+            this.types.push(columnType);
+        }
+    }
+
+    pub func rowType(): LogicalType { return structType(this.names, this.types); }
+}
+
+func columnsShownBy(kind: int): ColumnsShown {
+    return ColumnsShown(match (kind) {
+        0 => { ROW_GROUP_COLUMNS }
+        1 => { SCHEMA_COLUMNS }
+        2 => { KEY_VALUE_COLUMNS }
+        3 => { FILE_COLUMNS }
+        _ => { BLOOM_COLUMNS }
+    });
+}
+
+# ---- values
+
+func bigintValue(number: int): Value { return integerValue(LogicalType(LOGICAL_TYPE_ID_BIGINT), number); }
+
+func bigintIf(isSet: bool, number: int): Value { return if (isSet) { bigintValue(number) } else { sqlNull() }; }
+
+func textIf(isSet: bool, text: string): Value { return if (isSet) { varcharValue(text) } else { sqlNull() }; }
+
+func flagIf(isSet: bool, flag: bool): Value { return if (isSet) { booleanValue(flag) } else { sqlNull() }; }
+
+func textList(texts: list[string]): Value {
+    var values: list[Value] = [];
+    for (text in texts) {
+        let value = varcharValue(text);
+        values.push(value);
+    }
+    return listValue(LogicalType(LOGICAL_TYPE_ID_VARCHAR), values);
+}
+
+func blobOf(text: string): Value {
+    let buffer = TextBuffer();
+    buffer.addText(text);
+    return bytesValue(LogicalType(LOGICAL_TYPE_ID_BLOB), valueBytesOf(buffer.address, buffer.size));
+}
+
+func keyValueMap(entries: list[ParquetKeyValue]): Value {
+    var keys: list[Value] = [];
+    var values: list[Value] = [];
+    for (entry in entries) {
+        let key = blobOf(entry.key);
+        let value = blobOf(entry.value);
+        keys.push(key);
+        values.push(value);
+    }
+    let blob = LogicalType(LOGICAL_TYPE_ID_BLOB);
+    return mapValue(blob, blob, keys, values);
+}
+
+## ConvertParquetStats
+func statisticText(schema: ParquetColumnSchema, isSet: bool, bytes: string): Value {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    if (not isSet) {
+        return nullValue(text);
+    }
+    let value = parquetStatisticValue(schema.valueType, schema, bytes);
+    return value.defaultCastAs(text);
+}
+
+func side(isSet: bool, number: float): Value {
+    let real = LogicalType(LOGICAL_TYPE_ID_DOUBLE);
+    return if (isSet) { realValue(real, number) } else { nullValue(real) };
+}
+
+## ConvertParquetGeoStatsBBOX
+func boxValue(stats: ParquetGeospatialStatistics): Value {
+    match (stats.bbox) {
+        Some(box_) => {
+            let sides = [side(true, box_.xmin), side(true, box_.xmax), side(true, box_.ymin), side(true, box_.ymax),
+                side(box_.hasZmin, box_.zmin), side(box_.hasZmax, box_.zmax), side(box_.hasMmin, box_.mmin),
+                side(box_.hasMmax, box_.mmax)];
+            return structValue(BOX_SIDES, sides);
+        }
+        None => { return nullValue(boxType()); }
+    }
+}
+
+const KIND_NAMES: list[string] = ["unknown", "point", "linestring", "polygon", "multipoint", "multilinestring",
+    "multipolygon", "geometrycollection"];
+const VERTEX_NAMES: list[string] = ["", "_z", "_m", "_zm"];
+
+## ConvertParquetGeoStatsTypes
+func geometryTypes(stats: ParquetGeospatialStatistics): Value {
+    if (not stats.hasGeospatialTypes) {
+        return nullValue(listType(LogicalType(LOGICAL_TYPE_ID_VARCHAR)));
+    }
+    var found = 0;
+    for (geometryType in stats.geospatialTypes) {
+        let kind = geometryType % 1000;
+        let vertexType = geometryType / 1000;
+        if (kind < 1 or kind > 7) {
+            throw InvalidInputException("Unsupported geometry type in Parquet geo metadata");
+        }
+        if (vertexType < 0 or vertexType > 3) {
+            throw InvalidInputException("Unsupported geometry vertex type in Parquet geo metadata");
+        }
+        found = found | (1 << (vertexType * 8 + kind));
+    }
+    var names: list[string] = [];
+    for (vertexType in 0..4) {
+        for (kind in 0..8) {
+            if ((found >> (vertexType * 8 + kind)) & 1 == 1) {
+                names.push(KIND_NAMES[kind] + VERTEX_NAMES[vertexType]);
+            }
+        }
+    }
+    return textList(names);
+}
+
+## ParquetLogicalTypeToString
+func logicalTypeText(logicalType: ParquetLogicalType): Value {
+    if (logicalType.hasString) {
+        return varcharValue("StringType()");
+    }
+    if (logicalType.hasMap) {
+        return varcharValue("MapType()");
+    }
+    if (logicalType.hasList) {
+        return varcharValue("ListType()");
+    }
+    if (logicalType.hasEnum) {
+        return varcharValue("EnumType()");
+    }
+    match (logicalType.decimal) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    if (logicalType.hasDate) {
+        return varcharValue("DateType()");
+    }
+    match (logicalType.time) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    match (logicalType.timestamp) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    match (logicalType.integer) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    if (logicalType.hasUnknown) {
+        return varcharValue("NullType()");
+    }
+    if (logicalType.hasJson) {
+        return varcharValue("JsonType()");
+    }
+    if (logicalType.hasBson) {
+        return varcharValue("BsonType()");
+    }
+    if (logicalType.hasUuid) {
+        return varcharValue("UUIDType()");
+    }
+    if (logicalType.hasFloat16) {
+        return varcharValue("Float16Type()");
+    }
+    match (logicalType.geometry) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    match (logicalType.geography) { Some(own) => { return varcharValue(own.toString()); } None => {} }
+    return sqlNull();
+}
+
+# ---- the rows of a file
+
+## ParquetMetadataFileProcessor
+abstract class FileProcessor {
+    pub func constructor() {}
+
+    ## Before the first row of a file.
+    pub func begin(context: ClientContextBase, reader: ParquetReader) {}
+    pub abstract func rowCount(reader: ParquetReader): int;
+    pub abstract func addRow(reader: ParquetReader, row: int, out: RowValues): void;
+}
+
+## The values of a row. (Compiled natively, an abstract function returns no list.)
+class RowValues {
+    pub var values: list[Value] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(value: Value) {
+        let me = this;
+        me.values.push(value);
+    }
+}
+
+func footerData(reader: ParquetReader): ParquetFileMetaData { return reader.parquetFile.metadata(); }
+
+class RowGroupProcessor : FileProcessor {
+    ## Of the columns that have values.
+    var schemas: list[ParquetColumnSchema] = [];
+
+    pub func constructor() { super(); }
+
+    pub override safe func begin(context: ClientContextBase, reader: ParquetReader) {
+        let me = this;
+        var schemas: list[ParquetColumnSchema] = [];
+        for (element in footerData(reader).schema) {
+            if (element.numChildren <= 0) {
+                let made = schemaOfElement(element, 0, 0, 0, 0, reader.parquetFile.options);
+                schemas.push(made);
+            }
+        }
+        me.schemas = schemas;
+    }
+
+    pub override func rowCount(reader: ParquetReader): int {
+        return footerData(reader).rowGroups.length() * this.schemas.length();
+    }
+
+    func addStatistics(schema: ParquetColumnSchema, chunk: ParquetColumnMetaData, stats: ParquetStatistics,
+        out: RowValues) {
+        out.add(statisticText(schema, stats.hasLegacyMin, stats.legacyMin));
+        out.add(statisticText(schema, stats.hasLegacyMax, stats.legacyMax));
+        out.add(bigintIf(stats.hasNullCount, stats.nullCount));
+        out.add(bigintIf(stats.hasDistinctCount, stats.distinctCount));
+        out.add(statisticText(schema, stats.hasMinValue, stats.minValue));
+        out.add(statisticText(schema, stats.hasMaxValue, stats.maxValue));
+    }
+
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        let width = this.schemas.length();
+        let place = row % width;
+        let groupIndex = row / width;
+        let group = footerData(reader).rowGroups[groupIndex];
+        let column = group.columns[place];
+        let chunk: ParquetColumnMetaData = match (column.metaData) {
+            Some(own) => own,
+            None => { ParquetColumnMetaData() }
+        };
+        let stats: ParquetStatistics = match (chunk.statistics) { Some(own) => own, None => { ParquetStatistics() } };
+        out.add(varcharValue(reader.fileName()));
+        out.add(bigintValue(groupIndex));
+        out.add(bigintValue(group.numRows));
+        out.add(bigintValue(group.columns.length()));
+        out.add(bigintValue(group.totalByteSize));
+        out.add(bigintValue(place));
+        # the flag of the group, as upstream
+        out.add(bigintIf(group.hasFileOffset, column.fileOffset));
+        out.add(bigintValue(chunk.numValues));
+        out.add(varcharValue(chunk.pathInSchema.join(", ")));
+        out.add(varcharValue(parquetTypeName(chunk.kind)));
+        this.addStatistics(this.schemas[place], chunk, stats, out);
+        out.add(varcharValue(parquetCompressionCodecName(chunk.codec)));
+        var encodings: list[string] = [];
+        for (encoding in chunk.encodings) {
+            encodings.push(parquetEncodingName(encoding));
+        }
+        out.add(varcharValue(encodings.join(", ")));
+        out.add(bigintIf(chunk.hasIndexPageOffset, chunk.indexPageOffset));
+        out.add(bigintIf(chunk.hasDictionaryPageOffset, chunk.dictionaryPageOffset));
+        out.add(bigintValue(chunk.dataPageOffset));
+        out.add(bigintValue(chunk.totalCompressedSize));
+        out.add(bigintValue(chunk.totalUncompressedSize));
+        out.add(keyValueMap(chunk.keyValueMetadata));
+        out.add(bigintIf(chunk.hasBloomFilterOffset, chunk.bloomFilterOffset));
+        out.add(bigintIf(chunk.hasBloomFilterLength, chunk.bloomFilterLength));
+        out.add(flagIf(stats.hasIsMinValueExact, stats.isMinValueExact));
+        out.add(flagIf(stats.hasIsMaxValueExact, stats.isMaxValueExact));
+        out.add(bigintIf(group.hasTotalCompressedSize, group.totalCompressedSize));
+        let geo: ParquetGeospatialStatistics = match (chunk.geospatialStatistics) {
+            Some(own) => own,
+            None => { ParquetGeospatialStatistics() }
+        };
+        out.add(boxValue(geo));
+        out.add(geometryTypes(geo));
+    }
+}
+
+class SchemaProcessor : FileProcessor {
+    pub func constructor() { super(); }
+
+    pub override func rowCount(reader: ParquetReader): int { return footerData(reader).schema.length(); }
+
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        let element = footerData(reader).schema[row];
+        out.add(varcharValue(reader.fileName()));
+        out.add(varcharValue(element.name));
+        out.add(textIf(element.hasKind, parquetTypeName(element.kind)));
+        out.add(textIf(element.hasTypeLength, element.typeLength.to_string()));
+        out.add(textIf(element.hasRepetitionType, parquetFieldRepetitionTypeName(element.repetitionType)));
+        out.add(bigintIf(element.hasNumChildren, element.numChildren));
+        out.add(textIf(element.hasConvertedType, parquetConvertedTypeName(element.convertedType)));
+        out.add(bigintIf(element.hasScale, element.scale));
+        out.add(bigintIf(element.hasPrecision, element.precision));
+        out.add(bigintIf(element.hasFieldId, element.fieldId));
+        match (element.logicalType) {
+            Some(own) => { out.add(logicalTypeText(own)); }
+            None => { out.add(sqlNull()); }
+        }
+        if (element.hasKind) {
+            let schema = schemaOfElement(element, 0, 0, 0, 0, reader.parquetFile.options);
+            out.add(varcharValue(schema.valueType.toString()));
+        } else {
+            out.add(sqlNull());
+        }
+        out.add(bigintValue(row));
+    }
+}
+
+class KeyValueProcessor : FileProcessor {
+    pub func constructor() { super(); }
+
+    pub override func rowCount(reader: ParquetReader): int { return footerData(reader).keyValueMetadata.length(); }
+
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        let entry = footerData(reader).keyValueMetadata[row];
+        out.add(varcharValue(reader.fileName()));
+        out.add(blobOf(entry.key));
+        out.add(blobOf(entry.value));
+    }
+}
+
+class FileMetadataProcessor : FileProcessor {
+    pub func constructor() { super(); }
+
+    pub override func rowCount(reader: ParquetReader): int { return 1; }
+
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        let metadata = footerData(reader);
+        if (metadata.encryptionAlgorithm != None) {
+            throw NotImplementedException("not ported yet: encrypted Parquet files");
+        }
+        let unsigned = LogicalType(LOGICAL_TYPE_ID_UBIGINT);
+        out.add(varcharValue(reader.fileName()));
+        out.add(textIf(metadata.hasCreatedBy, metadata.createdBy));
+        out.add(bigintValue(metadata.numRows));
+        out.add(bigintValue(metadata.rowGroups.length()));
+        out.add(bigintValue(metadata.version));
+        out.add(sqlNull());
+        out.add(textIf(metadata.hasFooterSigningKeyMetadata, metadata.footerSigningKeyMetadata));
+        out.add(integerValue(unsigned, reader.size));
+        out.add(integerValue(unsigned, reader.parquetFile.footer.size));
+        if (metadata.hasColumnOrders) {
+            var orders: list[string] = [];
+            for (order in metadata.columnOrders) {
+                orders.push("ColumnOrder(TYPE_ORDER=" + (if (order.hasTypeOrder) { "TypeDefinedOrder()" } else {
+                    "<null>"
+                }) + ")");
+            }
+            out.add(textList(orders));
+        } else {
+            out.add(sqlNull());
+        }
+    }
+}
+
+class BloomProbeProcessor : FileProcessor {
+    let columnName: string;
+    let probed: Value;
+    var column: int = 0;
+    var filter: ConstantFilter? = None;
+    var transport: ParquetTransport? = None;
+
+    pub func constructor(columnName: string, probed: Value) {
+        super();
+        this.columnName = columnName;
+        this.probed = probed;
+    }
+
+    pub override safe func begin(context: ClientContextBase, reader: ParquetReader) {
+        let me = this;
+        for ((i, column) in reader.columns.enumerate()) {
+            if (column.name == me.columnName) {
+                me.column = i;
+                let handle = openParquetFile(context, reader.file);
+                me.transport = Some(ParquetTransport(handle, false));
+                let constant = castValueAs(me.probed, column.columnType);
+                me.filter = Some(ConstantFilter(EXPRESSION_TYPE_COMPARE_EQUAL, constant));
+                return;
+            }
+        }
+        throw InvalidInputException("Column " + me.columnName + " not found in " + reader.fileName());
+    }
+
+    pub override func rowCount(reader: ParquetReader): int { return footerData(reader).rowGroups.length(); }
+
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        let column = footerData(reader).rowGroups[row].columns[this.column];
+        let filter = this.filter!;
+        let transport = this.transport!;
+        let excludes = match (column.metaData) {
+            Some(chunk) => { bloomFilterExcludes(filter, chunk, transport) }
+            None => { false }
+        };
+        out.add(varcharValue(reader.fileName()));
+        out.add(bigintValue(row));
+        out.add(booleanValue(excludes));
+    }
+}
+
+## The other tables, each as a list of rows.
+class FullMetadataProcessor : FileProcessor {
+    let kinds: list[int];
+    let parts: list[FileProcessor];
+
+    pub func constructor() {
+        super();
+        this.kinds = [SHOW_FILE, SHOW_ROW_GROUPS, SHOW_SCHEMA, SHOW_KEY_VALUES];
+        this.parts = [FileMetadataProcessor(), RowGroupProcessor(), SchemaProcessor(), KeyValueProcessor()];
+    }
+
+    pub override safe func begin(context: ClientContextBase, reader: ParquetReader) {
+        for (part in this.parts) {
+            part.begin(context, reader);
+        }
+    }
+
+    pub override func rowCount(reader: ParquetReader): int { return 1; }
+
+    ## PopulateMetadata
+    pub override func addRow(reader: ParquetReader, row: int, out: RowValues): void {
+        for ((i, part) in this.parts.enumerate()) {
+            let columns = columnsShownBy(this.kinds[i]);
+            var rows: list[Value] = [];
+            for (inner in 0..part.rowCount(reader)) {
+                let found = RowValues();
+                part.addRow(reader, inner, found);
+                var fields: list[Value] = [];
+                for ((place, value) in found.values.enumerate()) {
+                    let fieldType = columns.types[place];
+                    let field = if (value.isNull) { nullValue(fieldType) } else { value.defaultCastAs(fieldType) };
+                    fields.push(field);
+                }
+                let made = structValue(columns.names, fields);
+                rows.push(made);
+            }
+            out.add(listValue(columns.rowType(), rows));
+        }
+    }
+}
+
+# ---- the functions
+
+class MetadataBindData : FunctionData {
+    pub let files: MultiFileList;
+    pub let columnName: string;
+    pub let probed: Value;
+
+    pub func constructor(files: MultiFileList, columnName: string, probed: Value) {
+        super();
+        this.files = files;
+        this.columnName = columnName;
+        this.probed = probed;
+    }
+
+    pub override func copy(): FunctionData { return MetadataBindData(this.files, this.columnName, this.probed); }
+
+    ## As of any data that says nothing of it.
+    pub override func equals(other: FunctionData): bool { return false; }
+}
+
+class MetadataBinding : TableFunctionBinding {
+    let kind: int;
+
+    pub func constructor(key: string, kind: int) {
+        super(key);
+        this.kind = kind;
+    }
+
+    pub override func bind(context: ClientContextBase, input: TableFunctionBindInput): FunctionData {
+        var columnName = "";
+        var probed = sqlNull();
+        if (this.kind == SHOW_BLOOM) {
+            if (input.inputs[1].isNull or input.inputs[2].isNull) {
+                throw InvalidInputException("Can't have NULL parameters for parquet_bloom_probe");
+            }
+            columnName = input.inputs[1].defaultCastAs(LogicalType(LOGICAL_TYPE_ID_VARCHAR)).text;
+            probed = input.inputs[2];
+        }
+        let paths = parsePaths("ParquetMetadata", input.inputs[0]);
+        let files = fileListOf(context, "ParquetMetadata", paths, FileGlobInput(FILE_GLOB_FALLBACK, "parquet"));
+        if (this.kind == SHOW_ALL) {
+            let names = ["parquet_file_metadata", "parquet_metadata", "parquet_schema", "parquet_kv_metadata"];
+            for ((i, kind) in [SHOW_FILE, SHOW_ROW_GROUPS, SHOW_SCHEMA, SHOW_KEY_VALUES].enumerate()) {
+                input.addColumn(names[i], listType(columnsShownBy(kind).rowType()));
+            }
+        } else {
+            let columns = columnsShownBy(this.kind);
+            for ((i, name) in columns.names.enumerate()) {
+                input.addColumn(name, columns.types[i]);
+            }
+        }
+        return MetadataBindData(files, columnName, probed);
+    }
+}
+
+class MetadataGlobalState : GlobalTableFunctionState {
+    let files: MultiFileList;
+    let scanned: MultiFileListScanData;
+    let guard: Lock;
+    let threads: int;
+
+    pub func constructor(files: MultiFileList, threads: int) {
+        super();
+        this.files = files;
+        this.threads = threads;
+        this.scanned = MultiFileListScanData();
+        this.guard = Lock();
+    }
+
+    pub override func maxThreads(): int { return this.threads; }
+
+    pub func nextFile(): OpenFileInfo? {
+        this.guard.acquire();
+        try {
+            return scanFileList(this.files, this.scanned);
+        } finally {
+            this.guard.release();
+        }
+    }
+
+    pub func progress(): float {
+        return this.scanned.currentFileIdx as float / (this.files.getTotalFileCount() as float) * 100.0;
+    }
+}
+
+class MetadataLocalState : LocalTableFunctionState {
+    pub let processor: FileProcessor;
+    pub var reader: ParquetReader? = None;
+    pub var row: int = 0;
+    pub var rows: int = 0;
+
+    pub func constructor(processor: FileProcessor) {
+        super();
+        this.processor = processor;
+    }
+
+    pub safe func open(context: ClientContextBase, file: OpenFileInfo) {
+        let me = this;
+        let options = parquetOptionsOf(context);
+        let reader = ParquetReader(context, file, options);
+        me.processor.begin(context, reader);
+        me.rows = me.processor.rowCount(reader);
+        me.row = 0;
+        me.reader = Some(reader);
+    }
+
+    pub safe func pass(count: int) {
+        let me = this;
+        me.row = me.row + count;
+        if (me.row >= me.rows) {
+            me.reader = None;
+        }
+    }
+}
+
+class MetadataBody : TableFunctionBody {
+    let kind: int;
+
+    pub func constructor(kind: int) {
+        super();
+        this.kind = kind;
+    }
+
+    pub override func initGlobal(context: ClientContextBase, input: TableFunctionInitInput): GlobalTableFunctionState {
+        let data: MetadataBindData = input.bindData as MetadataBindData;
+        let threads = if (data.files.getExpandResult() == FILE_EXPAND_MULTIPLE_FILES) {
+            context.taskScheduler().numberOfThreads()
+        } else {
+            1
+        };
+        return MetadataGlobalState(data.files, threads);
+    }
+
+    pub override func initLocal(context: ClientContextBase, input: TableFunctionInitInput,
+        globalState: GlobalTableFunctionState): LocalTableFunctionState {
+        let data: MetadataBindData = input.bindData as MetadataBindData;
+        var processor: FileProcessor = RowGroupProcessor();
+        if (this.kind == SHOW_SCHEMA) {
+            processor = SchemaProcessor();
+        } else if (this.kind == SHOW_KEY_VALUES) {
+            processor = KeyValueProcessor();
+        } else if (this.kind == SHOW_FILE) {
+            processor = FileMetadataProcessor();
+        } else if (this.kind == SHOW_BLOOM) {
+            processor = BloomProbeProcessor(data.columnName, data.probed);
+        } else if (this.kind == SHOW_ALL) {
+            processor = FullMetadataProcessor();
+        }
+        return MetadataLocalState(processor);
+    }
+
+    ## A chunk has rows of one file; files without rows are passed over.
+    pub override func execute(context: ClientContextBase, input: TableFunctionInput, output: DataChunk): void {
+        let all: MetadataGlobalState = input.globalState as MetadataGlobalState;
+        let mine: MetadataLocalState = input.localState as MetadataLocalState;
+        while (mine.reader == None) {
+            match (all.nextFile()) {
+                Some(file) => {
+                    mine.open(context, file);
+                    mine.pass(0);
+                }
+                None => { return; }
+            }
+        }
+        let reader = mine.reader!;
+        let left = mine.rows - mine.row;
+        let count = if (left < STANDARD_VECTOR_SIZE) { left } else { STANDARD_VECTOR_SIZE };
+        for (i in 0..count) {
+            let found = RowValues();
+            mine.processor.addRow(reader, mine.row + i, found);
+            for ((place, value) in found.values.enumerate()) {
+                output.setValue(place, i, value);
+            }
+        }
+        safe {
+            output.setCardinality(count);
+        }
+        mine.pass(count);
+    }
+
+    pub override func progress(context: ClientContextBase, bindData: FunctionData,
+        globalState: GlobalTableFunctionState): float {
+        let all: MetadataGlobalState = globalState as MetadataGlobalState;
+        return all.progress();
+    }
+}
+
+func metadataFunction(name: string, kind: int): TableFunctionSet {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    var types = [text];
+    if (kind == SHOW_BLOOM) {
+        types.push(text);
+        types.push(LogicalType(LOGICAL_TYPE_ID_ANY));
+    }
+    let made = TableFunction(name, types, MetadataBody(kind), MetadataBinding(name, kind));
+    return fileFunctionSet(made);
+}
+
+pub func parquetMetadataFunctions(): list[TableFunctionSet] {
+    return [metadataFunction("parquet_metadata", SHOW_ROW_GROUPS), metadataFunction("parquet_schema", SHOW_SCHEMA),
+        metadataFunction("parquet_kv_metadata", SHOW_KEY_VALUES),
+        metadataFunction("parquet_file_metadata", SHOW_FILE), metadataFunction("parquet_bloom_probe", SHOW_BLOOM),
+        metadataFunction("parquet_full_metadata", SHOW_ALL)];
+}

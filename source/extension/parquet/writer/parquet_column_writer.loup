@@ -1,0 +1,647 @@
+@mode(host.dual)
+
+# What the writers of all columns have in common: the levels, and the pages of the columns with values.
+# Upstream: extension/parquet/column_writer.cpp (without CreateWriterRecursive, which is in
+# parquet_column_writers.loup), extension/parquet/include/column_writer.hpp,
+# extension/parquet/writer/primitive_column_writer.cpp.
+#
+# Upstream's writers have the ParquetWriter; here they have its ParquetFileOutput, so that the modules have no cycle.
+
+from common.exception import (InternalException, IOException);
+from common.numeric import (INT32_MAX);
+from common.types.logical_type import (isConstantSizePhysicalType, LogicalType);
+from common.types.validity_mask import (rowIsValid);
+from common.types.vector import (Vector);
+from extension.parquet.format.parquet_types import (PARQUET_CODEC_UNCOMPRESSED, PARQUET_ENCODING_PLAIN,
+    PARQUET_ENCODING_RLE, PARQUET_PAGE_DATA_PAGE, PARQUET_PAGE_DICTIONARY_PAGE, PARQUET_REPETITION_OPTIONAL,
+    ParquetColumnChunk, ParquetColumnMetaData, ParquetDataPageHeader, ParquetDictionaryPageHeader, ParquetPageHeader,
+    ParquetRowGroup, ParquetSchemaElement, ParquetStatistics);
+from extension.parquet.parquet_bloom_filter import (ParquetBloomFilter);
+from extension.parquet.parquet_column_schema import (ParquetColumnSchema);
+from extension.parquet.parquet_compression import (CompressedPage, compressPage);
+from extension.parquet.parquet_file_output import (ParquetFileOutput);
+from extension.parquet.parquet_geometry import (GEOPARQUET_NONE, GEOPARQUET_V1);
+from extension.parquet.parquet_rle_bp_decoder import (levelWidth);
+from extension.parquet.parquet_rle_bp_encoder import (RleBpEncoder);
+from extension.parquet.parquet_write_schema import (setSchemaProperties);
+from extension.parquet.writer.parquet_write_operators import (requireParquetType);
+from extension.parquet.writer.parquet_write_stats import (parquetGeoStatistics, ParquetWriteStatistics);
+from lib.fmt.text_buffer import (TextBuffer);
+from os.memory import (load16);
+
+## PARQUET_DEFINE_VALID
+pub const DEFINE_VALID: int = 65535;
+const MAX_PAGE_SIZE: int = 104857600;
+
+## Numbers of 2 bytes that grow.
+pub class LevelList {
+    let bytes: TextBuffer;
+    pub var count: int = 0;
+
+    pub func constructor() { this.bytes = TextBuffer(); }
+
+    pub safe func reserve(n: int) { this.bytes.reserve(2 * n); }
+
+    pub safe func add(level: int) {
+        let me = this;
+        me.bytes.addByte(level & 255);
+        me.bytes.addByte(level >> 8);
+        me.count = me.count + 1;
+    }
+
+    pub safe func addMany(level: int, n: int) {
+        let me = this;
+        me.bytes.reserve(2 * n);
+        for (_ in 0..n) {
+            me.add(level);
+        }
+    }
+
+    ## Those of `other` from `from_` on.
+    pub safe func addRest(other: LevelList, from_: int) {
+        let me = this;
+        let n = other.count - from_;
+        if (n > 0) {
+            me.bytes.addBytes(other.bytes.address + 2 * from_, 2 * n);
+            me.count = me.count + n;
+        }
+    }
+
+    pub func at(i: int): int { return load16(this.bytes.address + 2 * i); }
+}
+
+## ColumnWriterState
+pub class ParquetWriterState {
+    pub let definitions: LevelList;
+    pub let repetitions: LevelList;
+    ## Whether there is no value at all for a level: an empty list, or one that is NULL. Empty when there are no lists.
+    pub let empties: LevelList;
+    pub var parentNullCount: int = 0;
+    pub var nullCount: int = 0;
+
+    pub func constructor() {
+        this.definitions = LevelList();
+        this.repetitions = LevelList();
+        this.empties = LevelList();
+    }
+
+    pub safe func addNulls(own: int, ofParent: int) {
+        let me = this;
+        me.nullCount = me.nullCount + own;
+        me.parentNullCount = me.parentNullCount + ofParent;
+    }
+
+    pub func isEmptyAt(i: int): bool { return this.empties.count != 0 and this.empties.at(i) != 0; }
+}
+
+## ColumnWriter. A `parent` is the state of the list or struct that the column is in.
+pub abstract class ParquetColumnWriter {
+    pub let output: ParquetFileOutput;
+    pub let schema: ParquetColumnSchema;
+    pub let path: list[string];
+    pub let children: list[ParquetColumnWriter];
+    let canHaveNulls: bool;
+
+    pub func constructor(output: ParquetFileOutput, schema: ParquetColumnSchema, path: list[string],
+        children: list[ParquetColumnWriter]) {
+        this.output = output;
+        this.schema = schema;
+        this.path = path;
+        this.children = children;
+        this.canHaveNulls = schema.repetitionType == PARQUET_REPETITION_OPTIONAL;
+    }
+
+    pub func valueType(): LogicalType { return this.schema.valueType; }
+    pub func maxDefine(): int { return this.schema.maxDefine; }
+    pub func maxRepeat(): int { return this.schema.maxRepeat; }
+
+    ## InitializeWriteState
+    pub abstract func newState(group: ParquetRowGroup): ParquetWriterState;
+
+    pub func hasAnalyze(): bool { return false; }
+
+    pub func analyze(state: ParquetWriterState, parent: ParquetWriterState?, values: Vector, count: int): void {
+        throw InternalException("Writer does not need analysis");
+    }
+
+    pub func finishAnalyze(state: ParquetWriterState): void {
+        throw InternalException("Writer does not need analysis");
+    }
+
+    ## Gathers the levels and decides on the pages.
+    pub abstract func prepare(state: ParquetWriterState, parent: ParquetWriterState?, values: Vector, count: int,
+        canSpanPages: bool): void;
+
+    pub abstract func beginWrite(state: ParquetWriterState): void;
+    pub abstract func writeValues(state: ParquetWriterState, values: Vector, count: int): void;
+
+    ## FinalizeWrite: writes the pages to the file.
+    pub abstract func finishWrite(state: ParquetWriterState): void;
+
+    ## FinalizeSchema: adds the elements for the column to the schema of the file. Gives the number of its columns with
+    ## values.
+    pub abstract func addSchema(): int;
+
+    ## The element with what all have: the name, the repetition and the field id.
+    pub func newElement(): ParquetSchemaElement {
+        let out = ParquetSchemaElement();
+        out.setRepetitionType(this.schema.repetitionType);
+        out.setName(this.schema.name);
+        if (this.schema.hasFieldId) {
+            out.setFieldId(this.schema.fieldId);
+        }
+        return out;
+    }
+
+    pub func addElement(element: ParquetSchemaElement): void { this.output.metadata.addToSchema(element); }
+
+    pub func refuseNull(): void {
+        if (not this.canHaveNulls) {
+            throw IOException("Parquet writer: map key column is not allowed to contain NULL values");
+        }
+    }
+
+    ## HandleRepeatLevels
+    pub func inheritRepetitions(state: ParquetWriterState, parent: ParquetWriterState?): void {
+        match (parent) {
+            Some(above) => { state.repetitions.addRest(above.repetitions, state.repetitions.count); }
+            None => {}
+        }
+    }
+
+    ## HandleDefineLevels. `words`: the validity mask.
+    pub func addDefinitions(state: ParquetWriterState, parent: ParquetWriterState?, words: int, count: int,
+        whenSet: int, whenNull: int): void {
+        let definitions = state.definitions;
+        match (parent) {
+            Some(above) => {
+                var row = 0;
+                var nulls = 0;
+                var parentNulls = 0;
+                let inherited = above.definitions;
+                let hasEmpty = above.empties.count != 0;
+                for (i in definitions.count..inherited.count) {
+                    let level = inherited.at(i);
+                    if (level != DEFINE_VALID) {
+                        definitions.add(level);
+                        parentNulls = parentNulls + 1;
+                    } else if (rowIsValid(words, row)) {
+                        definitions.add(whenSet);
+                    } else {
+                        this.refuseNull();
+                        nulls = nulls + 1;
+                        definitions.add(whenNull);
+                    }
+                    if (not hasEmpty or above.empties.at(i) == 0) {
+                        row = row + 1;
+                    }
+                }
+                state.addNulls(nulls, parentNulls);
+                return;
+            }
+            None => {}
+        }
+        if (words == 0) {
+            definitions.addMany(whenSet, count);
+        } else {
+            var nulls = 0;
+            for (i in 0..count) {
+                if (rowIsValid(words, i)) {
+                    definitions.add(whenSet);
+                } else {
+                    definitions.add(whenNull);
+                    nulls = nulls + 1;
+                }
+            }
+            state.addNulls(nulls, 0);
+        }
+        if (state.nullCount != 0) {
+            this.refuseNull();
+        }
+    }
+}
+
+## PageInformation
+pub class PlannedPage {
+    pub let offset: int;
+    pub var rowCount: int = 0;
+    pub var emptyCount: int = 0;
+    pub var estimatedSize: int = 0;
+    pub var nullCount: int = 0;
+
+    pub func constructor(offset: int) { this.offset = offset; }
+
+    pub safe func addRows(rows: int, size: int) {
+        let me = this;
+        me.rowCount = me.rowCount + rows;
+        me.estimatedSize = me.estimatedSize + size;
+    }
+
+    pub safe func addEmpty() { let me = this; me.emptyCount = me.emptyCount + 1; }
+    pub safe func addNull() { let me = this; me.nullCount = me.nullCount + 1; }
+
+    ## The number of values that are not NULL.
+    pub func valueCount(): int { return this.rowCount - this.emptyCount - this.nullCount; }
+}
+
+## ColumnWriterPageState: what the encoding of a page needs.
+pub class ParquetPageState {
+    pub func constructor() {}
+}
+
+## PageWriteInformation
+pub class WrittenPage {
+    pub let header: ParquetPageHeader;
+    pub let bytes: TextBuffer;
+    pub let state: ParquetPageState;
+    pub var writeCount: int;
+    pub let maxWriteCount: int;
+    ## None before the page is complete, and when it is not compressed.
+    pub var compressed: CompressedPage? = None;
+
+    pub func constructor(header: ParquetPageHeader, bytes: TextBuffer, state: ParquetPageState, writeCount: int,
+        maxWriteCount: int) {
+        this.header = header;
+        this.bytes = bytes;
+        this.state = state;
+        this.writeCount = writeCount;
+        this.maxWriteCount = maxWriteCount;
+    }
+
+    pub safe func addCount(n: int) { let me = this; me.writeCount = me.writeCount + n; }
+
+    ## CompressPage
+    pub safe func compress(codec: int) {
+        let me = this;
+        if (codec == PARQUET_CODEC_UNCOMPRESSED) {
+            me.header.setCompressedPageSize(me.bytes.size);
+            return;
+        }
+        let out = compressPage(codec, me.bytes.address, me.bytes.size);
+        if (out.size > INT32_MAX) {
+            throw InternalException("Parquet writer: " + me.bytes.size.to_string()
+                + " compressed page size out of range for type integer");
+        }
+        me.header.setCompressedPageSize(out.size);
+        me.compressed = Some(out);
+    }
+}
+
+## PrimitiveColumnWriterState
+pub class PrimitiveWriterState : ParquetWriterState {
+    pub let group: ParquetRowGroup;
+    ## Which column of the row group it is.
+    pub let column: int;
+    pub let chunk: ParquetColumnMetaData;
+    pub var planned: list[PlannedPage];
+    pub var pages: list[WrittenPage] = [];
+    ## In front of the pages.
+    pub var dictionaryPage: WrittenPage? = None;
+    pub var statistics: ParquetWriteStatistics? = None;
+    ## One more than the number of the page.
+    pub var currentPage: int = 0;
+    pub var bloomFilter: ParquetBloomFilter? = None;
+
+    ## RegisterToRowGroup too.
+    pub func constructor(group: ParquetRowGroup, codec: int, path: list[string], kind: int) {
+        super();
+        let chunk = ParquetColumnMetaData();
+        chunk.setCodec(codec);
+        chunk.setPathInSchema(path);
+        chunk.setNumValues(0);
+        chunk.setKind(kind);
+        this.group = group;
+        this.column = group.columns.length();
+        this.chunk = chunk;
+        this.planned = [PlannedPage(0)];
+        let place = ParquetColumnChunk();
+        place.setMetaData(chunk);
+        group.addToColumns(place);
+    }
+
+    pub func lastPlanned(): PlannedPage { return this.planned[this.planned.length() - 1]; }
+
+    pub safe func planPage(offset: int): PlannedPage {
+        let me = this;
+        let page = PlannedPage(offset);
+        me.planned.push(page);
+        return page;
+    }
+
+    pub safe func addPage(page: WrittenPage) { let me = this; me.pages.push(page); }
+    pub safe func setCurrentPage(page: int) { let me = this; me.currentPage = page; }
+    pub safe func setStatistics(statistics: ParquetWriteStatistics?) { let me = this; me.statistics = statistics; }
+    pub safe func setDictionaryPage(page: WrittenPage) { let me = this; me.dictionaryPage = Some(page); }
+    pub safe func setBloomFilter(filter: ParquetBloomFilter) { let me = this; me.bloomFilter = Some(filter); }
+}
+
+## WriteLevels. `isUniform`: whether all are known to be the same.
+func writeLevels(levels: LevelList, highest: int, offset: int, count: int, isUniform: bool, out: TextBuffer) {
+    if (levels.count == 0 or count == 0) {
+        return;
+    }
+    let encoder = RleBpEncoder(levelWidth(highest));
+    let bytes = TextBuffer();
+    if (isUniform) {
+        encoder.writeMany(levels.at(0), count, bytes);
+    } else {
+        for (i in offset..offset + count) {
+            encoder.write(levels.at(i), bytes);
+        }
+    }
+    encoder.finish(bytes);
+    addWord(bytes.size, out);
+    out.addBytes(bytes.address, bytes.size);
+}
+
+## Four bytes.
+pub func addWord(value: int, out: TextBuffer) {
+    out.addByte(value & 255);
+    out.addByte((value >> 8) & 255);
+    out.addByte((value >> 16) & 255);
+    out.addByte((value >> 24) & 255);
+}
+
+## PrimitiveColumnWriter: a column with values.
+pub abstract class PrimitiveColumnWriter : ParquetColumnWriter {
+    pub func constructor(output: ParquetFileOutput, schema: ParquetColumnSchema, path: list[string]) {
+        super(output, schema, path, []);
+    }
+
+    ## GetEncoding
+    pub func encodingOf(state: PrimitiveWriterState): int { return PARQUET_ENCODING_PLAIN; }
+
+    ## InitializeStatsState
+    pub abstract func newStatistics(): ParquetWriteStatistics?;
+
+    ## InitializePageState
+    pub func newPageState(state: PrimitiveWriterState, page: PlannedPage): ParquetPageState {
+        return ParquetPageState();
+    }
+
+    ## FlushPageState
+    pub func finishPage(out: TextBuffer, page: ParquetPageState): void {}
+
+    ## GetRowSize
+    pub abstract func rowSize(values: Vector, row: int, state: PrimitiveWriterState): int;
+
+    ## WriteVector
+    pub abstract func writeRows(out: TextBuffer, statistics: ParquetWriteStatistics?, page: ParquetPageState,
+        values: Vector, start: int, end: int): void;
+
+    pub func hasDictionary(state: PrimitiveWriterState): bool { return false; }
+
+    pub func dictionarySize(state: PrimitiveWriterState): int {
+        throw InternalException("This page does not have a dictionary");
+    }
+
+    ## FlushDictionary
+    pub func finishDictionary(state: PrimitiveWriterState): void {
+        throw InternalException("This page does not have a dictionary");
+    }
+
+    pub override func newState(group: ParquetRowGroup): ParquetWriterState {
+        let kind = requireParquetType(this.schema.valueType);
+        return PrimitiveWriterState(group, this.output.options.codec, this.path, kind);
+    }
+
+    pub override func prepare(state: ParquetWriterState, parent: ParquetWriterState?, values: Vector, count: int,
+        canSpanPages: bool): void {
+        let own: PrimitiveWriterState = state as PrimitiveWriterState;
+        let first = own.definitions.count;
+        let rows = match (parent) { Some(above) => above.definitions.count - first, None => count };
+        let words = values.validity.words;
+        this.inheritRepetitions(state, parent);
+        this.addDefinitions(state, parent, words, count, this.maxDefine(), this.maxDefine() - 1);
+        own.chunk.setNumValues(own.chunk.numValues + rows);
+        var page = own.lastPlanned();
+        let checksEmpty = match (parent) { Some(above) => above.empties.count != 0, None => false };
+        if (not checksEmpty and words == 0 and isConstantSizePhysicalType(values.valueType.internalType())) {
+            let size = this.rowSize(values, 0, own) * rows;
+            if (page.estimatedSize + size < MAX_PAGE_SIZE) {
+                page.addRows(rows, size);
+                return;
+            }
+        }
+        var row = 0;
+        for (i in 0..rows) {
+            page.addRows(1, 0);
+            if (checksEmpty and parent!.isEmptyAt(first + i)) {
+                page.addEmpty();
+            } else {
+                if (rowIsValid(words, row)) {
+                    page.addRows(0, this.rowSize(values, row, own));
+                    # values that may not be on several pages stay on the one that they began on
+                    if (page.estimatedSize >= MAX_PAGE_SIZE and (canSpanPages or i == 0)) {
+                        page = own.planPage(page.offset + page.rowCount);
+                    }
+                } else {
+                    page.addNull();
+                }
+                row = row + 1;
+            }
+        }
+    }
+
+    pub override func beginWrite(state: ParquetWriterState): void {
+        let own: PrimitiveWriterState = state as PrimitiveWriterState;
+        let statistics = this.newStatistics();
+        own.setStatistics(statistics);
+        for (page in own.planned) {
+            # only the last one can have none
+            if (page.rowCount != 0) {
+                let data = ParquetDataPageHeader();
+                data.setNumValues(page.rowCount);
+                data.setEncoding(this.encodingOf(own));
+                data.setDefinitionLevelEncoding(PARQUET_ENCODING_RLE);
+                data.setRepetitionLevelEncoding(PARQUET_ENCODING_RLE);
+                let header = ParquetPageHeader();
+                header.setKind(PARQUET_PAGE_DATA_PAGE);
+                header.setDataPageHeader(data);
+                let pageState = this.newPageState(own, page);
+                let bytes = TextBuffer();
+                own.addPage(WrittenPage(header, bytes, pageState, page.emptyCount, page.rowCount));
+            }
+        }
+        this.nextPage(own);
+    }
+
+    ## NextPage
+    func nextPage(state: PrimitiveWriterState): void {
+        if (state.currentPage > 0) {
+            this.flushPage(state);
+        }
+        if (state.currentPage >= state.pages.length()) {
+            state.setCurrentPage(state.pages.length() + 1);
+            return;
+        }
+        let planned = state.planned[state.currentPage];
+        let page = state.pages[state.currentPage];
+        state.setCurrentPage(state.currentPage + 1);
+        writeLevels(state.repetitions, this.maxRepeat(), planned.offset, planned.rowCount, false, page.bytes);
+        writeLevels(state.definitions, this.maxDefine(), planned.offset, planned.rowCount,
+            state.nullCount + state.parentNullCount == 0, page.bytes);
+    }
+
+    ## FlushPage
+    func flushPage(state: PrimitiveWriterState): void {
+        if (state.currentPage > state.pages.length()) {
+            return;
+        }
+        let page = state.pages[state.currentPage - 1];
+        this.finishPage(page.bytes, page.state);
+        if (page.bytes.size > INT32_MAX) {
+            throw InternalException("Parquet writer: " + page.bytes.size.to_string()
+                + " uncompressed page size out of range for type integer");
+        }
+        page.header.setUncompressedPageSize(page.bytes.size);
+        page.compress(this.output.options.codec);
+    }
+
+    pub override func writeValues(state: ParquetWriterState, values: Vector, count: int): void {
+        let own: PrimitiveWriterState = state as PrimitiveWriterState;
+        var offset = 0;
+        while (offset < count) {
+            if (own.currentPage > own.pages.length()) {
+                throw InternalException("Writes are not correctly aligned!?");
+            }
+            let page = own.pages[own.currentPage - 1];
+            let room = page.maxWriteCount - page.writeCount;
+            let n = if (count - offset < room) { count - offset } else { room };
+            this.writeRows(page.bytes, own.statistics, page.state, values, offset, offset + n);
+            page.addCount(n);
+            if (page.writeCount == page.maxWriteCount) {
+                this.nextPage(own);
+            }
+            offset = offset + n;
+        }
+    }
+
+    ## SetParquetStatistics
+    func describe(state: PrimitiveWriterState): void {
+        match (state.statistics) {
+            Some(own) => {
+                let out = ParquetStatistics();
+                out.setNullCount(if (this.maxRepeat() == 0) {
+                    state.nullCount
+                } else {
+                    state.nullCount + state.parentNullCount
+                });
+                if (not own.hasNan()) {
+                    let least = own.least();
+                    let largest = own.largest();
+                    if (own.hasLegacy() and least != "") {
+                        out.setLegacyMin(least);
+                    }
+                    if (own.hasLegacy() and largest != "") {
+                        out.setLegacyMax(largest);
+                    }
+                    if (own.hasValues()) {
+                        out.setMinValue(least);
+                        out.setIsMinValueExact(own.leastIsExact());
+                        out.setMaxValue(largest);
+                        out.setIsMaxValueExact(own.largestIsExact());
+                    }
+                }
+                if (this.hasDictionary(state)) {
+                    out.setDistinctCount(this.dictionarySize(state));
+                }
+                match (own.geometries()) {
+                    Some(geometries) => {
+                        let version = this.output.options.geoparquetVersion;
+                        if (version != GEOPARQUET_V1) {
+                            state.chunk.setGeospatialStatistics(parquetGeoStatistics(geometries));
+                        }
+                        if (version != GEOPARQUET_NONE) {
+                            this.output.geometries.addStatistics(this.output.context, this.schema.name,
+                                this.schema.valueType, geometries);
+                        }
+                    }
+                    None => {}
+                }
+                state.chunk.setStatistics(out);
+                for (page in state.pages) {
+                    match (page.header.dataPageHeader) {
+                        Some(data) => { state.chunk.addToEncodings(data.encoding); }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Gives how many bytes the page has when it is not compressed.
+    func writePage(page: WrittenPage): int {
+        let output = this.output;
+        let before = output.written();
+        output.writePageHeader(page.header);
+        let headerSize = output.written() - before;
+        match (page.compressed) {
+            Some(out) => { output.writeBytes(out.bytes.address, out.size); }
+            None => { output.writeBytes(page.bytes.address, page.bytes.size); }
+        }
+        return headerSize + page.header.uncompressedPageSize;
+    }
+
+    pub override func finishWrite(state: ParquetWriterState): void {
+        let own: PrimitiveWriterState = state as PrimitiveWriterState;
+        let output = this.output;
+        let chunk = own.chunk;
+        this.flushPage(own);
+        let start = output.written();
+        if (this.hasDictionary(own)) {
+            chunk.setDictionaryPageOffset(start);
+            this.finishDictionary(own);
+        }
+        chunk.setDataPageOffset(0);
+        this.describe(own);
+        var total = 0;
+        match (own.dictionaryPage) {
+            Some(page) => { total = this.writePage(page); }
+            None => {}
+        }
+        for ((i, page) in own.pages.enumerate()) {
+            if (i == 0) {
+                chunk.setDataPageOffset(output.written());
+            }
+            total = total + this.writePage(page);
+        }
+        chunk.setTotalCompressedSize(output.written() - start);
+        chunk.setTotalUncompressedSize(total);
+        own.group.setTotalByteSize(own.group.totalByteSize + total);
+        match (own.bloomFilter) {
+            Some(filter) => { output.addBloomFilter(own.column, filter); }
+            None => {}
+        }
+        if (not output.unifiers.isEmpty()) {
+            let unifier = output.unifiers[own.column];
+            unifier.add(chunk, own.statistics);
+        }
+    }
+
+    ## WriteDictionary
+    pub func addDictionaryPage(state: PrimitiveWriterState, bytes: TextBuffer, count: int): void {
+        let dictionary = ParquetDictionaryPageHeader();
+        dictionary.setEncoding(PARQUET_ENCODING_PLAIN);
+        dictionary.setIsSorted(false);
+        dictionary.setNumValues(count);
+        let header = ParquetPageHeader();
+        header.setUncompressedPageSize(bytes.size);
+        header.setKind(PARQUET_PAGE_DICTIONARY_PAGE);
+        header.setDictionaryPageHeader(dictionary);
+        let page = WrittenPage(header, bytes, ParquetPageState(), 0, 0);
+        page.compress(this.output.options.codec);
+        state.setDictionaryPage(page);
+    }
+
+    pub override func addSchema(): int {
+        let t = this.schema.valueType;
+        this.schema.setSchemaIndex(this.output.metadata.schema.length());
+        let element = this.newElement();
+        element.setKind(requireParquetType(t));
+        setSchemaProperties(t, element, this.schema.allowGeometry, this.output.context);
+        this.addElement(element);
+        return 1;
+    }
+}

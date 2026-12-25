@@ -1,0 +1,566 @@
+@mode(host.dual)
+
+# read_parquet and parquet_scan, for one file and for many.
+# Upstream: extension/parquet/parquet_multi_file_info.cpp, ParquetScanReplacement of
+# extension/parquet/parquet_extension.cpp. How the bound function is written is in serialize_parquet.loup.
+# Not ported here yet: the keys of encrypted files (E33).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BOOLEAN,
+    LOGICAL_TYPE_ID_INTEGER, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UBIGINT,
+    LOGICAL_TYPE_ID_VARCHAR, logicalTypeIdToChars);
+from common.enums.file_glob_options import (FILE_GLOB_FALLBACK, FileGlobInput);
+from common.exception import (BinderException, InvalidInputException, NotImplementedException);
+from common.file_system import (extractBaseName, hasGlob);
+from common.multi_file.base_file_reader import (BaseFileReader, BaseFileReaderOptions, BaseUnionData);
+from common.multi_file.multi_file_data import (COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+    MultiFileColumnDefinition, ORDINAL_FIELD_ID);
+from common.multi_file.multi_file_function import (deserializedFiles, fileFunctionSet, MultiFileBinding,
+    multiFileFunction);
+from common.multi_file.multi_file_list import (allFiles, FILE_EXPAND_MULTIPLE_FILES, FILE_EXPAND_SINGLE_FILE);
+from common.multi_file.multi_file_options import (MultiFileOptions);
+from common.multi_file.multi_file_reader import (bindFileOptions, bindFirstReader);
+from common.multi_file.multi_file_states import (FormatBindData, MultiFileBindData, MultiFileFormat,
+    MultiFileGlobalState);
+from common.open_file_info import (OpenFileInfo);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.string_util import (ciEquals, lower);
+from common.table_column import (VirtualColumns);
+from common.types.logical_type import (LogicalType, mapKeyType, mapValueType, structInfo);
+from common.types.value import (integerValue, Value, varcharValue);
+from extension.parquet.parquet_file import (ParquetFooter);
+from extension.parquet.parquet_footer_reader import (cachedFooter, cachesFooters, footerValidity, PARQUET_CACHE_VALID);
+from extension.parquet.parquet_options import (parquetColumnDefinition, ParquetColumnDefinition, ParquetOptions,
+    parquetOptionsOf);
+from extension.parquet.parquet_reader import (ParquetGlobalState, ParquetReader, ParquetScanState, ParquetUnionData,
+    partitionsOfFile);
+from extension.parquet.serialize_parquet import (readParquetScan, writeParquetScan);
+from function.cast.value_cast import (tryCastValue);
+from function.function import (FunctionData);
+from function.function_set import (TableFunctionSet);
+from function.partition_stats import (PartitionStatistics);
+from function.table_function import (GlobalTableFunctionState, LocalTableFunctionState, TableFunction,
+    TableFunctionInfo);
+from main.profiling_info import (ScanMetrics);
+from parser.expression.constant_expression import (ConstantExpression);
+from parser.expression.function_expression import (FunctionExpression);
+from parser.tableref import (TableRef);
+from parser.tableref.table_function_ref import (TableFunctionRef);
+from storage.statistics.node_statistics import (NodeStatistics);
+
+const ROW_NUMBER: string = "file_row_number";
+const ROW_NUMBER_CLASH: string =
+    "Using file_row_number option on file with column named file_row_number is not supported";
+
+## Several files have at least so many rows each: the first may be nearly empty.
+const LEAST_ROWS_PER_FILE: int = 1000;
+const LEAST_BYTES_PER_ROW: int = 10;
+
+class ParquetFileReaderOptions : BaseFileReaderOptions {
+    pub let options: ParquetOptions;
+
+    pub func constructor(options: ParquetOptions) {
+        super();
+        this.options = options;
+    }
+}
+
+func parquetOptionsIn(options: BaseFileReaderOptions): ParquetOptions {
+    let own: ParquetFileReaderOptions = options as ParquetFileReaderOptions;
+    return own.options;
+}
+
+## ParquetMetadataCacheEntry
+class CachedFooter {
+    pub let footer: ParquetFooter;
+    ## PARQUET_CACHE_...
+    pub let validity: int;
+    pub let hasDeletes: bool;
+
+    pub func constructor(footer: ParquetFooter, validity: int, hasDeletes: bool) {
+        this.footer = footer;
+        this.validity = validity;
+        this.hasDeletes = hasDeletes;
+    }
+}
+
+func cachedFooters(context: ClientContextBase, data: MultiFileBindData): list[CachedFooter] {
+    var out: list[CachedFooter] = [];
+    if (not cachesFooters(context)) {
+        return out;
+    }
+    for (file in allFiles(data.files)) {
+        match (cachedFooter(context, file.path)) {
+            Some(footer) => {
+                let hasDeletes = match (file.options.get("has_deletes")) {
+                    Some(value) => value.number != 0,
+                    None => false
+                };
+                out.push(CachedFooter(footer, footerValidity(context, footer, file), hasDeletes));
+            }
+            # all or none
+            None => { return []; }
+        }
+    }
+    return out;
+}
+
+## ParquetReadBindData
+class ParquetReadBindData : FormatBindData {
+    pub let options: ParquetFileReaderOptions;
+    # of the first file, whose reader a filter may take away
+    pub var rows: int = 0;
+    pub var rowGroups: int = 0;
+    pub var fileSize: int = 0;
+    pub var dataSize: int = 0;
+    ## What the option explicit_cardinality says; 0 without it.
+    pub let explicitRows: int;
+    var hasCaches: bool = false;
+    var caches: list[CachedFooter] = [];
+
+    pub func constructor(options: ParquetFileReaderOptions, fileCount: int) {
+        super();
+        this.options = options;
+        this.explicitRows = options.options.explicitCardinality;
+        if (this.explicitRows != 0) {
+            this.rows = this.explicitRows / (if (fileCount == 0) { 1 } else { fileCount });
+        }
+    }
+
+    pub safe func setFirst(reader: ParquetReader) {
+        let me = this;
+        me.rows = reader.rowCount();
+        me.rowGroups = reader.parquetFile.rowGroupCount();
+        me.fileSize = reader.size;
+        let dataSize = reader.dataSize();
+        me.dataSize = if (dataSize >= me.fileSize) { me.fileSize - 1 } else { dataSize };
+        me.options.options.copyFrom(reader.parquetFile.options);
+    }
+
+    ## TryLoadCaches: the footers of all files if they are all known.
+    pub safe func footers(context: ClientContextBase, data: MultiFileBindData): list[CachedFooter] {
+        let me = this;
+        if (not me.hasCaches) {
+            me.hasCaches = true;
+            me.caches = cachedFooters(context, data);
+        }
+        return me.caches;
+    }
+}
+
+func parquetDataOf(data: MultiFileBindData): ParquetReadBindData {
+    let any = data.formatData;
+    let out: ParquetReadBindData = any as ParquetReadBindData;
+    return out;
+}
+
+func isTrue(value: Value): bool { return value.number != 0; }
+
+## GetBooleanArgument
+func booleanArgument(key: string, values: list[Value]): bool {
+    if (values.length() == 0) {
+        return true;
+    }
+    let given = values[0];
+    match (tryCastValue(given, LogicalType(LOGICAL_TYPE_ID_BOOLEAN))) {
+        Some(value) => { return isTrue(value); }
+        None => {
+            throw InvalidInputException("Unable to cast \"" + given.toString()
+                + "\" to BOOLEAN for Parquet option \"" + key + "\"");
+        }
+    }
+}
+
+func verifyField(names: list[string], types: list[LogicalType], place: int, name: string, word: string) {
+    if (not ciEquals(names[place], name)) {
+        throw InvalidInputException("'schema' expects the " + word + " field of the struct to be called '" + name
+            + "'");
+    }
+    if (place < 2 and types[place].id != LOGICAL_TYPE_ID_VARCHAR) {
+        throw InvalidInputException("'schema' expects the '" + name + "' field to be of type VARCHAR, not "
+            + logicalTypeIdToChars(types[place].id));
+    }
+}
+
+## VerifyParquetSchemaParameter
+func verifySchema(schema: Value) {
+    let mapping = schema.valueType;
+    if (mapping.id != LOGICAL_TYPE_ID_MAP) {
+        throw InvalidInputException("'schema' expects a value of type MAP, not " + logicalTypeIdToChars(mapping.id));
+    }
+    let keyType = mapKeyType(mapping);
+    let valueType = mapValueType(mapping);
+    if (valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw InvalidInputException("'schema' expects a STRUCT as the value type of the map");
+    }
+    let fields = structInfo(valueType);
+    let names = fields.childNames;
+    let types = fields.childTypes;
+    if (names.length() < 3) {
+        throw InvalidInputException(
+            "'schema' expects the STRUCT to have 3 children, 'name', 'type' and 'default_value");
+    }
+    verifyField(names, types, 0, "name", "first");
+    verifyField(names, types, 1, "type", "second");
+    verifyField(names, types, 2, "default_value", "third");
+    if (keyType.id != LOGICAL_TYPE_ID_INTEGER and keyType.id != LOGICAL_TYPE_ID_VARCHAR) {
+        throw InvalidInputException("'schema' expects the value type of the map to be either INTEGER or VARCHAR, not "
+            + logicalTypeIdToChars(keyType.id));
+    }
+}
+
+func encryptionMissing(): NotImplementedException {
+    return NotImplementedException("not ported yet: encrypted Parquet files");
+}
+
+## ParquetMultiFileInfo
+class ParquetFormat : MultiFileFormat {
+    pub func constructor() { super(); }
+
+    pub override func makeOptions(context: ClientContextBase, info: TableFunctionInfo?): BaseFileReaderOptions {
+        let options = parquetOptionsOf(context);
+        return ParquetFileReaderOptions(options);
+    }
+
+    pub override func parseCopyOption(context: ClientContextBase, key: string, values: list[Value],
+        options: BaseFileReaderOptions, names: list[string], types: list[LogicalType]): bool {
+        let own = parquetOptionsIn(options);
+        # the file says what these are
+        if (["compression", "codec", "row_group_size", "debug_use_openssl"].contains(key)) {
+            return true;
+        }
+        if (key == "binary_as_string") {
+            own.setBinaryAsString(booleanArgument(key, values));
+            return true;
+        }
+        if (key == ROW_NUMBER) {
+            own.setFileRowNumber(booleanArgument(key, values));
+            return true;
+        }
+        if (key == "encryption_config") {
+            if (values.length() != 1) {
+                throw BinderException("Parquet encryption_config cannot be empty!");
+            }
+            throw encryptionMissing();
+        }
+        if (key == "can_have_nan") {
+            if (values.length() != 1) {
+                throw BinderException("Parquet can_have_nan cannot be empty!");
+            }
+            own.setCanHaveNan(booleanArgument(key, values));
+            return true;
+        }
+        return false;
+    }
+
+    pub override func parseOption(context: ClientContextBase, key: string, value: Value, files: MultiFileOptions,
+        options: BaseFileReaderOptions): bool {
+        let own = parquetOptionsIn(options);
+        let name = lower(key);
+        if (value.isNull) {
+            throw BinderException("Cannot use NULL as argument to " + key);
+        }
+        if (name == "compression" or name == "debug_use_openssl") {
+            return true;
+        }
+        if (name == "binary_as_string") {
+            own.setBinaryAsString(isTrue(value));
+            return true;
+        }
+        if (name == ROW_NUMBER) {
+            own.setFileRowNumber(isTrue(value));
+            return true;
+        }
+        if (name == "can_have_nan") {
+            own.setCanHaveNan(isTrue(value));
+            return true;
+        }
+        if (name == "schema") {
+            verifySchema(value);
+            if (value.children.length() == 0) {
+                throw BinderException("Parquet schema cannot be empty");
+            }
+            var columns: list[ParquetColumnDefinition] = [];
+            for (column in value.children) {
+                let made = parquetColumnDefinition(context, column);
+                columns.push(made);
+            }
+            own.setSchema(columns);
+            let fileOptions = files;
+            safe {
+                fileOptions.autoDetectHivePartitioning = false;
+            }
+            return true;
+        }
+        if (name == "explicit_cardinality") {
+            own.setExplicitCardinality(value.number);
+            return true;
+        }
+        if (name == "encryption_config") {
+            throw encryptionMissing();
+        }
+        return false;
+    }
+
+    pub override func makeBindData(data: MultiFileBindData, options: BaseFileReaderOptions): FormatBindData {
+        let own: ParquetFileReaderOptions = options as ParquetFileReaderOptions;
+        let count = if (own.options.explicitCardinality != 0) { data.files.getTotalFileCount() } else { 0 };
+        return ParquetReadBindData(own, count);
+    }
+
+    ## BindSchema: the option `schema` says what the columns are.
+    func bindSchema(data: MultiFileBindData, options: ParquetOptions) {
+        if (data.options.unionByName or data.options.hivePartitioning) {
+            throw BinderException(
+                "Parquet schema cannot be combined with union_by_name=true or hive_partitioning=true");
+        }
+        var names: list[string] = [];
+        var types: list[LogicalType] = [];
+        var columns: list[MultiFileColumnDefinition] = [];
+        for (column in options.schema) {
+            names.push(column.name);
+            types.push(column.valueType);
+            let made = MultiFileColumnDefinition(column.name, column.valueType);
+            made.setIdentifier(column.identifier);
+            made.setDefaultValue(column.defaultValue);
+            columns.push(made);
+        }
+        if (options.fileRowNumber) {
+            let rowType = LogicalType(LOGICAL_TYPE_ID_BIGINT);
+            names.push(ROW_NUMBER);
+            types.push(rowType);
+            let made = MultiFileColumnDefinition(ROW_NUMBER, rowType);
+            made.setIdentifier(integerValue(LogicalType(LOGICAL_TYPE_ID_INTEGER), ORDINAL_FIELD_ID));
+            columns.push(made);
+        }
+        let first = options.schema[0];
+        data.reader.setSchema(columns, first.identifier.valueType.id == LOGICAL_TYPE_ID_INTEGER);
+        bindFileOptions(data, names, types);
+    }
+
+    pub override func bindReader(context: ClientContextBase, data: MultiFileBindData) {
+        let own = parquetDataOf(data);
+        if (own.options.options.schema.length() > 0) {
+            this.bindSchema(data, own.options.options);
+        } else {
+            bindFirstReader(context, data, own.options);
+        }
+    }
+
+    pub override func finishBindData(data: MultiFileBindData) {
+        match (data.initialReader) {
+            Some(any) => {
+                let reader: ParquetReader = any as ParquetReader;
+                parquetDataOf(data).setFirst(reader);
+            }
+            None => {}
+        }
+    }
+
+    pub override func threadLimit(data: MultiFileBindData, state: MultiFileGlobalState, expandResult: int): int {
+        if (expandResult == FILE_EXPAND_MULTIPLE_FILES) {
+            return -1;
+        }
+        let groups = parquetDataOf(data).rowGroups;
+        return if (groups < 1) { 1 } else { groups };
+    }
+
+    pub override func makeGlobalState(context: ClientContextBase, data: MultiFileBindData,
+        state: MultiFileGlobalState): GlobalTableFunctionState {
+        return ParquetGlobalState();
+    }
+
+    pub override func makeLocalState(context: ClientContextBase, globalState: GlobalTableFunctionState):
+        LocalTableFunctionState {
+        return ParquetScanState();
+    }
+
+    pub override func readerOfUnion(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        union: BaseUnionData, data: MultiFileBindData): BaseFileReader {
+        let own: ParquetUnionData = union as ParquetUnionData;
+        let file = own.parquetFile;
+        return ParquetReader(context, union.file, file.options, Some(file.footer));
+    }
+
+    pub override func readerOfFile(context: ClientContextBase, globalState: GlobalTableFunctionState,
+        file: OpenFileInfo, fileIndex: int, data: MultiFileBindData): BaseFileReader {
+        let own = parquetDataOf(data);
+        return ParquetReader(context, file, own.options.options);
+    }
+
+    pub override func readerToBind(context: ClientContextBase, file: OpenFileInfo, options: BaseFileReaderOptions,
+        files: MultiFileOptions): BaseFileReader {
+        return ParquetReader(context, file, parquetOptionsIn(options));
+    }
+
+    ## The rows of a file, on average, by the sizes of the files where a listing has them.
+    func rowsPerFile(own: ParquetReadBindData, data: MultiFileBindData): int {
+        let first = if (own.rows < 1) { 1 } else { own.rows };
+        var bytesPerRow = own.dataSize / first;
+        # few rows cannot be compressed well
+        if (first < 10) {
+            bytesPerRow = bytesPerRow / (11 - first);
+        }
+        if (bytesPerRow < LEAST_BYTES_PER_ROW) {
+            bytesPerRow = LEAST_BYTES_PER_ROW;
+        }
+        var total = 0;
+        let files = allFiles(data.files);
+        for (file in files) {
+            match (file.options.get("file_size")) {
+                Some(size) => {
+                    let rows = size.number / bytesPerRow;
+                    total = total + (if (rows < 1) { 1 } else { rows });
+                }
+                None => { return own.rows; }
+            }
+        }
+        return if (total == 0) { own.rows } else { total / files.length() };
+    }
+
+    pub override func cardinality(context: ClientContextBase, data: MultiFileBindData, fileCount: int):
+        NodeStatistics {
+        let own = parquetDataOf(data);
+        if (own.explicitRows != 0) {
+            return NodeStatistics(true, own.explicitRows);
+        }
+        if (fileCount == 1) {
+            return NodeStatistics(true, own.rows);
+        }
+        let caches = own.footers(context, data);
+        if (caches.length() > 0) {
+            var total = 0;
+            for (cache in caches) {
+                total = total + cache.footer.metadata.numRows;
+            }
+            return NodeStatistics(true, total);
+        }
+        let rows = this.rowsPerFile(own, data);
+        return NodeStatistics(true, (if (rows < LEAST_ROWS_PER_FILE) { LEAST_ROWS_PER_FILE } else { rows })
+            * fileCount);
+    }
+
+    pub override func addVirtualColumns(context: ClientContextBase, data: MultiFileBindData, out: VirtualColumns) {
+        out.add(COLUMN_IDENTIFIER_FILE_ROW_NUMBER, ROW_NUMBER, LogicalType(LOGICAL_TYPE_ID_BIGINT));
+    }
+
+    pub override func hasStatistics(): bool { return true; }
+
+    ## ParquetGetPartitionStats
+    pub override func partitionStatistics(context: ClientContextBase, data: MultiFileBindData):
+        list[PartitionStatistics] {
+        if (data.files.getExpandResult() == FILE_EXPAND_SINGLE_FILE) {
+            match (data.initialReader) {
+                Some(any) => {
+                    let reader: ParquetReader = any as ParquetReader;
+                    return reader.partitions();
+                }
+                None => {}
+            }
+        }
+        var out: list[PartitionStatistics] = [];
+        let caches = parquetDataOf(data).footers(context, data);
+        for (cache in caches) {
+            if (cache.hasDeletes or cache.validity != PARQUET_CACHE_VALID) {
+                return out;
+            }
+        }
+        for (cache in caches) {
+            for (part in partitionsOfFile(cache.footer, None, None)) {
+                out.push(part);
+            }
+        }
+        return out;
+    }
+
+    ## ParquetGetRowIdColumns
+    pub override func rowIdColumns(): list[int] {
+        return [COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILE_ROW_NUMBER];
+    }
+
+    pub override func metrics(globalState: GlobalTableFunctionState, localState: LocalTableFunctionState):
+        ScanMetrics? {
+        let all: ParquetGlobalState = globalState as ParquetGlobalState;
+        let mine: ParquetScanState = localState as ParquetScanState;
+        return Some(ScanMetrics(-1, mine.groupsScanned, all.groupCount));
+    }
+
+    pub override func globInput(): FileGlobInput { return FileGlobInput(FILE_GLOB_FALLBACK, "parquet"); }
+}
+
+class ParquetScanBinding : MultiFileBinding {
+    pub func constructor() {
+        let format = ParquetFormat();
+        super("parquet_scan", format);
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: TableFunction) {
+        let data: MultiFileBindData = bindData as MultiFileBindData;
+        let own = parquetDataOf(data);
+        writeParquetScan(serializer, data, own.options.options);
+    }
+
+    pub override func deserialize(context: ClientContextBase, deserializer: Deserializer, function: TableFunction):
+        FunctionData {
+        let read = readParquetScan(deserializer);
+        let options = ParquetFileReaderOptions(read.options);
+        return deserializedFiles(context, function.name, this.format, read.files, read.fileOptions, options, read.names,
+            read.types, read.tableColumns);
+    }
+}
+
+func parquetFunction(name: string): TableFunction {
+    let out = multiFileFunction(name, ParquetScanBinding());
+    safe {
+        for (option in ["binary_as_string", ROW_NUMBER, "debug_use_openssl", "can_have_nan"]) {
+            out.addNamedParameter(option, LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+        }
+        out.addNamedParameter("compression", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        out.addNamedParameter("explicit_cardinality", LogicalType(LOGICAL_TYPE_ID_UBIGINT));
+        out.addNamedParameter("schema", LogicalType(LOGICAL_TYPE_ID_ANY));
+        out.addNamedParameter("encryption_config", LogicalType(LOGICAL_TYPE_ID_ANY));
+        out.addNamedParameter("parquet_version", LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+        out.projectionPushdown = true;
+        out.filterPushdown = true;
+        out.filterPrune = true;
+        out.lateMaterialization = true;
+    }
+    return out;
+}
+
+## ParquetScanFunction::GetFunctionSet
+pub func readParquetFunctions(): list[TableFunctionSet] {
+    return [fileFunctionSet(parquetFunction("read_parquet")), fileFunctionSet(parquetFunction("parquet_scan"))];
+}
+
+## COPY ... FROM with the format parquet.
+pub func parquetCopyFormat(): MultiFileFormat { return ParquetFormat(); }
+
+## ReplacementScan::CanReplace
+func isParquetName(path: string): bool {
+    let name = lower(path);
+    for (compression in ["", ".gz", ".zst"]) {
+        if (name.ends_with(".parquet" + compression)) {
+            return true;
+        }
+    }
+    return name.contains(".parquet?");
+}
+
+## ParquetScanReplacement: the call of parquet_scan for a table with the name of a Parquet file.
+pub func parquetReplacement(context: ClientContextBase, path: string): TableRef? {
+    if (not isParquetName(path)) {
+        return None;
+    }
+    let call = FunctionExpression("", "", "parquet_scan", [ConstantExpression(varcharValue(path))]);
+    let out = TableFunctionRef(call);
+    safe {
+        if (not hasGlob(path)) {
+            out.alias = extractBaseName(path);
+        }
+    }
+    return Some(out);
+}

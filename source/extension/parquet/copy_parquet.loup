@@ -1,0 +1,719 @@
+@mode(host.dual)
+
+# The parquet format of COPY.
+# Upstream: what extension/parquet/parquet_extension.cpp has for COPY (ParquetWrite…, ParquetCopySerialize,
+# ParquetCopyDeserialize, ParquetListCopyOptions).
+# Not ported here yet: writing batches (ParquetWritePrepareBatch, ParquetWriteFlushBatch; E21.25), logging the row
+# groups (E03), the keys of encrypted files (E33) and shredding VARIANT columns (E23.32).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (COPY_TO_TYPE_COPY_TO_FILE, COPY_TO_TYPE_EXPORT_DATABASE);
+from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_BLOB,
+    LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DOUBLE, LOGICAL_TYPE_ID_GEOMETRY, LOGICAL_TYPE_ID_HUGEINT,
+    LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_UHUGEINT, LOGICAL_TYPE_ID_VARCHAR,
+    LOGICAL_TYPE_ID_VARIANT);
+from common.exception import (BinderException, InternalException, NotImplementedException);
+from common.multi_file.multi_file_function import (bindFilesOfCopy);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.string_util import (lower, upper);
+from common.types.column.client_collection import (clientCollection);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataAppendState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (containsType, LogicalType, replaceTypes, structInfo, TypeReplacer);
+from common.types.value import (dataOf, Value);
+from extension.parquet.format.parquet_types import (PARQUET_CODEC_BROTLI, PARQUET_CODEC_GZIP, PARQUET_CODEC_LZ4_RAW,
+    PARQUET_CODEC_SNAPPY, PARQUET_CODEC_UNCOMPRESSED, PARQUET_CODEC_ZSTD, parquetCompressionCodecName);
+from extension.parquet.parquet_field_id import (fieldIdsOf, generatedFieldIds, ParquetFieldIds, readFieldIds,
+    writeFieldIds);
+from extension.parquet.parquet_file_output import (DEFAULT_ZSTD_LEVEL, MAX_DICTIONARY_PAGE_SIZE, PARQUET_V1, PARQUET_V2,
+    ParquetWriteOptions);
+from extension.parquet.parquet_geometry import (GEOPARQUET_BOTH, GEOPARQUET_NONE, GEOPARQUET_V1, GEOPARQUET_V2);
+from extension.parquet.parquet_multi_file_info import (parquetCopyFormat, readParquetFunctions);
+from extension.parquet.parquet_options import (settingIsOn);
+from extension.parquet.parquet_writer import (ParquetWriter);
+from extension.parquet.writer.parquet_write_operators import (parquetTypeOf);
+from function.cast.value_cast import (castValueAs, int64OfValue, uint64OfValue);
+from function.copy_function import (BATCH_COPY_TO_FILE, COPY_OPTION_READ_ONLY, COPY_OPTION_READ_WRITE,
+    COPY_OPTION_WRITE_ONLY, CopyBindInput, CopyBody, CopyFileStatistics, CopyFunction, CopyGlobalData, CopyLocalData,
+    CopyOption, PARALLEL_COPY_TO_FILE, REGULAR_COPY_TO_FILE);
+from function.function import (FunctionData, TableFunctionData);
+from function.function_serialization import (readTypes, writeTypes);
+from function.table_function import (TableFunction);
+from os.memory import (loadString);
+from parser.named_expressions import (NamedValues);
+from parser.parsed_data.copy_info import (CopyInfo);
+from planner.binder.statement.bind_copy import (parseMemoryLimit);
+from planner.expression import (Expression);
+from planner.expression.bound_cast_expression import (addCastToType);
+from platform.thread import (Lock);
+from storage.serialization.serialize_logical_get import (readNames, writeNames);
+from storage.storage_info import (DEFAULT_ROW_GROUP_SIZE);
+
+const LOWEST_ZSTD_LEVEL: int = -131072;
+const HIGHEST_ZSTD_LEVEL: int = 22;
+
+## ParquetWriteBindData
+class ParquetWriteData : TableFunctionData {
+    pub var types: list[LogicalType] = [];
+    pub var names: list[string] = [];
+    pub let options: ParquetWriteOptions;
+    pub var rowGroupSize: int = DEFAULT_ROW_GROUP_SIZE;
+    ## -1, the largest number, for no limit.
+    pub var rowGroupSizeBytes: int = -1;
+    ## -1 for no limit.
+    pub var rowGroupsPerFile: int = -1;
+    pub var fieldIds: ParquetFieldIds;
+
+    pub func constructor() {
+        super();
+        this.options = ParquetWriteOptions();
+        this.fieldIds = ParquetFieldIds();
+    }
+
+    pub safe func setColumns(names: list[string], types: list[LogicalType]) {
+        let me = this;
+        me.names = names;
+        me.types = types;
+    }
+
+    pub safe func setRowGroupSize(value: int) { let me = this; me.rowGroupSize = value; }
+    pub safe func setRowGroupSizeBytes(value: int) { let me = this; me.rowGroupSizeBytes = value; }
+    pub safe func setRowGroupsPerFile(value: int) { let me = this; me.rowGroupsPerFile = value; }
+    pub safe func setFieldIds(value: ParquetFieldIds) { let me = this; me.fieldIds = value; }
+
+    ## Whether the rows are enough for a row group, or for half of one.
+    pub func isFull(rows: ColumnDataCollection, isHalf: bool): bool {
+        let count = if (isHalf) { this.rowGroupSize / 2 } else { this.rowGroupSize };
+        if (rows.count >= count) {
+            return true;
+        }
+        if (this.rowGroupSizeBytes < 0) {
+            return false;
+        }
+        let bytes = if (isHalf) { this.rowGroupSizeBytes / 2 } else { this.rowGroupSizeBytes };
+        return rows.sizeInBytes() >= bytes;
+    }
+}
+
+## ParquetWriteGlobalState
+class ParquetWriteState : CopyGlobalData {
+    pub let writer: ParquetWriter;
+    pub let lock: Lock;
+    ## The rows of threads that ended with less than half a row group.
+    var leftovers: ColumnDataCollection? = None;
+
+    pub func constructor(writer: ParquetWriter) {
+        super();
+        this.writer = writer;
+        this.lock = Lock();
+    }
+
+    pub safe func takeLeftovers(): ColumnDataCollection? {
+        let me = this;
+        let out = me.leftovers;
+        me.leftovers = None;
+        return out;
+    }
+
+    pub safe func keepLeftovers(rows: ColumnDataCollection) { let me = this; me.leftovers = Some(rows); }
+}
+
+## ParquetWriteLocalState
+class ParquetWriteRows : CopyLocalData {
+    pub let rows: ColumnDataCollection;
+    var state: ColumnDataAppendState;
+
+    pub func constructor(rows: ColumnDataCollection) {
+        super();
+        let state = ColumnDataAppendState();
+        safe {
+            # makes the buffer manager less likely to spill this data
+            rows.setPartitionIndex(0);
+            rows.initializeAppend(state);
+        }
+        this.rows = rows;
+        this.state = state;
+    }
+
+    pub safe func add(chunk: DataChunk) { let me = this; me.rows.appendTo(me.state, chunk); }
+
+    ## Writes the rows. The state goes first: it holds blocks of theirs.
+    pub safe func flush(writer: ParquetWriter) {
+        let me = this;
+        let state = ColumnDataAppendState();
+        me.state = state;
+        writer.flush(me.rows);
+        me.rows.initializeAppend(state);
+    }
+}
+
+func copyOptions(options: list[CopyOption], names: list[string], typeId: int, mode: int): list[CopyOption] {
+    var out = options;
+    for (name in names) {
+        out.push(CopyOption(name, LogicalType(typeId), mode));
+    }
+    return out;
+}
+
+func codecOf(name: string, option: string): int {
+    if (name == "uncompressed") {
+        return PARQUET_CODEC_UNCOMPRESSED;
+    }
+    if (name == "snappy") {
+        return PARQUET_CODEC_SNAPPY;
+    }
+    if (name == "gzip") {
+        return PARQUET_CODEC_GZIP;
+    }
+    if (name == "zstd") {
+        return PARQUET_CODEC_ZSTD;
+    }
+    if (name == "brotli") {
+        return PARQUET_CODEC_BROTLI;
+    }
+    # LZ4 is another codec, but deprecated, and Arrow takes one for the other too
+    if (name == "lz4" or name == "lz4_raw") {
+        return PARQUET_CODEC_LZ4_RAW;
+    }
+    throw BinderException("Expected " + option
+        + " argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]");
+}
+
+func isAuto(value: Value): bool {
+    return value.valueType.id == LOGICAL_TYPE_ID_VARCHAR and lower(value.text) == "auto";
+}
+
+func addMetadata(options: ParquetWriteOptions, value: Value) {
+    if (value.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw BinderException("Expected kv_metadata argument to be a STRUCT");
+    }
+    let info = structInfo(value.valueType);
+    for ((i, child) in value.children.enumerate()) {
+        let key = info.childNames[i];
+        if (child.valueType.id == LOGICAL_TYPE_ID_BLOB and not child.isNull) {
+            let bytes = dataOf(child);
+            options.addKeyValue(key, loadString(bytes.address, bytes.size));
+        } else {
+            options.addKeyValue(key, child.toString());
+        }
+    }
+}
+
+## The names of the option shredding have to be those of VARIANT columns.
+func checkShredding(value: Value, names: list[string], types: list[LogicalType]) {
+    if (isAuto(value)) {
+        throw NotImplementedException("The 'auto' option is not yet implemented for 'shredding'");
+    }
+    if (value.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
+        throw InternalException("Unexpected type for the option shredding");
+    }
+    var variants: list[string] = [];
+    for ((i, t) in types.enumerate()) {
+        if (t.id == LOGICAL_TYPE_ID_VARIANT) {
+            variants.push(names[i]);
+        }
+    }
+    let info = structInfo(value.valueType);
+    for (given in info.childNames) {
+        let name = lower(given);
+        var found = false;
+        for (variant in variants) {
+            if (lower(variant) == name) {
+                found = true;
+            }
+        }
+        if (not found) {
+            if (variants.isEmpty()) {
+                throw BinderException("VARIANT by name \"" + name
+                    + "\" specified in SHREDDING not found. There are no VARIANT columns present.");
+            }
+            throw BinderException("VARIANT by name \"" + name + "\" specified in SHREDDING not found. Consider using "
+                + "WRITE_PARTITION_COLUMNS if this column is a partition column. Available names of VARIANT columns: ["
+                + variants.join(", ") + "]");
+        }
+    }
+    if (not info.childNames.isEmpty()) {
+        throw NotImplementedException("not ported yet: writing VARIANT columns to Parquet files");
+    }
+}
+
+func geoparquetVersionOf(name: string): int {
+    if (name == "NONE") {
+        return GEOPARQUET_NONE;
+    }
+    if (name == "V1") {
+        return GEOPARQUET_V1;
+    }
+    if (name == "V2") {
+        return GEOPARQUET_V2;
+    }
+    if (name == "BOTH") {
+        return GEOPARQUET_BOTH;
+    }
+    return -1;
+}
+
+func geoparquetVersionName(version: int): string {
+    if (version == GEOPARQUET_NONE) {
+        return "NONE";
+    }
+    if (version == GEOPARQUET_V1) {
+        return "V1";
+    }
+    return if (version == GEOPARQUET_V2) { "V2" } else { "BOTH" };
+}
+
+func parquetVersionName(version: int): string { return if (version == PARQUET_V1) { "V1" } else { "V2" }; }
+
+func parquetVersionOf(name: string): int {
+    if (name == "V1") {
+        return PARQUET_V1;
+    }
+    return if (name == "V2") { PARQUET_V2 } else { -1 };
+}
+
+## One of the options that say how the pages are made; false for any other.
+func setPageOption(options: ParquetWriteOptions, name: string, value: Value): bool {
+    if (name == "compression" or name == "codec") {
+        options.setCodec(codecOf(lower(value.toString()), name));
+        return true;
+    }
+    if (name == "dictionary_size_limit") {
+        let limit = int64OfValue(value);
+        if (limit < 0) {
+            throw BinderException("dictionary_size_limit must be greater than 0 or 0 to disable");
+        }
+        options.setDictionarySizeLimit(limit);
+        return true;
+    }
+    if (name == "string_dictionary_page_size_limit") {
+        let limit = uint64OfValue(value);
+        if (limit > MAX_DICTIONARY_PAGE_SIZE or limit <= 0) {
+            throw BinderException("string_dictionary_page_size_limit cannot be 0 and must be less than or equal to "
+                + MAX_DICTIONARY_PAGE_SIZE.to_string());
+        }
+        options.setStringDictionaryLimit(limit);
+        return true;
+    }
+    if (name == "write_bloom_filter") {
+        let cast = value.defaultCastAs(LogicalType(LOGICAL_TYPE_ID_BOOLEAN));
+        if (cast.isNull) {
+            throw InternalException("Calling GetValueInternal on a value that is NULL");
+        }
+        options.setEnableBloomFilters(cast.number != 0);
+        return true;
+    }
+    if (name == "bloom_filter_false_positive_ratio") {
+        let cast = castValueAs(value, LogicalType(LOGICAL_TYPE_ID_DOUBLE));
+        if (cast.isNull) {
+            throw InternalException("Calling GetValueInternal on a value that is NULL");
+        }
+        if (cast.real <= 0.0) {
+            throw BinderException("bloom_filter_false_positive_ratio must be greater than 0");
+        }
+        options.setFalsePositiveRatio(cast.real);
+        return true;
+    }
+    if (name == "compression_level") {
+        let level = int64OfValue(value);
+        if (level < LOWEST_ZSTD_LEVEL or level > HIGHEST_ZSTD_LEVEL) {
+            throw BinderException("Compression level must be between " + LOWEST_ZSTD_LEVEL.to_string() + " and "
+                + HIGHEST_ZSTD_LEVEL.to_string());
+        }
+        options.setCompressionLevel(level);
+        return true;
+    }
+    if (name == "parquet_version") {
+        let version = parquetVersionOf(upper(value.toString()));
+        if (version < 0) {
+            throw BinderException("Expected parquet_version 'V1' or 'V2'");
+        }
+        options.setParquetVersion(version);
+        return true;
+    }
+    if (name == "geoparquet_version") {
+        let version = geoparquetVersionOf(upper(value.toString()));
+        if (version < 0) {
+            throw BinderException("Expected geoparquet_version 'NONE', 'V1' or 'BOTH'");
+        }
+        options.setGeoparquetVersion(version);
+        return true;
+    }
+    return false;
+}
+
+func isLossy(t: LogicalType): bool { return t.id == LOGICAL_TYPE_ID_HUGEINT or t.id == LOGICAL_TYPE_ID_UHUGEINT; }
+
+func isUnsupported(t: LogicalType): bool { return not t.isNested() and parquetTypeOf(t) < 0; }
+
+## Puts VARCHAR in the place of types that the files cannot have, or cannot have exactly.
+class TextReplacer : TypeReplacer {
+    let isExport: bool;
+
+    pub func constructor(isExport: bool) {
+        super();
+        this.isExport = isExport;
+    }
+
+    pub override func replace(t: LogicalType): LogicalType {
+        let isText = if (this.isExport) { isLossy(t) } else { isUnsupported(t) };
+        return if (isText) { LogicalType(LOGICAL_TYPE_ID_VARCHAR) } else { t };
+    }
+}
+
+## What the column has to be cast to first, if anything.
+func typeToWrite(context: ClientContextBase, t: LogicalType, copyToType: int): LogicalType? {
+    # the type of the extension spatial, but not of EXPORT DATABASE
+    if (copyToType == COPY_TO_TYPE_COPY_TO_FILE and t.id == LOGICAL_TYPE_ID_BLOB and t.alias() == "GEOMETRY"
+        and settingIsOn(context, "enable_geoparquet_conversion")) {
+        return Some(LogicalType(LOGICAL_TYPE_ID_GEOMETRY));
+    }
+    if (copyToType == COPY_TO_TYPE_EXPORT_DATABASE and containsType(t, isLossy)) {
+        let out = replaceTypes(t, TextReplacer(true));
+        return Some(out);
+    }
+    if (containsType(t, isUnsupported)) {
+        let out = replaceTypes(t, TextReplacer(false));
+        return Some(out);
+    }
+    return None;
+}
+
+class ParquetCopyBody : CopyBody {
+    pub func constructor() { super(); }
+
+    pub override func hasFromBind(): bool { return true; }
+
+    ## MultiFileBindCopy
+    pub override func bindFrom(context: ClientContextBase, info: CopyInfo, function: TableFunction,
+        names: list[string], types: list[LogicalType]): FunctionData {
+        return bindFilesOfCopy(context, parquetCopyFormat(), info, names, types);
+    }
+
+    pub override func hasOptions(): bool { return true; }
+
+    ## ParquetListCopyOptions
+    pub override func options(context: ClientContextBase): list[CopyOption] {
+        let sizes = copyOptions([], ["row_group_size"], LOGICAL_TYPE_ID_UBIGINT, COPY_OPTION_READ_WRITE);
+        let writtenSizes = copyOptions(sizes, ["chunk_size", "row_groups_per_file",
+            "string_dictionary_page_size_limit"], LOGICAL_TYPE_ID_UBIGINT, COPY_OPTION_WRITE_ONLY);
+        let any = copyOptions(writtenSizes, ["row_group_size_bytes", "field_ids", "kv_metadata",
+            "dictionary_compression_ratio_threshold", "shredding"], LOGICAL_TYPE_ID_ANY, COPY_OPTION_WRITE_ONLY);
+        let keys = copyOptions(any, ["encryption_config"], LOGICAL_TYPE_ID_ANY, COPY_OPTION_READ_WRITE);
+        let codecs = copyOptions(keys, ["compression", "codec"], LOGICAL_TYPE_ID_VARCHAR, COPY_OPTION_READ_WRITE);
+        let limits = copyOptions(codecs, ["dictionary_size_limit", "compression_level"], LOGICAL_TYPE_ID_BIGINT,
+            COPY_OPTION_WRITE_ONLY);
+        let ratios = copyOptions(limits, ["bloom_filter_false_positive_ratio"], LOGICAL_TYPE_ID_DOUBLE,
+            COPY_OPTION_WRITE_ONLY);
+        let bothFlags = copyOptions(ratios, ["debug_use_openssl"], LOGICAL_TYPE_ID_BOOLEAN, COPY_OPTION_READ_WRITE);
+        let writeFlags = copyOptions(bothFlags, ["write_bloom_filter"], LOGICAL_TYPE_ID_BOOLEAN,
+            COPY_OPTION_WRITE_ONLY);
+        let readFlags = copyOptions(writeFlags, ["binary_as_string", "file_row_number", "can_have_nan"],
+            LOGICAL_TYPE_ID_BOOLEAN, COPY_OPTION_READ_ONLY);
+        return copyOptions(readFlags, ["parquet_version", "geoparquet_version"], LOGICAL_TYPE_ID_VARCHAR,
+            COPY_OPTION_WRITE_ONLY);
+    }
+
+    ## ParquetWriteSelect
+    pub override func select(context: ClientContextBase, options: list[NamedValues], columns: list[Expression],
+        copyToType: int): list[Expression] {
+        var out: list[Expression] = [];
+        var changes = false;
+        for (column in columns) {
+            let wanted = typeToWrite(context, column.returnType, copyToType);
+            match (wanted) {
+                Some(target) => {
+                    let name = column.alias;
+                    let cast = addCastToType(context.castFunctions(), column, target, false);
+                    safe { cast.setAlias(name); }
+                    out.push(cast);
+                    changes = true;
+                }
+                None => { out.push(column); }
+            }
+        }
+        if (not changes) {
+            return [];
+        }
+        return out;
+    }
+
+    pub override func hasBind(): bool { return true; }
+
+    ## ParquetWriteBind
+    pub override func bind(context: ClientContextBase, input: CopyBindInput, names: list[string],
+        types: list[LogicalType]): FunctionData {
+        let out = ParquetWriteData();
+        var setsBytes = false;
+        var setsLevel = false;
+        let options = input.info.options;
+        for (option in options) {
+            let name = lower(option.name);
+            if (option.values.length() != 1) {
+                throw BinderException(upper(name) + " requires exactly one argument");
+            }
+            let value = option.values[0];
+            if (name == "row_group_size" or name == "chunk_size") {
+                out.setRowGroupSize(uint64OfValue(value));
+            } else if (name == "row_group_size_bytes") {
+                let isText = value.valueType.id == LOGICAL_TYPE_ID_VARCHAR;
+                let bytes = if (isText) { parseMemoryLimit(value.toString()) } else { uint64OfValue(value) };
+                out.setRowGroupSizeBytes(bytes);
+                setsBytes = true;
+            } else if (name == "row_groups_per_file") {
+                out.setRowGroupsPerFile(uint64OfValue(value));
+            } else if (name == "field_ids") {
+                let isGiven = not isAuto(value);
+                let ids = if (isGiven) { fieldIdsOf(value, names, types) } else { generatedFieldIds(names, types) };
+                out.setFieldIds(ids);
+            } else if (name == "shredding") {
+                checkShredding(value, names, types);
+            } else if (name == "kv_metadata") {
+                addMetadata(out.options, value);
+            } else if (name == "encryption_config") {
+                throw NotImplementedException("not ported yet: encrypted Parquet files");
+            } else if (name == "dictionary_compression_ratio_threshold" or name == "debug_use_openssl") {
+                # deprecated
+            } else if (setPageOption(out.options, name, value)) {
+                if (name == "compression_level") {
+                    setsLevel = true;
+                }
+            } else {
+                throw InternalException("Unrecognized option for PARQUET: " + option.name);
+            }
+        }
+        if (setsBytes and context.preserveInsertionOrder()) {
+            throw BinderException("ROW_GROUP_SIZE_BYTES does not work while preserving insertion order. Use \"SET "
+                + "preserve_insertion_order=false;\" to disable preserving insertion order.");
+        }
+        if (setsLevel and out.options.codec != PARQUET_CODEC_ZSTD) {
+            throw BinderException("Compression level is only supported for the ZSTD compression codec");
+        }
+        out.setColumns(names, types);
+        return out;
+    }
+
+    ## ParquetWriteInitializeGlobal
+    pub override func initGlobal(context: ClientContextBase, bindData: FunctionData, path: string): CopyGlobalData {
+        let data: ParquetWriteData = bindData as ParquetWriteData;
+        let writer = ParquetWriter(context, path, data.names, data.types, data.fieldIds, data.options);
+        return ParquetWriteState(writer);
+    }
+
+    ## ParquetWriteInitializeLocal
+    pub override func initLocal(context: ClientContextBase, bindData: FunctionData): CopyLocalData {
+        let data: ParquetWriteData = bindData as ParquetWriteData;
+        let rows = clientCollection(context, data.types);
+        return ParquetWriteRows(rows);
+    }
+
+    pub override func hasWrittenStatistics(): bool { return true; }
+
+    ## ParquetWriteGetWrittenStatistics
+    pub override func setWrittenStatistics(context: ClientContextBase, bindData: FunctionData, data: CopyGlobalData,
+        statistics: CopyFileStatistics) {
+        let all: ParquetWriteState = data as ParquetWriteState;
+        all.writer.setWrittenStatistics(statistics);
+    }
+
+    ## ParquetWriteSink
+    pub override func sink(context: ClientContextBase, bindData: FunctionData, data: CopyGlobalData,
+        local: CopyLocalData, chunk: DataChunk) {
+        let bound: ParquetWriteData = bindData as ParquetWriteData;
+        let all: ParquetWriteState = data as ParquetWriteState;
+        let mine: ParquetWriteRows = local as ParquetWriteRows;
+        mine.add(chunk);
+        if (bound.isFull(mine.rows, false)) {
+            mine.flush(all.writer);
+        }
+    }
+
+    ## ParquetWriteCombine
+    pub override func combine(context: ClientContextBase, bindData: FunctionData, data: CopyGlobalData,
+        local: CopyLocalData) {
+        let bound: ParquetWriteData = bindData as ParquetWriteData;
+        let all: ParquetWriteState = data as ParquetWriteState;
+        let mine: ParquetWriteRows = local as ParquetWriteRows;
+        if (bound.isFull(mine.rows, true)) {
+            mine.flush(all.writer);
+            return;
+        }
+        var full: ColumnDataCollection? = None;
+        all.lock.acquire();
+        try {
+            full = withLeftovers(context, bound, all, mine.rows);
+        } finally {
+            all.lock.release();
+        }
+        match (full) {
+            Some(rows) => { all.writer.flush(rows); }
+            None => {}
+        }
+    }
+
+    ## ParquetWriteFinalize
+    pub override func finish(context: ClientContextBase, bindData: FunctionData, data: CopyGlobalData) {
+        let all: ParquetWriteState = data as ParquetWriteState;
+        let rest = all.takeLeftovers();
+        match (rest) {
+            Some(rows) => { all.writer.flush(rows); }
+            None => {}
+        }
+        all.writer.finish();
+    }
+
+    ## ParquetWriteExecutionMode
+    pub override func executionMode(keepsOrder: bool, hasBatchIndex: bool): int {
+        if (not keepsOrder) {
+            return PARALLEL_COPY_TO_FILE;
+        }
+        return if (hasBatchIndex) { BATCH_COPY_TO_FILE } else { REGULAR_COPY_TO_FILE };
+    }
+
+    pub override func hasRotateFiles(): bool { return true; }
+
+    pub override func rotateFiles(bindData: FunctionData, fileSizeBytes: int): bool {
+        let data: ParquetWriteData = bindData as ParquetWriteData;
+        return fileSizeBytes != -1 or data.rowGroupsPerFile != -1;
+    }
+
+    pub override func hasRotateNextFile(): bool { return true; }
+
+    pub override func rotateNextFile(data: CopyGlobalData, bindData: FunctionData, fileSizeBytes: int): bool {
+        let all: ParquetWriteState = data as ParquetWriteState;
+        let bound: ParquetWriteData = bindData as ParquetWriteData;
+        if (fileSizeBytes != -1 and all.writer.fileSize() > fileSizeBytes) {
+            return true;
+        }
+        return bound.rowGroupsPerFile != -1 and all.writer.rowGroupCount >= bound.rowGroupsPerFile;
+    }
+
+    pub override func hasSerialize(): bool { return true; }
+
+    ## ParquetCopySerialize
+    pub override func serialize(serializer: Serializer, bindData: FunctionData): void {
+        let s = serializer;
+        let data: ParquetWriteData = bindData as ParquetWriteData;
+        let options = data.options;
+        safe {
+            writeTypes(s, 100, "sql_types", data.types);
+            writeNames(s, 101, "column_names", data.names);
+            s.enumProperty(102, "codec", options.codec, parquetCompressionCodecName(options.codec));
+            s.unsignedProperty(103, "row_group_size", data.rowGroupSize);
+            s.unsignedProperty(104, "row_group_size_bytes", data.rowGroupSizeBytes);
+            s.onPropertyBegin(105, "kv_metadata");
+            s.onListBegin(options.keys.length());
+            for ((i, key) in options.keys.enumerate()) {
+                s.onObjectBegin();
+                s.stringProperty(0, "first", key);
+                s.stringProperty(1, "second", options.values[i]);
+                s.onObjectEnd();
+            }
+            s.onListEnd();
+            s.onPropertyEnd();
+            s.onPropertyBegin(106, "field_ids");
+            writeFieldIds(s, data.fieldIds);
+            s.onPropertyEnd();
+            # a level below 0 is taken from the largest number
+            let level = options.compressionLevel;
+            s.indexWithDefault(109, "compression_level", if (level < 0) { level - 1 } else { level });
+            s.indexWithDefault(110, "row_groups_per_file", data.rowGroupsPerFile);
+            s.indexWithDefault(112, "dictionary_size_limit", options.dictionarySizeLimit);
+            if (s.optionalProperty(113, "bloom_filter_false_positive_ratio", options.falsePositiveRatio == 0.01)) {
+                s.writeDouble(options.falsePositiveRatio);
+                s.onOptionalPropertyEnd(true);
+            }
+            s.enumWithDefault(114, "parquet_version", options.parquetVersion,
+                parquetVersionName(options.parquetVersion), PARQUET_V1);
+            if (s.optionalProperty(115, "string_dictionary_page_size_limit",
+                options.stringDictionaryLimit == MAX_DICTIONARY_PAGE_SIZE)) {
+                s.writeUnsigned(options.stringDictionaryLimit);
+                s.onOptionalPropertyEnd(true);
+            }
+            s.enumWithDefault(116, "geoparquet_version", options.geoparquetVersion,
+                geoparquetVersionName(options.geoparquetVersion), GEOPARQUET_V1);
+        }
+    }
+
+    ## ParquetCopyDeserialize
+    pub override func deserialize(deserializer: Deserializer): FunctionData {
+        let d = deserializer;
+        let out = ParquetWriteData();
+        let options = out.options;
+        safe {
+            let types = readTypes(d, 100, "sql_types");
+            let names = readNames(d, 101, "column_names");
+            out.setColumns(names, types);
+            options.setCodec(d.enumProperty(102, "codec", codecNamed));
+            out.setRowGroupSize(d.unsignedProperty(103, "row_group_size"));
+            out.setRowGroupSizeBytes(d.unsignedProperty(104, "row_group_size_bytes"));
+            d.onPropertyBegin(105, "kv_metadata");
+            for (_i in 0..d.onListBegin()) {
+                d.onObjectBegin();
+                let key = d.stringProperty(0, "first");
+                let value = d.stringProperty(1, "second");
+                d.onObjectEnd();
+                options.addKeyValue(key, value);
+            }
+            d.onListEnd();
+            d.onPropertyEnd();
+            d.onPropertyBegin(106, "field_ids");
+            let ids = readFieldIds(d);
+            d.onPropertyEnd();
+            out.setFieldIds(ids);
+            let level = d.unsignedWithDefault(109, "compression_level", -1);
+            options.setCompressionLevel(if (level == -1) { DEFAULT_ZSTD_LEVEL } else {
+                if (level < 0) { level + 1 } else { level } });
+            out.setRowGroupsPerFile(d.unsignedWithDefault(110, "row_groups_per_file", -1));
+            options.setDictionarySizeLimit(d.unsignedWithDefault(112, "dictionary_size_limit", -1));
+            if (d.optionalProperty(113, "bloom_filter_false_positive_ratio")) {
+                options.setFalsePositiveRatio(d.readDouble());
+                d.onOptionalPropertyEnd(true);
+            }
+            options.setParquetVersion(d.enumWithDefault(114, "parquet_version", parquetVersionOf, PARQUET_V1));
+            options.setStringDictionaryLimit(d.unsignedWithDefault(115, "string_dictionary_page_size_limit",
+                MAX_DICTIONARY_PAGE_SIZE));
+            options.setGeoparquetVersion(d.enumWithDefault(116, "geoparquet_version", geoparquetVersionOf,
+                GEOPARQUET_V1));
+        }
+        return out;
+    }
+}
+
+func codecNamed(name: string): int {
+    for (codec in 0..PARQUET_CODEC_LZ4_RAW + 1) {
+        if (parquetCompressionCodecName(codec) == name) {
+            return codec;
+        }
+    }
+    throw NotImplementedException("Enum value: '" + name + "' not implemented");
+}
+
+## The rows with those that other threads left, when they are enough for half a row group. The others are kept.
+func withLeftovers(context: ClientContextBase, bound: ParquetWriteData, all: ParquetWriteState,
+    rows: ColumnDataCollection): ColumnDataCollection? {
+    let before = all.takeLeftovers();
+    match (before) {
+        Some(others) => {
+            others.combine(rows);
+            if (bound.isFull(others, true)) {
+                return Some(others);
+            }
+            all.keepLeftovers(others);
+        }
+        None => {
+            let own = clientCollection(context, bound.types);
+            own.combine(rows);
+            all.keepLeftovers(own);
+        }
+    }
+    return None;
+}
+
+pub func parquetCopyFunction(): CopyFunction {
+    let sets = readParquetFunctions();
+    let named = sets[1].functions[0];
+    return CopyFunction("parquet", ParquetCopyBody(), "parquet", Some(named));
+}

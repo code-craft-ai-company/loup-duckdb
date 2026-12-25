@@ -1,0 +1,811 @@
+@mode(host.dual)
+
+# Writes deflate data (RFC 1951) from memory to memory, and one gzip member (RFC 1952) with it. Stands in for the codec
+# package of the runtime (ask A8).
+# Upstream: tdefl_compress of third_party/miniz/miniz.cpp with the flags of level 6, mz_crc32 there, and
+# MiniZStream::Compress of third_party/miniz/miniz_wrapper.hpp. The bytes are the same as miniz's.
+
+from common.allocator import (AllocatedData, defaultAllocator);
+from lib.deflate.inflate import (CODE_ORDER, FAR, FAR_BITS, LENGTH_BITS, LENGTHS);
+from os.memory import (copyMemory, fillMemory, load16, load32, load8, store16, store32, store8);
+
+const DICTIONARY: int = 32768;
+const DICTIONARY_MASK: int = DICTIONARY - 1;
+const SHORTEST: int = 3;
+const LONGEST: int = 258;
+const HASH_SHIFT: int = 5;
+const HASH_MASK: int = 32767;
+const CODE_BUFFER: int = 65536;
+## What a block may take: TDEFL_OUT_BUF_SIZE less 16.
+const BLOCK_ROOM: int = CODE_BUFFER * 13 / 10 - 16;
+## Probes for a match, less for one that has to be longer than 31: m_max_probes.
+const PROBES: int = 44;
+const FEWER_PROBES: int = 12;
+const SYMBOLS: int = 288;
+## The numbers of literals and lengths, of distances, and of lengths of codes.
+const TABLE_SIZES: list[int] = [288, 32, 19];
+
+struct FoundMatch {
+    distance: int;
+    length: int;
+}
+
+pub class Deflater {
+    let memory: AllocatedData;
+    ## The last bytes, a ring whose first bytes are there again at its end.
+    let dictionary: int;
+    ## Of every place in the dictionary the one before with the same hash, and of every hash the last place.
+    let next: int;
+    let hashes: int;
+    ## Literals and matches, eight after each byte of flags.
+    let codes: int;
+    ## Three tables of SYMBOLS each: how often, code (two bytes each), length of the code (one byte).
+    let counts: int;
+    let codeBits: int;
+    let codeSizes: int;
+    ## Two bytes each: symbol * 16 + number of further bits, of a length less 3; of a distance less 1 below 512; of one
+    ## from there on, divided by 256.
+    let lengthSymbols: int;
+    let nearSymbols: int;
+    let farSymbols: int;
+    ## Keys (4 bytes) and symbols of the Huffman trees, twice; then lengths of codes to write.
+    let work: int;
+
+    var codeAt: int = 0;
+    var flagsAt: int = 0;
+    var flagsLeft: int = 8;
+    ## Bytes that the codes stand for, and where in the data they begin.
+    var codedBytes: int = 0;
+    var codedFrom: int = 0;
+
+    var aheadAt: int = 0;
+    var ahead: int = 0;
+    var dictionarySize: int = 0;
+
+    var savedLiteral: int = 0;
+    var savedDistance: int = 0;
+    var savedLength: int = 0;
+
+    var bits: int = 0;
+    var bitCount: int = 0;
+    var out: int = 0;
+
+    pub func constructor() {
+        let sizes = [DICTIONARY + LONGEST + 6, DICTIONARY * 2, DICTIONARY * 2, CODE_BUFFER, SYMBOLS * 6, SYMBOLS * 6,
+            SYMBOLS * 3 + 8, 512, 1024, 256, SYMBOLS * 20];
+        var total = 0;
+        for (size in sizes) {
+            total = total + (size + 7) / 8 * 8;
+        }
+        let memory = defaultAllocator().newData(total);
+        var places: list[int] = [];
+        var at = memory.address;
+        for (size in sizes) {
+            places.push(at);
+            at = at + (size + 7) / 8 * 8;
+        }
+        fillMemory(memory.address, 0, total);
+        this.memory = memory;
+        this.dictionary = places[0];
+        this.next = places[1];
+        this.hashes = places[2];
+        this.codes = places[3];
+        this.counts = places[4];
+        this.codeBits = places[5];
+        this.codeSizes = places[6];
+        this.lengthSymbols = places[7];
+        this.nearSymbols = places[8];
+        this.farSymbols = places[9];
+        this.work = places[10];
+        fillLengths(places[7]);
+        fillDistances(places[8], places[9]);
+        this.codeAt = places[3] + 1;
+        this.flagsAt = places[3];
+    }
+
+    # ---- bits
+
+    safe func put(value: int, count: int) {
+        let me = this;
+        me.bits = me.bits | (value << me.bitCount);
+        me.bitCount = me.bitCount + count;
+        while (me.bitCount >= 8) {
+            store8(me.out, me.bits & 255);
+            me.out = me.out + 1;
+            me.bits = me.bits >> 8;
+            me.bitCount = me.bitCount - 8;
+        }
+    }
+
+    safe func putSymbol(table: int, symbol: int) {
+        let me = this;
+        let place = table * SYMBOLS + symbol;
+        me.put(load16(me.codeBits + place * 2), load8(me.codeSizes + place));
+    }
+
+    safe func fillByte() {
+        let me = this;
+        if (me.bitCount != 0) {
+            me.put(0, 8 - me.bitCount);
+        }
+    }
+
+    # ---- Huffman codes
+
+    ## tdefl_optimize_huffman_table: the codes of a table, whose lengths are given when `isFixed`.
+    safe func makeCodes(table: int, longest: int, isFixed: bool) {
+        let me = this;
+        let size = TABLE_SIZES[table];
+        let sizes = me.codeSizes + table * SYMBOLS;
+        let codes = me.codeBits + table * SYMBOLS * 2;
+        var ofLength: list[int] = [];
+        for (_ in 0..33) {
+            ofLength.push(0);
+        }
+        if (isFixed) {
+            for (i in 0..size) {
+                let length = load8(sizes + i);
+                ofLength[length] = ofLength[length] + 1;
+            }
+        } else {
+            let used = me.usedSymbols(table, size);
+            let sorted = sortedSymbols(me.work, me.work + SYMBOLS * 8, used);
+            findLengths(sorted, used);
+            for (i in 0..used) {
+                let length = load32(sorted + i * 8);
+                ofLength[length] = ofLength[length] + 1;
+            }
+            ofLength = limitedLengths(ofLength, used, longest);
+            fillMemory(sizes, 0, SYMBOLS);
+            fillMemory(codes, 0, SYMBOLS * 2);
+            var place = used;
+            for (length in 1..longest + 1) {
+                for (_ in 0..ofLength[length]) {
+                    place = place - 1;
+                    store8(sizes + load32(sorted + place * 8 + 4), length);
+                }
+            }
+        }
+        var nextCode = [0, 0];
+        var code = 0;
+        for (length in 2..longest + 1) {
+            code = (code + ofLength[length - 1]) << 1;
+            nextCode.push(code);
+        }
+        for (i in 0..size) {
+            let length = load8(sizes + i);
+            if (length != 0) {
+                var rest = nextCode[length];
+                nextCode[length] = rest + 1;
+                var reversed = 0;
+                for (_ in 0..length) {
+                    reversed = (reversed << 1) | (rest & 1);
+                    rest = rest >> 1;
+                }
+                store16(codes + i * 2, reversed & 65535);
+            }
+        }
+    }
+
+    ## Puts the symbols that there are at the beginning of `work`.
+    safe func usedSymbols(table: int, size: int): int {
+        let me = this;
+        let counts = me.counts + table * SYMBOLS * 2;
+        var used = 0;
+        for (i in 0..size) {
+            let count = load16(counts + i * 2);
+            if (count != 0) {
+                store32(me.work + used * 8, count);
+                store32(me.work + used * 8 + 4, i);
+                used = used + 1;
+            }
+        }
+        return used;
+    }
+
+    safe func countSymbol(table: int, symbol: int, by: int) {
+        let me = this;
+        let place = me.counts + (table * SYMBOLS + symbol) * 2;
+        store16(place, (load16(place) + by) & 65535);
+    }
+
+    # ---- blocks
+
+    ## `count` times the length `length`, with the symbol for repeats, whose count is at most what its bits hold.
+    ## TDEFL_RLE_PREV_CODE_SIZE and TDEFL_RLE_ZERO_CODE_SIZE. Gives the end of the lengths at `target`.
+    safe func packRun(target: int, length: int, count: int): int {
+        let me = this;
+        var out = target;
+        if (count < 3) {
+            me.countSymbol(2, length, count);
+            for (_ in 0..count) {
+                store8(out, length);
+                out = out + 1;
+            }
+            return out;
+        }
+        var symbol = 16;
+        var least = 3;
+        if (length == 0) {
+            symbol = if (count <= 10) { 17 } else { 18 };
+            least = if (count <= 10) { 3 } else { 11 };
+        }
+        me.countSymbol(2, symbol, 1);
+        store8(out, symbol);
+        store8(out + 1, count - least);
+        return out + 2;
+    }
+
+    ## The lengths of the codes at `source`, with their runs shortened; gives the end of them at `target`.
+    safe func packLengths(source: int, count: int, target: int): int {
+        let me = this;
+        var out = target;
+        var before = 255;
+        var zeros = 0;
+        var repeats = 0;
+        for (i in 0..count) {
+            let length = load8(source + i);
+            if (length == 0) {
+                out = me.packRun(out, before, repeats);
+                repeats = 0;
+                zeros = zeros + 1;
+                if (zeros == 138) {
+                    out = me.packRun(out, 0, zeros);
+                    zeros = 0;
+                }
+            } else {
+                out = me.packRun(out, 0, zeros);
+                zeros = 0;
+                if (length != before) {
+                    out = me.packRun(out, before, repeats);
+                    repeats = 0;
+                    out = me.packRun(out, length, 1);
+                } else {
+                    repeats = repeats + 1;
+                    if (repeats == 6) {
+                        out = me.packRun(out, before, repeats);
+                        repeats = 0;
+                    }
+                }
+            }
+            before = length;
+        }
+        if (repeats != 0) {
+            return me.packRun(out, before, repeats);
+        }
+        return me.packRun(out, 0, zeros);
+    }
+
+    ## How many of the first `most` lengths of a table are needed: those up to the last one that is not 0.
+    func neededCodes(table: int, most: int, least: int): int {
+        var count = most;
+        while (count > least and load8(this.codeSizes + table * SYMBOLS + count - 1) == 0) {
+            count = count - 1;
+        }
+        return count;
+    }
+
+    ## tdefl_start_dynamic_block
+    safe func beginOwnCodes() {
+        let me = this;
+        store16(me.counts + 256 * 2, 1);
+        me.makeCodes(0, 15, false);
+        me.makeCodes(1, 15, false);
+        let literals = me.neededCodes(0, 286, 257);
+        let distances = me.neededCodes(1, 30, 1);
+        let lengths = me.work + SYMBOLS * 16;
+        let packed = lengths + SYMBOLS * 2;
+        copyMemory(lengths, me.codeSizes, literals);
+        copyMemory(lengths + literals, me.codeSizes + SYMBOLS, distances);
+        fillMemory(me.counts + SYMBOLS * 4, 0, TABLE_SIZES[2] * 2);
+        let packedEnd = me.packLengths(lengths, literals + distances, packed);
+        me.makeCodes(2, 7, false);
+        me.put(2, 2);
+        me.put(literals - 257, 5);
+        me.put(distances - 1, 5);
+        var orders = 19;
+        while (orders > 4 and load8(me.codeSizes + SYMBOLS * 2 + CODE_ORDER[orders - 1]) == 0) {
+            orders = orders - 1;
+        }
+        me.put(orders - 4, 4);
+        for (i in 0..orders) {
+            me.put(load8(me.codeSizes + SYMBOLS * 2 + CODE_ORDER[i]), 3);
+        }
+        var at = packed;
+        while (at < packedEnd) {
+            let symbol = load8(at);
+            at = at + 1;
+            me.putSymbol(2, symbol);
+            if (symbol >= 16) {
+                let more = if (symbol == 16) { 2 } else { if (symbol == 17) { 3 } else { 7 } };
+                me.put(load8(at), more);
+                at = at + 1;
+            }
+        }
+    }
+
+    ## tdefl_start_static_block
+    safe func beginFixedCodes() {
+        let me = this;
+        fillMemory(me.codeSizes, 8, 144);
+        fillMemory(me.codeSizes + 144, 9, 112);
+        fillMemory(me.codeSizes + 256, 7, 24);
+        fillMemory(me.codeSizes + 280, 8, 8);
+        fillMemory(me.codeSizes + SYMBOLS, 5, 32);
+        me.makeCodes(0, 15, true);
+        me.makeCodes(1, 15, true);
+        me.put(1, 2);
+    }
+
+    ## tdefl_compress_lz_codes
+    safe func putCodes() {
+        let me = this;
+        var at = me.codes;
+        var flags = 1;
+        while (at < me.codeAt) {
+            if (flags == 1) {
+                flags = load8(at) | 256;
+                at = at + 1;
+            }
+            if ((flags & 1) == 1) {
+                let length = load8(at);
+                let distance = load16(at + 1);
+                at = at + 3;
+                let lengthEntry = load16(me.lengthSymbols + length * 2);
+                me.putSymbol(0, lengthEntry >> 4);
+                me.put(length & ((1 << (lengthEntry & 15)) - 1), lengthEntry & 15);
+                let entry = me.distanceEntry(distance);
+                me.putSymbol(1, entry >> 4);
+                me.put(distance & ((1 << (entry & 15)) - 1), entry & 15);
+            } else {
+                me.putSymbol(0, load8(at));
+                at = at + 1;
+            }
+            flags = flags >> 1;
+        }
+        me.putSymbol(0, 256);
+    }
+
+    func distanceEntry(distance: int): int {
+        if (distance < 512) {
+            return load16(this.nearSymbols + distance * 2);
+        }
+        return load16(this.farSymbols + (distance >> 8) * 2);
+    }
+
+    ## tdefl_flush_block: writes what is in `codes`.
+    safe func putBlock(isLast: bool) {
+        let me = this;
+        store8(me.flagsAt, load8(me.flagsAt) >> me.flagsLeft);
+        if (me.flagsLeft == 8) {
+            me.codeAt = me.codeAt - 1;
+        }
+        let start = me.out;
+        me.put(if (isLast) { 1 } else { 0 }, 1);
+        let savedOut = me.out;
+        let savedBits = me.bits;
+        let savedCount = me.bitCount;
+        if (me.codedBytes < 48) {
+            me.beginFixedCodes();
+        } else {
+            me.beginOwnCodes();
+        }
+        me.putCodes();
+        let isTooLarge = me.out - start >= BLOCK_ROOM;
+        if (me.codedBytes != 0 and me.out - savedOut + 1 >= me.codedBytes
+            and me.aheadAt - me.codedFrom <= me.dictionarySize) {
+            # no smaller than the bytes themselves
+            me.out = savedOut;
+            me.bits = savedBits;
+            me.bitCount = savedCount;
+            me.putRaw();
+        } else if (isTooLarge) {
+            me.out = savedOut;
+            me.bits = savedBits;
+            me.bitCount = savedCount;
+            me.beginFixedCodes();
+            me.putCodes();
+        }
+        if (isLast) {
+            me.fillByte();
+        }
+        fillMemory(me.counts, 0, SYMBOLS * 2 + TABLE_SIZES[1] * 2);
+        me.codeAt = me.codes + 1;
+        me.flagsAt = me.codes;
+        me.flagsLeft = 8;
+        me.codedFrom = me.codedFrom + me.codedBytes;
+        me.codedBytes = 0;
+    }
+
+    safe func putRaw() {
+        let me = this;
+        me.put(0, 2);
+        me.fillByte();
+        me.put(me.codedBytes & 65535, 16);
+        me.put((me.codedBytes ^ 65535) & 65535, 16);
+        for (i in 0..me.codedBytes) {
+            me.put(load8(me.dictionary + ((me.codedFrom + i) & DICTIONARY_MASK)), 8);
+        }
+    }
+
+    # ---- matches
+
+    ## tdefl_record_literal
+    safe func addLiteral(literal: int) {
+        let me = this;
+        me.codedBytes = me.codedBytes + 1;
+        store8(me.codeAt, literal);
+        me.codeAt = me.codeAt + 1;
+        me.addFlag(0);
+        me.countSymbol(0, literal, 1);
+    }
+
+    safe func addFlag(flag: int) {
+        let me = this;
+        store8(me.flagsAt, (load8(me.flagsAt) >> 1) | flag);
+        me.flagsLeft = me.flagsLeft - 1;
+        if (me.flagsLeft == 0) {
+            me.flagsLeft = 8;
+            me.flagsAt = me.codeAt;
+            me.codeAt = me.codeAt + 1;
+        }
+    }
+
+    ## tdefl_record_match
+    safe func addMatch(length: int, distance: int) {
+        let me = this;
+        me.codedBytes = me.codedBytes + length;
+        store8(me.codeAt, length - SHORTEST);
+        store16(me.codeAt + 1, distance - 1);
+        me.codeAt = me.codeAt + 3;
+        me.addFlag(128);
+        me.countSymbol(1, me.distanceEntry(distance - 1) >> 4, 1);
+        me.countSymbol(0, load16(me.lengthSymbols + (length - SHORTEST) * 2) >> 4, 1);
+    }
+
+    ## tdefl_find_match: a longer match than `least`, or that and the distance 0.
+    func findMatch(least: int): FoundMatch {
+        let dictionary = this.dictionary;
+        let from1 = this.aheadAt & DICTIONARY_MASK;
+        let most = this.ahead;
+        var length = least;
+        var distance = 0;
+        if (most <= least) {
+            return FoundMatch(distance = 0, length = least);
+        }
+        var place = from1;
+        var probes = if (least >= 32) { FEWER_PROBES } else { PROBES };
+        while (true) {
+            var away = 0;
+            var isPossible = false;
+            while (not isPossible) {
+                probes = probes - 1;
+                if (probes == 0) {
+                    return FoundMatch(distance = distance, length = length);
+                }
+                # three places are tried for one probe
+                var tries = 3;
+                while (tries > 0 and not isPossible) {
+                    let before = load16(this.next + place * 2);
+                    away = (this.aheadAt - before) & 65535;
+                    if (before == 0 or away > this.dictionarySize) {
+                        return FoundMatch(distance = distance, length = length);
+                    }
+                    place = before & DICTIONARY_MASK;
+                    isPossible = load16(dictionary + place + length - 1) == load16(dictionary + from1 + length - 1);
+                    tries = tries - 1;
+                }
+            }
+            if (away == 0) {
+                break;
+            }
+            var same = 0;
+            while (same < most and load8(dictionary + from1 + same) == load8(dictionary + place + same)) {
+                same = same + 1;
+            }
+            if (same > length) {
+                distance = away;
+                length = same;
+                if (same == most) {
+                    break;
+                }
+            }
+        }
+        return FoundMatch(distance = distance, length = length);
+    }
+
+    # ---- the data
+
+    safe func keepByte(place: int, byte: int) {
+        let me = this;
+        store8(me.dictionary + place, byte);
+        if (place < LONGEST - 1) {
+            store8(me.dictionary + DICTIONARY + place, byte);
+        }
+    }
+
+    safe func link(place: int, hash: int) {
+        let me = this;
+        store16(me.next + (place & DICTIONARY_MASK) * 2, load16(me.hashes + hash * 2));
+        store16(me.hashes + hash * 2, place & 65535);
+    }
+
+    ## Takes bytes until LONGEST are ahead or the data ends; gives how many it took.
+    safe func lookAhead(data: int, left: int): int {
+        let me = this;
+        let room = LONGEST - me.ahead;
+        let count = if (left < room) { left } else { room };
+        for (i in 0..count) {
+            let byte = load8(data + i);
+            let at = me.aheadAt + me.ahead;
+            me.keepByte(at & DICTIONARY_MASK, byte);
+            me.ahead = me.ahead + 1;
+            if (me.ahead + me.dictionarySize >= SHORTEST) {
+                let first = load8(me.dictionary + ((at - 2) & DICTIONARY_MASK));
+                let second = load8(me.dictionary + ((at - 1) & DICTIONARY_MASK));
+                let hash = ((first << (HASH_SHIFT * 2)) ^ (second << HASH_SHIFT) ^ byte) & HASH_MASK;
+                me.link(at - 2, hash);
+            }
+        }
+        return count;
+    }
+
+    safe func save(literal: int, found: FoundMatch) {
+        let me = this;
+        me.savedLiteral = literal;
+        me.savedDistance = found.distance;
+        me.savedLength = found.length;
+    }
+
+    ## The next literal or match, or one that waits for a longer one a byte later; gives how many bytes are done.
+    safe func step(): int {
+        let me = this;
+        let saved = me.savedLength;
+        let at = me.aheadAt & DICTIONARY_MASK;
+        let best = me.findMatch(if (saved != 0) { saved } else { SHORTEST - 1 });
+        var found = best;
+        if ((best.length == SHORTEST and best.distance >= 8192) or at == best.distance) {
+            found = FoundMatch(distance = 0, length = 0);
+        }
+        let literal = load8(me.dictionary + at);
+        if (saved != 0) {
+            if (found.length > saved) {
+                me.addLiteral(me.savedLiteral);
+                if (found.length >= 128) {
+                    me.addMatch(found.length, found.distance);
+                    me.savedLength = 0;
+                    return found.length;
+                }
+                me.save(literal, found);
+                return 1;
+            }
+            me.addMatch(saved, me.savedDistance);
+            me.savedLength = 0;
+            return saved - 1;
+        }
+        if (found.distance == 0) {
+            me.addLiteral(literal);
+            return 1;
+        }
+        if (found.length >= 128) {
+            me.addMatch(found.length, found.distance);
+            return found.length;
+        }
+        me.save(literal, found);
+        return 1;
+    }
+
+    ## tdefl_compress with TDEFL_FINISH: gives the number of bytes at `target`, which has room for deflateRoom(size). An
+    ## object does this once.
+    pub safe func deflate(data: int, size: int, target: int): int {
+        let me = this;
+        me.out = target;
+        var at = data;
+        var left = size;
+        while (left > 0 or me.ahead > 0) {
+            let taken = me.lookAhead(at, left);
+            at = at + taken;
+            left = left - taken;
+            if (DICTIONARY - me.ahead < me.dictionarySize) {
+                me.dictionarySize = DICTIONARY - me.ahead;
+            }
+            let done = me.step();
+            me.aheadAt = me.aheadAt + done;
+            me.ahead = me.ahead - done;
+            me.dictionarySize = me.dictionarySize + done;
+            if (me.dictionarySize > DICTIONARY) {
+                me.dictionarySize = DICTIONARY;
+            }
+            let used = me.codeAt - me.codes;
+            if (used > CODE_BUFFER - 8 or (me.codedBytes > 31 * 1024 and (used * 115) >> 7 >= me.codedBytes)) {
+                me.putBlock(false);
+            }
+        }
+        me.putBlock(true);
+        return me.out - target;
+    }
+}
+
+func fillLengths(target: int) {
+    for ((i, length) in LENGTHS.enumerate()) {
+        let more = LENGTH_BITS[i];
+        for (k in 0..1 << more) {
+            let place = length - SHORTEST + k;
+            if (place < 256) {
+                store16(target + place * 2, (257 + i) * 16 + more);
+            }
+        }
+    }
+}
+
+func fillDistances(near: int, far: int) {
+    for ((i, distance) in FAR.enumerate()) {
+        let more = FAR_BITS[i];
+        let entry = i * 16 + more;
+        if (distance - 1 < 512) {
+            for (k in 0..1 << more) {
+                store16(near + (distance - 1 + k) * 2, entry);
+            }
+        } else {
+            for (k in 0..1 << (more - 8)) {
+                store16(far + (((distance - 1) >> 8) + k) * 2, entry);
+            }
+        }
+    }
+}
+
+## tdefl_radix_sort_syms: by how often there is one, those that are equal in their order. Gives where they are.
+func sortedSymbols(source: int, room: int, count: int): int {
+    sortByByte(source, room, count, 0);
+    sortByByte(room, source, count, 8);
+    return source;
+}
+
+func sortByByte(source: int, target: int, count: int, shift: int) {
+    var places: list[int] = [];
+    for (_ in 0..257) {
+        places.push(0);
+    }
+    for (i in 0..count) {
+        let digit = (load32(source + i * 8) >> shift) & 255;
+        places[digit + 1] = places[digit + 1] + 1;
+    }
+    for (digit in 1..257) {
+        places[digit] = places[digit] + places[digit - 1];
+    }
+    for (i in 0..count) {
+        let digit = (load32(source + i * 8) >> shift) & 255;
+        let place = places[digit];
+        places[digit] = place + 1;
+        copyMemory(target + place * 8, source + i * 8, 8);
+    }
+}
+
+func keyAt(symbols: int, i: int): int { return load32(symbols + i * 8); }
+
+func setKey(symbols: int, i: int, key: int) { store32(symbols + i * 8, key & 65535); }
+
+## tdefl_calculate_minimum_redundancy: the lengths of the codes in place of how often there is a symbol.
+func findLengths(symbols: int, count: int) {
+    if (count == 0) {
+        return;
+    }
+    if (count == 1) {
+        setKey(symbols, 0, 1);
+        return;
+    }
+    setKey(symbols, 0, keyAt(symbols, 0) + keyAt(symbols, 1));
+    var root = 0;
+    var leaf = 2;
+    for (next in 1..count - 1) {
+        var sum = 0;
+        for (half in 0..2) {
+            if (leaf >= count or ((half == 0 or root < next) and keyAt(symbols, root) < keyAt(symbols, leaf))) {
+                sum = sum + keyAt(symbols, root);
+                setKey(symbols, root, next);
+                root = root + 1;
+            } else {
+                sum = sum + keyAt(symbols, leaf);
+                leaf = leaf + 1;
+            }
+            setKey(symbols, next, sum);
+        }
+    }
+    setKey(symbols, count - 2, 0);
+    var at = count - 3;
+    while (at >= 0) {
+        setKey(symbols, at, keyAt(symbols, keyAt(symbols, at)) + 1);
+        at = at - 1;
+    }
+    var free = 1;
+    var used = 0;
+    var depth = 0;
+    root = count - 2;
+    var next = count - 1;
+    while (free > 0) {
+        while (root >= 0 and keyAt(symbols, root) == depth) {
+            used = used + 1;
+            root = root - 1;
+        }
+        while (free > used) {
+            setKey(symbols, next, depth);
+            next = next - 1;
+            free = free - 1;
+        }
+        free = 2 * used;
+        depth = depth + 1;
+        used = 0;
+    }
+}
+
+## tdefl_huffman_enforce_max_code_size: how many codes there are of each length, none longer than `longest`.
+func limitedLengths(counts: list[int], used: int, longest: int): list[int] {
+    var out = counts;
+    if (used <= 1) {
+        return out;
+    }
+    for (i in longest + 1..33) {
+        out[longest] = out[longest] + out[i];
+    }
+    var total = 0;
+    for (i in 1..longest + 1) {
+        total = total + (out[i] << (longest - i));
+    }
+    while (total != 1 << longest) {
+        out[longest] = out[longest] - 1;
+        var i = longest - 1;
+        while (i > 0 and out[i] == 0) {
+            i = i - 1;
+        }
+        if (i > 0) {
+            out[i] = out[i] - 1;
+            out[i + 1] = out[i + 1] + 2;
+        }
+        total = total - 1;
+    }
+    return out;
+}
+
+## mz_compressBound, and what a block may write before it turns out to be too large.
+func deflateRoom(size: int): int {
+    let bound = 128 + size * 110 / 100;
+    let other = 128 + size + (size / (31 * 1024) + 1) * 5;
+    return if (bound > other) { bound } else { other } + CODE_BUFFER * 2;
+}
+
+## mz_crc32
+pub func crc32(data: int, size: int): int {
+    let table = defaultAllocator().newData(1024);
+    for (i in 0..256) {
+        var value = i;
+        for (_ in 0..8) {
+            value = if ((value & 1) == 1) { (value >> 1) ^ 0xEDB88320 } else { value >> 1 };
+        }
+        store32(table.address + i * 4, value);
+    }
+    var out = 0xFFFFFFFF;
+    for (i in 0..size) {
+        out = (out >> 8) ^ load32(table.address + ((out ^ load8(data + i)) & 255) * 4);
+    }
+    return out ^ 0xFFFFFFFF;
+}
+
+const GZIP_HEADER: int = 10;
+const GZIP_FOOTER: int = 8;
+
+pub func gzipRoom(size: int): int { return deflateRoom(size) + GZIP_HEADER + GZIP_FOOTER; }
+
+## MiniZStream::Compress: the number of bytes at `target`, which has room for gzipRoom(size).
+pub func gzipCompress(data: int, size: int, target: int): int {
+    fillMemory(target, 0, GZIP_HEADER);
+    store8(target, 0x1F);
+    store8(target + 1, 0x8B);
+    store8(target + 2, 8);
+    store8(target + 9, 0xFF);
+    let deflater = Deflater();
+    let written = deflater.deflate(data, size, target + GZIP_HEADER);
+    let footer = target + GZIP_HEADER + written;
+    store32(footer, crc32(data, size));
+    store32(footer + 4, size & 0xFFFFFFFF);
+    return written + GZIP_HEADER + GZIP_FOOTER;
+}

@@ -1,0 +1,367 @@
+@mode(host.dual)
+
+# Reads columns that are made of other columns: lists, structs, and expressions over a column; and the numbers of rows.
+# Upstream: extension/parquet/reader/list_column_reader.cpp, extension/parquet/include/reader/list_column_reader.hpp,
+# extension/parquet/reader/struct_column_reader.cpp, extension/parquet/reader/row_number_column_reader.cpp,
+# extension/parquet/include/reader/row_number_column_reader.hpp and
+# extension/parquet/reader/expression_column_reader.cpp.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.engine_enums import (FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE);
+from common.enum_util import (LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (DuckDBException, InternalException);
+from common.numeric import (INT64_MAX);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType, nestedChildType, structInfo);
+from common.types.selection_vector import (SelectionVector);
+from common.types.vector import (constantSetNull, listBuffer, structBuffer, Vector, vectorReferring);
+from common.types.vector_cache import (VectorCache, vectorOfCache);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.expression_executor import (ExpressionExecutor);
+from extension.parquet.byte_buffer import (ByteBuffer);
+from extension.parquet.column_reader import (ParquetColumnReader, ParquetScanFilter);
+from extension.parquet.file_transport import (ParquetTransport);
+from extension.parquet.parquet_column_schema import (ParquetColumnSchema);
+from extension.parquet.parquet_file import (ParquetFile);
+from os.memory import (fillMemory, load64, load8, store64, store8);
+from planner.expression import (Expression);
+from storage.table.row_id_column_data import (checkRowIdFilter);
+
+pub class ListColumnReader : ParquetColumnReader {
+    let child: ParquetColumnReader;
+    let levels: ByteBuffer;
+    let cache: VectorCache;
+    ## What was read of the child, of which the last ones may not be used yet.
+    let values: Vector;
+    var overflow: int = 0;
+
+    pub func constructor(file: ParquetFile, schema: ParquetColumnSchema, child: ParquetColumnReader) {
+        super(file, schema);
+        this.child = child;
+        this.levels = ByteBuffer();
+        this.cache = VectorCache(nestedChildType(schema.valueType, 0));
+        this.values = vectorOfCache(this.cache);
+    }
+
+    pub override safe func beginGroup(group: int, transport: ParquetTransport) {
+        this.child.beginGroup(group, transport);
+    }
+
+    pub override func groupRowsAvailable(): int { return this.child.groupRowsAvailable() + this.overflow; }
+    pub override func compressedSize(): int { return this.child.compressedSize(); }
+
+    pub override safe func registerPrefetch(transport: ParquetTransport, canMerge: bool) {
+        this.child.registerPrefetch(transport, canMerge);
+    }
+
+    ## ReadInternal; with a result of None it skips.
+    safe func readLists(count: int, defines: int, repeats: int, result: Vector?): int {
+        let me = this;
+        me.levels.allocate(2 * STANDARD_VECTOR_SIZE);
+        let childDefines = me.levels.at;
+        let childRepeats = childDefines + STANDARD_VECTOR_SIZE;
+        let maxDefine = me.maxDefine();
+        let maxRepeat = me.maxRepeat();
+        let entries = match (result) { Some(own) => own.data, None => 0 };
+        var offset = 0;
+        var isFinished = false;
+        while (not isFinished) {
+            var found = me.overflow;
+            if (found == 0) {
+                # it is not known how many values are needed: read a vector of them, and keep what is too much
+                fillMemory(childDefines, 0, 2 * STANDARD_VECTOR_SIZE);
+                let available = me.child.groupRowsAvailable();
+                let wanted = if (available < STANDARD_VECTOR_SIZE) { available } else { STANDARD_VECTOR_SIZE };
+                me.cache.resetFromCache(me.values);
+                found = me.child.read(wanted, childDefines, childRepeats, me.values);
+            }
+            me.overflow = 0;
+            if (found == 0) {
+                break;
+            }
+            let base = match (result) { Some(own) => { listBuffer(own).size } None => { 0 } };
+            var at = 0;
+            while (at < found) {
+                let repeat = load8(childRepeats + at);
+                if (repeat == maxRepeat) {
+                    # one more value of the list
+                    if (entries != 0) {
+                        let entry = entries + 16 * (offset - 1);
+                        store64(entry + 8, load64(entry + 8) + 1);
+                    }
+                    at = at + 1;
+                    continue;
+                }
+                if (offset >= count) {
+                    isFinished = true;
+                    break;
+                }
+                let define = load8(childDefines + at);
+                if (entries != 0) {
+                    let entry = entries + 16 * offset;
+                    if (define >= maxDefine - 1) {
+                        # an empty list has the level below
+                        store64(entry, at + base);
+                        store64(entry + 8, if (define >= maxDefine) { 1 } else { 0 });
+                    } else {
+                        match (result) {
+                            Some(own) => { own.validity.setInvalid(offset); }
+                            None => {}
+                        }
+                        store64(entry, 0);
+                        store64(entry + 8, 0);
+                    }
+                }
+                if (repeats != 0) {
+                    store8(repeats + offset, repeat);
+                }
+                if (defines != 0) {
+                    store8(defines + offset, define);
+                }
+                offset = offset + 1;
+                at = at + 1;
+            }
+            match (result) {
+                Some(own) => { listBuffer(own).append(me.values, SelectionVector(), at, 0); }
+                None => {}
+            }
+            if (at < found and offset == count) {
+                let before = vectorReferring(me.values);
+                me.values.sliceRange(before, at, found);
+                me.overflow = found - at;
+                for (i in 0..found - at) {
+                    store8(childDefines + i, load8(childDefines + at + i));
+                    store8(childRepeats + i, load8(childRepeats + at + i));
+                }
+            }
+        }
+        return offset;
+    }
+
+    pub override safe func read(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        me.applyPendingSkips(defines, repeats);
+        return me.readLists(count, defines, repeats, Some(result));
+    }
+
+    pub override safe func applyPendingSkips(defines: int, repeats: int) {
+        let me = this;
+        me.readLists(me.pendingSkips, 0, 0, None);
+        me.pendingSkips = 0;
+    }
+}
+
+func hasExactRowCount(valueType: LogicalType): bool {
+    if (valueType.id == LOGICAL_TYPE_ID_LIST or valueType.id == LOGICAL_TYPE_ID_MAP) {
+        return false;
+    }
+    if (valueType.id == LOGICAL_TYPE_ID_STRUCT) {
+        let info = structInfo(valueType);
+        for (child in info.childTypes) {
+            if (hasExactRowCount(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+pub class StructColumnReader : ParquetColumnReader {
+    ## A field that is not read has none.
+    pub var children: list[ParquetColumnReader?];
+
+    pub func constructor(file: ParquetFile, schema: ParquetColumnSchema, children: list[ParquetColumnReader?]) {
+        super(file, schema);
+        this.children = children;
+    }
+
+    ## GetChildReader
+    pub func child(i: int): ParquetColumnReader {
+        let found = this.children[i];
+        return match (found) {
+            Some(own) => own,
+            None => {
+                throw InternalException("StructColumnReader::GetChildReader(" + i.to_string()
+                    + ") - but this child reader is not set");
+            }
+        };
+    }
+
+    pub safe func setChild(i: int, reader: ParquetColumnReader) {
+        let me = this;
+        me.children[i] = Some(reader);
+    }
+
+    pub override safe func beginGroup(group: int, transport: ParquetTransport) {
+        for (child in this.children) {
+            match (child) {
+                Some(own) => { own.beginGroup(group, transport); }
+                None => {}
+            }
+        }
+    }
+
+    pub override safe func read(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        if (me.pendingSkips > 0) {
+            throw InternalException("StructColumnReader cannot have pending skips");
+        }
+        let fields = structBuffer(result);
+        # a child of which all values are there does not write the levels
+        fillMemory(defines, me.maxDefine(), count);
+        var found = -1;
+        for (i in 0..me.children.length()) {
+            let child = me.children[i];
+            let target = fields.children[i];
+            match (child) {
+                Some(own) => {
+                    let n = own.read(count, defines, repeats, target);
+                    if (found >= 0 and n != found) {
+                        throw DuckDBException("Struct child row count mismatch");
+                    }
+                    found = n;
+                }
+                None => {
+                    target.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+                    constantSetNull(target, true);
+                }
+            }
+        }
+        if (found < 0) {
+            found = count;
+        }
+        let highest = me.maxDefine();
+        for (i in 0..found) {
+            if (load8(defines + i) < highest) {
+                result.validity.setInvalid(i);
+            }
+        }
+        return found;
+    }
+
+    pub override safe func skip(count: int) {
+        for (child in this.children) {
+            match (child) {
+                Some(own) => { own.skip(count); }
+                None => {}
+            }
+        }
+    }
+
+    pub override safe func registerPrefetch(transport: ParquetTransport, canMerge: bool) {
+        for (child in this.children) {
+            match (child) {
+                Some(own) => { own.registerPrefetch(transport, canMerge); }
+                None => {}
+            }
+        }
+    }
+
+    pub override func compressedSize(): int {
+        var out = 0;
+        for (child in this.children) {
+            out = out + match (child) { Some(own) => { own.compressedSize() } None => { 0 } };
+        }
+        return out;
+    }
+
+    pub override func groupRowsAvailable(): int {
+        var other = -1;
+        for (child in this.children) {
+            match (child) {
+                Some(own) => {
+                    if (hasExactRowCount(own.valueType())) {
+                        return own.groupRowsAvailable();
+                    }
+                    if (other < 0) {
+                        other = own.groupRowsAvailable();
+                    }
+                }
+                None => {}
+            }
+        }
+        if (other < 0) {
+            throw InternalException("No projected columns in struct?");
+        }
+        return other;
+    }
+}
+
+## The number of each row in the file, which is not stored there.
+pub class RowNumberColumnReader : ParquetColumnReader {
+    var next: int = 0;
+
+    pub func constructor(file: ParquetFile, schema: ParquetColumnSchema) { super(file, schema); }
+
+    pub override safe func beginGroup(group: int, transport: ParquetTransport) {
+        let me = this;
+        me.next = me.file.rowsBefore(group);
+    }
+
+    pub override safe func filter(count: int, defines: int, repeats: int, result: Vector, filter: ParquetScanFilter,
+        sel: SelectionVector, selected: int, isFirst: bool): int {
+        let me = this;
+        if (checkRowIdFilter(filter.filter, me.next, me.next + count) == FILTER_PROPAGATE_RESULT_FILTER_ALWAYS_FALSE) {
+            me.skip(count);
+            return 0;
+        }
+        return super.filter(count, defines, repeats, result, filter, sel, selected, isFirst);
+    }
+
+    pub override safe func read(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        for (i in 0..count) {
+            store64(result.data + 8 * i, me.next + i);
+        }
+        me.next = me.next + count;
+        return count;
+    }
+
+    pub override safe func skip(count: int) { let me = this; me.next = me.next + count; }
+    pub override func groupRowsAvailable(): int { return INT64_MAX; }
+    pub override func compressedSize(): int { return 0; }
+    pub override func fileOffset(): int { return 0; }
+    pub override safe func registerPrefetch(transport: ParquetTransport, canMerge: bool) {}
+}
+
+pub class ExpressionColumnReader : ParquetColumnReader {
+    let child: ParquetColumnReader;
+    let chunk: DataChunk;
+    let executor: ExpressionExecutor;
+
+    pub func constructor(context: ClientContextBase, child: ParquetColumnReader, expression: Expression,
+        schema: ParquetColumnSchema) {
+        super(child.file, schema);
+        this.child = child;
+        this.chunk = DataChunk();
+        this.chunk.initialize([child.valueType()]);
+        this.executor = ExpressionExecutor(Some(context));
+        this.executor.addExpression(expression);
+    }
+
+    pub override safe func beginGroup(group: int, transport: ParquetTransport) {
+        this.child.beginGroup(group, transport);
+    }
+
+    pub override safe func read(count: int, defines: int, repeats: int, result: Vector): int {
+        let me = this;
+        me.chunk.reset();
+        let values = me.chunk.data[0];
+        let found = me.child.read(count, defines, repeats, values);
+        me.chunk.setCardinality(found);
+        me.executor.setChunk(me.chunk);
+        me.executor.executeExpression(0, found, result);
+        return found;
+    }
+
+    pub override safe func skip(count: int) { this.child.skip(count); }
+    pub override func groupRowsAvailable(): int { return this.child.groupRowsAvailable(); }
+    pub override func compressedSize(): int { return this.child.compressedSize(); }
+    pub override func fileOffset(): int { return this.child.fileOffset(); }
+
+    pub override safe func registerPrefetch(transport: ParquetTransport, canMerge: bool) {
+        this.child.registerPrefetch(transport, canMerge);
+    }
+}

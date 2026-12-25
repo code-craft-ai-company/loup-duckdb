@@ -1,0 +1,374 @@
+@mode(host.dual)
+
+# Writes a Parquet file, one row group after the other.
+# Upstream: extension/parquet/parquet_writer.cpp, extension/parquet/include/parquet_writer.hpp. What the writers of the
+# columns need of ParquetWriter is in parquet_file_output.loup.
+# Not ported here yet: encrypted files (E33), and changing the values of VARIANT columns before they are written
+# (AnalyzeSchema, ParquetWriteTransformData; E23.32).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_UBIGINT);
+from common.exception import (InternalException, IOException);
+from common.types.column.column_data_collection import (ColumnDataCollection);
+from common.types.column.column_data_scan_states import (ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.value import (integerValue);
+from extension.parquet.format.parquet_types import (PARQUET_REPETITION_REPEATED, PARQUET_REPETITION_REQUIRED,
+    ParquetBloomFilterAlgorithm, ParquetBloomFilterCompression, ParquetBloomFilterHash, ParquetBloomFilterHeader,
+    ParquetColumnMetaData, ParquetColumnOrder, ParquetKeyValue, ParquetRowGroup, ParquetSchemaElement);
+from extension.parquet.parquet_column_writers import (parquetColumnWriter);
+from extension.parquet.parquet_field_id import (ParquetFieldIds);
+from extension.parquet.parquet_file_output import (ParquetFileOutput, ParquetWriteOptions);
+from extension.parquet.parquet_geometry import (GEOPARQUET_NONE);
+from extension.parquet.parquet_options import (settingIsOn);
+from extension.parquet.parquet_written_statistics import (ParquetStatisticsUnifier);
+from extension.parquet.writer.parquet_column_writer import (addWord, ParquetColumnWriter, ParquetWriterState);
+from function.copy_function import (CopyFileStatistics);
+from lib.fmt.text_buffer import (TextBuffer);
+from lib.thrift.compact_protocol import (ThriftWriter);
+from main.version import (DUCKDB_SOURCE_ID, DUCKDB_VERSION);
+from parser.keyword_helper import (writeQuoted);
+
+## How many columns are written in one pass over the rows.
+const COLUMNS_PER_PASS: int = 8;
+
+## PreparedRowGroup: with all pages in memory.
+pub class PreparedRowGroup {
+    pub let group: ParquetRowGroup;
+    pub var states: list[ParquetWriterState] = [];
+
+    pub func constructor(group: ParquetRowGroup) { this.group = group; }
+
+    pub safe func add(state: ParquetWriterState) { let me = this; me.states.push(state); }
+}
+
+pub class ParquetWriter {
+    let output: ParquetFileOutput;
+    let columns: list[ParquetColumnWriter];
+    ## What was written, or a guess while rows are being written.
+    var totalWritten: int = 0;
+    ## NumberOfRowGroups
+    pub var rowGroupCount: int = 0;
+    var statistics: CopyFileStatistics? = None;
+
+    pub func constructor(context: ClientContextBase, path: string, names: list[string], types: list[LogicalType],
+        ids: ParquetFieldIds, options: ParquetWriteOptions) {
+        let output = ParquetFileOutput(context, path, options);
+        writeMagic(output);
+        output.metadata.setNumRows(0);
+        output.metadata.setVersion(options.parquetVersion);
+        output.metadata.setCreatedBy("DuckDB version " + DUCKDB_VERSION + " (build " + DUCKDB_SOURCE_ID + ")");
+        for ((i, key) in options.keys.enumerate()) {
+            let entry = ParquetKeyValue();
+            entry.setKey(key);
+            entry.setValue(options.values[i]);
+            output.metadata.addToKeyValueMetadata(entry);
+        }
+        var columns: list[ParquetColumnWriter] = [];
+        for ((i, name) in names.enumerate()) {
+            let column = parquetColumnWriter(output, [], types[i], name, Some(ids));
+            columns.push(column);
+        }
+        this.output = output;
+        this.columns = columns;
+    }
+
+    ## FileSize
+    pub func fileSize(): int { return this.totalWritten; }
+
+    ## SetWrittenStatistics: what to fill once the file is complete.
+    pub safe func setWrittenStatistics(statistics: CopyFileStatistics) {
+        let me = this;
+        me.statistics = Some(statistics);
+    }
+
+    ## InitializeSchemaElements
+    func writeSchema(): void {
+        let output = this.output;
+        output.lock.acquire();
+        try {
+            this.writeSchemaLocked();
+        } finally {
+            output.lock.release();
+        }
+    }
+
+    func writeSchemaLocked(): void {
+        let metadata = this.output.metadata;
+        if (metadata.schema.length() != 0) {
+            return;
+        }
+        let root = ParquetSchemaElement();
+        root.setName("duckdb_schema");
+        root.setNumChildren(this.columns.length());
+        root.setRepetitionType(PARQUET_REPETITION_REQUIRED);
+        metadata.addToSchema(root);
+        var count = 0;
+        for (column in this.columns) {
+            count = count + column.addSchema();
+        }
+        match (this.statistics) {
+            Some(_) => {
+                for (column in this.columns) {
+                    addUnifiers(this.output, column, "");
+                }
+            }
+            None => {}
+        }
+        for (_ in 0..count) {
+            let order = ParquetColumnOrder();
+            order.setTypeOrder();
+            metadata.addToColumnOrders(order);
+        }
+    }
+
+    ## PrepareRowGroup
+    pub func prepareRowGroup(rows: ColumnDataCollection): PreparedRowGroup {
+        let group = ParquetRowGroup();
+        group.setNumRows(rows.count);
+        group.setTotalByteSize(0);
+        this.writeSchema();
+        let out = PreparedRowGroup(group);
+        let count = this.columns.length();
+        var first = 0;
+        while (first < count) {
+            let after = if (first + COLUMNS_PER_PASS < count) { first + COLUMNS_PER_PASS } else { count };
+            this.prepareColumns(rows, out, first, after);
+            first = after;
+        }
+        return out;
+    }
+
+    ## Some of the columns, with three passes over their values.
+    func prepareColumns(rows: ColumnDataCollection, prepared: PreparedRowGroup, first: int, after: int): void {
+        var places: list[int] = [];
+        var states: list[ParquetWriterState] = [];
+        var analyzes = false;
+        for (column in first..after) {
+            let writer = this.columns[column];
+            let state = writer.newState(prepared.group);
+            places.push(column);
+            states.push(state);
+            prepared.add(state);
+            if (writer.hasAnalyze()) {
+                analyzes = true;
+            }
+        }
+        let chunk = DataChunk();
+        if (analyzes) {
+            let scan = ColumnDataScanState();
+            rows.initializeScanOf(scan, places);
+            rows.initializeScanChunk(scan, chunk);
+            while (rows.scan(scan, chunk)) {
+                for ((i, state) in states.enumerate()) {
+                    let writer = this.columns[first + i];
+                    if (writer.hasAnalyze()) {
+                        writer.analyze(state, None, chunk.data[i], chunk.count);
+                    }
+                }
+            }
+            for ((i, state) in states.enumerate()) {
+                let writer = this.columns[first + i];
+                if (writer.hasAnalyze()) {
+                    writer.finishAnalyze(state);
+                }
+            }
+        }
+        let levels = ColumnDataScanState();
+        rows.initializeScanOf(levels, places);
+        if (not analyzes) {
+            rows.initializeScanChunk(levels, chunk);
+        }
+        for (state in states) {
+            state.definitions.reserve(rows.count);
+        }
+        while (rows.scan(levels, chunk)) {
+            for ((i, state) in states.enumerate()) {
+                let writer = this.columns[first + i];
+                writer.prepare(state, None, chunk.data[i], chunk.count, true);
+            }
+        }
+        for ((i, state) in states.enumerate()) {
+            let writer = this.columns[first + i];
+            writer.beginWrite(state);
+        }
+        let values = ColumnDataScanState();
+        rows.initializeScanOf(values, places);
+        while (rows.scan(values, chunk)) {
+            for ((i, state) in states.enumerate()) {
+                let writer = this.columns[first + i];
+                writer.writeValues(state, chunk.data[i], chunk.count);
+            }
+        }
+    }
+
+    ## FlushRowGroup: writes the pages to the file.
+    pub safe func flushRowGroup(prepared: PreparedRowGroup) {
+        let me = this;
+        let output = me.output;
+        output.lock.acquire();
+        try {
+            me.flushLocked(prepared);
+        } finally {
+            output.lock.release();
+        }
+    }
+
+    safe func flushLocked(prepared: PreparedRowGroup) {
+        let me = this;
+        let output = me.output;
+        let group = prepared.group;
+        if (prepared.states.isEmpty()) {
+            throw InternalException("Attempting to flush a row group with no rows");
+        }
+        group.setFileOffset(output.written());
+        for ((i, state) in prepared.states.enumerate()) {
+            let writer = me.columns[i];
+            writer.finishWrite(state);
+        }
+        validateOffsets(output.path, output.written(), group);
+        group.setTotalCompressedSize(output.written() - group.fileOffset);
+        output.metadata.addToRowGroups(group);
+        output.metadata.setNumRows(output.metadata.numRows + group.numRows);
+        me.totalWritten = output.written();
+        me.rowGroupCount = me.rowGroupCount + 1;
+    }
+
+    ## Flush: writes a row group with these rows and forgets them.
+    pub safe func flush(rows: ColumnDataCollection) {
+        let me = this;
+        if (rows.count == 0) {
+            return;
+        }
+        # a guess, for other threads that ask how large the file is
+        me.totalWritten = me.totalWritten + rows.sizeInBytes() / 2;
+        let prepared = me.prepareRowGroup(rows);
+        rows.reset();
+        me.flushRowGroup(prepared);
+    }
+
+    func writeBloomFilters(): void {
+        let output = this.output;
+        for (pending in output.bloomFilters) {
+            let bytes = pending.filter.bytes;
+            let algorithm = ParquetBloomFilterAlgorithm();
+            algorithm.setBlock();
+            let compression = ParquetBloomFilterCompression();
+            compression.setUncompressed();
+            let hash = ParquetBloomFilterHash();
+            hash.setXxhash();
+            let header = ParquetBloomFilterHeader();
+            header.setNumBytes(bytes.size);
+            header.setAlgorithm(algorithm);
+            header.setHash(hash);
+            header.setCompression(compression);
+            let chunk = chunkOfColumn(output.metadata.rowGroups[pending.group], pending.column);
+            chunk.setBloomFilterOffset(output.written());
+            let writer = ThriftWriter();
+            header.write(writer);
+            let headerSize = output.writeThrift(writer);
+            output.writeBytes(bytes.address, bytes.size);
+            chunk.setBloomFilterLength(headerSize + bytes.size);
+        }
+    }
+
+    ## Finalize: the bloom filters and the footer.
+    pub func finish(): void {
+        let output = this.output;
+        this.writeSchema();
+        this.writeBloomFilters();
+        let start = output.written();
+        if (output.options.geoparquetVersion != GEOPARQUET_NONE
+            and settingIsOn(output.context, "enable_geoparquet_conversion")) {
+            output.geometries.write(output.metadata);
+        }
+        let writer = ThriftWriter();
+        output.metadata.write(writer);
+        output.writeThrift(writer);
+        let footerSize = output.written() - start;
+        let word = TextBuffer();
+        addWord(footerSize, word);
+        output.writeBytes(word.address, word.size);
+        writeMagic(output);
+        match (this.statistics) {
+            Some(own) => {
+                let rowCount = output.metadata.numRows;
+                let fileSize = output.written();
+                let shownSize = integerValue(LogicalType(LOGICAL_TYPE_ID_UBIGINT), footerSize);
+                safe {
+                    own.rowCount = rowCount;
+                    own.fileSizeBytes = fileSize;
+                    own.footerSizeBytes = shownSize;
+                    for (unifier in output.unifiers) {
+                        let column = unifier.statistics();
+                        own.columns.push(column);
+                    }
+                }
+            }
+            None => {}
+        }
+        let file = output.file;
+        safe { file.close(); }
+    }
+}
+
+func writeMagic(output: ParquetFileOutput) {
+    let magic = TextBuffer();
+    magic.addText("PAR1");
+    output.writeBytes(magic.address, magic.size);
+}
+
+func chunkOfColumn(group: ParquetRowGroup, column: int): ParquetColumnMetaData {
+    let chunk = group.columns[column];
+    return chunk.metaData!;
+}
+
+## GetStatsUnifier: one for each column with values, by its whole name.
+func addUnifiers(output: ParquetFileOutput, column: ParquetColumnWriter, outer: string): void {
+    let schema = column.schema;
+    var name = outer;
+    if (schema.repetitionType != PARQUET_REPETITION_REPEATED) {
+        let quoted = writeQuoted(schema.name, "\"");
+        name = if (outer == "") { quoted } else { outer + "." + quoted };
+    }
+    if (column.children.length() == 0) {
+        output.addUnifier(ParquetStatisticsUnifier(name, schema.valueType));
+        return;
+    }
+    for (child in column.children) {
+        addUnifiers(output, child, name);
+    }
+}
+
+## ValidateOffsetInFile
+func validateOffset(path: string, column: int, fileSize: int, offset: int, name: string) {
+    if (offset >= fileSize) {
+        throw IOException("File '" + path + "': metadata is corrupt. Column " + column.to_string() + " has invalid "
+            + name + " (offset=" + offset.to_string() + " file_size=" + fileSize.to_string() + ").");
+    }
+}
+
+## ValidateColumnOffsets
+func validateOffsets(path: string, fileSize: int, group: ParquetRowGroup) {
+    for (i in 0..group.columns.length()) {
+        let chunk = chunkOfColumn(group, i);
+        var start = chunk.dataPageOffset;
+        validateOffset(path, i, fileSize, start, "data page offset");
+        if (chunk.hasDictionaryPageOffset) {
+            validateOffset(path, i, fileSize, chunk.dictionaryPageOffset, "dictionary page offset");
+            if (chunk.dictionaryPageOffset >= start) {
+                throw IOException("Parquet file '" + path + "': metadata is corrupt. Dictionary page (offset="
+                    + chunk.dictionaryPageOffset.to_string() + ") must come before any data pages (offset="
+                    + start.to_string() + ").");
+            }
+            start = chunk.dictionaryPageOffset;
+        }
+        let size = chunk.totalCompressedSize;
+        if (start + size <= 0 or start + size > fileSize) {
+            throw IOException("Parquet file '" + path + "': metadata is corrupt. Column " + i.to_string()
+                + " has invalid column offsets (offset=" + start.to_string() + ", size=" + size.to_string()
+                + ", file_size=" + fileSize.to_string() + ").");
+        }
+    }
+}

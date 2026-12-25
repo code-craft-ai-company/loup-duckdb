@@ -1,96 +1,377 @@
 @mode(host.dual)
 
-# Where the columns of a scan are in one of its files.
-# Upstream: src/common/multi_file/multi_file_column_mapper.cpp.
-# Not ported here yet (E21.19): the fields of nested columns of readers that do not make types themselves
-# (MapColumn, remap_struct), filters, and mapping by identifiers, which only the lakehouse extensions ask for.
+# Where the columns of a scan are in one of its files, and what makes them of those of the file.
+# Upstream: src/common/multi_file/multi_file_column_mapper.cpp; what it does with filters is in multi_file_filters.
+# Not ported here yet: the elements of lists and maps, whose fields only the lakehouse extensions name.
 
+from catalog.catalog_entry import (ClientContextBase);
 from common.column_index import (COLUMN_IDENTIFIER_EMPTY, ColumnIndex, isVirtualColumn);
-from common.exception import (InvalidInputException);
+from common.enum_util import (LOGICAL_TYPE_ID_STRUCT);
+from common.exception import (InternalException, InvalidInputException, NotImplementedException);
 from common.multi_file.base_file_reader import (BaseFileReader);
 from common.multi_file.multi_file_data import (COLUMN_IDENTIFIER_FILENAME, MultiFileColumnDefinition);
+from common.multi_file.multi_file_filters import (applyFilters, FieldPlace, FILTER_BY_CAST, FILTER_COPIED,
+    PlaceOfColumn);
 from common.multi_file.multi_file_list import (MultiFileList);
 from common.multi_file.multi_file_states import (MultiFileReaderData);
 from common.string_util import (lower);
 from common.table_column import (VirtualColumns);
-from common.types.logical_type import (LogicalType);
-from common.types.value import (nullValue);
-from function.cast.cast_function_set import (CastFunctionSet);
+from common.types.logical_type import (LogicalType, structInfo, structType);
+from common.types.value import (nullValue, sqlNull, structValue, Value, varcharValue);
+from function.function import (ArgumentList);
+from function.scalar.struct.remap_struct import (remapStructFunction);
+from function.scalar.struct.struct_pack import (structPackFunction, VariableReturnBindData);
+from planner.expression import (Expression);
 from planner.expression.bound_cast_expression import (addCastToType);
 from planner.expression.bound_constant_expression import (BoundConstantExpression);
+from planner.expression.bound_function_expression import (BoundFunctionExpression);
 from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from planner.table_filter_set import (TableFilterSet);
 
-## ThrowColumnNotFoundError
-func throwColumnNotFound(name: string, reader: BaseFileReader, files: MultiFileList) {
-    var names: list[string] = [];
-    for (column in reader.columns) {
-        names.push(column.name);
+## NameMapper and FieldIdMapper: finds columns by their names, or by the numbers of their fields.
+class ColumnFinder {
+    pub let byFieldId: bool;
+    var places: dict[string, int] = {};
+
+    pub func constructor(columns: list[MultiFileColumnDefinition], byFieldId: bool) {
+        this.byFieldId = byFieldId;
+        for ((i, column) in columns.enumerate()) {
+            if (byFieldId and column.identifier.is_none()) {
+                # columns that were added have no field
+                break;
+            }
+            let key = if (byFieldId) { column.identifierName() } else { lower(column.name) };
+            if (not this.places.containsKey(key)) {
+                this.places[key] = i;
+            }
+        }
     }
-    let path = reader.fileName();
-    let first = files.getFirstFile();
-    throw InvalidInputException("Failed to read file \"" + path + "\": schema mismatch in glob: column \"" + name
-        + "\" was read from the original file \"" + first.path + "\", but could not be found in file \"" + path
-        + "\".\nCandidate names: " + names.join(", ")
-        + "\nIf you are trying to read files with different schemas, try setting union_by_name=True");
+
+    ## Find: -1 when the file has no such column.
+    pub func find(column: MultiFileColumnDefinition): int {
+        let key = if (this.byFieldId) { column.identifierName() } else { lower(column.identifierName()) };
+        return if (this.places.containsKey(key)) { this.places[key] } else { -1 };
+    }
+
+    ## Create
+    pub func finderOf(columns: list[MultiFileColumnDefinition]): ColumnFinder {
+        return ColumnFinder(columns, this.byFieldId);
+    }
 }
 
-## CreateMapping by names: tells the reader which columns to read and gives `data` an expression for every column of the
-## scan.
-pub func mapColumns(casts: CastFunctionSet, data: MultiFileReaderData, columns: list[MultiFileColumnDefinition],
-    columnIndexes: list[ColumnIndex], files: MultiFileList, virtualColumns: VirtualColumns) {
-    let reader = data.reader!;
-    var places: dict[string, int] = {};
-    for ((i, column) in reader.columns.enumerate()) {
-        let key = lower(column.name);
-        if (not places.containsKey(key)) {
-            places[key] = i;
+## ColumnMapResult
+class MappedColumn {
+    ## Which fields of the file the fields are, for remap_struct.
+    pub var names: Value? = None;
+    ## What the fields are that the file lacks.
+    pub var defaults: Expression? = None;
+    ## The number of the column in the file; -1 when it is not there.
+    pub var column: int = -1;
+    pub var index: ColumnIndex? = None;
+    pub var place: FieldPlace? = None;
+
+    pub func constructor() {}
+}
+
+## IsTriviallyMappable: whether the column of the file is the wanted one with nothing to change. `place` is where it
+## has to be, -1 for anywhere.
+func isTriviallyMappable(wanted: MultiFileColumnDefinition, columns: list[MultiFileColumnDefinition],
+    finder: ColumnFinder, place: int = -1): bool {
+    let found = finder.find(wanted);
+    if (found < 0 or place >= 0 and found != place) {
+        return false;
+    }
+    let own = columns[found];
+    if (not own.columnType.equals(wanted.columnType) or own.children.length() != wanted.children.length()) {
+        return false;
+    }
+    let nested = finder.finderOf(own.children);
+    for ((i, child) in wanted.children.enumerate()) {
+        if (not isTriviallyMappable(child, own.children, nested, i)) {
+            return false;
         }
     }
-    for ((i, index) in columnIndexes.enumerate()) {
-        match (data.constantOf(i)) {
-            Some(value) => {
-                data.addExpression(BoundConstantExpression(value));
-                continue;
-            }
+    return true;
+}
+
+func constantNull(columnType: LogicalType): Expression { return BoundConstantExpression(nullValue(columnType)); }
+
+## The defaults of several fields as one STRUCT.
+func packedDefaults(fields: list[Expression]): Expression {
+    var names: list[string] = [];
+    var types: list[LogicalType] = [];
+    for (field in fields) {
+        names.push(field.alias);
+        types.push(field.returnType);
+    }
+    let packed = structType(names, types);
+    let data = VariableReturnBindData(packed);
+    return BoundFunctionExpression(packed, structPackFunction(), fields, data);
+}
+
+pub class ColumnMapper {
+    let context: ClientContextBase;
+    let data: MultiFileReaderData;
+    let reader: BaseFileReader;
+    let columns: list[MultiFileColumnDefinition];
+    let columnIndexes: list[ColumnIndex];
+    let files: MultiFileList;
+    let virtualColumns: VirtualColumns;
+    ## ResultColumnMapping
+    var places: list[PlaceOfColumn] = [];
+
+    pub func constructor(context: ClientContextBase, data: MultiFileReaderData,
+        columns: list[MultiFileColumnDefinition], columnIndexes: list[ColumnIndex], files: MultiFileList,
+        virtualColumns: VirtualColumns) {
+        this.context = context;
+        this.data = data;
+        this.reader = data.reader!;
+        this.columns = columns;
+        this.columnIndexes = columnIndexes;
+        this.files = files;
+        this.virtualColumns = virtualColumns;
+    }
+
+    ## ThrowColumnNotFoundError
+    func throwColumnNotFound(name: string) {
+        var names: list[string] = [];
+        for (column in this.reader.columns) {
+            names.push(column.name);
+        }
+        let path = this.reader.fileName();
+        let first = this.files.getFirstFile();
+        throw InvalidInputException("Failed to read file \"" + path + "\": schema mismatch in glob: column \"" + name
+            + "\" was read from the original file \"" + first.path + "\", but could not be found in file \"" + path
+            + "\".\nCandidate names: " + names.join(", ")
+            + "\nIf you are trying to read files with different schemas, try setting union_by_name=True");
+    }
+
+    ## GetDefaultExpression
+    func defaultOf(wanted: MultiFileColumnDefinition, finder: ColumnFinder, isRoot: bool): Expression {
+        match (wanted.defaultValue) {
+            Some(value) => { return BoundConstantExpression(value); }
             None => {}
         }
-        let column = index.primaryIndex();
-        let local = reader.columnIds.length();
-        if (isVirtualColumn(column)) {
-            let definition = virtualColumns.at(column);
-            if (column == COLUMN_IDENTIFIER_EMPTY or column == COLUMN_IDENTIFIER_FILENAME) {
-                data.addExpression(BoundConstantExpression(nullValue(definition.columnType)));
+        if (finder.byFieldId) {
+            throw InternalException("No default expression in FieldId Map");
+        }
+        if (isRoot) {
+            this.throwColumnNotFound(wanted.identifierName());
+        }
+        return constantNull(wanted.columnType);
+    }
+
+    ## MapColumnStruct
+    safe func mapFields(wanted: MultiFileColumnDefinition, index: ColumnIndex, own: MultiFileColumnDefinition,
+        finder: ColumnFinder, isRoot: bool, out: MappedColumn, place: FieldPlace) {
+        if (structInfo(wanted.columnType).childTypes.length() != wanted.children.length()) {
+            throw InvalidInputException("Mismatch between field id children in global_column.children and struct "
+                + "children in type");
+        }
+        let target = out;
+        let nested = finder.finderOf(own.children);
+        var names: list[string] = [];
+        var values: list[Value] = [];
+        var defaults: list[Expression] = [];
+        var indexes: list[ColumnIndex] = [];
+        for ((i, field) in wanted.children.enumerate()) {
+            var chosen: ColumnIndex? = if (index.hasChildren()) { None } else { Some(index) };
+            for (child in index.children) {
+                if (child.primaryIndex() == i) {
+                    chosen = Some(child);
+                    break;
+                }
+            }
+            var mapped = MappedColumn();
+            match (chosen) {
+                Some(needed) => { mapped = this.mapColumn(field, needed, own.children, nested, -1); }
+                # nobody asks for the field
+                None => { mapped.defaults = Some(constantNull(field.columnType)); }
+            }
+            match (mapped.index) {
+                Some(found) => {
+                    indexes.push(found);
+                    place.addField(i, mapped.place!);
+                }
+                None => {}
+            }
+            match (mapped.names) {
+                Some(value) => {
+                    names.push(field.name);
+                    values.push(value);
+                }
+                None => {}
+            }
+            match (mapped.defaults) {
+                Some(expression) => {
+                    let named = expression;
+                    named.alias = field.name;
+                    defaults.push(named);
+                }
+                None => {}
+            }
+        }
+        if (values.length() > 0) {
+            let fields = structValue(names, values);
+            target.names = Some(if (isRoot) { fields } else {
+                structValue(["", ""], [varcharValue(own.name), fields])
+            });
+        }
+        if (defaults.length() > 0) {
+            target.defaults = Some(packedDefaults(defaults));
+        }
+        target.index = Some(ColumnIndex(out.column, indexes));
+    }
+
+    ## MapColumn. `rootPlace`: where the reader puts the column, -1 for a field.
+    safe func mapColumn(wanted: MultiFileColumnDefinition, index: ColumnIndex,
+        columns: list[MultiFileColumnDefinition], finder: ColumnFinder, rootPlace: int): MappedColumn {
+        let out = MappedColumn();
+        let found = finder.find(wanted);
+        let isRoot = rootPlace >= 0;
+        if (found < 0) {
+            out.defaults = Some(this.defaultOf(wanted, finder, isRoot));
+            return out;
+        }
+        let own = columns[found];
+        let place = FieldPlace(if (isRoot) { rootPlace } else { found });
+        out.column = found;
+        out.place = Some(place);
+        if (wanted.children.length() == 0) {
+            out.names = Some(varcharValue(own.name));
+            out.index = Some(ColumnIndex(found));
+            return out;
+        }
+        if (wanted.columnType.id != LOGICAL_TYPE_ID_STRUCT) {
+            throw NotImplementedException("MapColumn for children of type " + wanted.columnType.toString()
+                + " not implemented");
+        }
+        this.mapFields(wanted, index, own, finder, isRoot, out, place);
+        return out;
+    }
+
+    ## ConstructMapExpression
+    func expressionOf(place: int, mapped: MappedColumn, wanted: MultiFileColumnDefinition, isTrivial: bool):
+        Expression {
+        let own = this.reader.columns[mapped.column];
+        let reference = BoundReferenceExpression("", own.columnType, place);
+        let casts = this.context.castFunctions();
+        let hasFields = match (mapped.names) {
+            Some(value) => { value.valueType.id == LOGICAL_TYPE_ID_STRUCT }
+            None => { true }
+        };
+        if (isTrivial or not hasFields or not wanted.columnType.isNested() or not own.columnType.isNested()) {
+            if (own.columnType.equals(wanted.columnType)) {
+                return reference;
+            }
+            return addCastToType(casts, reference, wanted.columnType, false);
+        }
+        let names: Value = mapped.names ?? sqlNull();
+        let defaults: Expression = mapped.defaults ?? BoundConstantExpression(sqlNull());
+        let target = constantNull(wanted.columnType);
+        let arguments = ArgumentList([reference, target, BoundConstantExpression(names), defaults]);
+        let function = remapStructFunction();
+        let binding = function.binding;
+        let data = binding.bind(this.context, function, arguments);
+        var children = arguments.items;
+        let source = children[0];
+        children[0] = addCastToType(casts, source, function.arguments[0], false);
+        return BoundFunctionExpression(wanted.columnType, function, children, data);
+    }
+
+    safe func addPlace(column: int, place: FieldPlace, ownType: LogicalType, wantedType: LogicalType, how: int) {
+        let me = this;
+        me.places.push(PlaceOfColumn(column, place, ownType, wantedType, how));
+    }
+
+    ## The part of CreateColumnMappingByMapper for columns that are not in the tables.
+    safe func mapVirtualColumn(i: int, column: int) {
+        let definition = this.virtualColumns.at(column);
+        let columnType = definition.columnType;
+        if (column == COLUMN_IDENTIFIER_EMPTY or column == COLUMN_IDENTIFIER_FILENAME) {
+            this.data.addExpression(constantNull(columnType));
+            return;
+        }
+        # the reader makes it, as one more column
+        let reader = this.reader;
+        let place = reader.columnIds.length();
+        this.data.addExpression(BoundReferenceExpression("", columnType, place));
+        let added = reader.columns.length();
+        var known = reader.columns;
+        known.push(MultiFileColumnDefinition(definition.name, columnType));
+        reader.setColumns(known);
+        reader.addVirtualColumn(column);
+        this.addPlace(i, FieldPlace(place), columnType, columnType, FILTER_COPIED);
+        reader.readColumn(added, ColumnIndex(added));
+    }
+
+    ## For a reader that makes the types itself: whole columns only.
+    safe func mapForCasts(i: int, wanted: MultiFileColumnDefinition, index: ColumnIndex, finder: ColumnFinder) {
+        let reader = this.reader;
+        let found = finder.find(wanted);
+        if (found < 0) {
+            this.throwColumnNotFound(wanted.name);
+        }
+        let place = reader.columnIds.length();
+        let ownType = reader.columns[found].columnType;
+        let isSame = ownType.equals(wanted.columnType);
+        if (not isSame) {
+            reader.addCast(found, wanted.columnType);
+        }
+        this.data.addExpression(BoundReferenceExpression("", wanted.columnType, place));
+        this.addPlace(i, FieldPlace(place), ownType, wanted.columnType, if (isSame) { FILTER_COPIED } else {
+            FILTER_BY_CAST
+        });
+        let children: list[ColumnIndex] = if (isSame) { index.children } else { [] };
+        reader.readColumn(found, ColumnIndex(found, children));
+    }
+
+    ## CreateMapping: tells the reader which columns to read and which filters to apply, and gives `data` an expression
+    ## for every column of the scan. False when the filters leave no row of the file.
+    pub safe func map(byFieldId: bool, filters: TableFilterSet?): bool {
+        let reader = this.reader;
+        # NameMapper is made of the columns of the file, before virtual ones are added
+        let finder = ColumnFinder(reader.columns, byFieldId);
+        for ((i, index) in this.columnIndexes.enumerate()) {
+            match (this.data.constantOf(i)) {
+                Some(value) => {
+                    this.data.addExpression(BoundConstantExpression(value));
+                    continue;
+                }
+                None => {}
+            }
+            let column = index.primaryIndex();
+            if (isVirtualColumn(column)) {
+                this.mapVirtualColumn(i, column);
                 continue;
             }
-            # the reader makes it, as one more column
-            data.addExpression(BoundReferenceExpression("", definition.columnType, local));
-            let place = reader.columns.length();
-            var known = reader.columns;
-            known.push(MultiFileColumnDefinition(definition.name, definition.columnType));
-            reader.setColumns(known);
-            reader.addVirtualColumn(column);
-            reader.readColumn(place, ColumnIndex(place));
-            continue;
+            let wanted = this.columns[column];
+            if (reader.castsColumns()) {
+                this.mapForCasts(i, wanted, index, finder);
+                continue;
+            }
+            let place = reader.columnIds.length();
+            let mapped = this.mapColumn(wanted, index, reader.columns, finder, place);
+            match (mapped.index) {
+                None => {
+                    this.data.addExpression(mapped.defaults!);
+                    continue;
+                }
+                Some(own) => {
+                    let isTrivial = isTriviallyMappable(wanted, reader.columns, finder);
+                    let expression = this.expressionOf(place, mapped, wanted, isTrivial);
+                    this.data.addExpression(expression);
+                    let ownType = reader.columns[mapped.column].columnType;
+                    this.addPlace(i, mapped.place!, ownType, wanted.columnType, if (isTrivial) { FILTER_COPIED } else {
+                        FILTER_BY_CAST
+                    });
+                    reader.readColumn(mapped.column, own);
+                }
+            }
         }
-        let wanted = columns[column];
-        let key = lower(wanted.name);
-        if (not places.containsKey(key)) {
-            throwColumnNotFound(wanted.name, reader, files);
-        }
-        let place = places[key];
-        let found = reader.columns[place];
-        let isSame = found.columnType.equals(wanted.columnType);
-        if (reader.castsColumns() and not isSame) {
-            reader.addCast(place, wanted.columnType);
-        }
-        let ownType: LogicalType = if (reader.castsColumns()) { wanted.columnType } else { found.columnType };
-        let reference = BoundReferenceExpression("", ownType, local);
-        if (isSame or reader.castsColumns()) {
-            data.addExpression(reference);
-        } else {
-            data.addExpression(addCastToType(casts, reference, wanted.columnType, false));
-        }
-        let children: list[ColumnIndex] = if (isSame) { index.children } else { [] };
-        reader.readColumn(place, ColumnIndex(place, children));
+        return match (filters) {
+            Some(own) => { applyFilters(this.context, this.data, this.places, own) }
+            None => { true }
+        };
     }
 }
