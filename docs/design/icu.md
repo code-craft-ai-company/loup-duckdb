@@ -38,6 +38,19 @@ Here a cast is not bound to a function, but looked up when it runs, so a session
   are the usual ones, in UTC, which is upstream's `DefaultCastAs`. `castFor(context, value, type)` is `Value::CastAs`
   with a context.
 
-## Not there yet
+## Collations
 
-Collations (E31.13 to E31.15): the tables of `icudt66l` for the locales and the sort keys of `icu_sort_key`.
+- `tools/codegen/icu_data.loup` takes the `%%CollationBin` binaries of the locales, and the root's, out of upstream's
+  `stubdata.cpp`. The rules in text form are not read: ICU as DuckDB builds it does not have them either.
+- `collation_tables.loup` reads a binary into a `Tailoring`: runs of code points, contractions, prefixes and settings.
+  `collation_marks.loup` has the combining classes and decompositions, `collation_elements.loup` turns a text into
+  collation elements, `collation.loup` into a sort key, with all strengths up to the identical level.
+- `collators.loup` finds the tables and settings of a name: `de_AT`, `de@collation=phonebook` or `de-u-ks-level1`.
+- ICU's fast tables for Latin, its set of unsafe characters and the elements of root characters written into a tailoring
+  only make it faster; they are left out. A text is brought into the order of its combining marks before anything else.
+- The tables are read when a collation is first used, and stay in the database's `ObjectCache` (`icu_collate.loup`).
+- Not supported: `colReorder` and `-u-kr-` with the names of scripts. ICU also misses a mark that is out of order after
+  a supplementary mark in a contraction; we do not repeat that.
+
+The tests with values of the reference are in `tests/unit/lib/icu`. The keys are only made natively: the interpreter
+needs more than eight minutes to read the tables.
