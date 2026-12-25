@@ -814,8 +814,8 @@
 - E08.38: `topn_window_elimination.loup` makes `arg_min` or `arg_max` of `row_number() ... <= n`. 245 plans, each twice.
 - Functions on the way: `list_sort` and its kin, `range` and `generate_series` as lists, `create_sort_key`, `epoch` and
   its kin, `to_days` and its kin; casts of BLOB, BIT, UUID and GEOMETRY (`function_queries.tsv`).
-- Open: runs that do not fit into memory (E12.9), unit tests of the sort's parts (E12.22), EXCEPT ALL and INTERSECT ALL
-  on windows, partitioned aggregates (E10.11), leaks of the statistics propagator in joins.
+- Open: runs that do not fit into memory (E12.9), unit tests of the sort's parts (E12.22),
+  partitioned aggregates (E10.11), leaks of the statistics propagator in joins.
 - Next: storage (E13).
 
 ## 2026-12-24: Storage, first part (E13) (cloud session)
@@ -845,5 +845,7 @@
   VARIANT (E03.35, E13.20, E13.21, E23.32-E23.35) are written. They are checked, and parts have unit tests with values
   of the reference build; upstream's tests for them have **not run yet**, since the native build of the test program
   takes one to two hours.
+- The log (E24.21, E24.22, the functions of E18.60 and E20.11 for it): `source/logging/`, `docs/design/logging.md`; all
+  places where upstream logs do so. `tests/unit/logging`. Upstream's `test/sql/logging` (E24.23) has not run yet.
 - Missing in Parquet: ZSTD and Brotli (asks A3, A8), encrypted files (E33, ask A9), writing batches in order (E21.25).
 - Native builds of the whole engine need 7.5 GB and more: never two at once on a machine with 16 GB.

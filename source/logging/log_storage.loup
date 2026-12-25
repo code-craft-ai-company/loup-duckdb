@@ -1,0 +1,759 @@
+@mode(host.dual)
+
+# Where the log is kept: in memory, in files, or on the terminal.
+# Upstream: src/logging/log_storage.cpp, src/include/duckdb/logging/log_storage.hpp. The buffers of the files are not
+# those of the buffer manager. A LOGGING_TARGET_TABLE_... tells which of the three tables is meant.
+# Not ported here: WriteLogEntries, and storages that extensions register (E24).
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.csv_writer import (CsvWriter, CsvWriterState);
+from common.engine_enums import (LOGGING_TARGET_TABLE_ALL_LOGS, LOGGING_TARGET_TABLE_LOG_CONTEXTS,
+    LOGGING_TARGET_TABLE_LOG_ENTRIES, OUTPUT_STREAM_STREAM_STDOUT, logContextScopeToChars, logLevelToChars);
+from common.enum_util import (LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_UBIGINT, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InternalException, InvalidConfigurationException, InvalidInputException,
+    NotImplementedException);
+from common.file_open_flags import (FILE_FLAGS_APPEND, FILE_FLAGS_DISABLE_LOGGING, FILE_FLAGS_FILE_CREATE_NEW,
+    FILE_FLAGS_WRITE, FileOpenFlags);
+from common.file_system import (FileSystem, joinPath);
+from common.named_parameter_map import (NamedParameterMap);
+from common.printer import (rawPrint);
+from common.serializer.buffered_file_io import (BufferedFileWriter);
+from common.serializer.memory_stream import (ByteStream);
+from common.string_util import (lower);
+from common.types.column.column_data_collection import (ColumnDataCollection, inMemoryCollection);
+from common.types.column.column_data_scan_states import (COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY, ColumnDataScanState);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from common.types.vector import (addText, flatSetNull);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from execution.operator.csv_scanner.util.csv_reader_options import (CsvReaderOptions);
+from function.cast.default_casts import (CastParameters);
+from function.cast.value_cast import (booleanOfValue, castVector, uint64OfValue);
+from function.table.query_function import (parseSubquery);
+from logging.logging import (LoggingContext);
+from os.memory import (loadString, store64);
+from parser.keyword_helper import (writeOptionallyQuoted);
+from parser.tableref import (TableRef);
+from platform.thread import (Lock);
+
+const TABLE_COUNT: int = 3;
+const STDOUT_BUFFER_SIZE: int = 1;
+
+func contextNames(): list[string] {
+    return ["context_id", "scope", "connection_id", "transaction_id", "query_id", "thread_id"];
+}
+
+func entryNames(): list[string] { return ["timestamp", "type", "log_level", "message"]; }
+
+## GetColumnNames
+pub func logColumnNames(table: int): list[string] {
+    if (table == LOGGING_TARGET_TABLE_LOG_CONTEXTS) {
+        return contextNames();
+    }
+    var out: list[string] = ["context_id"];
+    if (table == LOGGING_TARGET_TABLE_ALL_LOGS) {
+        let first = contextNames();
+        out = first;
+    }
+    for (name in entryNames()) {
+        out.push(name);
+    }
+    return out;
+}
+
+## GetSchema
+pub func logColumnTypes(table: int): list[LogicalType] {
+    var out: list[LogicalType] = [];
+    for (name in logColumnNames(table)) {
+        var id = LOGICAL_TYPE_ID_VARCHAR;
+        if (name.ends_with("_id")) {
+            id = LOGICAL_TYPE_ID_UBIGINT;
+        } else if (name == "timestamp") {
+            id = LOGICAL_TYPE_ID_TIMESTAMP_TZ;
+        }
+        let columnType = LogicalType(id);
+        out.push(columnType);
+    }
+    return out;
+}
+
+pub class LogScanState {
+    pub let table: int;
+    pub let scan: ColumnDataScanState;
+
+    pub func constructor(table: int) {
+        this.table = table;
+        this.scan = ColumnDataScanState();
+    }
+}
+
+## LogStorage and BufferingLogStorage: collects the entries, and gives them to the subclass when there are enough.
+pub abstract class LogStorage {
+    pub let lock: Lock;
+    ## Whether contexts have a table of their own; otherwise each entry has its context.
+    pub var normalizes: bool;
+    pub var bufferLimit: int;
+    ## A debug option for tests: flushes that are asked for do nothing.
+    var onlyFlushesFull: bool = false;
+    ## The number of a context is new: its context goes out with the next entries.
+    var flushesContexts: bool = false;
+    var knownContexts: dict[int, bool] = {};
+    ## By table; None for those that are not in use.
+    var buffers: list[DataChunk?] = [];
+
+    pub func constructor(bufferLimit: int, normalizes: bool) {
+        this.lock = Lock();
+        this.normalizes = normalizes;
+        this.bufferLimit = bufferLimit;
+        this.buffers = [None, None, None];
+    }
+
+    pub func storageName(): string { return ""; }
+
+    ## FlushChunk: takes the rows of a table.
+    pub abstract func flushChunk(table: int, chunk: DataChunk): void;
+
+    # ---- scanning
+
+    pub func canScan(table: int): bool { return false; }
+
+    pub func initializeScan(state: LogScanState): void {
+        throw NotImplementedException("Not implemented for this LogStorage: InitializeScanEntries");
+    }
+
+    pub func scan(state: LogScanState, result: DataChunk): void {
+        throw NotImplementedException("Not implemented for this LogStorage: ScanEntries");
+    }
+
+    ## BindReplace: what stands in the place of a scan of the table; None for a scan.
+    pub func bindReplacement(context: ClientContextBase, table: int): TableRef? { return None; }
+
+    # ---- the buffers
+
+    ## IsEnabledInternal
+    pub func hasTable(table: int): bool {
+        return if (this.normalizes) { table != LOGGING_TARGET_TABLE_ALL_LOGS } else {
+            table == LOGGING_TARGET_TABLE_ALL_LOGS };
+    }
+
+    safe func renewBuffer(table: int) {
+        let me = this;
+        let size: int = if (me.bufferLimit < 1) { 1 } else { me.bufferLimit };
+        let chunk = DataChunk();
+        chunk.initialize(logColumnTypes(table), size);
+        me.buffers[table] = Some(chunk);
+    }
+
+    ## ResetLogBuffers
+    pub func resetLogBuffers() {
+        if (this.normalizes) {
+            this.renewBuffer(LOGGING_TARGET_TABLE_LOG_ENTRIES);
+            this.renewBuffer(LOGGING_TARGET_TABLE_LOG_CONTEXTS);
+        } else {
+            this.renewBuffer(LOGGING_TARGET_TABLE_ALL_LOGS);
+        }
+    }
+
+    pub func resetAllBuffers(): void { this.resetLogBuffers(); }
+
+    ## FlushInternal
+    pub safe func flushTable(table: int) {
+        let me = this;
+        if (not me.hasTable(table)) {
+            throw InvalidConfigurationException("Cannot flush disabled logging target");
+        }
+        let chunk = me.buffers[table]!;
+        me.flushChunk(table, chunk);
+        chunk.reset();
+    }
+
+    ## FlushAllInternal
+    pub func flushTables() {
+        if (this.normalizes) {
+            this.flushTable(LOGGING_TARGET_TABLE_LOG_ENTRIES);
+            this.flushTable(LOGGING_TARGET_TABLE_LOG_CONTEXTS);
+        } else {
+            this.flushTable(LOGGING_TARGET_TABLE_ALL_LOGS);
+        }
+    }
+
+    pub func flushAll() {
+        this.lock.acquire();
+        try {
+            if (not this.onlyFlushesFull) {
+                this.flushTables();
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    pub func truncate(): void {
+        this.lock.acquire();
+        try {
+            this.resetAllBuffers();
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    # ---- configuration
+
+    pub func updateConfig(config: NamedParameterMap) {
+        this.lock.acquire();
+        try {
+            this.applyConfig(config);
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    ## UpdateConfigInternal
+    pub func applyConfig(config: NamedParameterMap): void { this.applyBufferConfig(config); }
+
+    pub safe func applyBufferConfig(config: NamedParameterMap) {
+        let me = this;
+        for (i in config.order()) {
+            let item = config.items[i];
+            let key = lower(item.name);
+            if (key == "buffer_size") {
+                me.bufferLimit = uint64OfValue(item.value);
+                me.resetAllBuffers();
+            } else if (key == "only_flush_on_full_buffer") {
+                me.onlyFlushesFull = booleanOfValue(item.value);
+            } else if (key == "normalize") {
+                throw InternalException("'normalize' setting should be handled in child class");
+            } else {
+                throw InvalidInputException("Unrecognized log storage config option for storage: '"
+                    + me.storageName() + "': '" + item.name + "'");
+            }
+        }
+    }
+
+    # ---- writing
+
+    func writeNumber(chunk: DataChunk, column: int, number: int) {
+        let vector = chunk.data[column];
+        if (number < 0) {
+            flatSetNull(vector, chunk.count);
+        } else {
+            store64(vector.data + chunk.count * 8, number);
+        }
+    }
+
+    func writeLogText(chunk: DataChunk, column: int, text: string) {
+        let vector = chunk.data[column];
+        addText(vector, vector.data + chunk.count * 16, text);
+    }
+
+    ## WriteLoggingContextsToChunk
+    func writeContext(chunk: DataChunk, context: LoggingContext) {
+        this.writeNumber(chunk, 0, context.contextId);
+        this.writeLogText(chunk, 1, logContextScopeToChars(context.scope));
+        this.writeNumber(chunk, 2, context.connectionId);
+        this.writeNumber(chunk, 3, context.transactionId);
+        this.writeNumber(chunk, 4, context.queryId);
+        this.writeNumber(chunk, 5, context.threadId);
+    }
+
+    ## WriteLoggingContext
+    safe func noteContext(context: LoggingContext) {
+        let me = this;
+        me.knownContexts[context.contextId] = true;
+        if (not me.normalizes) {
+            return;
+        }
+        let chunk = me.buffers[LOGGING_TARGET_TABLE_LOG_CONTEXTS]!;
+        if (chunk.count + 1 > me.bufferLimit) {
+            me.flushTable(LOGGING_TARGET_TABLE_LOG_CONTEXTS);
+        }
+        me.writeContext(chunk, context);
+        chunk.setCardinality(chunk.count + 1);
+    }
+
+    safe func addEntry(timestamp: int, level: int, logType: string, message: string, context: LoggingContext) {
+        let me = this;
+        let table: int = if (me.normalizes) { LOGGING_TARGET_TABLE_LOG_ENTRIES } else { LOGGING_TARGET_TABLE_ALL_LOGS };
+        let chunk = me.buffers[table]!;
+        let size = chunk.count;
+        if (size >= me.bufferLimit and me.bufferLimit != 0) {
+            throw InternalException("Log buffer limit exceeded: code should have flushed before");
+        }
+        if (not me.knownContexts.containsKey(context.contextId)) {
+            me.noteContext(context);
+            me.flushesContexts = true;
+        }
+        var column = 1;
+        if (me.normalizes) {
+            me.writeNumber(chunk, 0, context.contextId);
+        } else {
+            me.writeContext(chunk, context);
+            column = 6;
+        }
+        store64(chunk.data[column].data + size * 8, timestamp);
+        me.writeLogText(chunk, column + 1, logType);
+        me.writeLogText(chunk, column + 2, logLevelToChars(level));
+        me.writeLogText(chunk, column + 3, message);
+        chunk.setCardinality(size + 1);
+        if (size + 1 < me.bufferLimit) {
+            return;
+        }
+        me.flushTable(table);
+        if (me.normalizes and me.flushesContexts) {
+            me.flushTable(LOGGING_TARGET_TABLE_LOG_CONTEXTS);
+            me.flushesContexts = false;
+        }
+    }
+
+    pub func writeLogEntry(timestamp: int, level: int, logType: string, message: string, context: LoggingContext) {
+        this.lock.acquire();
+        try {
+            this.addEntry(timestamp, level, logType, message, context);
+        } finally {
+            this.lock.release();
+        }
+    }
+}
+
+# ---- in memory
+
+pub class InMemoryLogStorage : LogStorage {
+    let entries: ColumnDataCollection;
+    let contexts: ColumnDataCollection;
+
+    pub func constructor() {
+        super(STANDARD_VECTOR_SIZE, true);
+        this.entries = inMemoryCollection(logColumnTypes(LOGGING_TARGET_TABLE_LOG_ENTRIES));
+        this.contexts = inMemoryCollection(logColumnTypes(LOGGING_TARGET_TABLE_LOG_CONTEXTS));
+        this.resetLogBuffers();
+    }
+
+    pub override func storageName(): string { return "InMemoryLogStorage"; }
+
+    func rowsOf(table: int): ColumnDataCollection {
+        return if (table == LOGGING_TARGET_TABLE_LOG_ENTRIES) { this.entries } else { this.contexts };
+    }
+
+    pub override func resetAllBuffers(): void {
+        this.resetLogBuffers();
+        safe {
+            this.entries.reset();
+            this.contexts.reset();
+        }
+    }
+
+    pub override func flushChunk(table: int, chunk: DataChunk): void {
+        let rows = this.rowsOf(table);
+        safe {
+            rows.append(chunk);
+        }
+    }
+
+    pub override func canScan(table: int): bool {
+        this.lock.acquire();
+        let out = this.hasTable(table);
+        this.lock.release();
+        return out;
+    }
+
+    pub override func initializeScan(state: LogScanState): void {
+        this.lock.acquire();
+        try {
+            let rows = this.rowsOf(state.table);
+            rows.initializeScan(state.scan, COLUMN_DATA_SCAN_DISALLOW_ZERO_COPY);
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    pub override func scan(state: LogScanState, result: DataChunk): void {
+        this.lock.acquire();
+        try {
+            let rows = this.rowsOf(state.table);
+            rows.scan(state.scan, result);
+        } finally {
+            this.lock.release();
+        }
+    }
+}
+
+# ---- as CSV
+
+## CSVLogStorage
+pub abstract class CsvLogStorage : LogStorage {
+    var delimiter: string;
+    ## By table: the rows as text, what writes them, and the lines that wait.
+    var texts: list[DataChunk?] = [];
+    var writers: list[CsvWriter?] = [];
+    let lines: CsvWriterState;
+
+    pub func constructor(bufferLimit: int, normalizes: bool, delimiter: string) {
+        super(bufferLimit, normalizes);
+        this.delimiter = delimiter;
+        this.texts = [None, None, None];
+        this.writers = [None, None, None];
+        this.lines = CsvWriterState();
+        this.resetCastChunks();
+        this.resetLogBuffers();
+    }
+
+    ## ResetCastChunk
+    safe func resetCastChunks() {
+        let me = this;
+        let size: int = if (me.bufferLimit < 1) { 1 } else { me.bufferLimit };
+        for (table in 0..TABLE_COUNT) {
+            var types: list[LogicalType] = [];
+            for (_ in logColumnNames(table)) {
+                types.push(LogicalType(LOGICAL_TYPE_ID_VARCHAR));
+            }
+            let chunk = DataChunk();
+            chunk.initialize(types, size);
+            me.texts[table] = Some(chunk);
+        }
+    }
+
+    pub override func resetAllBuffers(): void {
+        this.resetLogBuffers();
+        this.resetCastChunks();
+    }
+
+    ## SetWriterConfigs. Upstream makes the bytes that need quotes before it sets the delimiter: only the comma does.
+    pub func newWriter(table: int, stream: ByteStream, hasHeader: bool?): CsvWriter {
+        let options = CsvReaderOptions();
+        let names = logColumnNames(table);
+        var unquoted: list[bool] = [];
+        for (_ in names) {
+            unquoted.push(false);
+        }
+        options.dialect.machine.delimiter.setText(this.delimiter);
+        match (hasHeader) {
+            Some(value) => { options.dialect.header.setFlag(value); }
+            None => {}
+        }
+        safe {
+            options.nameList = names;
+            options.forceQuote = unquoted;
+        }
+        return CsvWriter(options, stream, None, ",");
+    }
+
+    pub func writerOf(table: int): CsvWriter? { return this.writers[table]; }
+
+    ## RegisterWriter
+    pub safe func setWriter(table: int, writer: CsvWriter) { let me = this; me.writers[table] = Some(writer); }
+
+    ## The writer of a table with the new delimiter.
+    pub abstract func renewWriter(table: int, old: CsvWriter): void;
+
+    pub func beforeFlush(table: int): void {}
+
+    pub func afterFlush(table: int): void {}
+
+    pub override func flushChunk(table: int, chunk: DataChunk): void {
+        this.beforeFlush(table);
+        let texts = this.texts[table]!;
+        texts.reset();
+        for (i in 0..chunk.columnCount()) {
+            castVector(chunk.data[i], texts.data[i], chunk.count, CastParameters());
+        }
+        texts.setCardinality(chunk.count);
+        texts.flatten();
+        let writer = this.writers[table]!;
+        writer.writeChunk(texts, this.lines);
+        writer.flush(this.lines);
+        this.afterFlush(table);
+        texts.reset();
+    }
+
+    pub override func applyConfig(config: NamedParameterMap): void { this.applyCsvConfig(config); }
+
+    pub safe func applyCsvConfig(config: NamedParameterMap) {
+        let me = this;
+        let rest = NamedParameterMap();
+        var isChanged = false;
+        for (item in config.items) {
+            if (lower(item.name) == "delim") {
+                isChanged = true;
+                me.delimiter = item.value.toString();
+            } else {
+                rest.put(item.name, item.value);
+            }
+        }
+        if (isChanged) {
+            for (table in 0..TABLE_COUNT) {
+                match (me.writers[table]) {
+                    Some(writer) => { me.renewWriter(table, writer); }
+                    None => {}
+                }
+            }
+        }
+        me.applyBufferConfig(rest);
+    }
+}
+
+## StdOutWriteStream
+class StdOutStream : ByteStream {
+    pub func constructor() { super(); }
+
+    pub override modifier func writeData(a: int, n: int) { rawPrint(OUTPUT_STREAM_STREAM_STDOUT, loadString(a, n)); }
+}
+
+pub class StdOutLogStorage : CsvLogStorage {
+    let stream: StdOutStream;
+
+    pub func constructor() {
+        super(STDOUT_BUFFER_SIZE, false, "\t");
+        this.stream = StdOutStream();
+        let writer = this.newWriter(LOGGING_TARGET_TABLE_ALL_LOGS, this.stream, None);
+        writer.setNewlineAfter();
+        this.setWriter(LOGGING_TARGET_TABLE_ALL_LOGS, writer);
+    }
+
+    pub override func storageName(): string { return "StdOutLogStorage"; }
+
+    pub override func renewWriter(table: int, old: CsvWriter): void {
+        let writer = this.newWriter(table, this.stream, None);
+        writer.setNewlineAfter();
+        writer.setWrittenAnything(old.writtenAnything);
+        this.setWriter(table, writer);
+    }
+}
+
+## FileLogStorage::TableWriter
+class LogFile {
+    pub var path: string = "";
+    pub var isInitialized: bool = false;
+    pub var writer: BufferedFileWriter? = None;
+
+    pub func constructor() {}
+
+    pub safe func setPath(path: string) { let me = this; me.path = path; }
+    pub safe func setInitialized(value: bool) { let me = this; me.isInitialized = value; }
+
+    pub safe func setFile(writer: BufferedFileWriter?) {
+        let me = this;
+        match (me.writer) {
+            Some(old) => { old.handle.close(); }
+            None => {}
+        }
+        me.writer = writer;
+    }
+}
+
+func isCsvPath(path: string): bool { return path.ends_with(".csv"); }
+
+## Where the last "/" or "\" of the path is; -1 without one.
+func lastSeparator(path: string): int {
+    let bytes = path.byteLength();
+    var out = -1;
+    for (i in 0..bytes) {
+        let byte = path.byteAt(i);
+        if (byte == 47 or byte == 92) {
+            out = i;
+        }
+    }
+    return out;
+}
+
+func directoryOf(path: string): string {
+    let size = lastSeparator(path);
+    let separator = if (path.byteAt(size) == 47) { "/" } else { "\\" };
+    let parts = path.split(separator);
+    let last = parts[parts.length() - 1];
+    return path.substring(0, path.length() - last.length() - 1);
+}
+
+pub class FileLogStorage : CsvLogStorage {
+    ## The files of the database, which do not log what happens to files of the log.
+    let files: FileSystem;
+    let tables: list[LogFile];
+    var basePath: string = "";
+
+    pub func constructor(files: FileSystem) {
+        super(STANDARD_VECTOR_SIZE, true, ",");
+        this.files = files;
+        this.tables = [LogFile(), LogFile(), LogFile()];
+    }
+
+    pub override func storageName(): string { return "FileLogStorage"; }
+
+    ## SetWriterConfigs for a writer that is there: it no longer knows whether the file has a header.
+    pub override func renewWriter(table: int, old: CsvWriter): void {
+        match (this.tables[table].writer) {
+            Some(file) => {
+                let writer = this.newWriter(table, file, None);
+                writer.setWrittenAnything(old.writtenAnything);
+                this.setWriter(table, writer);
+            }
+            None => {}
+        }
+    }
+
+    ## InitializeFileWriter
+    func openLogFile(path: string): BufferedFileWriter {
+        if (lastSeparator(path) >= 0) {
+            this.files.createDirectoriesRecursive(directoryOf(path), None);
+        }
+        let isNew = not this.files.fileExists(path, None);
+        let how: int = if (isNew) { FILE_FLAGS_FILE_CREATE_NEW } else { FILE_FLAGS_APPEND };
+        let flags = FileOpenFlags(FILE_FLAGS_DISABLE_LOGGING | FILE_FLAGS_WRITE | how);
+        let handle = this.files.openFile(path, flags, None);
+        return BufferedFileWriter(handle);
+    }
+
+    ## Initialize and InitializeFile
+    pub override func beforeFlush(table: int): void {
+        let mine = this.tables[table];
+        if (mine.isInitialized) {
+            return;
+        }
+        if (mine.path == "") {
+            throw InvalidConfigurationException("Failed to initialize file log storage table, path wasn't set");
+        }
+        mine.setFile(None);
+        let file = this.openLogFile(mine.path);
+        mine.setFile(Some(file));
+        let isEmpty = file.handle.getFileSize() == 0;
+        let writer = this.newWriter(table, file, Some(isEmpty));
+        writer.initialize();
+        writer.setWrittenAnything(true);
+        this.setWriter(table, writer);
+        safe {
+            file.sync();
+        }
+        mine.setInitialized(true);
+    }
+
+    pub override func afterFlush(table: int): void {
+        let file = this.tables[table].writer!;
+        safe {
+            file.sync();
+        }
+    }
+
+    pub override func truncate(): void {
+        this.lock.acquire();
+        try {
+            this.resetAllBuffers();
+            for (table in 0..TABLE_COUNT) {
+                match (this.tables[table].writer) {
+                    Some(file) => {
+                        safe {
+                            file.truncate(0);
+                        }
+                        let writer = this.writerOf(table)!;
+                        writer.initialize(true);
+                    }
+                    None => {}
+                }
+            }
+        } finally {
+            this.lock.release();
+        }
+    }
+
+    func setPaths(basePath: string) {
+        for (table in 0..TABLE_COUNT) {
+            this.tables[table].setPath("");
+        }
+        if (this.normalizes) {
+            this.tables[LOGGING_TARGET_TABLE_LOG_CONTEXTS].setPath(joinPath(basePath, "duckdb_log_contexts.csv"));
+        }
+        if (not this.normalizes and isCsvPath(basePath)) {
+            this.tables[LOGGING_TARGET_TABLE_ALL_LOGS].setPath(basePath);
+        } else {
+            this.tables[LOGGING_TARGET_TABLE_LOG_ENTRIES].setPath(joinPath(basePath, "duckdb_log_entries.csv"));
+        }
+    }
+
+    pub override safe func applyConfig(config: NamedParameterMap): void {
+        let me = this;
+        let rest = NamedParameterMap();
+        var newPath = "";
+        var normalizes = me.normalizes;
+        var isGiven = false;
+        var needsNewFiles = false;
+        for (i in config.order()) {
+            let item = config.items[i];
+            let key = lower(item.name);
+            if (key == "path") {
+                newPath = item.value.toString();
+                # a path that ends in .csv means a single file
+                if (not isGiven and isCsvPath(newPath)) {
+                    normalizes = false;
+                }
+            } else if (key == "normalize") {
+                isGiven = true;
+                normalizes = booleanOfValue(item.value);
+            } else {
+                if (key == "delim") {
+                    needsNewFiles = true;
+                }
+                rest.put(item.name, item.value);
+            }
+        }
+        if (isCsvPath(newPath) and normalizes) {
+            throw InvalidConfigurationException("Can not set path to '" + newPath + "' while normalize is true. "
+                + "Normalize will make DuckDB write multiple log files to more efficiently store log entries. Please "
+                + "specify a directory path instead of a csv file path, or set normalize to false.");
+        }
+        # entries of before go to the old files
+        var isInitialized = false;
+        for (table in 0..TABLE_COUNT) {
+            if (me.tables[table].isInitialized) {
+                isInitialized = true;
+            }
+        }
+        if (isInitialized) {
+            me.flushTables();
+        }
+        if (me.normalizes != normalizes) {
+            needsNewFiles = true;
+        }
+        me.normalizes = normalizes;
+        if (needsNewFiles) {
+            me.resetAllBuffers();
+            for (table in 0..TABLE_COUNT) {
+                me.tables[table].setInitialized(false);
+            }
+        }
+        if (newPath != me.basePath) {
+            me.basePath = newPath;
+            me.setPaths(newPath);
+        }
+        me.applyCsvConfig(rest);
+    }
+
+    func replacementOf(context: ClientContextBase, table: int): TableRef? {
+        if (not this.hasTable(table)) {
+            return None;
+        }
+        this.flushTable(table);
+        let entryColumns = "'timestamp': 'TIMESTAMP WITH TIME ZONE', 'type': 'VARCHAR', 'log_level': 'VARCHAR' , "
+            + "'message': 'VARCHAR'";
+        let contextColumns = "'context_id': 'UBIGINT', 'scope': 'VARCHAR', 'connection_id': 'UBIGINT', "
+            + "'transaction_id': 'UBIGINT', 'query_id': 'UBIGINT', 'thread_id': 'UBIGINT'";
+        var select = "SELECT *";
+        var columns = contextColumns;
+        if (table == LOGGING_TARGET_TABLE_LOG_ENTRIES) {
+            columns = "'context_id': 'UBIGINT', " + entryColumns;
+        } else if (table == LOGGING_TARGET_TABLE_ALL_LOGS) {
+            select = "SELECT context_id, scope, connection_id, transaction_id, query_id, thread_id, timestamp, type, "
+                + "log_level, message ";
+            columns = contextColumns + ", " + entryColumns;
+        }
+        let path = this.tables[table].path;
+        let query = select + " FROM read_csv_auto(" + writeOptionallyQuoted(path) + ", columns={" + columns + "})";
+        let out: TableRef = parseSubquery(context, query, "Expected a single SELECT statement");
+        return Some(out);
+    }
+
+    pub override func bindReplacement(context: ClientContextBase, table: int): TableRef? {
+        this.lock.acquire();
+        try {
+            return this.replacementOf(context, table);
+        } finally {
+            this.lock.release();
+        }
+    }
+}
