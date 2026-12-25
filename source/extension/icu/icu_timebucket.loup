@@ -1,0 +1,236 @@
+@mode(host.dual)
+
+# time_bucket of a TIMESTAMP WITH TIME ZONE: days and months by the calendar of the connection, in UTC or in a time zone
+# that is given.
+# Upstream: extension/icu/icu-timebucket.cpp.
+
+from common.enum_util import (DATE_PART_SPECIFIER_DAY, DATE_PART_SPECIFIER_MONTH, LOGICAL_TYPE_ID_INTERVAL,
+    LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (NotImplementedException, OutOfRangeException);
+from common.numeric import (INT32_MAX, INT32_MIN);
+from common.types.data_chunk import (DataChunk);
+from common.types.datetime import (isFiniteTimestamp);
+from common.types.interval import (interval, Interval);
+from common.types.logical_type import (LogicalType);
+from common.types.string_type import (stringAt);
+from common.types.vector import (constantIsNull, Vector);
+from common.vector_operations.binary_executor import (BinaryKernel, executeBinary);
+from common.vector_operations.ternary_executor import (executeTernary, TernaryKernel);
+from execution.expression_executor_state import (ExpressionState);
+from extension.core_functions.scalar.date.date_part import (intervalAt);
+from extension.core_functions.scalar.date.time_bucket import (ORIGIN_MICROS, subtractedMicros, subtractedMonths);
+from extension.icu.icu_dateadd import (addToInstant, subtractFromInstant);
+from extension.icu.icu_datefunc import (calendarOf, fromNaive, IcuBinding, setZone);
+from extension.icu.icu_datesub import (partsBetween);
+from extension.icu.icu_datetrunc import (truncatedInstant);
+from function.function_set import (ScalarFunctionSet);
+from function.scalar_function import (ScalarBody, ScalarFunction);
+from lib.icu.calendar import (Calendar);
+from os.memory import (load64, store64);
+
+# Buckets begin at 2000-01-03, or at 2000-01-01 when they are months wide.
+const ORIGIN_MICROS_OF_MONTHS: int = 946684800000000;
+
+const OF_MICROS: int = 0;
+const OF_DAYS: int = 1;
+const OF_MONTHS: int = 2;
+
+func notPositive(): NotImplementedException { return NotImplementedException("Period must be greater than 0"); }
+
+## ClassifyBucketWidth when `isConstant`, which lets no days at all pass; and ClassifyBucketWidthErrorThrow
+func unitOf(width: Interval, isConstant: bool): int {
+    if (isConstant and width.months == 0 and width.days == 0 and width.micros == 0) {
+        return OF_DAYS;
+    }
+    if (width.months == 0 and width.days == 0) {
+        if (width.micros <= 0) {
+            throw notPositive();
+        }
+        return OF_MICROS;
+    }
+    if (width.months == 0 and width.micros == 0) {
+        if (width.days <= 0) {
+            throw notPositive();
+        }
+        return OF_DAYS;
+    }
+    if (width.days == 0 and width.micros == 0) {
+        if (width.months <= 0) {
+            throw notPositive();
+        }
+        return OF_MONTHS;
+    }
+    if (width.months == 0) {
+        throw NotImplementedException("Day intervals cannot have time component");
+    }
+    throw NotImplementedException("Month intervals cannot have day or time component");
+}
+
+func defaultOrigin(unit: int): int { return if (unit == OF_MONTHS) { ORIGIN_MICROS_OF_MONTHS } else { ORIGIN_MICROS }; }
+
+## WidthConvertibleToMicrosCommon
+func bucketOfMicros(calendar: Calendar, width: int, value: int, origin: int): int {
+    let moved = subtractedMicros(value, origin);
+    var out = moved / width * width;
+    if (moved < 0 and moved % width != 0) {
+        out = subtractedMicros(out, width);
+    }
+    return addToInstant(calendar, origin, interval(0, 0, out));
+}
+
+func checkUnits(count: int) {
+    if (count < INT32_MIN or count > INT32_MAX) {
+        throw OutOfRangeException("Timestamp out of range");
+    }
+}
+
+## WidthConvertibleToDaysCommon
+func bucketOfDays(calendar: Calendar, width: int, value: int, origin: int): int {
+    if (width == 0) {
+        throw OutOfRangeException("Can't bucket using zero days");
+    }
+    let days = partsBetween(calendar, DATE_PART_SPECIFIER_DAY, origin, value) / width * width;
+    checkUnits(days);
+    let bucket = addToInstant(calendar, origin, interval(0, days, 0));
+    return if (value < bucket) { addToInstant(calendar, bucket, interval(0, 0 - width, 0)) } else { bucket };
+}
+
+## WidthConvertibleToMonthsCommon
+func bucketOfMonths(calendar: Calendar, width: int, value: int, origin: int): int {
+    let month = truncatedInstant(calendar, DATE_PART_SPECIFIER_MONTH, value);
+    let first = truncatedInstant(calendar, DATE_PART_SPECIFIER_MONTH, origin);
+    let moved = partsBetween(calendar, DATE_PART_SPECIFIER_MONTH, first, month);
+    var out = moved / width * width;
+    checkUnits(out);
+    if (moved < 0 and moved % width != 0) {
+        out = subtractedMonths(out, width);
+    }
+    return addToInstant(calendar, first, interval(out, 0, 0));
+}
+
+func bucketOf(calendar: Calendar, unit: int, width: Interval, value: int, origin: int): int {
+    if (unit == OF_MICROS) {
+        return bucketOfMicros(calendar, width.micros, value, origin);
+    }
+    return if (unit == OF_DAYS) { bucketOfDays(calendar, width.days, value, origin) } else {
+        bucketOfMonths(calendar, width.months, value, origin) };
+}
+
+class InstantBucket : BinaryKernel {
+    let calendar: Calendar;
+    let isConstant: bool;
+
+    pub func constructor(calendar: Calendar, isConstant: bool) {
+        super(16, 8, 8);
+        this.calendar = calendar;
+        this.isConstant = isConstant;
+    }
+
+    pub override func row(left: int, right: int, result: int): bool {
+        let width = intervalAt(left);
+        let unit = unitOf(width, this.isConstant);
+        let value = load64(right);
+        store64(result, if (isFiniteTimestamp(value)) {
+            bucketOf(this.calendar, unit, width, value, defaultOrigin(unit)) } else { value });
+        return true;
+    }
+}
+
+## With an offset, an origin or a time zone
+class PlacedInstantBucket : TernaryKernel {
+    let calendar: Calendar;
+    let given: int;
+    let isConstant: bool;
+
+    pub func constructor(calendar: Calendar, given: int, isConstant: bool) {
+        super(16, 8, if (given == LOGICAL_TYPE_ID_TIMESTAMP_TZ) { 8 } else { 16 }, 8);
+        this.calendar = calendar;
+        this.given = given;
+        this.isConstant = isConstant;
+    }
+
+    pub override func row(a: int, b: int, c: int, result: int): bool {
+        let calendar = this.calendar;
+        let width = intervalAt(a);
+        let value = load64(b);
+        var origin = 0;
+        if (this.given == LOGICAL_TYPE_ID_TIMESTAMP_TZ) {
+            origin = load64(c);
+            if (not isFiniteTimestamp(origin)) {
+                return false;
+            }
+        } else if (this.given == LOGICAL_TYPE_ID_VARCHAR and not this.isConstant) {
+            setZone(calendar, stringAt(c));
+        }
+        let unit = unitOf(width, this.isConstant);
+        if (this.given == LOGICAL_TYPE_ID_VARCHAR) {
+            origin = fromNaive(calendar, defaultOrigin(unit));
+        }
+        if (not isFiniteTimestamp(value)) {
+            store64(result, value);
+            return true;
+        }
+        if (this.given == LOGICAL_TYPE_ID_INTERVAL) {
+            let offset = intervalAt(c);
+            let moved = subtractFromInstant(calendar, value, offset);
+            let bucket = bucketOf(calendar, unit, width, moved, defaultOrigin(unit));
+            store64(result, addToInstant(calendar, bucket, offset));
+            return true;
+        }
+        store64(result, bucketOf(calendar, unit, width, value, origin));
+        return true;
+    }
+}
+
+## ICUTimeBucketFunction and those with a third argument, of the type `given`
+class IcuTimeBucketBody : ScalarBody {
+    let given: int;
+
+    pub func constructor(given: int) {
+        super();
+        this.given = given;
+    }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let calendar = calendarOf(state);
+        let widths = arguments.data[0];
+        if (this.given < 0) {
+            setZone(calendar, "UTC");
+            executeBinary(InstantBucket(calendar, widths.isConstant()), widths, arguments.data[1], result,
+                arguments.count);
+            return;
+        }
+        let third = arguments.data[2];
+        var isConstant = widths.isConstant();
+        if (this.given != LOGICAL_TYPE_ID_INTERVAL) {
+            isConstant = isConstant and third.isConstant();
+        }
+        if (this.given != LOGICAL_TYPE_ID_VARCHAR) {
+            setZone(calendar, "UTC");
+        } else if (isConstant and not constantIsNull(widths) and not constantIsNull(third)) {
+            setZone(calendar, stringAt(third.data));
+        }
+        executeTernary(PlacedInstantBucket(calendar, this.given, isConstant), widths, arguments.data[1], third, result,
+            arguments.count);
+    }
+}
+
+## RegisterICUTimeBucketFunctions
+pub func icuTimeBucketFunctions(): list[ScalarFunctionSet] {
+    let set = ScalarFunctionSet("time_bucket");
+    let instant = LogicalType(LOGICAL_TYPE_ID_TIMESTAMP_TZ);
+    let span = LogicalType(LOGICAL_TYPE_ID_INTERVAL);
+    let kinds: list[int] = [-1, LOGICAL_TYPE_ID_INTERVAL, LOGICAL_TYPE_ID_TIMESTAMP_TZ, LOGICAL_TYPE_ID_VARCHAR];
+    for (kind in kinds) {
+        var types: list[LogicalType] = [span, instant];
+        if (kind >= 0) {
+            types.push(LogicalType(kind));
+        }
+        let function = ScalarFunction("time_bucket", types, instant, IcuTimeBucketBody(kind), Some(IcuBinding()));
+        safe {
+            function.setFallible();
+            set.addFunction(function);
+        }
+    }
+    return [set];
+}

@@ -1,0 +1,304 @@
+@mode(host.dual)
+
+# The collations of ICU: a function icu_collate_… for each language, icu_noaccent, and icu_sort_key(text, collation).
+# Upstream: extension/icu/icu_extension.cpp (IcuBindData, ICUCollateFunction, ICUCollateBind, ICUSortKeyBind,
+# GetICUCollateFunction, and LoadInternal where it registers them).
+# The tables of a collation are read when it is first used, and stay in the object cache of the database.
+
+from catalog.catalog_entry import (ClientContextBase);
+from common.enum_util import (LOGICAL_TYPE_ID_VARCHAR);
+from common.exception import (InvalidInputException, NotImplementedException);
+from common.serializer.deserializer import (Deserializer);
+from common.serializer.serializer import (Serializer);
+from common.string_util import (lower, splitText);
+from common.types.logical_type import (LogicalType);
+from common.types.string_type import (stringData, stringSize);
+from common.types.vector import (addString, Vector);
+from common.types.data_chunk import (DataChunk);
+from common.vector_operations.unary_executor import (executeUnary, UnaryKernel);
+from execution.expression_executor import (evaluateScalar);
+from execution.expression_executor_state import (ExpressionState);
+from extension.icu.icu_datefunc import (boundData);
+from function.function import (ArgumentList, FunctionData);
+from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
+from lib.icu.collation import (SortKeys);
+from lib.icu.collation_data import (availableLocales);
+from lib.icu.collation_tables import (readCollation, readRootCollation, Tailoring);
+from lib.icu.collators import (CollationShelf, Collator, createCollator, localeNameOf);
+from os.memory import (load8, store8);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.object_cache import (ObjectCache, ObjectCacheEntry);
+
+const FUNCTION_PREFIX: string = "icu_collate_";
+const NO_ACCENT_TAG: string = "und-u-ks-level1-kc-true";
+
+class CachedCollation : ObjectCacheEntry {
+    pub let tailoring: Tailoring;
+
+    pub func constructor(tailoring: Tailoring) {
+        super();
+        this.tailoring = tailoring;
+    }
+}
+
+## The collations that are read stay in the object cache.
+class CachedShelf : CollationShelf {
+    let cache: ObjectCache;
+
+    pub func constructor(cache: ObjectCache) {
+        super();
+        this.cache = cache;
+    }
+
+    func kept(key: string): Tailoring? {
+        match (this.cache.get(key)) {
+            Some(found) => {
+                let known: CachedCollation = found as CachedCollation;
+                return Some(known.tailoring);
+            }
+            None => { return None; }
+        }
+    }
+
+    func keep(key: string, read: Tailoring): Tailoring {
+        let made = CachedCollation(read);
+        let own = this.cache.getOrPut(key, made);
+        let known: CachedCollation = own as CachedCollation;
+        return known.tailoring;
+    }
+
+    pub override func root(): Tailoring {
+        let key = "icu_collation_root";
+        return match (this.kept(key)) {
+            Some(tailoring) => { tailoring }
+            None => { this.keep(key, readRootCollation()) }
+        };
+    }
+
+    pub override func tailoring(place: int): Tailoring {
+        let key = "icu_collation_" + place.to_string();
+        return match (this.kept(key)) {
+            Some(tailoring) => { tailoring }
+            None => { this.keep(key, readCollation(place, this.root())) }
+        };
+    }
+}
+
+## IcuBindData
+class IcuCollationData : FunctionData {
+    pub let language: string;
+    pub let country: string;
+    pub let tag: string;
+    pub let collator: Collator;
+
+    pub func constructor(language: string, country: string, tag: string, collator: Collator) {
+        super();
+        this.language = language;
+        this.country = country;
+        this.tag = tag;
+        this.collator = collator;
+    }
+
+    pub override func copy(): FunctionData {
+        return IcuCollationData(this.language, this.country, this.tag, this.collator);
+    }
+
+    pub override func equals(other: FunctionData): bool {
+        if (not (other instanceof IcuCollationData)) {
+            return false;
+        }
+        let that: IcuCollationData = other as IcuCollationData;
+        return this.language == that.language and this.country == that.country and this.tag == that.tag;
+    }
+}
+
+## IcuBindData::CreateInstance: a tag comes before a language.
+func collationDataOf(language: string, country: string, tag: string, shelf: CollationShelf): IcuCollationData {
+    let given = if (tag != "") { tag } else if (country == "") { language } else { language + "_" + country };
+    let name = localeNameOf(lower(given));
+    if (name.isBogus() and tag == "") {
+        throw InvalidInputException("Locale is bogus!?");
+    }
+    let made = createCollator(name, shelf);
+    match (made.collator) {
+        Some(collator) => { return IcuCollationData(language, country, tag, collator); }
+        None => {}
+    }
+    if (tag != "") {
+        throw InvalidInputException("Failed to create ICU collator with tag " + tag + ": " + made.failure);
+    }
+    throw InvalidInputException("Failed to create ICU collator: " + made.failure + " (language: " + language
+        + ", country: " + country + ")");
+}
+
+## The collation of a name like "de" or "de_at".
+func namedCollation(name: string, shelf: CollationShelf): FunctionData {
+    let splits = splitText(name, "_");
+    if (splits.length() == 1) {
+        return collationDataOf(splits[0], "", "", shelf);
+    }
+    if (splits.length() == 2) {
+        return collationDataOf(splits[0], splits[1], "", shelf);
+    }
+    throw InvalidInputException("Expected one or two splits");
+}
+
+## What ICUCollateBind and ICUSortKeyBind have in common.
+class CollationBinding : ScalarBinding {
+    ## extra_info of the function
+    let tag: string;
+
+    pub func constructor(name: string, tag: string) {
+        super(name);
+        this.tag = tag;
+    }
+
+    pub override func hasSerialization(): bool { return true; }
+
+    pub override func serialize(serializer: Serializer, bindData: FunctionData, function: ScalarFunction) {
+        let data: IcuCollationData = bindData as IcuCollationData;
+        let s = serializer;
+        safe {
+            s.onPropertyBegin(100, "language");
+            s.writeString(data.language);
+            s.onPropertyEnd();
+            s.onPropertyBegin(101, "country");
+            s.writeString(data.country);
+            s.onPropertyEnd();
+            s.stringWithDefault(102, "tag", data.tag);
+        }
+    }
+
+    pub override func deserialize(deserializer: Deserializer, function: ScalarFunction,
+        returnType: LogicalType): FunctionData {
+        let d = deserializer;
+        safe {
+            d.onPropertyBegin(100, "language");
+            let language = d.readString();
+            d.onPropertyEnd();
+            d.onPropertyBegin(101, "country");
+            let country = d.readString();
+            d.onPropertyEnd();
+            let tag = d.stringWithDefault(102, "tag");
+            return collationDataOf(language, country, tag, CollationShelf());
+        }
+    }
+
+    pub override func bind(context: ClientContextBase, function: ScalarFunction,
+        arguments: ArgumentList): FunctionData {
+        let shelf = CachedShelf(context.objectCache());
+        if (this.tag != "") {
+            return collationDataOf("", "", this.tag, shelf);
+        }
+        return namedCollation(this.nameOf(context, function, arguments), shelf);
+    }
+
+    ## ICUCollateBind: the name is a part of that of the function.
+    func nameOf(context: ClientContextBase, function: ScalarFunction, arguments: ArgumentList): string {
+        return function.name.substring(FUNCTION_PREFIX.length(), function.name.length());
+    }
+}
+
+class IcuSortKeyBinding : CollationBinding {
+    pub func constructor() { super("ICUSortKeyBind", ""); }
+
+    ## ICUSortKeyBind: the name is the second argument.
+    pub override func nameOf(context: ClientContextBase, function: ScalarFunction, arguments: ArgumentList): string {
+        let given = arguments.items[1];
+        if (not given.isFoldable()) {
+            throw NotImplementedException("ICU_SORT_KEY(VARCHAR, VARCHAR) with non-constant collation "
+                + "is not supported");
+        }
+        let value = evaluateScalar(given, Some(context));
+        if (value.isNull) {
+            throw NotImplementedException("ICU_SORT_KEY(VARCHAR, VARCHAR) expected a non-null collation");
+        }
+        return value.toString();
+    }
+}
+
+func hexDigit(value: int): int { return if (value < 10) { 48 + value } else { 55 + value }; }
+
+## The bytes of the sort key as hexadecimal digits.
+class CollateKernel : UnaryKernel {
+    let keys: SortKeys;
+    let result: Vector;
+
+    pub func constructor(collator: Collator, result: Vector) {
+        super(16, 16);
+        this.keys = collator.sortKeys();
+        this.result = result;
+    }
+
+    pub override func row(input: int, result: int): bool {
+        this.keys.run(stringData(input), stringSize(input));
+        let bytes = this.keys.bytes;
+        let size = bytes.size * 2;
+        let digits = allocateBytes(size + 1);
+        for (i in 0..bytes.size) {
+            let b = load8(bytes.address + i);
+            store8(digits + 2 * i, hexDigit(b >> 4));
+            store8(digits + 2 * i + 1, hexDigit(b & 15));
+        }
+        addString(this.result, result, digits, size);
+        freeBytes(digits, size + 1);
+        return true;
+    }
+}
+
+## ICUCollateFunction
+class CollateBody : ScalarBody {
+    pub func constructor() { super(); }
+
+    pub override func execute(arguments: DataChunk, state: ExpressionState, result: Vector): void {
+        let data: IcuCollationData = boundData(state) as IcuCollationData;
+        let kernel = CollateKernel(data.collator, result);
+        executeUnary(kernel, arguments.data[0], result, arguments.count);
+    }
+}
+
+## A collation, by its name, and the function that makes the keys that it sorts by.
+pub class IcuCollation {
+    pub let name: string;
+    pub let function: ScalarFunction;
+
+    pub func constructor(name: string, function: ScalarFunction) {
+        this.name = name;
+        this.function = function;
+    }
+}
+
+func icuCollationNamed(name: string, functionName: string, tag: string): IcuCollation {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    let binding = CollationBinding("ICUCollateBind", tag);
+    let function = ScalarFunction(FUNCTION_PREFIX + functionName, [text], text, CollateBody(), Some(binding));
+    return IcuCollation(name, function);
+}
+
+## The language of each locale that ICU has, with the country where it names one, and icu_noaccent. None can be combined
+## with others.
+pub func icuCollations(): list[IcuCollation] {
+    var names: list[string] = [];
+    var out: list[IcuCollation] = [];
+    for (locale in availableLocales()) {
+        let parts = locale.split("_");
+        var name = parts[0];
+        for (i in 1..parts.length()) {
+            # four letters are a script, more a variant
+            if (parts[i].length() == 2) {
+                name = name + "_" + lower(parts[i]);
+            }
+        }
+        if (names.indexOf(name) < 0) {
+            names.push(name);
+            out.push(icuCollationNamed(name, name, ""));
+        }
+    }
+    out.push(icuCollationNamed("icu_noaccent", "noaccent", NO_ACCENT_TAG));
+    return out;
+}
+
+pub func icuSortKeyFunction(): ScalarFunction {
+    let text = LogicalType(LOGICAL_TYPE_ID_VARCHAR);
+    return ScalarFunction("icu_sort_key", [text, text], text, CollateBody(), Some(IcuSortKeyBinding()));
+}
