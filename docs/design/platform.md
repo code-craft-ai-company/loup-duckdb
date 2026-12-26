@@ -32,6 +32,9 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.numbers`: the square root of a DOUBLE, the upper half of a product of 64 bits, the highest and lowest set bit and
   swapped bytes, one instruction each;
 - `os.loops`: + - * over whole vectors of INTEGER, BIGINT and DOUBLE (E04.15);
+- `os.vector_loops`: the loops that queries spend most of their time in (unpacking bits, comparing, picking the rows
+  of a selection, hashing, adding to the states of aggregates, finding places in a table, searching text), with AVX2
+  where the processor has it. A lane may do all of it with plain loops; the results are the same;
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes,
   terminals and the standard streams;
 - `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread

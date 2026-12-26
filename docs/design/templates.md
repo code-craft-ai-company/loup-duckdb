@@ -31,6 +31,12 @@ So:
   worth it are in `os.loops`, behind the platform seam, as `copyMemory` is: + - * of INTEGER, BIGINT and DOUBLE.
   Through the executor, for 2,048 rows without NULLs: a virtual `row` 4.3 ns, a loop over `os.memory` 3.4, a
   comparison to booleans 3.0, a selection 5.9.
+- **Eight rows at a time.** The C++ compiler makes vector instructions of upstream's loops; Loup's does not. The few
+  loops that matter are written with AVX2 in the host lane of `os.vector_loops`: unpacking 13 bits into 4 bytes takes
+  0.08 ns per number there, 1.4 in a plain loop of `Volatile` accesses, 2.8 in one over `os.memory`. So the executors
+  bring the numbers of a dictionary or a selection next to one another first and then run the loop for flat vectors
+  over them. A new loop there needs a twin in the scripted lane and a test in
+  `tests/unit/platform/vector_loops_test.lpscr`, which natively runs both the wide and the plain one.
 - **Class hierarchies** (operators, expressions, catalog entries) are abstract classes. A virtual call per vector costs
   nothing that can be measured.
 - **Generics**: a generic function that calls a method of its type parameter does not build natively in 1.36.1

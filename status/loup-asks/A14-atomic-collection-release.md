@@ -42,4 +42,8 @@ to
 With it all our tests of pipelines pass with 1 and with 7 more threads. The other four lines have the same shape; we did
 not hit them.
 
+**Still so in 1afbd51b3** (origin/main on 2026-12-26): lines 1807, 2963, 2988, 10795, 10841, 11094, 13997 and 14885.
+A query shows it too: with `threads=4` a windowed `sum` over 500,000 rows ends in a segmentation fault every time,
+because the threads read a `list[int]` field of a shared object.
+
 **What we ask.** All eight made atomic, in the C runtime's twins too, and in the next Lite release (1.36.2).
