@@ -24,6 +24,8 @@ So:
   bodies are the same text with another load, store and width.
 - **Everything else** takes a function value for the row (`fn(int, int): int`): 3 ns more per row is nothing next to a
   date part, a string function or a cast. The executors of E04 come in both forms.
+- **By number**: `load64At(a, i)` of `os.memory` computes `a + i * 8` without a check for overflow. The copy of 2,048
+  numbers takes 1.26 ns per row with it, 1.66 with `load64(a + i * 8)`, 1.01 without any call (ask A20).
 - **What still costs**: a call that is not inlined away, and after each such access the test for a pending exception
   (`load32` of `os.memory` has both). A kernel with `Volatile` accesses has to be a native module, so the few loops
   worth it are in `os.loops`, behind the platform seam, as `copyMemory` is: + - * of INTEGER, BIGINT and DOUBLE.

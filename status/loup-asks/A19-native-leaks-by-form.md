@@ -35,7 +35,17 @@ the texts of all others leak. And a call on a chain of fields (`this.info.indexe
 resolved type becomes a call by name with the same rule. We renamed about 400 calls of ours; the front end knows the
 classes of the receiver, so it could ask only those.
 
-One more, without a case in the file: a string that an `extern native "c"` function returns gets a second holder at
+Found later, without a case in the file:
+
+| Code | What stays | Our way around it |
+|---|---|---|
+| `f(line.split(" ")[1])` | the items of the list | bind the list first; `let x = line.split(" ")[1];` alone is clean |
+| `(call(…) as Class).field` | the object | bind the call first |
+| `return this.a.b.items(…);` with a virtual `items` | the list | `let found = …; return found;` |
+| `footer().columns[i]`, `footer().meta.columns[i]` | the owner, or the list | a `let` for each step |
+| `var columns = parameterList;` in the callee | the caller's list | copy in a loop |
+
+And a string that an `extern native "c"` function returns gets a second holder at
 each caller of the function that passes it on (our `loadString`, `source/platform/host/os/memory.lphc`).
 
 **What we ask.** That each of these gives back what it takes, and the cases as tests of the leak gate. And that the line
