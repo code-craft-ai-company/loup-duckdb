@@ -5,6 +5,7 @@
 | `unit/` | Loup unit tests (`*_test.lpscr`, arg-less `func test_*()`) | `tools/test.sh` |
 | `harness/` | the Loup sqllogictest runner (epic E00; port of upstream `test/sqlite`) | runs upstream test files in place |
 | `harness/run.loup` | the suite, one process per file | `loup run tests/harness/run.loup -- --engine loup [SPEC]` |
+| `regress/` | our own `.test` files: what the random tests and the fuzzer found (E35.14) | `loup run tests/harness/run.loup -- --regress` |
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
@@ -16,3 +17,6 @@ platform layer natively too), and the suite against the last scoreboard. It is w
 The upstream suite is `third_party/duckdb-1.5.6/test` (4,870 `.test`/`.test_slow` files), with its data in
 `third_party/duckdb-1.5.6/data`. It is never copied or edited: `tools/fetch-upstream.sh` fails if the clone has
 local changes.
+
+A file of `regress/` must pass on the reference too: `cd tests/regress`, then upstream's `unittest --test-dir $PWD
+"test/…"`.

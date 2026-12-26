@@ -44,9 +44,9 @@ name with its table. If binding failed, that is what an outer query goes on with
 
 ## Values of constant expressions
 
-`source/execution/constant_evaluation.loup` stands for `ExpressionExecutor::EvaluateScalar` until expressions run (E10):
-it knows constants, casts, comparisons, AND, OR, the
-operators and calls of functions with one row of constants, but no CASE and no lambdas. The binder needs it for the parameters of types and for NULL arguments.
+`evaluateScalar` of `source/execution/expression_executor.loup` is `ExpressionExecutor::EvaluateScalar`:
+it runs the expression with the executor
+for one row. It always gets the connection, because functions such as `current_timestamp` need it.
 
 ## SELECT
 

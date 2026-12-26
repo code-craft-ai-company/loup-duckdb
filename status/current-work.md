@@ -691,7 +691,6 @@
 - Checked against the reference: 20,000 random expressions with macros, typed macros, parameters, collations, casts,
   function chains and correlated columns, through five kinds of binder. What still differs are NULLs
   that a cast to ENUM or to a list gives in `TRY_CAST` (E18.8); no leaks natively but for a rare one of 23 objects.
-- `source/execution/constant_evaluation.loup` evaluates constants and casts of them until E10.
 - XML and HTML: the Loup runtime has `data.xml`, DuckDB has no XML; see `specs/loup-runtime.md`.
 - Open: `planner.loup` (CreatePlan, PrepareSQLStatement), the binders of select lists (E07.12, E07.16), queries,
   tables, statements, the binders of CHECK, ALTER, INSERT, UPDATE, RETURNING and indexes, bind functions of
@@ -771,7 +770,6 @@
   sequences, indexes), INSERT with ON CONFLICT, UPDATE, DELETE, MERGE INTO, RETURNING, PRAGMA, COPY, EXPORT and COPY
   FROM DATABASE; the binders of CHECK, ALTER, indexes and UPDATE (E07.11); `statement_preprocessor.loup`.
   `docs/design/binder.md`, "Other statements".
-- `evaluateConstant` now runs functions with one row of constants, so options such as `partition_by (a, b)` bind.
 - `statement_binder_test.lpscr` compares 840 lines of statements with the plans of the reference and reads each plan
   back; `statement_preprocessor_test.lpscr` compares what PRAGMAs become. No leaks natively.
 - Toolchain: `tools/toolchain-main.txt` names a build of Loup's main with the fix of loup#2607 (ask A13) that
@@ -1057,3 +1055,9 @@
 - `tests/harness/memory_leaks.loup` (E35.23): upstream's memory leak tests, `PROGRAM --memory-leak-tests NAME TIMES`.
 - `0.0 / 0.0` has the sign bit set natively, so `corr` and `regr_slope` printed `-nan`: `notANumber()` of
   `source/common/numeric.loup`.
+- With the build of that change 74 of the 84 statements still left something, nearly all of it for two reasons: methods
+  of one name (`statistics`, `sources`, `partitionStatistics`), and casts of a call's result. Both are rewritten; the
+  numbers after it are not measured yet. A dropped schema is now closed, as its sets and it held each other.
+- `tests/regress` (E35.14): our own test files for what the random tests and the fuzzer found, `run.loup --regress`.
+- The shell shows results as they come. Chunks count towards the memory limit. Extensions load by themselves where
+  upstream does it (E24.30).

@@ -106,6 +106,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - The compiler can check itself: `LOUP_OWN_VERIFY=report` in the environment of a build prints a line for each count
   that a function still holds at one of its exits (`docs/internal/loup-drop-1.36.0-for-helios.md` in the loup
   repository).
+- Three more forms: `call(...) as Class` leaks the object, so bind the call's result and cast the name; an element or a
+  fresh list in a call's arguments whose result is an object, a list or a text (`letter(line.split(" ")[1])`, `f([a, b])`)
+  leaks the list's elements; `return a.b.listMethod(...)` leaks the list when `listMethod` can be overridden.
+- A bare method name is one name for the compiler: when any method called `statistics` gives an object it keeps, the fresh
+  objects of all others called `statistics` stay in memory. Give methods that make something new a name of their own.
 - `tools/leakcheck` runs each statement of `tests/leak/statements.sql` often and shows what each run leaves behind.
 - Natively a `let` bound to an `if` expression needs its type written (`let s: string = if (b) { .. } else { .. };`),
   or the build refuses method calls on it (`status/loup-asks/repro-if-expression-type.loup`).
