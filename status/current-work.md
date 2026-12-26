@@ -1101,6 +1101,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   TIMESTAMPTZ + INTERVAL), fixed in the source.
 - **With 4 threads** the whole test/sql tree passes as with one, but for a merge that began when others had finished it
   (an error, and a hang as its lock stayed taken) and two threads that parsed the texts of views at once. Both are
-  fixed; the build with the fixes is not measured yet. `difftest --threads N` compares with several threads.
+  fixed. `difftest --threads N` compares with several threads: 1,200 queries over tables of several vectors give the
+  same, but for which of two errors comes first.
 - The sweep with one thread: 3,327 pass, 28 fail (22 of them ZSTD, brotli or encryption), 41 skipped, 17 unsupported.
-- TPC-DS 1-99 at scale 1 give the reference's bytes with one thread.
+- TPC-DS 1-99 at scale 1 give the reference's bytes with one thread, and with four but for query 39, whose sums of
+  DOUBLE depend on the order there as in the reference.

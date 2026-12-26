@@ -8,6 +8,7 @@
 | `regress/` | our own `.test` files: what the random tests and the fuzzer found (E35.14) | `loup run tests/harness/run.loup -- --regress` |
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
+| `compat/bwc/` | plans that older releases of DuckDB wrote, run here | `loup run tests/compat/bwc/bwc.loup -- --recorded DIR --version vX.Y.Z` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
 | `harness/memory_leaks.loup` | upstream's memory leak tests | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
 

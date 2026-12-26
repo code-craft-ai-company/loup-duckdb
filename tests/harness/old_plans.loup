@@ -1,0 +1,329 @@
+@mode(host.dual)
+
+# Plans that another version of DuckDB wrote, run here (E35.6).
+# Upstream: test/bwc/runner.py, and the extension that it loads (https://github.com/duckdb/bwc-test-utils):
+# execute_all_from_file.cpp, utils/{misc,serialization_helpers}.cpp.
+#
+# A file of plans, which `CALL serialize_queries_plans(...)` of that extension writes, has the queries of a test, each
+# with its plan if it has one that can be written. runOldPlans runs them and writes what they give as text.
+# showOldResults writes the same text for a file of results, which `CALL execute_all_plans_from_file(...)` wrote.
+#
+# The text has a line for each statement: `skipped`, `error` and the message, or `rows` and the types; then the rows.
+
+import io.fs as fs;
+from common.engine_enums import (ACCESS_MODE_AUTOMATIC, exceptionTypeFromString);
+from common.enum_util import (TRANSACTION_TYPE_BEGIN_TRANSACTION, TRANSACTION_TYPE_COMMIT, TRANSACTION_TYPE_ROLLBACK, transactionTypeFromString);
+from common.error_data import (ErrorData);
+from common.exception import (DuckDBException, InternalException);
+from common.serializer.binary_deserializer import (BinaryDeserializer);
+from common.serializer.memory_stream import (MemoryStream, newMemoryStream);
+from common.types.data_chunk import (DataChunk);
+from common.types.logical_type import (LogicalType);
+from embedded import (escaped, shownRow);
+from function.function_serialization import (readTypes);
+from main.connection import (Connection);
+from main.database import (DatabaseInstance);
+from main.duckdb import (openDuckDB);
+from main.query_result import (QueryResult, ResultRows);
+from main.settings.custom_settings import (applyKeptSettings);
+from main.settings.storage_settings import (refreshStorageSettings);
+from os.memory import (store8);
+from parser.peg.matcher import (loadPegMatcher);
+from parser.statement.logical_plan_statement import (LogicalPlanStatement);
+from planner.binder import (Binder);
+from planner.logical_operator import (LogicalOperator);
+from planner.plan_context import (PlanContext);
+from platform.allocator import (allocateBytes, freeBytes);
+from storage.serialization.deserialize_logical_operator import (LogicalOperatorDeserializer);
+from storage.serialization.serialize_vector import (deserializeChunk);
+from transaction.transaction_context import (transactionsOf);
+
+# TestDrivenTransactionState
+const NONE: int = 0;
+const STARTED: int = 1;
+const TO_COMMIT: int = 2;
+const TO_ROLLBACK: int = 3;
+
+func streamOfFile(path: string): MemoryStream {
+    let content = fs.readBytes(path);
+    let stream = newMemoryStream(content.length());
+    let cell = allocateBytes(8);
+    safe {
+        for (i in 0..content.length()) {
+            store8(cell, content[i] as int);
+            stream.writeData(cell, 1);
+        }
+        stream.rewind();
+    }
+    freeBytes(cell, 8);
+    return stream;
+}
+
+func openedDatabase(): DatabaseInstance {
+    let grammar = loadPegMatcher();
+    let database = DatabaseInstance(1, 4 * 1024 * 1024 * 1024, Some(grammar));
+    applyKeptSettings(database);
+    refreshStorageSettings(database);
+    openDuckDB(database, ":memory:", ACCESS_MODE_AUTOMATIC);
+    return database;
+}
+
+## The properties that begin both files.
+safe func readCount(input: BinaryDeserializer): int {
+    let myInput = input;
+    let count = myInput.signedProperty(100, "count");
+    myInput.end();
+    return count;
+}
+
+func typesLine(types: list[LogicalType]): string {
+    var parts: list[string] = [];
+    for (t in types) {
+        let text = t.toString();
+        parts.push(text);
+    }
+    let line: string = "rows " + parts.join(", ");
+    return line;
+}
+
+## SQLLogicQuery
+class StoredQuery {
+    pub let query: string;
+    pub let canParse: bool;
+    pub let isSkipped: bool;
+    pub let hasPlan: bool;
+    pub let statements: int;
+    pub let transactionType: int;
+
+    pub safe func constructor(input: BinaryDeserializer) {
+        let myInput = input;
+        myInput.onPropertyBegin(101, "uuid");
+        let _ = myInput.readHugeint(true);
+        myInput.onPropertyEnd();
+        let _ = myInput.unsignedProperty(102, "idx");
+        this.query = myInput.stringProperty(103, "query");
+        this.canParse = myInput.boolProperty(104, "can_parse_query");
+        this.isSkipped = myInput.boolProperty(105, "should_skip_query");
+        this.hasPlan = myInput.boolProperty(106, "can_deserialize_plan");
+        this.statements = myInput.unsignedProperty(107, "nb_statements");
+        this.transactionType = myInput.enumProperty(108, "transaction_type", transactionTypeFromString);
+        let _ = myInput.unsignedProperty(109, "expected_result_type");
+        let _ = myInput.unsignedProperty(110, "sort_style");
+        myInput.end();
+    }
+}
+
+class PlanRunner {
+    let input: BinaryDeserializer;
+    let database: DatabaseInstance;
+    let connection: Connection;
+    ## TestDrivenTransactionState
+    var state: int = NONE;
+    var lines: list[string] = [];
+
+    pub func constructor(input: BinaryDeserializer) {
+        this.input = input;
+        this.database = openedDatabase();
+        this.connection = Connection(this.database);
+    }
+
+    pub func text(): string {
+        let all = this.lines;
+        let out: string = all.join("\n") + "\n";
+        return out;
+    }
+
+    pub modifier func add(line: string) { this.lines.push(line); }
+
+    modifier func show(result: QueryResult) {
+        if (result.hasError()) {
+            let line = "error " + escaped(result.errorMessage());
+            this.lines.push(line);
+            return;
+        }
+        let first = typesLine(result.types);
+        this.lines.push(first);
+        let found = ResultRows(result);
+        safe {
+            while (found.advance()) {
+                let line = escaped(shownRow(found.chunk, found.row));
+                this.lines.push(line);
+            }
+        }
+    }
+
+    ## AllowReadWriteTx: a plan does not say which databases it changes.
+    func allowChanges() {
+        let transactions = transactionsOf(this.connection.context);
+        if (not transactions.hasActiveTransaction()) {
+            return;
+        }
+        let current = transactions.activeTransaction();
+        let opened = current.openedTransactions();
+        for (each in opened) {
+            if (each.isReadOnly) {
+                each.setReadWrite();
+            }
+        }
+    }
+
+    ## UpdateTxStateAfterStatement
+    modifier func afterStatement() {
+        let state = this.state;
+        if (state == STARTED) {
+            return;
+        }
+        this.state = NONE;
+        this.allowChanges();
+        if (state == TO_ROLLBACK) {
+            this.connection.rollback();
+        } else {
+            this.connection.commit();
+        }
+    }
+
+    ## UpdateTxStateFromTxType
+    modifier func note(transactionType: int) {
+        if (transactionType == TRANSACTION_TYPE_BEGIN_TRANSACTION) {
+            if (this.state != NONE) {
+                throw InternalException("Nested transactions not supported in serialization");
+            }
+            this.state = STARTED;
+        } else if (transactionType == TRANSACTION_TYPE_COMMIT or transactionType == TRANSACTION_TYPE_ROLLBACK) {
+            if (this.state != STARTED) {
+                throw InternalException("Attempted to end a transaction without active transaction");
+            }
+            this.state = if (transactionType == TRANSACTION_TYPE_COMMIT) { TO_COMMIT } else { TO_ROLLBACK };
+        }
+    }
+
+    func readPlan(): LogicalOperator {
+        let context = this.connection.context;
+        let binder = Binder(context);
+        let reader = LogicalOperatorDeserializer(this.input, context.castFunctions(), Some(PlanContext(binder)));
+        try {
+            let plan = reader.readObject();
+            safe { plan.resolveOperatorTypes(); }
+            return plan;
+        } finally {
+            binder.globalState.release();
+        }
+    }
+
+    modifier func runSkipped(stored: StoredQuery) {
+        this.lines.push("skipped");
+        if (stored.transactionType == TRANSACTION_TYPE_BEGIN_TRANSACTION) {
+            this.connection.beginTransaction();
+        }
+        if (this.state != NONE) {
+            this.afterStatement();
+            this.lines.push("skipped");
+        }
+    }
+
+    pub modifier func run(stored: StoredQuery) {
+        this.note(stored.transactionType);
+        if (stored.isSkipped) {
+            this.runSkipped(stored);
+            return;
+        }
+        let hasPlans = stored.canParse and stored.hasPlan;
+        let count = if (hasPlans) { stored.statements } else { 1 };
+        for (_ in 0..count) {
+            if (this.state == NONE) {
+                this.connection.beginTransaction();
+            }
+            if (hasPlans) {
+                let plan = this.readPlan();
+                let result = this.connection.queryStatement(LogicalPlanStatement(plan));
+                this.show(result);
+            } else {
+                let result = this.connection.query(stored.query);
+                this.show(result);
+            }
+            this.afterStatement();
+        }
+    }
+}
+
+## Whether all queries ran, whatever they gave. A plan that cannot be read ends the file, as upstream.
+pub func runOldPlans(path: string, output: string): int {
+    let stream = streamOfFile(path);
+    let input = BinaryDeserializer(stream);
+    let count = readCount(input);
+    let runner = PlanRunner(input);
+    var status = 0;
+    try {
+        for (_ in 0..count) {
+            let stored = StoredQuery(input);
+            safe { runner.run(stored); }
+        }
+    } catch (DuckDBException as thrown) {
+        let line = "ended " + escaped(thrown.message);
+        safe { runner.add(line); }
+        status = 1;
+    }
+    fs.writeText(output, runner.text());
+    return status;
+}
+
+## SerializedResult
+safe func resultLines(input: BinaryDeserializer): list[string] {
+    let myInput = input;
+    var out: list[string] = [];
+    myInput.onPropertyBegin(200, "uuid");
+    let _ = myInput.readHugeint(true);
+    myInput.onPropertyEnd();
+    if (myInput.boolProperty(201, "is_skipped")) {
+        out.push("skipped");
+        return out;
+    }
+    if (not myInput.boolProperty(202, "success")) {
+        let raw = myInput.stringProperty(203, "raw_error_msg");
+        let kind = myInput.enumProperty(204, "error_type", exceptionTypeFromString);
+        let error = ErrorData(kind, raw);
+        let line = "error " + escaped(error.message);
+        out.push(line);
+        return out;
+    }
+    let types = readTypes(input, 203, "types");
+    let first = typesLine(types);
+    out.push(first);
+    myInput.onPropertyBegin(204, "names");
+    let names = myInput.onListBegin();
+    for (_ in 0..names) {
+        let _ = myInput.readString();
+    }
+    myInput.onListEnd();
+    myInput.onPropertyEnd();
+    let chunks = myInput.unsignedProperty(205, "chunks_count");
+    for (_ in 0..chunks) {
+        let chunk: DataChunk = deserializeChunk(input);
+        for (row in 0..chunk.count) {
+            let line = escaped(shownRow(chunk, row));
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+pub func showOldResults(path: string, output: string): int {
+    let stream = streamOfFile(path);
+    let input = BinaryDeserializer(stream);
+    let _ = readCount(input);
+    var lines: list[string] = [];
+    try {
+        while (stream.position < stream.capacity) {
+            let some = resultLines(input);
+            safe { input.end(); }
+            for (line in some) {
+                lines.push(line);
+            }
+        }
+    } catch (DuckDBException as thrown) {
+        # the end of the file
+    }
+    let text: string = lines.join("\n") + "\n";
+    fs.writeText(output, text);
+    return 0;
+}

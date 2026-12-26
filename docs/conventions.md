@@ -314,3 +314,14 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
 - Natively `list.filter(fn)` has no code for lists of objects (`E-CODEGEN-UNHANDLED-METHOD`): write a loop.
 - `(1 << 63) - 1` throws: use `INT64_MAX >> (63 - bits)`.
 - `enum` cannot be a folder or a file in a module's path (`enums` can).
+- `safe { }` and `unsafe { }` are no expressions: assign to a variable inside them.
+- A parameter `edits out: list[int]` is given as `f(edits: out)`.
+- An `if` whose branches make objects of two subclasses is of type `Any` and does not build: assign to a variable that is
+  declared with the base class.
+- `wrapping int` does not mix with `int` constants: write `(CONST as wrapping int)`.
+- A `const` list cannot hold `-9223372036854775808` or an imported constant: write `-9223372036854775807 - 1`.
+- Ids of virtual columns are negative here, where upstream has numbers over 2^63.
+- **What can throw between `acquire()` and `release()` of a lock needs `try { } finally { }`**: upstream's `lock_guard`
+  gives the lock back, ours stays taken, and other threads then wait for ever.
+- The parser's matcher, the catalog and all else that queries share is used by worker threads too: a table that grows
+  needs a lock even where upstream has none, if upstream has one table per parser and we have one for all.
