@@ -35,6 +35,10 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.vector_loops`: the loops that queries spend most of their time in (unpacking bits, comparing, picking the rows
   of a selection, hashing, adding to the states of aggregates, finding places in a table, searching text), with AVX2
   where the processor has it. A lane may do all of it with plain loops; the results are the same;
+- `os.table_loops`: loops over the rows and entries of hash tables (writing columns into rows and back, finding and
+  adding groups and keys, following chains, partitions), as moving addresses without checks of overflow;
+- `os.wide_loops`: + - * of numbers of 128 bits, and DECIMALs scaled up to 128 bits. Each gives how many rows it has
+  done, so that the caller finds the one that overflows and raises its error;
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes,
   terminals and the standard streams;
 - `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread

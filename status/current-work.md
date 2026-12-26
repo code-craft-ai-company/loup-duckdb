@@ -1085,3 +1085,17 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   what was left, and about ten single places. What every statement still shows are entries of the buffer pool's
   eviction queue, which upstream keeps too.
 - A CRS of a GEOMETRY column that the storage version cannot hold gives upstream's warning in the log.
+
+## 2026-12-26: vector instructions, hash tables and 128 bits (E35.19) (cloud session)
+
+- `os.vector_loops`, `os.table_loops` and `os.wide_loops` (docs/design/platform.md) hold the loops that took the time.
+- TPC-H at scale 1, one thread, all 22 queries: 2.1 times the reference's time (4.69 s against 2.22 s), 3.9 before.
+  The slowest by ratio are 11 (3.5), 15 (2.9) and 16 (2.6). The target of E35.19 is 2, at scale 10.
+- All 22 give the reference's bytes with 1 and with 4 threads. Single table queries, 1M rows, ratios now: sums 2.7,
+  GROUP BY 2.5, join 3.7, ORDER BY 2.2 to 3.4, `row_number()` 3.5, decimals 2.3, read_csv 1.9, Parquet 1.9 to 2.4.
+- **Several threads need a patched runtime** until Loup fixes ask A14: 8 releases in `libos_core.loup` are not atomic.
+  The build measured here has them atomic. With a plain toolchain, queries with `threads` over 1 can crash.
+- Loup's main 1afbd51b3 fixes several leaks, but its front end runs out of memory on our program (over 13.3 GB, on the
+  way from HIR to MIR), so be28d835a stays.
+- `difftest`, seeds 4021 to 4920: two differences, both in errors (the place of a geometry cast, an overflow of
+  TIMESTAMPTZ + INTERVAL), fixed in the source.
