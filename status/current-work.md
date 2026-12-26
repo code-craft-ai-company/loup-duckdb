@@ -1061,3 +1061,27 @@
 - `tests/regress` (E35.14): our own test files for what the random tests and the fuzzer found, `run.loup --regress`.
 - The shell shows results as they come. Chunks count towards the memory limit. Extensions load by themselves where
   upstream does it (E24.30).
+
+## 2026-12-26: loops over numbers and texts, the last leaks of the list (E35.19, E35.22) (cloud session)
+
+One thread, 1M rows of a memory table, times against the reference (`*` rows: files):
+
+| Queries | Ratio before | Ratio now |
+|---|---|---|
+| sum, avg, min, max | 4.0 | 2.1 |
+| GROUP BY 10 numbers, many numbers, texts | 5.4, 4.1, 4.4 | 2.4, 2.4, 2.3 |
+| join, aggregate over a join | 3.6, 3.3 | 2.7, 2.2 |
+| ORDER BY 1 key, 3 keys, with LIMIT | 3.5, 3.2, 3.0 | 2.8, 1.9, 3.0 |
+| `row_number()`, a frame of 10 rows | 3.6, 1.7 | 3.3, 3.4 |
+| decimals, a date range, `year(…)` | 5.3, 9.0, 1.4 | 2.2, 3.5, 5.5 |
+| CTAS; COPY to CSV; read_csv* | 1.3, 1.2, 3.6 | 1.5, 1.3, 2.1 |
+| COPY to Parquet, read_parquet* | 3.6, 2.9 | 3.6, 3.4 |
+
+- What helped: loads and stores by number (`load64At`), typed loops of `source/common/vector_operations/number_loops`,
+  sorting in blocks, `source/lib/fast_float` with Lemire's algorithm. Checks that cannot fail still cost much (ask A20).
+- Next by the profile: `year` and its like, `upper`/`lower` and the second key of a sort (written, not in the table),
+  segment trees, the dictionary of the Parquet writer, `x % constant`.
+- Leaks: a trace of all 84 statements found one method name shared by two classes (`columnStatistics`) behind most of
+  what was left, and about ten single places. What every statement still shows are entries of the buffer pool's
+  eviction queue, which upstream keeps too.
+- A CRS of a GEOMETRY column that the storage version cannot hold gives upstream's warning in the log.

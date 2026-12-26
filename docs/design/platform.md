@@ -23,12 +23,14 @@ integers and strings, and answer a negative errno on failure. Errno numbers are 
 and never make a message; `platform/errno.loup` has glibc's texts (`strerror`), which are part of upstream's IO
 errors, so a backend without Linux's error numbers maps its own to these. Whoever ports a lane has to supply:
 
-- `os.memory`: loads and stores of 8, 16, 32 and 64 bits and of floats at any address, copy, fill and compare, get
+- `os.memory`: loads and stores of 8, 16, 32 and 64 bits and of floats at any address, or by number from the start of
+  an array (`load64At(a, i)`, which costs less than computing the address in Loup), copy, fill and compare, get
   and give back memory, compare-and-swap;
 - `os.files`: open, close, read, write, positional read and write, seek, truncate, sync, punch a hole, stat (of a
   path and of an open file), lock and ask who holds a lock, make and remove directories, unlink, rename, list a
   directory, read a link;
-- `os.numbers`: the square root of a DOUBLE and the upper half of a product of 64 bits, one instruction each;
+- `os.numbers`: the square root of a DOUBLE, the upper half of a product of 64 bits, the highest and lowest set bit and
+  swapped bytes, one instruction each;
 - `os.loops`: + - * over whole vectors of INTEGER, BIGINT and DOUBLE (E04.15);
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes,
   terminals and the standard streams;

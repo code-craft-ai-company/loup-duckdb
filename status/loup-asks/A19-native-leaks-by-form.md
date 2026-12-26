@@ -44,6 +44,10 @@ Found later, without a case in the file:
 | `return this.a.b.items(…);` with a virtual `items` | the list | `let found = …; return found;` |
 | `footer().columns[i]`, `footer().meta.columns[i]` | the owner, or the list | a `let` for each step |
 | `var columns = parameterList;` in the callee | the caller's list | copy in a loop |
+| `stats = narrowed(…, stats)` | the list before | an object that holds the list |
+| `let text = made(); return this.refuses(text);` with a virtual `refuses` | the text | call, then `return false;` |
+
+The last two show only in our whole program: small ones of the same form are clean.
 
 And a string that an `extern native "c"` function returns gets a second holder at
 each caller of the function that passes it on (our `loadString`, `source/platform/host/os/memory.lphc`).

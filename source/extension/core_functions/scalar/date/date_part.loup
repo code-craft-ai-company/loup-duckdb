@@ -6,6 +6,7 @@
 # Instead of DateLookupCache, which keeps the parts of the days up to 2050, each row is computed.
 
 from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
 from common.enum_util import (DATE_PART_SPECIFIER_CENTURY, DATE_PART_SPECIFIER_DAY, DATE_PART_SPECIFIER_DECADE,
     DATE_PART_SPECIFIER_DOW, DATE_PART_SPECIFIER_DOY, DATE_PART_SPECIFIER_EPOCH, DATE_PART_SPECIFIER_ERA,
     DATE_PART_SPECIFIER_HOUR, DATE_PART_SPECIFIER_ISODOW, DATE_PART_SPECIFIER_ISOYEAR, DATE_PART_SPECIFIER_JULIAN_DAY,
@@ -36,10 +37,11 @@ from common.types.string_type import (stringAt);
 from common.types.time import (normalizeTimeTz);
 from common.types.timestamp import (scaleOverflows, timestampDate, timestampFromMs, timestampJulianDay, timestampTime,
     timestampToNanos);
+from common.types.validity_mask import (ValidityMask);
 from common.types.value import (integerValue, realValue, Value);
 from common.types.vector import (addText, flatSetNull, structChild, Vector);
 from common.vector_operations.binary_executor import (BinaryKernel);
-from common.vector_operations.unary_executor import (UnaryKernel);
+from common.vector_operations.unary_executor import (setInvalid, UnaryKernel);
 from execution.expression_executor_state import (ExpressionState);
 from execution.expression_executor import (evaluateScalar);
 from function.function import (ArgumentList, FunctionData, NoFunctionData);
@@ -49,8 +51,10 @@ from function.scalar.string.text_body import (TextBody, TextOperation);
 from function.scalar.struct.struct_pack import (VariableReturnBindData);
 from function.scalar_function import (BinaryBody, ScalarBinding, ScalarBody, ScalarFunction, StatisticsInput,
     UnaryBody);
-from os.memory import (freeSmall, getSmall, load64, loadSigned32, store32, store64, storeDouble);
+from os.memory import (freeSmall, getSmall, load64, load64At, loadSigned32, loadSigned32At, store32, store64, store64At,
+    storeDouble);
 from planner.expression.bound_function_expression import (BoundFunctionExpression);
+from platform.thread import (Lock);
 from storage.serialization.deserialize_parser import (ParserDeserializer);
 from storage.serialization.serialize_parser import (ParserSerializer);
 from storage.statistics.base_statistics import (emptyStatistics);
@@ -70,6 +74,11 @@ pub const OF_TIME: int = 3;
 pub const OF_TIME_NS: int = 4;
 pub const OF_TIME_TZ: int = 5;
 const OF_TIMESTAMP_NS: int = 6;
+
+# DateLookupCache: the days from 1970 to 2050, and the rows after which their parts are computed all at once
+const CACHED_DAYS: int = 29584;
+const CACHED_MICROS: int = CACHED_DAYS * MICROS_PER_DAY;
+const ROWS_WITHOUT_CACHE: int = 20480;
 
 pub func temporalType(kind: int): LogicalType {
     let ids: list[int] = [LOGICAL_TYPE_ID_DATE, LOGICAL_TYPE_ID_TIMESTAMP, LOGICAL_TYPE_ID_INTERVAL,
@@ -137,6 +146,15 @@ func scaledDate(days: int, by: int, unit: string): int {
 
 ## Date::EpochMicroseconds
 pub func dateMicros(days: int): int { return scaledDate(days, MICROS_PER_DAY, "microseconds"); }
+
+## Whether `partOfDate` knows the part, and computes it for all days.
+func isPartOfDay(part: int): bool {
+    let parts: list[int] = [DATE_PART_SPECIFIER_YEAR, DATE_PART_SPECIFIER_MONTH, DATE_PART_SPECIFIER_DAY,
+        DATE_PART_SPECIFIER_DECADE, DATE_PART_SPECIFIER_CENTURY, DATE_PART_SPECIFIER_MILLENNIUM,
+        DATE_PART_SPECIFIER_QUARTER, DATE_PART_SPECIFIER_DOW, DATE_PART_SPECIFIER_ISODOW, DATE_PART_SPECIFIER_DOY,
+        DATE_PART_SPECIFIER_WEEK, DATE_PART_SPECIFIER_ISOYEAR, DATE_PART_SPECIFIER_YEARWEEK, DATE_PART_SPECIFIER_ERA];
+    return parts.contains(part);
+}
 
 func partOfDate(part: int, days: int): int {
     if (part == DATE_PART_SPECIFIER_YEAR) { return dateYear(days); }
@@ -285,14 +303,71 @@ func partType(part: int): LogicalType {
 }
 
 ## One part of each row; none of what is infinite.
-class PartKernel : UnaryKernel {
+pub class PartKernel : UnaryKernel {
     let part: int;
     let kind: int;
+    ## Whether the part depends on nothing but the day.
+    let isOfDay: bool;
+    let cacheLock: Lock;
+    var cacheData: AllocatedData? = None;
+    ## The part of each of the CACHED_DAYS, or 0.
+    var cache: int = 0;
+    var seen: int = 0;
 
     pub func constructor(part: int, kind: int) {
         super(temporalSize(kind), 8, true);
         this.part = part;
         this.kind = kind;
+        this.isOfDay = (kind == OF_DATE or kind == OF_TIMESTAMP) and isPartOfDay(part);
+        this.cacheLock = Lock();
+    }
+
+    ## Computes the parts of the days, by whoever comes first.
+    pub safe func fillCache() {
+        let me = this;
+        me.cacheLock.acquire();
+        if (me.cache == 0) {
+            let data = defaultAllocator().newData(CACHED_DAYS * 8);
+            let a = data.address;
+            for (day in 0..CACHED_DAYS) {
+                store64At(a, day, partOfDate(me.part, day));
+            }
+            me.cacheData = Some(data);
+            me.cache = a;
+        }
+        me.cacheLock.release();
+    }
+
+    pub override safe func rows(input: int, result: int, first: int, end: int, validity: ValidityMask) {
+        let me = this;
+        if (me.isOfDay and me.cache == 0) {
+            me.seen = me.seen + end - first;
+            if (me.seen > ROWS_WITHOUT_CACHE) {
+                me.fillCache();
+            }
+        }
+        let cache = me.cache;
+        if (cache == 0) {
+            super.rows(input, result, first, end, validity);
+            return;
+        }
+        let isDate = me.kind == OF_DATE;
+        for (i in 0..end - first) {
+            var day = -1;
+            if (isDate) {
+                day = loadSigned32At(input, i);
+            } else {
+                let micros = load64At(input, i);
+                if (micros >= 0 and micros < CACHED_MICROS) {
+                    day = micros / MICROS_PER_DAY;
+                }
+            }
+            if (day >= 0 and day < CACHED_DAYS) {
+                store64At(result, i, load64At(cache, day));
+            } else if (not me.row(input + i * me.inputSize, result + i * 8)) {
+                setInvalid(validity, first + i);
+            }
+        }
     }
 
     pub override func row(input: int, result: int): bool {
