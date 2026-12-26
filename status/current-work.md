@@ -1112,11 +1112,30 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - `tests/compat/bwc/bwc.loup` compares our results for the plans of v1.1.0, v1.2.2, v1.3.2 and v1.4.4 with those of
   the reference (8,983 test files in all). `--again` leaves out what the reference does not repeat itself, and
   `accepted.tsv` names what differs for a reason outside of the engine. Before the fixes of this note 289 files
-  differed; what is left are the accepted ones and those that wait for ZSTD and encryption, to be measured with the
-  next native build.
+  differed; now v1.4.4 has 2412 pass and 36 accepted, v1.3.2 2275 and 34, v1.2.2 2139 and 31, v1.1.0 1957 and 33. The
+  others (23, 16, 16 and 11) wait for ZSTD and encryption, but for two that are fixed since: the message of a quantile
+  that is no number, and the milliseconds of ICU, which are doubles (`tests/regress/test/icu/latest_timestamps.test`).
 - Fixed by it: the texts of many cast errors (`tests/regress/test/types/cast_error_messages.test`), the type of
   `pg_timezone_names().utc_offset`, dictionary compression in memory, `INSERT INTO t(i) DEFAULT VALUES`, statements
   inside of table functions, VARIANT to JSON without a session, a zero byte behind the last column of a CSV file.
 - Messages now show the named parameters of functions, the options of ATTACH and the tables of an ambiguous USING in
   upstream's order; NaN has upstream's sign.
 - The other eleven releases (v1.1.1 to v1.4.3) follow.
+
+## 2026-12-26: values of different types, a smaller program, results of a closed database (E35.10, E35.19) (cloud session)
+
+- The test corpora outside of `test/sql` (E35.8 to E35.10): 684 pass, 3 wait for ZSTD, and one compared VARIANT values
+  of different types; now DECIMAL, dates, timestamps and BIGNUM are compared as their common type
+  (`tests/regress/test/variant/variant_of_different_types.test`).
+- The front end of the compiler needs 13 GB for the program. `tools/codegen/enum_util.loup` now writes the names of an
+  enum as one text (`common/enum_names.loup`) and leaves out what no module names, and the grammar is in longer pieces:
+  3 % fewer tokens, which will show with the next build.
+- A result that is in blocks of the database cannot be read after the database is closed (ManagedResultSet, E09), and
+  the profiler has TOTAL_MEMORY_ALLOCATED (`main/client_buffer_manager.loup`).
+- Faster: sort keys are sorted in one piece of memory (same order of equal keys as before), the partition loop of
+  pdqsort, casts between integers and to DOUBLE by loops, NULLs of rows, the table of the perfect hash join.
+  To be measured with the next build.
+- The options of ATTACH for encrypted databases are checked, `duckdb_databases()` shows them, and without httpfs
+  nothing encrypted is written, all as upstream (`common/encryption_types.loup`, part of E13.45). Reading an encrypted
+  file still waits for AES (ask A9).
+- `test/sql` with one thread: 3328 pass, 27 fail (22 of them ZSTD and encryption), 41 skip, 17 unsupported.
