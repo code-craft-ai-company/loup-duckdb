@@ -21,3 +21,7 @@ local changes.
 
 A file of `regress/` must pass on the reference too: `cd tests/regress`, then upstream's `unittest --test-dir $PWD
 "test/…"`.
+
+`compat/bwc/bwc.loup` compares what our engine gives for the plans of an older release with what the reference gave.
+`--again DIR` names a second run of the reference: lines in which it differs from itself are left out.
+`compat/bwc/accepted.tsv` lists the tests that still differ for a reason outside of the engine, with the reason.

@@ -1106,3 +1106,17 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - The sweep with one thread: 3,327 pass, 28 fail (22 of them ZSTD, brotli or encryption), 41 skipped, 17 unsupported.
 - TPC-DS 1-99 at scale 1 give the reference's bytes with one thread, and with four but for query 39, whose sums of
   DOUBLE depend on the order there as in the reference.
+
+## 2026-12-26: E35.6: plans of the older releases (cloud session)
+
+- `tests/compat/bwc/bwc.loup` compares our results for the plans of v1.1.0, v1.2.2, v1.3.2 and v1.4.4 with those of
+  the reference (8,983 test files in all). `--again` leaves out what the reference does not repeat itself, and
+  `accepted.tsv` names what differs for a reason outside of the engine. Before the fixes of this note 289 files
+  differed; what is left are the accepted ones and those that wait for ZSTD and encryption, to be measured with the
+  next native build.
+- Fixed by it: the texts of many cast errors (`tests/regress/test/types/cast_error_messages.test`), the type of
+  `pg_timezone_names().utc_offset`, dictionary compression in memory, `INSERT INTO t(i) DEFAULT VALUES`, statements
+  inside of table functions, VARIANT to JSON without a session, a zero byte behind the last column of a CSV file.
+- Messages now show the named parameters of functions, the options of ATTACH and the tables of an ambiguous USING in
+  upstream's order; NaN has upstream's sign.
+- The other eleven releases (v1.1.1 to v1.4.3) follow.

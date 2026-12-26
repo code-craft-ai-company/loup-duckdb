@@ -206,6 +206,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   took about a second. Give the interpreter a small file of its own.
 - Structs with string fields that went through the lists of the star expression leaked natively (not reduced to a
   repro): hold such records in a class whose fields are `let`.
+- A method that returns what another method of the same name gave it leaks that natively (a `DataTable.partitions()`
+  that returns `rows.partitions()`): give the inner method another name.
 - Two functions of the same name in different modules, one returning an object and the other a number, leak natively:
   what the first returns is not freed (`typeOf` of the transformer and of a test, E06.8). Neither need be `pub`. Give
   them different names. One that returns a list and one that returns a text crash (`splitText` of `string_util.loup`
