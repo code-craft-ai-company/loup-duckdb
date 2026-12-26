@@ -1099,3 +1099,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   way from HIR to MIR), so be28d835a stays.
 - `difftest`, seeds 4021 to 4920: two differences, both in errors (the place of a geometry cast, an overflow of
   TIMESTAMPTZ + INTERVAL), fixed in the source.
+- **With 4 threads** the whole test/sql tree passes as with one, but for a merge that began when others had finished it
+  (an error, and a hang as its lock stayed taken) and two threads that parsed the texts of views at once. Both are
+  fixed; the build with the fixes is not measured yet. `difftest --threads N` compares with several threads.
+- The sweep with one thread: 3,327 pass, 28 fail (22 of them ZSTD, brotli or encryption), 41 skipped, 17 unsupported.
+- TPC-DS 1-99 at scale 1 give the reference's bytes with one thread.
