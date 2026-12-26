@@ -1041,3 +1041,7 @@
   `test_concurrent_prepared.cpp`, `concurrent_attach_detach.cpp` (threads, ask A14), `memoryleak/` (the native suite
   counts what is left), `serialization_test.cpp` (the bytes are compared with the reference's).
 - `abs` and `list_concat` have upstream's statistics.
+- `tests/compat/perf/perf.loup` (E35.18): the median times of upstream's benchmarks in both programs, and what got slower
+  since an earlier table.
+- `tools/leakcheck` (E35.22): what each statement of `tests/leak/statements.sql` leaves in memory. With the build of
+  2026-12-25 every one of the 84 leaves something (12 strings or lists for `SELECT 42`): the next work.

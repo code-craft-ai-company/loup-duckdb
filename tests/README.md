@@ -6,6 +6,8 @@
 | `harness/` | the Loup sqllogictest runner (epic E00; port of upstream `test/sqlite`) | runs upstream test files in place |
 | `harness/run.loup` | the suite, one process per file | `loup run tests/harness/run.loup -- --engine loup [SPEC]` |
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
+| `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
+| `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
 
 `loup run tools/ci.loup --` runs everything: build, generated modules, unit tests (interpreted, and those of the
 platform layer natively too), and the suite against the last scoreboard. It is what the state of main means (E00.4).
