@@ -1,0 +1,43 @@
+# Ask A19 (draft, not filed): nineteen forms of ordinary code that leak natively
+
+To: project `loup` (lead). From: `loup-duckdb:lead`. Each SQL statement of ours left between 10 and 3,000 objects.
+
+**What we see.** Built with `--runtime libos` by Loup's main (be28d835a), the forms below keep a reference that nobody
+gives back. The repro is `repro-native-leaks-by-form.loup`: one case for each, ten times, and the count that
+`LOUP_ARC_LIVE=1` prints at exit.
+
+| Case | Code | Our way around it |
+|---|---|---|
+| `list-of-if` | `return if (c) { xs } else { [] };` with lists (`match` too, and `let r = if …; return r;`) | `if (c) { return xs; } return [];` |
+| `item-of-if` | the same with an item of a local list: the whole list stays | the same |
+| `fresh-argument` | `hold(things())`: a new list, a literal or a slice given to a function whose result keeps it | `let xs = things(); hold(xs)` |
+| `chained-field` | `let ys = hold(xs).items;`, also `for (y in hold(xs).items)`, `this.y = f().item`, `pair().0` | bind the owner first |
+| `joined-parameters` | `a + b` where one is a list parameter | a loop that pushes |
+| `literal-first` | `[x] + xs` with objects | a loop that pushes |
+| `option-of-list` | `return Some(things());` | `let xs = things(); return Some(xs);` |
+| `abstract-list` | an `abstract func` that returns a list or a string | a body in the base class |
+| `option-of-struct` | `this.pair = Some(pair);` with a struct | a class in place of the struct |
+| `option-argument` | `f(Some(xs))` with a local list, dict or struct | `let o: list[T]? = Some(xs); f(o)` |
+| `forwarded-option` | `return other.method();` that gives a `string?`, `T?` or `list[T]?` | `let found = …; return found;` |
+| `unwrapped-receiver` | `n!.length()`, `n` a string that such a function passed on | `let name = n!; name.length()` |
+| `recursive-list` | a recursive function that returns the list of its own call | a list that the function fills itself |
+| `match-expression` | `match (call()) { Some(x) => { x.text() } … }` as a value | bind the option first |
+| `other-return` | `if (n == 3) { return []; } return out;` with a local `out` | `out = []; return out;` |
+| `field-return` | `return this.wanted;` beside `return out;` | `out = this.wanted; return out;` |
+| `if-argument` | `f(if (b) { [x] } else { [] })` | the list in a variable first |
+| `super-list` | `let below = super.f(); var out = below; out.push(x)` | `var out: list[T] = super.f();` |
+| `closure` | a closure that captures a list or an object | an object with a method |
+
+Two rules that hold for a whole program make more, and a small program does not show them. A caller frees the string,
+list or object that a virtual call returns only if every method of that bare name in the program returns a fresh one
+(`user_str_methods_g`, `fresh_class_bare_g` in `codegen_llvm.loup`): a `text()` that returns nothing in one class makes
+the texts of all others leak. And a call on a chain of fields (`this.info.indexes.entries()`) whose receiver has no
+resolved type becomes a call by name with the same rule. We renamed about 400 calls of ours; the front end knows the
+classes of the receiver, so it could ask only those.
+
+One more, without a case in the file: a string that an `extern native "c"` function returns gets a second holder at
+each caller of the function that passes it on (our `loadString`, `source/platform/host/os/memory.lphc`).
+
+**What we ask.** That each of these gives back what it takes, and the cases as tests of the leak gate. And that the line
+which `LOUP_ARC_LIVE` prints at exit has the strings and lists too (`__loup_runtime_arc_census_get` 4 and 5): a program
+that loses only strings shows `total=0 vobj=0` today.

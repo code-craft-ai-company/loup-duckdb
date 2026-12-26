@@ -1045,3 +1045,15 @@
   since an earlier table.
 - `tools/leakcheck` (E35.22): what each statement of `tests/leak/statements.sql` leaves in memory. With the build of
   2026-12-25 every one of the 84 leaves something (12 strings or lists for `SELECT 42`): the next work.
+
+## 2026-12-26: a new toolchain, and what statements leave in memory (E35.22, E35.23) (cloud session)
+
+- The toolchain is Loup's main be28d835a (`tools/toolchain-main.txt`). Its front end needs 13.3 GB for the shell.
+- Most of what a statement left in memory came from a few forms of code that the compiler does not free: ask A19
+  (`status/loup-asks/A19-native-leaks-by-form.md`), rules in `docs/conventions.md`. About 320 places are rewritten and some 60 methods renamed.
+  `SELECT 42` left 12 objects and leaves one string; `read_csv` 2,722 and 128; what is left is in the output of `tools/leakcheck`.
+- `tools/leakcheck` shows four numbers for each statement: objects, structs, strings and lists. The last two need a
+  runtime that prints them (ask A19).
+- `tests/harness/memory_leaks.loup` (E35.23): upstream's memory leak tests, `PROGRAM --memory-leak-tests NAME TIMES`.
+- `0.0 / 0.0` has the sign bit set natively, so `corr` and `regr_slope` printed `-nan`: `notANumber()` of
+  `source/common/numeric.loup`.

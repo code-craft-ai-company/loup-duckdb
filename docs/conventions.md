@@ -89,6 +89,24 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - Floats: never call `core.math` directly; go through the libm adapter (`source/lib/libm`, ask A5, E18.24).
 - Native leaks: bind a call's result before using it, do not pass a struct field straight to a method, no closures
   that capture lists or objects, no two top-level functions with the same name in different modules.
+- Native leaks by form (ask A19, `status/loup-asks/repro-native-leaks-by-form.loup`), all with lists or objects: no
+  `return if …`/`return match …` of a list or of an item of a local list, write statements; bind a new list (a call, a
+  literal, a slice) to a `let` before giving it to a function whose result keeps it, and before `Some(…)`; bind the
+  owner before reading a list or struct field of a call's result; no `+` with a list parameter; an order that needs
+  other objects is a `NumberOrder` (`source/common/number_order.loup`), not a closure.
+  Also: `let o: list[T]? = Some(xs);` before `f(o)`; `let found = other.method(); return found;` for a `string?`,
+  `T?` or `list[T]?`; `let s = text!;` before `s.length()`; bind the option of a `match` that is used as a value; a
+  recursive function does not return the list of its own call but fills a list that it made.
+- A function that returns a list has **one** list variable that every `return` gives back (`out = []; return out;`, not
+  `return [];` beside `return out;`): a local list that another `return` gives back is not freed at this one. The same
+  holds for `return this.wanted;` beside `return out;`. A list chosen by an `if` inside a call's arguments leaks too.
+- Give the receiver of a call a written type when it comes from a chain of fields
+  (`let list: TableIndexList = table.info.indexes; list.entries()`): a receiver whose type the compiler does not know
+  makes the call one by name, with the rule of the bare name below.
+- The compiler can check itself: `LOUP_OWN_VERIFY=report` in the environment of a build prints a line for each count
+  that a function still holds at one of its exits (`docs/internal/loup-drop-1.36.0-for-helios.md` in the loup
+  repository).
+- `tools/leakcheck` runs each statement of `tests/leak/statements.sql` often and shows what each run leaves behind.
 - Natively a `let` bound to an `if` expression needs its type written (`let s: string = if (b) { .. } else { .. };`),
   or the build refuses method calls on it (`status/loup-asks/repro-if-expression-type.loup`).
 - `toLowerCase()` changes letters outside ASCII, upstream's `StringUtil::Lower` does not: use `lower` of

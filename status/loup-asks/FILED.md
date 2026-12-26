@@ -23,6 +23,7 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A16-quadratic-lowering.md | (not filed) | drafted 2026-12-25: lowering a large program takes hours; the lead files it |
 | A17-library-for-c.md | (not filed) | drafted 2026-12-25: static and shared libraries for C programs; the lead files it |
 | A18-switch-and-instructions.md | (not filed) | drafted 2026-12-25: virtual calls cost a comparison for each class, `sqrt` in integers; the lead files it |
+| A19-native-leaks-by-form.md | (not filed) | drafted 2026-12-26: ten forms of code that leak natively, and strings and lists in the exit census; the lead files it |
 
 The user decided on 2026-12-20 that loup-duckdb does not contribute code to the loup repository: A6-A10 ask Loup
 to build what M-16-23 had left to us.

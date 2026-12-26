@@ -8,6 +8,7 @@
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
+| `harness/memory_leaks.loup` | upstream's memory leak tests | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
 
 `loup run tools/ci.loup --` runs everything: build, generated modules, unit tests (interpreted, and those of the
 platform layer natively too), and the suite against the last scoreboard. It is what the state of main means (E00.4).
