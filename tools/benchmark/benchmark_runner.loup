@@ -1,0 +1,409 @@
+@mode(host.dual)
+
+# Runs upstream's .benchmark files and prints how long each query took, as upstream's benchmark_runner does.
+# Upstream: benchmark/benchmark_runner.cpp. Its benchmarks in C++ (append.cpp, bulkupdate.cpp, in.cpp, storage.cpp) are
+# not here. --data-dir is our own: with it the files of a run need not go to duckdb_benchmark_data under the root.
+#
+#   benchmark_runner [--root-dir DIR] [--data-dir DIR] [--threads=N] [--memory_limit=N] [--list] [--info] [--query]
+#                    [--profile] [--detailed-profile] [--out=FILE] [--log=FILE] [--disable-timeout] [--no-summary]
+#                    [--ARGUMENT VALUE] [PATTERN]
+#
+# The root is the directory that has `benchmark` (the current one without --root-dir). PATTERN is a regular expression
+# for the whole name of a benchmark, such as benchmark/tpch/sf1/.*, or its folder in brackets.
+
+import io.fs as fs;
+from benchmark.benchmark_file import (BenchmarkFile, DEFAULT_DATA_DIRECTORY);
+from benchmark.interpreted_benchmark import (BenchmarkSettings, DatabaseAnswerReader, RunningBenchmark);
+from common.file_system import (changeWorkingDirectory, getWorkingDirectory);
+from common.types.string_type import (bytesOfText);
+from lib.re2.re2 import (RE2, RE2_DEFAULT);
+from os.memory import (store64);
+from os.process import (processorCount);
+from os.threads import (hasThreads);
+from parser.peg.matcher import (loadPegMatcher);
+from platform.thread import (AtomicWord, RunningThread, sleepMillis, startThread, ThreadBody);
+from platform.time import (monotonicNanos);
+
+const RUN_COUNT: int = 5;
+const DEFAULT_TIMEOUT: int = 30;
+
+const LINE: string = "====================================================";
+
+## Interrupts a query that takes too long, and ends the program when that does not help.
+class Watchdog : ThreadBody {
+    let isRunning: AtomicWord;
+    let isLate: AtomicWord;
+    let target: int;
+    let seconds: int;
+    let name: string;
+
+    pub func constructor(isRunning: AtomicWord, isLate: AtomicWord, target: int, seconds: int, name: string) {
+        super();
+        this.isRunning = isRunning;
+        this.isLate = isLate;
+        this.target = target;
+        this.seconds = seconds;
+        this.name = name;
+    }
+
+    func waitForEnd() {
+        for (_i in 0..this.seconds * 100) {
+            if (this.isRunning.load() == 0) {
+                return;
+            }
+            sleepMillis(10);
+        }
+    }
+
+    pub override func run(): void {
+        this.waitForEnd();
+        if (this.isRunning.load() == 0) {
+            return;
+        }
+        this.isLate.store(1);
+        store64(this.target, 1);
+        this.waitForEnd();
+        if (this.isRunning.load() != 0) {
+            printErr(this.name
+                + "\tBenchmark timeout reached; Interrupt failed. Benchmark killed by benchmark runner");
+            exit(1);
+        }
+    }
+}
+
+func compareText(a: string, b: string): int { return if (a < b) { -1 } else if (b < a) { 1 } else { 0 }; }
+
+## What the program prints, and the files of --out and --log.
+class BenchmarkReport {
+    var outPath: string = "";
+    var logPath: string = "";
+    var outText: string = "";
+    var logText: string = "";
+    pub var failures: list[string] = [];
+
+    pub func constructor() {}
+
+    pub safe func openOut(path: string) { let me = this; me.outPath = path; fs.writeText(path, ""); }
+    pub safe func openLog(path: string) { let me = this; me.logPath = path; fs.writeText(path, ""); }
+
+    ## `result` is the time, or what went wrong.
+    pub safe func result(name: string, run: int, result: string) {
+        let me = this;
+        printErr(name + "\t" + run.to_string() + "\t" + result);
+        if (me.outPath != "") {
+            me.outText = me.outText + result + "\n";
+            fs.writeText(me.outPath, me.outText);
+        }
+    }
+
+    pub safe func output(text: string) {
+        let me = this;
+        if (me.logPath != "") {
+            me.logText = me.logText + text + "\n";
+            fs.writeText(me.logPath, me.logText);
+        }
+    }
+
+    pub safe func failure(name: string, run: int, message: string) {
+        let me = this;
+        me.failures.push(name + "\nname\trun\ttiming\n" + name + "\t" + run.to_string() + "\t\tINCORRECT\n"
+            + message);
+    }
+}
+
+func fullMatch(pattern: RE2, text: string): bool {
+    let bytes = bytesOfText(text);
+    return pattern.matchesAll(bytes.address, text.byteLength());
+}
+
+## std::to_string of a double: six digits after the point.
+func secondsText(nanos: int): string {
+    let micros = (nanos + 500) / 1000;
+    let rest = (micros % 1000000).to_string();
+    return (micros / 1000000).to_string() + "." + "000000".substring(rest.length(), 6) + rest;
+}
+
+pub class BenchmarkRunner {
+    let argv: list[string];
+    let report: BenchmarkReport;
+    var names: list[string] = [];
+    var dataDirectory: string = DEFAULT_DATA_DIRECTORY;
+    var threads: int;
+    var memoryLimit: string = "";
+    var profile: string = "";
+    var timeout: int = DEFAULT_TIMEOUT;
+    var pattern: string = "";
+    ## "", info or query
+    var shows: string = "";
+    var summarizes: bool = true;
+    var argumentNames: list[string] = [];
+    var argumentValues: list[string] = [];
+
+    pub func constructor(argv: list[string]) {
+        this.argv = argv;
+        this.report = BenchmarkReport();
+        this.threads = processorCount();
+    }
+
+    func help() {
+        printErr("Usage: benchmark_runner");
+        printErr("              --list                 Show a list of all benchmarks");
+        printErr("              --profile              Prints the query profile information");
+        printErr("              --detailed-profile     Prints detailed query profile information");
+        printErr("              --threads=n            Sets the amount of threads to use during execution (default: "
+            + "hardware concurrency)");
+        printErr("              --memory_limit=n       Sets the memory limit to use during execution (default: 0.8 * "
+            + "system memory)");
+        printErr("              --out=[file]           Move benchmark output to file");
+        printErr("              --log=[file]           Move log output to file");
+        printErr("              --info                 Prints info about the benchmark");
+        printErr("              --query                Prints query of the benchmark");
+        printErr("              --root-dir             Sets the root directory for where to store temp data and look "
+            + "for the 'benchmarks' directory");
+        printErr("              --data-dir             Sets the directory for temp data and cached databases");
+        printErr("              --disable-timeout      Disables killing the run after a certain amount of time has "
+            + "passed (30 seconds by default)");
+        printErr("              [name_pattern]         Run only the benchmark which names match the specified name "
+            + "pattern, e.g., DS.* for TPC-DS benchmarks");
+    }
+
+    ## The value of an option in the next word; "" when there is none.
+    func wordAfter(option: string): string {
+        let at = this.argv.indexOf(option);
+        if (at < 0) {
+            return "";
+        }
+        if (at + 1 >= this.argv.length()) {
+            printErr("Missing argument for " + option);
+            this.help();
+            exit(1);
+        }
+        return this.argv[at + 1];
+    }
+
+    ## parse_arguments: false for a wrong command line. The root has to be the working directory by now.
+    safe func parse(): bool {
+        let me = this;
+        var i = 0;
+        while (i < me.argv.length()) {
+            let word = me.argv[i];
+            i = i + 1;
+            if (word == "--root-dir" or word == "--data-dir") {
+                i = i + 1;
+            } else if (word == "--info") {
+                me.shows = "info";
+            } else if (word == "--query") {
+                me.shows = "query";
+            } else if (word == "--profile") {
+                me.profile = "normal";
+            } else if (word == "--detailed-profile") {
+                me.profile = "detailed";
+            } else if (word.startsWith("--threads=")) {
+                me.threads = word.substring(10, word.length()).to_int();
+            } else if (word.startsWith("--memory_limit=")) {
+                me.memoryLimit = word.substring(15, word.length());
+            } else if (word == "--disable-timeout") {
+                me.timeout = 0;
+            } else if (word.startsWith("--out=")) {
+                me.report.openOut(word.substring(6, word.length()));
+            } else if (word.startsWith("--log=")) {
+                me.report.openLog(word.substring(6, word.length()));
+            } else if (word == "--no-summary") {
+                me.summarizes = false;
+            } else if (word.startsWith("--")) {
+                let name = word.substring(2, word.length());
+                if (i >= me.argv.length()) {
+                    printErr("Benchmark argument " + name + " requires an argument");
+                    me.help();
+                    return false;
+                }
+                me.argumentNames.push(name);
+                me.argumentValues.push(me.argv[i]);
+                i = i + 1;
+            } else {
+                if (me.pattern != "") {
+                    printErr("Only one benchmark can be specified.");
+                    me.help();
+                    return false;
+                }
+                me.pattern = word;
+            }
+        }
+        return true;
+    }
+
+    ## The .benchmark files under the working directory, sorted by name
+    safe func findFiles() {
+        let me = this;
+        var found: list[string] = [];
+        for (path in fs.walk("benchmark")) {
+            if (path.endsWith(".benchmark")) {
+                found.push("benchmark/" + path);
+            }
+        }
+        found.sort(compareText);
+        me.names = found;
+    }
+
+    ## main: the exit status
+    pub safe func run(): int {
+        let me = this;
+        let data = me.wordAfter("--data-dir");
+        if (data != "") {
+            me.dataDirectory = if (data.startsWith("/")) { data } else { getWorkingDirectory() + "/" + data };
+        }
+        let root = me.wordAfter("--root-dir");
+        if (root != "") {
+            changeWorkingDirectory(root);
+        }
+        me.findFiles();
+        if (me.argv.indexOf("--list") >= 0) {
+            for (name in me.names) {
+                println(name);
+            }
+            return 0;
+        }
+        if (not me.parse()) {
+            return 1;
+        }
+        if (me.shows != "" and me.pattern == "") {
+            printErr("Info requires benchmark name pattern.");
+            me.help();
+            return 1;
+        }
+        if (not fs.isDir(me.dataDirectory)) {
+            fs.createDir(me.dataDirectory);
+        }
+        let grammar = loadPegMatcher();
+        let settings = BenchmarkSettings(grammar, me.dataDirectory, me.threads, me.memoryLimit, me.profile);
+        let answers = DatabaseAnswerReader(grammar);
+        let wanted = RE2(me.pattern, RE2_DEFAULT);
+        var count = 0;
+        for (name in me.names) {
+            let file = BenchmarkFile(name, answers, me.dataDirectory, me.argumentNames, me.argumentValues);
+            if (me.pattern != "" and not fullMatch(wanted, name)
+                and not fullMatch(wanted, file.folderGroup())) {
+                continue;
+            }
+            count = count + 1;
+            if (me.shows != "") {
+                me.show(file);
+                continue;
+            }
+            if (count == 1) {
+                if (me.pattern == "") {
+                    printErr("Starting benchmark run.");
+                }
+                printErr("name\trun\ttiming");
+            }
+            let running = RunningBenchmark(file, settings);
+            me.runFile(name, file, running);
+            running.close();
+        }
+        if (count == 0) {
+            printErr("Benchmark to run could not be found.");
+            me.help();
+            return 1;
+        }
+        me.summarize();
+        return 0;
+    }
+
+    safe func show(file: BenchmarkFile) {
+        file.load();
+        if (this.shows == "query") {
+            println(file.section("run"));
+            return;
+        }
+        println("display_name:" + file.displayName());
+        println("group:" + file.group());
+        println("subgroup:" + file.subgroup);
+    }
+
+    func summarize() {
+        let failures = this.report.failures;
+        if (failures.length() == 0 or not this.summarizes) {
+            return;
+        }
+        println("\n" + LINE);
+        println("================  FAILURES SUMMARY  ================");
+        println(LINE + "\n");
+        for (i in 0..failures.length()) {
+            println((i + 1).to_string() + ": " + failures[i]);
+            println("----------------------------------------------------");
+        }
+    }
+
+    ## RunBenchmark: the first run is not counted.
+    safe func runFile(name: string, file: BenchmarkFile, running: RunningBenchmark) {
+        let report = this.report;
+        try {
+            running.start();
+            running.check();
+        } catch (Exception as e) {
+            report.result(name, 1, "ERROR");
+            printErr(e.message);
+            return;
+        }
+        for (i in 0..RUN_COUNT + 1) {
+            if (i > 0 and file.needsNewStart) {
+                running.start();
+            }
+            if (not this.runOnce(name, i, running)) {
+                break;
+            }
+            running.cleanUp();
+        }
+    }
+
+    ## Whether there can be a next run.
+    safe func runOnce(name: string, i: int, running: RunningBenchmark): bool {
+        let report = this.report;
+        let isRunning = AtomicWord(1);
+        let isLate = AtomicWord();
+        var watcher: RunningThread? = None;
+        if (this.timeout > 0 and hasThreads()) {
+            let body = Watchdog(isRunning, isLate, running.interruptWord(), this.timeout, name);
+            watcher = Some(startThread(body));
+        }
+        var error = "";
+        let begin = monotonicNanos();
+        var nanos = 0;
+        try {
+            running.run();
+            nanos = monotonicNanos() - begin;
+        } catch (Exception as e) {
+            error = e.message;
+        }
+        isRunning.store(0);
+        match (watcher) {
+            Some(thread) => { thread.waitForEnd(); }
+            None => {}
+        }
+        if (i == 0) {
+            return true;
+        }
+        if (this.profile != "") {
+            report.output(running.profile());
+        }
+        if (error != "") {
+            report.result(name, i, "ERROR");
+            printErr(error);
+            return false;
+        }
+        if (isLate.load() != 0) {
+            report.result(name, i, "TIMEOUT");
+            return false;
+        }
+        let difference = running.verify();
+        if (difference != "") {
+            report.result(name, i, "INCORRECT");
+            printErr("INCORRECT RESULT: " + difference);
+            report.output("INCORRECT RESULT: " + difference);
+            report.failure(name, i, "INCORRECT RESULT: " + difference);
+            return false;
+        }
+        report.result(name, i, secondsText(nanos));
+        return true;
+    }
+}

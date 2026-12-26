@@ -1014,8 +1014,30 @@
   prepared, unoptimized, without caching operators and with external operators, and compares the rows. The expressions
   keep what the optimizer said of their values (`verificationStats`), and the executor checks it (`verify_result.loup`).
 - `debug_verify_vector` gives each plan a `PhysicalVerifyVector` on top, or changes the vectors of each expression.
-  `debug_verify_blocks` counts the blocks after a checkpoint and reads the metadata of unchanged tables again; what
-  `RowGroupCollection::Checkpoint` checks of single row groups is left.
+  `debug_verify_blocks` counts the blocks after a checkpoint and reads the metadata of unchanged tables again, and of
+  single row groups (`verify_metadata.loup`).
 - `tests/harness/backend/engine.loup` opens the database as the test configuration says: settings, block size, storage
   version, `initial_db`, `force_restart` (`reload.loup`), and `checkpoint_threshold` 0 as upstream's `unittest` has it.
-- All of this is type checked but has not run yet: the next native build of the test program is the first with it.
+- `test/sql` (3413 files) natively: 3320 pass; with `enable_verification.json` 3181 pass. What fails is known: ZSTD and
+  encryption (asks), a test that needs threads (A14), blocks of dropped tables that a compiler leak keeps, files that
+  need more than 60 seconds beside other work, and errors that are fixed in the source since that build.
+
+## 2026-12-26: random tests, the benchmark runner, IMDB (E35.11 to E35.17) (cloud session)
+
+- `tools/difftest` writes random queries (`loup run tools/difftest/difftest.loup -- --reference PROG --out DIR --seed N
+  --count N`), runs them with our shell and the reference and shows each difference; `--show SEED` prints a query.
+- `tools/fuzz` changes SQL, CSV, JSON, Parquet and database files at random and compares errors and rows of both
+  shells (`--target cases|sql|csv|json|parquet|database`).
+- Fixed from what they found: SQL that is not UTF-8, `Value` refuses such texts, casts of nested types without a cast,
+  `mad` and quantiles of NaN, the range of `bitstring_agg`, `epoch_ms` of TIME_NS, all `\u` escapes of the JSON of
+  storage, CSV sniffing of TIMESTAMPTZ with ICU, messages for damaged Parquet files (values of enums, missing fields,
+  reads behind the end), more than 64 nested Thrift structs.
+- A Parquet page whose compressed data is damaged but has the right size shows what was in memory, in upstream too.
+- `tools/benchmark`: upstream's `.benchmark` files and its runner (`tools/benchmark/program`, not built natively yet).
+  `source/lib/imdb`: the queries and tables of the join order benchmark.
+- C++ tests now in `tests/unit`: those of strings, casts, HyperLogLog, type texts, ART keys, statements, reopened
+  databases, memory limits, the external file cache, the storage fuzzer, table functions of a program. Not ported:
+  `test_persistence.cpp`, `test_locking.cpp` (they fork), `test_sequence_crash.cpp` (not built upstream),
+  `test_concurrent_prepared.cpp`, `concurrent_attach_detach.cpp` (threads, ask A14), `memoryleak/` (the native suite
+  counts what is left), `serialization_test.cpp` (the bytes are compared with the reference's).
+- `abs` and `list_concat` have upstream's statistics.

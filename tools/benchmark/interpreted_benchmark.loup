@@ -1,0 +1,438 @@
+@mode(host.dual)
+
+# Runs a .benchmark file: opens its database, loads the data, runs the query and checks its rows.
+# Upstream: InterpretedBenchmark and InterpretedBenchmarkState, benchmark/interpreted_benchmark.cpp.
+
+from benchmark.benchmark_file import (AnswerReader, BenchmarkFile, BenchmarkFileError, BenchmarkQuery, RESULT_ARROW,
+    RESULT_STREAMING);
+from common.arrow.physical_arrow_collector import (ArrowCollectors);
+from common.engine_enums import (PROFILER_PRINT_FORMAT_JSON);
+from common.exception import (DuckDBException, InvalidInputException);
+from common.file_system import (joinPath);
+from common.local_file_system import (createLocalFileSystem);
+from common.string_util import (lower);
+from common.types.value import (resultValuesAreEqual, Value, varcharValue);
+from common.vector_size import (STANDARD_VECTOR_SIZE);
+from function.cast.value_cast import (tryCastValue);
+from main.connection import (Connection);
+from main.db_config import (DBConfig, DuckDB);
+from main.extension.extension_helper import (isBuiltInExtension);
+from main.extension_manager import (loadLinkedExtension);
+from main.materialized_query_result import (MaterializedQueryResult);
+from main.query_result import (QueryResult, ResultRows);
+from main.stream_query_result import (StreamQueryResult);
+from main.table_appender import (appendCollection);
+from parser.keyword_helper import (writeOptionallyQuoted);
+from parser.peg.matcher import (PegMatcher);
+
+const DATABASE_FILE: string = "duckdb_benchmark_db.db";
+
+## What the command line sets for every benchmark.
+pub class BenchmarkSettings {
+    pub let grammar: PegMatcher;
+    pub let dataDirectory: string;
+    pub let threads: int;
+    pub let memoryLimit: string;
+    ## "", or the setting profiling_mode
+    pub let profile: string;
+
+    pub func constructor(grammar: PegMatcher, dataDirectory: string, threads: int, memoryLimit: string,
+        profile: string) {
+        this.grammar = grammar;
+        this.dataDirectory = dataDirectory;
+        this.threads = threads;
+        this.memoryLimit = memoryLimit;
+        this.profile = profile;
+    }
+}
+
+func isExtensionLoaded(name: string): bool { return name == "core_functions"; }
+
+## The rows of a result as texts
+func rowsAsText(result: QueryResult): list[list[string]] {
+    var out: list[list[string]] = [];
+    let rows = ResultRows(result);
+    safe {
+        while (rows.advance()) {
+            var texts: list[string] = [];
+            for (column in 0..rows.chunk.columnCount()) {
+                let value = rows.chunk.getValue(column, rows.row);
+                let text = value.toString();
+                texts.push(text);
+            }
+            out.push(texts);
+        }
+    }
+    return out;
+}
+
+## ReadQueryFromFile: with a database of its own, as upstream.
+pub class DatabaseAnswerReader : AnswerReader {
+    let grammar: PegMatcher;
+
+    pub func constructor(grammar: PegMatcher) {
+        super();
+        this.grammar = grammar;
+    }
+
+    pub override func read(path: string, query: string): BenchmarkQuery {
+        let config = DBConfig(Some(this.grammar));
+        let database = DuckDB("", Some(config));
+        let connection = database.connect();
+        try {
+            let result = connection.query("FROM read_csv('" + path
+                + "', delim='|', header=1, nullstr='NULL', all_varchar=1, quote ='\"', escape ='\"')");
+            if (result.hasError()) {
+                result.throwError();
+            }
+            let columnCount = result.columnCount();
+            let rows = rowsAsText(result);
+            return BenchmarkQuery(query, columnCount, rows);
+        } finally {
+            safe { connection.close(); }
+            database.close();
+        }
+    }
+}
+
+## A benchmark with its database open.
+pub class RunningBenchmark {
+    let file: BenchmarkFile;
+    let settings: BenchmarkSettings;
+    var database: DuckDB? = None;
+    var open: Connection? = None;
+    var result: MaterializedQueryResult? = None;
+
+    pub func constructor(file: BenchmarkFile, settings: BenchmarkSettings) {
+        this.file = file;
+        this.settings = settings;
+    }
+
+    pub func connection(): Connection { return this.open!; }
+
+    pub safe func close() {
+        let me = this;
+        me.result = None;
+        match (me.open) {
+            Some(connection) => { connection.close(); }
+            None => {}
+        }
+        me.open = None;
+        match (me.database) {
+            Some(database) => { database.close(); }
+            None => {}
+        }
+        me.database = None;
+    }
+
+    ## The errors of all statements
+    func runAll(query: string) {
+        let connection = this.connection();
+        let first = connection.query(query);
+        this.checkAll(first);
+    }
+
+    func checkAll(first: QueryResult) {
+        var next: QueryResult? = Some(first);
+        while (true) {
+            match (next) {
+                Some(result) => {
+                    if (result.hasError()) {
+                        result.throwError();
+                    }
+                    next = result.next;
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    ## GetDatabasePath
+    func databasePath(): string {
+        let file = this.file;
+        if (file.cacheDatabase != "") {
+            return joinPath(this.settings.dataDirectory, file.cacheDatabase);
+        }
+        if (file.isInMemory) {
+            return "";
+        }
+        let path = joinPath(this.settings.dataDirectory, DATABASE_FILE);
+        this.deleteDatabase(path);
+        return path;
+    }
+
+    func deleteDatabase(path: string) {
+        if (path != "") {
+            let files = createLocalFileSystem();
+            files.tryRemoveFile(path);
+            files.tryRemoveFile(path + ".wal");
+        }
+    }
+
+    safe func openDatabase(path: string) {
+        let me = this;
+        let config = DBConfig(Some(me.settings.grammar));
+        if (me.file.storageVersion != "") {
+            config.setOption("storage_compatibility_version", varcharValue(me.file.storageVersion));
+        }
+        let database = DuckDB(path, Some(config));
+        me.database = Some(database);
+        let connection = database.connect();
+        me.open = Some(connection);
+        me.runAll("PRAGMA threads=" + me.settings.threads.to_string());
+        if (me.settings.memoryLimit != "") {
+            me.runAll("PRAGMA memory_limit='" + me.settings.memoryLimit + "'");
+        }
+    }
+
+    func loadExtensions(names: list[string]) {
+        for (name in names) {
+            if (isExtensionLoaded(name)) {
+                continue;
+            }
+            let database = this.connection().context.database;
+            if (not isBuiltInExtension(name)) {
+                throw InvalidInputException("Unknown extension " + name);
+            }
+            loadLinkedExtension(database, name);
+        }
+    }
+
+    ## RunLoadQuery
+    func runLoad(query: string) {
+        this.loadExtensions(this.file.lateExtensions);
+        let connection = this.connection();
+        var result = connection.query(query);
+        for (_i in 0..this.file.loadRetries) {
+            if (not result.hasError()) {
+                break;
+            }
+            result = connection.query(query);
+        }
+        this.checkAll(result);
+    }
+
+    ## Whether the database has tables, from an earlier run.
+    func hasTables(): bool {
+        let connection = this.connection();
+        let result = connection.query("SHOW TABLES;");
+        if (result.hasError()) {
+            result.throwError();
+        }
+        return rowsAsText(result).length() > 0;
+    }
+
+    ## Initialize
+    pub safe func start() {
+        let me = this;
+        me.close();
+        let file = me.file;
+        file.load();
+        let path = me.databasePath();
+        try {
+            me.openDatabase(path);
+        } catch (DuckDBException as e) {
+            me.close();
+            me.deleteDatabase(path);
+            me.openDatabase(path);
+        }
+        me.loadExtensions(file.extensions);
+        me.loadExtensions(["parquet"]);
+        if (file.hasSection("init")) {
+            me.runAll(file.section("init"));
+        }
+        me.loadData();
+        if (file.cacheDatabase != "" and file.isOnlyChecked) {
+            file.leaveCache();
+            me.start();
+            return;
+        }
+        if (me.settings.profile != "") {
+            me.runAll("PRAGMA enable_profiling");
+            if (me.settings.profile == "detailed") {
+                me.runAll("PRAGMA profiling_mode='detailed'");
+            }
+        }
+    }
+
+    ## `load` for a new database, `reload` for one that has the data.
+    func loadData() {
+        let file = this.file;
+        var isThere = false;
+        if (file.cacheFile != "") {
+            let files = createLocalFileSystem();
+            isThere = files.fileExists(joinPath(this.settings.dataDirectory, file.cacheFile), None);
+        } else if (file.cacheDatabase != "") {
+            isThere = this.hasTables();
+        }
+        let query = file.section(if (isThere) { "reload" } else { "load" });
+        if (query != "") {
+            this.runLoad(query);
+        }
+    }
+
+    ## Assert
+    pub func check() {
+        let connection = this.connection();
+        for (assertion in this.file.assertions) {
+            let result = connection.query(assertion.query);
+            if (result.hasError()) {
+                result.throwError();
+            }
+            let found = result as MaterializedQueryResult;
+            let difference = this.compare(assertion, found);
+            if (difference != "") {
+                throw InvalidInputException("Assertion query failed:\n" + difference);
+            }
+        }
+    }
+
+    ## Run: what is timed
+    pub safe func run() {
+        let me = this;
+        let connection = me.connection();
+        let kind = me.file.resultKind;
+        let query = me.file.section("run");
+        me.result = None;
+        if (kind == RESULT_ARROW) {
+            let context = connection.context;
+            let size = me.file.arrowBatchSize;
+            let collectors = ArrowCollectors(if (size == 0) { STANDARD_VECTOR_SIZE } else { size });
+            context.setResultCollector(Some(collectors));
+            try {
+                let result = connection.query(query);
+                if (result.hasError()) {
+                    result.throwError();
+                }
+            } finally {
+                context.setResultCollector(None);
+            }
+            return;
+        }
+        if (kind != RESULT_STREAMING) {
+            let result = connection.query(query);
+            me.result = Some(result as MaterializedQueryResult);
+            return;
+        }
+        let result = connection.sendQuery(query);
+        if (result is StreamQueryResult) {
+            let stream: StreamQueryResult = result as StreamQueryResult;
+            me.result = Some(stream.materialize());
+        } else {
+            me.result = Some(result as MaterializedQueryResult);
+        }
+    }
+
+    ## Cleanup
+    pub func cleanUp() {
+        if (this.file.hasSection("cleanup")) {
+            this.runAll(this.file.section("cleanup"));
+        }
+    }
+
+    pub func interruptWord(): int { return this.connection().context.interrupted.address; }
+
+    ## GetLogOutput
+    pub func profile(): string { return this.connection().profilingInformation(PROFILER_PRINT_FORMAT_JSON); }
+
+    ## Verify: "" when the rows are right.
+    pub func verify(): string {
+        match (this.result) {
+            Some(result) => {
+                if (result.hasError()) {
+                    return result.errorMessage();
+                }
+                if (this.file.results.length() == 0) {
+                    return "";
+                }
+                return this.verifyAnswer(result, this.file.results[0]);
+            }
+            None => { return ""; }
+        }
+    }
+
+    func verifyAnswer(result: MaterializedQueryResult, wanted: BenchmarkQuery): string {
+        let connection = this.connection();
+        var columns: list[string] = [];
+        var seen: list[string] = [];
+        for (i in 0..result.names.length()) {
+            let name = result.names[i];
+            if (seen.indexOf(lower(name)) >= 0) {
+                throw BenchmarkFileError("Duplicate column name \"" + name + "\" in benchmark query");
+            }
+            seen.push(lower(name));
+            columns.push(writeOptionallyQuoted(name) + " " + result.types[i].toString());
+        }
+        let shown: string = columns.join(", ");
+        let created = connection.query("CREATE OR REPLACE TEMP TABLE __answer(" + shown + ")");
+        if (created.hasError()) {
+            return created.errorMessage();
+        }
+        match (connection.tableInfo("__answer")) {
+            Some(table) => { appendCollection(connection, table, result.collection()); }
+            None => { throw BenchmarkFileError("Received a nullptr when querying table info of __answer"); }
+        }
+        let checked = connection.query(wanted.query);
+        if (checked.hasError()) {
+            return checked.errorMessage();
+        }
+        let found = checked as MaterializedQueryResult;
+        return this.compare(wanted, found);
+    }
+
+    ## VerifyInternal
+    func compare(wanted: BenchmarkQuery, result: MaterializedQueryResult): string {
+        let columnCount = result.columnCount();
+        if (wanted.columnCount != columnCount) {
+            return "Error in result: expected " + wanted.columnCount.to_string() + " columns but got "
+                + columnCount.to_string() + "\nObtained result: " + result.toString();
+        }
+        let rowCount = result.rowCount();
+        if (rowCount != wanted.rows.length()) {
+            return "Error in result: expected " + wanted.rows.length().to_string() + " rows but got "
+                + rowCount.to_string() + "\nObtained result: " + result.toString();
+        }
+        let shown = result.toString();
+        let rows = ResultRows(result);
+        safe {
+            for (r in 0..rowCount) {
+                rows.advance();
+                for (c in 0..columnCount) {
+                    let value = rows.chunk.getValue(c, rows.row);
+                    let text = wanted.rows[r][c];
+                    let own = this.fitting(text, value);
+                    match (own) {
+                        Some(expected) => {
+                            let got = value.toString();
+                            return "Error in result on row " + (r + 1).to_string() + " column " + (c + 1).to_string()
+                                + ": expected value \"" + expected + "\" but got value \"" + got
+                                + "\"\nObtained result:\n" + shown;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    ## None when a value is the one of the file, or else what the file has, as a value of that type.
+    func fitting(text: string, value: Value): string? {
+        let shown = value.toString();
+        if ((text == "NULL" and value.isNull) or text == shown) {
+            return None;
+        }
+        if (text == "(empty)" and (shown == "" or value.isNull)) {
+            return None;
+        }
+        let given = varcharValue(text);
+        let wanted: Value = match (tryCastValue(given, value.valueType)) {
+            Some(cast) => { cast }
+            None => { given }
+        };
+        if (resultValuesAreEqual(wanted, value)) {
+            return None;
+        }
+        return Some(wanted.toString());
+    }
+}

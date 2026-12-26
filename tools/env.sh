@@ -29,7 +29,7 @@ unset _k _v _loup_duckdb_pin_ok _loup_duckdb_pin
 # `from os.memory import (...)` finds the platform layer of the lane (docs/design/platform.md): the interpreter's
 # here, the host's for `loup build` (tools/bin/loup).
 export LOUP_DUCKDB_ROOT="$_LOUP_DUCKDB_ROOT"
-export LOUPPATH="${_LOUP_DUCKDB_ROOT}/source/platform/scripted:${_LOUP_DUCKDB_ROOT}/source:${_LOUP_DUCKDB_ROOT}/tests/harness${LOUPPATH:+:${LOUPPATH}}"
+export LOUPPATH="${_LOUP_DUCKDB_ROOT}/source/platform/scripted:${_LOUP_DUCKDB_ROOT}/source:${_LOUP_DUCKDB_ROOT}/tests/harness:${_LOUP_DUCKDB_ROOT}/tools${LOUPPATH:+:${LOUPPATH}}"
 # The interpreter of 1.36.1 (loup run, loup test) can break on `out = out + x` in a method called through its base
 # class: "IndexError: list index -5010079 out of range" (docs/conventions.md). Without its append rewrite it does not.
 # Loup's main has that fixed, and is much faster with the rewrite.
