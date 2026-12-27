@@ -62,6 +62,9 @@ Found later, without a case in the file:
 | `indexes.addIndex(UnboundIndex(…))` where two classes have an `addIndex` | the object | bind it first |
 | `var keys = made(); keys = keys.slice(1, 2);` for a local list | the slice; a field it is assigned to frees it | a new list in a loop, or a second `let` |
 | `if (c) { let types = table.getTypes(); f(types); }` with a virtual `getTypes`; the same in a constructor | the list | a function that calls it and returns |
+| `match (maybe(…)) { Some(all) => { for (x in all) { … } } None => {} }` where `maybe` gives a fresh `list[T]?`; also `use(maybe(…)!)` | the list | `edits out: list[T]`; an arm that only hands `all` to one function is fine |
+| `out.push(sorted[i].node!)` with `node: Node?` and a local `sorted` | the list `sorted` | bind `sorted[i]`, then the unwrap |
+| `var all = made(); if (c) { all = other(all); } for ((i, x) in all.enumerate()) { … }` | both lists | loop over `0..all.length()` |
 | `let entry = list.find(x)!;` where `find` gives a fresh `Some(entry)` | one count of the entry: the unwrap retains it and nobody releases the option | `match` |
 
 **A struct in a field.** For three classes of our program the generated `__loup_runtime_finalize` calls `loup_arc_release`

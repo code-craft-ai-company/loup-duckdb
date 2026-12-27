@@ -164,6 +164,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - `keys = keys.slice(1, 2);` for a local `var`: the slice is never freed (into a field it is). Use a new `let`;
   - a list from a method that subclasses override, bound to a `let` in an inner block or a constructor and passed on to
     another call: get it in a small function of its own (`bindingsOf(op)`, `typesOfTable(table)`);
+  - An optional list that a call gives and that is read where it is unpacked (`match (maybe(…)) { Some(all) => { for (x in
+    all) …`, or `maybe(…)!`): write `func addTo(…, edits out: list[T]): bool`, or hand `all` whole to one function.
+  - `out.push(sorted[i].node!)` of a local list `sorted` keeps `sorted`: `let group = sorted[i]; let node = group.node!;`.
+  - `amounts = shortened(amounts);` and then `amounts.enumerate()` keeps both lists: loop over `0..amounts.length()`.
   - `let entry = indexes.find(…)!;` of a call whose result is fresh: the object keeps one holder too many (here a dropped
     table's blocks stayed in use). Use `match`.
   Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
