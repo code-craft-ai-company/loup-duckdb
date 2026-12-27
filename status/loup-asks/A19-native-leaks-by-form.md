@@ -51,7 +51,9 @@ Found later, without a case in the file:
 | `if (c) { found(name).text } else { "" }` | the object of `found(name)` | bind the call first |
 | `let child = op.children[i]; let all = child.columns();`, also with a field in place of the item, where another class has a method of that name | the list | write the type: `let child: Operator = op.children[i];` |
 | `T?` returned by an overridden method | the object | an object that the method fills, or a field of the base class |
-| `let text = made(); return this.refuses(text);` with a virtual `refuses` | the text | call, then `return false;` |
+| `let text = made(); this.refuses(text);` in a class that has subclasses | the text | a function that calls the method |
+| `this.kept = if (c) { this.text } else { a + b };` | the new text | a `let` for the `if` |
+| `let text = a + b; if (c) { panic(text); }` | the text, also when `c` is false | `throw` |
 
 **A struct in a field.** For three classes of our program the generated `__loup_runtime_finalize` calls `loup_arc_release`
 for a field that holds a struct, which does nothing for one, where the other classes get `__loup_runtime_vobj_free`. In one
@@ -59,8 +61,7 @@ of them (`RowGroupCollection.metadataPointer`) the module did not import the typ
 pass; for the others (`LogReader.checkpointId`, `TimestampRangeState.increment`) we know no reason. A module that names
 a type without importing it should be an error.
 
-`stats = narrowed(…, stats)` and `return this.refuses(text)` show only in our whole program: small ones of the same
-form are clean.
+`stats = narrowed(…, stats)` shows only in our whole program: a small one of the same form is clean.
 
 And a string that an `extern native "c"` function returns gets a second holder at
 each caller of the function that passes it on (our `loadString`, `source/platform/host/os/memory.lphc`).

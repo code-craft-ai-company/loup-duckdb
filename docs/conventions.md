@@ -189,8 +189,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   In the whole program the finalizer of a class can take a struct field for an object and never free it, so numbers are
   the safe choice. Import each type a module names: one that is missing passes the check.
 - `5 as string` crashes natively; a number's text is `n.to_string()`.
-- `(a < b) as int` works only natively: under `loup test` it fails with "value is not an instance of 'int'". Shared code says
-  `bit(a < b)` (os.numbers) or `storeBool(address, a < b)` (os.memory), which are no jumps natively either.
+- `(a < b) as int` works only natively: under `loup test` it fails with "value is not an instance of 'int'". Shared code
+  says `bit(a < b)` (os.numbers) or `storeBool(address, a < b)` (os.memory), which are no jumps natively either.
 - A struct that an `abstract func` returns leaks natively, as a string or list does: give the method a body instead.
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.
@@ -254,6 +254,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   every index of a key, and with it the blocks of a dropped table. Use another name (`addIndex`, `addDependency`).
 - `f(x) != y` and `f(x) == y` with objects leak the result of the call natively: bind it first (small program, E07.40).
   A list of objects from a call leaks as an argument of a method that can be overridden, not of a plain function.
+  So does a new string whose class has subclasses: `let text = made(); this.refuses(text);`. Hand it to a function that
+  calls the method (`refuseCast(this, text)`); each failed cast left its message in memory before. The same holds for the
+  text of `x.returnType.toString()` where fields of that name have different types: write `let t: LogicalType = …` first.
+- `field = if (c) { this.text } else { made }` leaks the new string natively; so does `if (c) { panic(text); }` for the
+  local `text`, whichever way it goes. A `let` for the `if`, and `throw`, are fine.
 - `catch (E as error) { if (…) { throw error; } }` leaks the error natively when it is not thrown again: keep it in an
   option and look at it after the `catch` (measured in a small program, E07.41).
 - **A method called on an inherited field leaks a count of what it gives when that is an option or a list**, natively
