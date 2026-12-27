@@ -172,6 +172,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     table's blocks stayed in use). Use `match`.
   Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
   toolchain whose exit report also counts strings, lists and tuples.
+- **Comparing types.** Upstream's `type == LogicalType::VARCHAR` compares the whole type: JSON, and a type of the user
+  that is stored as a VARCHAR, are none. Here that is `t.isPlainText()` (and `t.isListOfTexts()`); `t.id ==
+  LOGICAL_TYPE_ID_VARCHAR` is upstream's `type.id() == LogicalTypeId::VARCHAR`.
 - **Reads that copy a list.** The compiler thinks that any destructor may write any field (ask A25), so natively, outside
   start-up code and other code that runs rarely:
   - `for (x in a.items)` copies `items`, and so does `f(a.items)` or `let items = a.items`: write
