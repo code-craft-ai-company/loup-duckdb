@@ -56,3 +56,13 @@ func main() {
     print(t);
 }
 ```
+
+## Two costs of the runtime seen in the same profile (main f17bc6479, 168.8 G instructions)
+
+1. The result of a virtual call of a `void` method goes to `__loup_runtime_any_release`, and so does that of a method
+   whose name another class gives to one that returns a value (`reset`, `update`). It is always 0, which costs about 140
+   instructions: `any_is_box`, the counted-value registry, the value-object registry. 16 million calls, 1.4 %; with
+   be28d835a it was 4.6 million. **What we ask:** no release of what a `void` method answers, or at least
+   `if (word == 0) { return 0; }` first in `any_release` and `any_drop_value`.
+2. The table of kept registry leaves (`__loup_runtime_regc_tab`, 64 a registry) covers 1 MiB of addresses. Our objects lie
+   further apart: 10.1 of 82 million look-ups walk the three levels, 1.0 %. **What we ask:** 1,024 leaves a registry.
