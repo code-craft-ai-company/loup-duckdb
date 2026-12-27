@@ -1159,3 +1159,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   `tools/toolchain-main.txt`. Writing it waits for the package's encoder, and so do compressed temporary files.
 - The 5,000 rounds of the leak tests for rollbacks and for temporary tables stay at the same memory (E35.23). What still
   leaked: a fresh string that is only passed to a virtual method, for one (docs/conventions.md, ask A19).
+- **Encrypted files** (E13.45, E13.46, E23.36): databases with their log and temporary files, with AES-GCM and AES-CTR,
+  and Parquet files (`PRAGMA add_parquet_key`, `encryption_config`), read and written as upstream does with its own
+  cipher module: writing needs `SET force_mbedtls_unsafe = true`, for httpfs, which upstream wants for it, is not there.
+  The cipher is the runtime's (`source/lib/crypto/aes.loup`, ask A9), slow and not constant-time until Loup has its
+  replacement. Tests: `tests/regress/test/{storage/encrypted_files,parquet/encrypted_parquet_files}.test`.

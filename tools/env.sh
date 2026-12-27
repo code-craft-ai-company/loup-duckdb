@@ -27,6 +27,9 @@ unset _k _v _loup_duckdb_pin_ok _loup_duckdb_pin
 if [ ! -f "$LOUP_HOME/share/loup/packages/loup/compress/zstd.loup" ]; then
     echo "tools/env.sh: $LOUP_HOME lacks the package loup.compress; see tools/toolchain-main.txt." >&2
 fi
+if [ ! -f "$LOUP_HOME/share/loup/packages/loup/crypto/aead/aesgcm.loup" ]; then
+    echo "tools/env.sh: $LOUP_HOME lacks the ciphers of loup.crypto; see tools/toolchain-main.txt." >&2
+fi
 # Modules import each other by their path under source/ (e.g. `from main.version import (...)`).
 # The sqllogictest runner (tests/harness) imports by its path there too (`from sqllogictest.backend import (...)`).
 # `from os.memory import (...)` finds the platform layer of the lane (docs/design/platform.md): the interpreter's

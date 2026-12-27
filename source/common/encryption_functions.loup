@@ -1,0 +1,156 @@
+@mode(host.dual)
+
+# What is done to the bytes of encrypted files: blocks, entries of the write-ahead log and temporary buffers.
+# Upstream: src/common/{encryption_functions,encryption_key_manager,encryption_state}.cpp, EncryptionNonce and
+# EncryptionTag of src/common/encryption_types.cpp, DatabaseInstance::GetEncryptionUtil (src/main/database.cpp).
+# Whoever needs a key has the object, where upstream looks up its number in the cache of the database.
+# Not ported here yet: keys stay out of the swap space (mlock); the module of httpfs, which can write safely.
+
+from common.encryption_types import (CIPHER_CTR, CIPHER_GCM);
+from common.exception import (ConversionException, InvalidConfigurationException, InvalidInputException);
+from common.random_engine import (RandomEngine);
+from common.types.blob import (sizeOfBase64, writeOfBase64);
+from lib.crypto.aes import (AES_TAG_SIZE, applyCtr, decryptGcm, decryptGcmUnchecked, encryptGcm, wipe);
+from lib.crypto.digest import (writeSha256);
+from os.memory import (copyMemory, storeString);
+from platform.allocator import (allocateBytes, freeBytes);
+
+## MainHeader::DEFAULT_ENCRYPTION_KEY_LENGTH
+pub const ENCRYPTION_KEY_SIZE: int = 32;
+## DEFAULT_ENCRYPTED_BUFFER_HEADER_SIZE: the nonce and the tag of a temporary buffer, and zeros
+pub const ENCRYPTED_BUFFER_HEADER_SIZE: int = 32;
+## MainHeader::DB_IDENTIFIER_LEN
+const SALT_SIZE: int = 16;
+## AES_NONCE_LEN, and AES_NONCE_LEN_DEPRECATED of the first version
+const NONCE_SIZE: int = 12;
+const OLD_NONCE_SIZE: int = 16;
+const NONCE_ROOM: int = 16;
+## DEFAULT_BLOCK_HEADER_SIZE: the checksum of a block, which is encrypted with it
+const CHECKSUM_SIZE: int = 8;
+
+## EncryptionKey: 32 bytes, which are overwritten at the end.
+pub class EncryptionKey implements Finalizable {
+    pub let address: int;
+
+    pub func constructor() { this.address = allocateBytes(ENCRYPTION_KEY_SIZE); }
+
+    pub modifier func finalize(): void {
+        wipe(this.address, ENCRYPTION_KEY_SIZE);
+        freeBytes(this.address, ENCRYPTION_KEY_SIZE);
+    }
+}
+
+## GetEncryptionUtil: without httpfs an encrypted file can only be read.
+pub func checkEncryptionModule(isReadOnly: bool, forcesMbedtls: bool) {
+    if (isReadOnly or forcesMbedtls) {
+        return;
+    }
+    throw InvalidConfigurationException(" DuckDB currently has a read-only crypto module loaded. Please ensure httpfs "
+        + "is loaded using `LOAD httpfs`, or for DuckDB database files consider READONLY mode. To write an encrypted "
+        + "database or parquet file that is NOT securely encrypted, one can use SET force_mbedtls_unsafe = 'true'.");
+}
+
+## GenerateRandomData. That is upstream's insecure generator, but from a seed of the system.
+pub func fillRandom(a: int, n: int) {
+    let engine = RandomEngine();
+    safe {
+        engine.randomData(a, n);
+    }
+}
+
+## EncryptionNonce::size: what a file has of the nonce.
+pub func nonceSize(version: int): int { return if (version == 0) { OLD_NONCE_SIZE } else { NONCE_SIZE }; }
+
+## EncryptionKeyManager::DeriveKey: SHA-256 of the salt (two words) and the user's key, which may be in Base64.
+pub func deriveKey(userKey: string, salt: int): EncryptionKey {
+    let size = userKey.byteLength();
+    let room = SALT_SIZE + size;
+    let text = allocateBytes(room);
+    let mixed = allocateBytes(room);
+    copyMemory(mixed, salt, SALT_SIZE);
+    storeString(text, userKey);
+    var used = size;
+    var isDecoded = false;
+    try {
+        let decoded = sizeOfBase64(text, size);
+        writeOfBase64(text, size, mixed + SALT_SIZE, decoded);
+        used = decoded;
+        isDecoded = true;
+    } catch (ConversionException as e) {
+        isDecoded = false;
+    }
+    if (not isDecoded) {
+        copyMemory(mixed + SALT_SIZE, text, size);
+    }
+    let key = EncryptionKey();
+    writeSha256(mixed, SALT_SIZE + used, key.address);
+    wipe(text, room);
+    wipe(mixed, room);
+    freeBytes(text, room);
+    freeBytes(mixed, room);
+    return key;
+}
+
+## Encrypts `n` bytes at `data` to `out` with a new nonce. The tag is zeros in CTR mode.
+pub func encryptBytes(key: EncryptionKey, cipher: int, version: int, nonce: int, tag: int, data: int, n: int,
+    out: int) {
+    let size = nonceSize(version);
+    fillRandom(nonce, size);
+    encryptWith(key, cipher, size, nonce, tag, data, n, out);
+}
+
+pub func encryptWith(key: EncryptionKey, cipher: int, size: int, nonce: int, tag: int, data: int, n: int, out: int) {
+    if (cipher == CIPHER_CTR) {
+        applyCtr(key.address, ENCRYPTION_KEY_SIZE, nonce, size, data, n, out);
+        wipe(tag, AES_TAG_SIZE);
+    } else {
+        encryptGcm(key.address, ENCRYPTION_KEY_SIZE, nonce, size, 0, 0, data, n, out, tag);
+    }
+}
+
+## The reverse, which throws when the tag is not that of the text. A `tag` of 0 is not looked at.
+pub func decryptBytes(key: EncryptionKey, cipher: int, version: int, nonce: int, tag: int, data: int, n: int,
+    out: int) {
+    let size = nonceSize(version);
+    if (cipher == CIPHER_CTR) {
+        applyCtr(key.address, ENCRYPTION_KEY_SIZE, nonce, size, data, n, out);
+    } else if (tag == 0) {
+        decryptGcmUnchecked(key.address, ENCRYPTION_KEY_SIZE, nonce, size, data, n, out);
+    } else if (not decryptGcm(key.address, ENCRYPTION_KEY_SIZE, nonce, size, 0, 0, data, n, out, tag)) {
+        throw InvalidInputException("Computed AES tag differs from read AES tag, are you using the right key?");
+    }
+}
+
+# ---- blocks. In front of the checksum are `delta` more bytes: the nonce, the tag and nothing.
+
+## EncryptBlock: the block of `size` bytes that begins at `block`, to `target`.
+pub func encryptBlock(key: EncryptionKey, cipher: int, version: int, block: int, target: int, size: int, delta: int) {
+    encryptBytes(key, cipher, version, target, target + nonceSize(version), block + delta, size + CHECKSUM_SIZE,
+        target + delta);
+}
+
+## DecryptBlock, in its place
+pub func decryptBlock(key: EncryptionKey, cipher: int, version: int, block: int, size: int, delta: int) {
+    decryptBytes(key, cipher, version, block, block + nonceSize(version), block + delta, size + CHECKSUM_SIZE,
+        block + delta);
+}
+
+# ---- temporary buffers, always with GCM
+
+## The "temp_key" of a database.
+pub func temporaryKey(): EncryptionKey {
+    let key = EncryptionKey();
+    fillRandom(key.address, ENCRYPTION_KEY_SIZE);
+    return key;
+}
+
+## EncryptTemporaryBuffer: in its place; the nonce and the tag go to the ENCRYPTED_BUFFER_HEADER_SIZE bytes at `header`.
+pub func encryptTemporary(key: EncryptionKey, data: int, n: int, header: int) {
+    wipe(header, ENCRYPTED_BUFFER_HEADER_SIZE);
+    encryptBytes(key, CIPHER_GCM, 1, header, header + NONCE_SIZE, data, n, data);
+}
+
+## DecryptTemporaryBuffer
+pub func decryptTemporary(key: EncryptionKey, data: int, n: int, header: int) {
+    decryptBytes(key, CIPHER_GCM, 1, header, header + NONCE_SIZE, data, n, data);
+}

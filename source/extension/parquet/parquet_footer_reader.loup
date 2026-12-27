@@ -3,7 +3,6 @@
 # Reads the footer of a file, and keeps it for later scans when the setting parquet_metadata_cache is on.
 # Upstream: LoadMetadata, ParseParquetFooter, ShouldAndCanPrefetch and the constructor of ParquetReader in
 # extension/parquet/parquet_reader.cpp; IsValid(OpenFileInfo) of extension/parquet/parquet_file_metadata_cache.cpp.
-# Not ported here yet: encrypted footers (E33).
 
 from catalog.catalog_entry import (ClientContextBase);
 from common.allocator import (defaultAllocator);
@@ -12,11 +11,15 @@ from common.exception import (InvalidInputException);
 from common.file_system import (isRemoteFile);
 from common.numeric import (nextPowerOfTwo);
 from common.open_file_info import (OpenFileInfo);
+from extension.parquet.byte_buffer import (ByteBuffer);
 from extension.parquet.file_transport import (ParquetTransport);
-from extension.parquet.format.parquet_types import (ParquetFileMetaData);
+from extension.parquet.format.parquet_types import (ParquetEncryptionAlgorithm, ParquetFileCryptoMetaData,
+    ParquetFileMetaData);
+from extension.parquet.parquet_crypto import (footerPlace, readParquetObject);
 from extension.parquet.parquet_file import (ParquetFooter);
 from extension.parquet.parquet_geometry import (readGeoParquetMetadata);
-from extension.parquet.parquet_options import (settingIsOn);
+from extension.parquet.parquet_options import (ParquetOptions, settingIsOn);
+from lib.thrift.compact_protocol import (ThriftReader);
 from os.memory import (load32);
 from storage.caching_file_system import (CachingFileHandle);
 from storage.external_file_cache_util import (cacheValidationMode, isSameFile, mustValidate);
@@ -51,12 +54,17 @@ pub func openParquetFile(context: ClientContextBase, file: OpenFileInfo): Cachin
 }
 
 ## ParseParquetFooter: the length of the footer, from the last eight bytes of the file.
-func footerLength(tail: int, path: string, fileSize: int): int {
+func footerLength(tail: int, path: string, fileSize: int, hasKey: bool): int {
     let magic = load32(tail + 4);
     if (magic == MAGIC_ENCRYPTED) {
-        throw InvalidInputException("File '" + path + "' is encrypted, but 'encryption_config' was not set");
-    }
-    if (magic != MAGIC_PLAIN) {
+        if (not hasKey) {
+            throw InvalidInputException("File '" + path + "' is encrypted, but 'encryption_config' was not set");
+        }
+    } else if (magic == MAGIC_PLAIN) {
+        if (hasKey) {
+            throw InvalidInputException("File '" + path + "' is not encrypted, but 'encryption_config' was set");
+        }
+    } else {
         throw InvalidInputException("No magic bytes found at end of file '" + path + "'");
     }
     let length = load32(tail);
@@ -67,7 +75,8 @@ func footerLength(tail: int, path: string, fileSize: int): int {
 }
 
 ## Goes to the footer and gives its length. `known`: what the opener of the file says of the length, -1 when nothing.
-func findFooter(context: ClientContextBase, handle: CachingFileHandle, transport: ParquetTransport, known: int): int {
+func findFooter(context: ClientContextBase, handle: CachingFileHandle, transport: ParquetTransport, known: int,
+    hasKey: bool): int {
     let path = handle.path;
     let fileSize = transport.size;
     let tail = defaultAllocator().newData(TAIL_SIZE);
@@ -79,7 +88,7 @@ func findFooter(context: ClientContextBase, handle: CachingFileHandle, transport
         transport.prefetch(begin, known + TAIL_SIZE);
         transport.setLocation(fileSize - TAIL_SIZE);
         transport.read(tail.address, TAIL_SIZE);
-        if (footerLength(tail.address, path, fileSize) != known) {
+        if (footerLength(tail.address, path, fileSize, hasKey) != known) {
             throw InvalidInputException(
                 "Parquet footer length stored in file is not equal to footer length provided");
         }
@@ -99,7 +108,7 @@ func findFooter(context: ClientContextBase, handle: CachingFileHandle, transport
     transport.prefetch(fileSize - ahead, ahead);
     transport.setLocation(fileSize - TAIL_SIZE);
     transport.read(tail.address, TAIL_SIZE);
-    let length = footerLength(tail.address, path, fileSize);
+    let length = footerLength(tail.address, path, fileSize, hasKey);
     let begin = fileSize - length - TAIL_SIZE;
     transport.setLocation(begin);
     if (length > ahead - TAIL_SIZE) {
@@ -108,23 +117,51 @@ func findFooter(context: ClientContextBase, handle: CachingFileHandle, transport
     return length;
 }
 
+## The footer of an encrypted file, behind what says how it is encrypted; that is given back.
+func readEncrypted(transport: ParquetTransport, path: string, key: string,
+    metadata: ParquetFileMetaData): ParquetEncryptionAlgorithm {
+    let outer = ParquetFileCryptoMetaData();
+    let begin = transport.location;
+    let reader = transport.structReader();
+    outer.read(reader);
+    transport.passStruct(reader, begin);
+    let algorithm = outer.encryptionAlgorithm;
+    if (algorithm.aesGcmCtrV1 != None) {
+        throw InvalidInputException("File '" + path
+            + "' is encrypted with AES_GCM_CTR_V1, but only AES_GCM_V1 is supported");
+    }
+    let file = match (algorithm.aesGcmV1) { Some(gcm) => gcm.aadFileUnique, None => "" };
+    let bytes = ByteBuffer();
+    let size = readParquetObject(transport, key, footerPlace(file), bytes);
+    let inner = ThriftReader(bytes.at, size);
+    metadata.read(inner);
+    return algorithm;
+}
+
 ## LoadMetadata
-func loadFooter(context: ClientContextBase, handle: CachingFileHandle, file: OpenFileInfo): ParquetFooter {
+func loadFooter(context: ClientContextBase, handle: CachingFileHandle, file: OpenFileInfo,
+    options: ParquetOptions): ParquetFooter {
     let path = handle.path;
     if (handle.getFileSize() < LEAST_FILE_SIZE) {
         throw InvalidInputException("File '" + path + "' too small to be a Parquet file");
     }
     let transport = ParquetTransport(handle, false);
     let known = match (file.options.get("footer_size")) { Some(value) => value.number, None => -1 };
-    let length = findFooter(context, handle, transport, known);
+    let length = findFooter(context, handle, transport, known, options.isEncrypted);
     let metadata = ParquetFileMetaData();
-    metadata.read(transport.structReader());
+    var algorithm: ParquetEncryptionAlgorithm? = None;
+    if (options.isEncrypted) {
+        let found = readEncrypted(transport, path, options.footerKey, metadata);
+        algorithm = Some(found);
+    } else {
+        metadata.read(transport.structReader());
+    }
     if (metadata.numRows < 0) {
         throw InvalidInputException("Failed to read Parquet file \"" + path + "\": has negative number of rows");
     }
     let geo = readGeoParquetMetadata(context, metadata);
     return ParquetFooter(metadata, geo, length, handle.lastModifiedTime(), handle.versionTag(),
-        mustValidate(context, file));
+        mustValidate(context, file), algorithm);
 }
 
 func cacheKey(path: string): string { return "parquet_metadata-" + path; }
@@ -141,9 +178,10 @@ pub func cachedFooter(context: ClientContextBase, path: string): ParquetFooter? 
 }
 
 ## The footer of an open file.
-pub func footerOf(context: ClientContextBase, handle: CachingFileHandle, file: OpenFileInfo): ParquetFooter {
+pub func footerOf(context: ClientContextBase, handle: CachingFileHandle, file: OpenFileInfo,
+    options: ParquetOptions): ParquetFooter {
     if (not cachesFooters(context)) {
-        return loadFooter(context, handle, file);
+        return loadFooter(context, handle, file, options);
     }
     let known = cachedFooter(context, file.path);
     match (known) {
@@ -154,7 +192,7 @@ pub func footerOf(context: ClientContextBase, handle: CachingFileHandle, file: O
         }
         None => {}
     }
-    let made = loadFooter(context, handle, file);
+    let made = loadFooter(context, handle, file, options);
     context.objectCache().put(cacheKey(file.path), made);
     return made;
 }

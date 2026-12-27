@@ -4,7 +4,7 @@
 # Upstream: extension/parquet/column_reader.cpp, extension/parquet/include/column_reader.hpp and the decoders of
 # extension/parquet/decoder. Upstream has an object for each encoding, which calls the reader back; here the reader has
 # what they keep. A page that the file could not read twice is a new ByteBuffer, for strings point into it.
-# Not ported here yet: encrypted pages (E33), pages compressed with brotli (E23.47).
+# Not ported here yet: pages compressed with brotli (E23.47).
 #
 # Levels are bytes: a value is there when its definition level is the highest one. An address of 0 for them says that
 # all values are there.
@@ -12,8 +12,7 @@
 from common.engine_enums import (TABLE_FILTER_TYPE_CONJUNCTION_AND, TABLE_FILTER_TYPE_CONJUNCTION_OR,
     TABLE_FILTER_TYPE_CONSTANT_COMPARISON, TABLE_FILTER_TYPE_EXPRESSION_FILTER, TABLE_FILTER_TYPE_IS_NOT_NULL);
 from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN);
-from common.exception import (DuckDBException, InternalException, InvalidInputException, IOException,
-    NotImplementedException);
+from common.exception import (DuckDBException, InvalidInputException, IOException, NotImplementedException);
 from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_VARCHAR);
 from common.types.selection_vector import (SelectionVector, selectionWithRoom);
 from common.types.uuid import (randomUuidText);
@@ -27,15 +26,18 @@ from extension.parquet.format.parquet_types import (PARQUET_CODEC_BROTLI, PARQUE
     PARQUET_ENCODING_PLAIN, PARQUET_ENCODING_PLAIN_DICTIONARY, PARQUET_ENCODING_RLE, PARQUET_ENCODING_RLE_DICTIONARY,
     PARQUET_PAGE_DATA_PAGE, PARQUET_PAGE_DATA_PAGE_V2, PARQUET_PAGE_DICTIONARY_PAGE, PARQUET_TYPE_DOUBLE,
     PARQUET_TYPE_FIXED_LEN_BYTE_ARRAY, PARQUET_TYPE_FLOAT, PARQUET_TYPE_INT32, PARQUET_TYPE_INT64,
-    ParquetColumnMetaData, parquetCompressionCodecName, ParquetPageHeader, ParquetRowGroup);
+    ParquetColumnMetaData, parquetCompressionCodecName, ParquetPageHeader);
 from extension.parquet.parquet_bss_decoder import (BssDecoder);
 from extension.parquet.parquet_column_schema import (ParquetColumnSchema);
+from extension.parquet.parquet_crypto import (PARQUET_MODULE_EXTRA, parquetFileIdentifier, ParquetModulePlace,
+    readParquetModule, readParquetObject);
 from extension.parquet.parquet_dbp_decoder import (DbpDecoder);
 from extension.parquet.parquet_file import (ParquetFile);
 from extension.parquet.parquet_rle_bp_decoder import (levelWidth, RleBpDecoder);
 from lib.deflate.inflate import (gzipDecompress);
 from lib.lz4.lz4_block import (lz4Decompress);
 from lib.snappy.snappy import (snappyDecompress, snappyLength);
+from lib.thrift.compact_protocol import (ThriftReader);
 from lib.zstd.zstd import (zstdDecompress);
 from os.memory import (copyMemory, fillMemory, load32, load8, store32, store8);
 from planner.filter.conjunction_filter import (ConjunctionFilter);
@@ -108,11 +110,17 @@ pub class ParquetColumnReader {
     ## DELTA_BYTE_ARRAY: the values as a plain page.
     var plainData: ByteBuffer;
 
+    ## aad_crypto_metadata: the place of the header or page, in an encrypted file.
+    let place: ParquetModulePlace;
+    ## crypto_metadata of the column is there.
+    var hasOwnCrypto: bool = false;
+
     pub func constructor(file: ParquetFile, schema: ParquetColumnSchema) {
         this.file = file;
         this.schema = schema;
         this.block = ByteBuffer();
         this.plainData = ByteBuffer();
+        this.place = ParquetModulePlace();
         this.firstBuffer = ByteBuffer();
         this.secondBuffer = ByteBuffer();
         this.validRows = SelectionVector();
@@ -176,6 +184,7 @@ pub class ParquetColumnReader {
         if (column.hasFilePath) {
             throw me.failure("Only inlined data files are supported (no references)");
         }
+        me.hasOwnCrypto = column.cryptoMetadata != None;
         let chunk = column.metaData!;
         me.chunk = Some(chunk);
         # sometimes there is an extra offset for the dictionary, and sometimes it is wrong
@@ -185,6 +194,25 @@ pub class ParquetColumnReader {
             me.readOffset = chunk.dictionaryPageOffset;
         }
         me.groupRows = chunk.numValues;
+    }
+
+    ## InitializeCryptoMetadata: what binds the pages of a file of Arrow to their place. Upstream only calls it
+    ## for whole columns that are read: the fields of nested ones, and columns with a filter, can not be decrypted.
+    pub func bindModules(group: int) {
+        if (not this.file.options.isEncrypted) {
+            return;
+        }
+        let footer = this.file.footer;
+        match (footer.algorithm) {
+            Some(algorithm) => {
+                if (algorithm.aesGcmV1 != None) {
+                    let groupsOwner = this.file.metadata();
+                    let number = groupsOwner.rowGroups[group].ordinal;
+                    this.place.begin(parquetFileIdentifier(footer.algorithm), number, this.columnIndex());
+                }
+            }
+            None => {}
+        }
     }
 
     pub func compressedSize(): int {
@@ -248,6 +276,34 @@ pub class ParquetColumnReader {
         return match (header.dataPageHeaderV2) { Some(v2) => v2.numValues, None => 0 };
     }
 
+    ## Read of a PageHeader
+    func readHeader(header: ParquetPageHeader) {
+        let transport = this.way();
+        transport.checkHeader();
+        if (this.file.options.isEncrypted) {
+            let bytes = ByteBuffer();
+            this.place.enterHeader(this.chunk!);
+            let size = readParquetObject(transport, this.file.options.footerKey, this.place, bytes);
+            header.read(ThriftReader(bytes.at, size));
+            return;
+        }
+        let begin = transport.location;
+        let reader = transport.structReader();
+        header.read(reader);
+        transport.passStruct(reader, begin);
+    }
+
+    ## ReadData: `size` bytes of a page of this kind
+    func readData(target: int, size: int, kind: int) {
+        let transport = this.way();
+        if (this.file.options.isEncrypted) {
+            this.place.enterPage(this.chunk!, kind);
+            readParquetModule(transport, this.file.options.footerKey, this.place, target, size);
+        } else {
+            transport.read(target, size);
+        }
+    }
+
     ## PrepareRead: the next page.
     safe func nextPage(filter: ParquetScanFilter?) {
         let me = this;
@@ -255,13 +311,8 @@ pub class ParquetColumnReader {
         me.defined = None;
         me.isFilteredOut = false;
         me.block = ByteBuffer();
-        let transport = me.way();
-        let begin = transport.location;
-        transport.checkHeader();
-        let reader = transport.structReader();
         let header = ParquetPageHeader();
-        header.read(reader);
-        transport.passStruct(reader, begin);
+        me.readHeader(header);
         if (header.compressedPageSize < 0 or header.uncompressedPageSize < 0) {
             throw me.failure("Page sizes must be >= 0");
         }
@@ -296,7 +347,6 @@ pub class ParquetColumnReader {
     ## PreparePageV2
     safe func loadPageV2(header: ParquetPageHeader) {
         let me = this;
-        let transport = me.way();
         me.newBlock(header.uncompressedPageSize + 1);
         var levels = 0;
         var isPlain = false;
@@ -315,7 +365,7 @@ pub class ParquetColumnReader {
         }
         if (isPlain) {
             me.block.require(header.compressedPageSize);
-            transport.read(me.block.at, header.compressedPageSize);
+            me.readData(me.block.at, header.compressedPageSize, header.kind);
             return;
         }
         # the levels are not compressed
@@ -336,7 +386,7 @@ pub class ParquetColumnReader {
             throw me.failure("header inconsistency, compressed_page_size is smaller than "
                 + "repetition_levels_byte_length + definition_levels_byte_length");
         }
-        transport.read(me.block.at, levels);
+        me.readData(me.block.at, levels, header.kind);
         let compressed = header.compressedPageSize - levels;
         if (compressed == 0 and header.uncompressedPageSize > levels) {
             throw me.failure("header inconsistency, compressed_page_size is too small for the declared value region");
@@ -344,7 +394,7 @@ pub class ParquetColumnReader {
         if (compressed > 0) {
             let source = ByteBuffer();
             source.allocate(compressed);
-            transport.read(source.at, compressed);
+            me.readData(source.at, compressed, header.kind);
             me.decompress(source.at, compressed, me.block.at + levels, header.uncompressedPageSize - levels);
         }
     }
@@ -352,19 +402,22 @@ pub class ParquetColumnReader {
     ## PreparePage
     safe func loadPage(header: ParquetPageHeader) {
         let me = this;
-        let transport = me.way();
         me.newBlock(header.uncompressedPageSize + 1);
-        let size = header.compressedPageSize;
+        var size = header.compressedPageSize;
+        if (me.hasOwnCrypto and parquetFileIdentifier(me.file.footer.algorithm) != "") {
+            # Arrow counts what belongs to the encryption
+            size = size - PARQUET_MODULE_EXTRA;
+        }
         if (me.codec() == PARQUET_CODEC_UNCOMPRESSED) {
             if (size != header.uncompressedPageSize) {
                 throw DuckDBException("Page size mismatch");
             }
-            transport.read(me.block.at, size);
+            me.readData(me.block.at, size, header.kind);
             return;
         }
         let source = ByteBuffer();
         source.allocate(size + 1);
-        transport.read(source.at, size);
+        me.readData(source.at, size, header.kind);
         me.decompress(source.at, size, me.block.at, header.uncompressedPageSize);
     }
 
@@ -873,8 +926,12 @@ pub class ParquetColumnReader {
     ## ReadPageHeaders: how many rows can be read at once.
     safe func rowsReady(most: int, filter: ParquetScanFilter?): int {
         let me = this;
+        var page = 0;
         while (me.pageRows == 0) {
+            # upstream counts them in eight bits
+            me.place.setPage(if (page > 127) { page - 256 } else { page });
             me.nextPage(filter);
+            page = (page + 1) & 255;
         }
         let n = if (me.pageRows < most) { me.pageRows } else { most };
         return if (n < STANDARD_VECTOR_SIZE) { n } else { STANDARD_VECTOR_SIZE };

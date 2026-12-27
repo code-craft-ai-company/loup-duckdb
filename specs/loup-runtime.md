@@ -97,6 +97,8 @@ FSST, ALP/ALPRD, Chimp, Patas and roaring.
 Requested 2026-12-19 (`status/loup-asks/A4-runtime-aes-gcm.md`). AES-128/192/256-GCM with streaming and one-shot
 interfaces, AAD, constant-time tag checks, native on libOS and freestanding, plus a CSPRNG for nonces. Used by
 encrypted database files, WAL and temporary files (E13) and Parquet modular encryption (E23); E33 adapts it.
+Since 2026-12-27 these use the AES of Loup's main through `source/lib/crypto/aes.loup`. That one is slow (a block of
+256 KB takes 0.3 s) and not constant-time; the replacement of ask A9 changes only the adapter.
 AES-CTR and PBKDF2/HMAC-SHA-256, which DuckDB also uses, are offered to Loup as related work. MD5 and SHA-1
 (`md5()`, `sha1()`) stay in E33 unless Loup adds them.
 
