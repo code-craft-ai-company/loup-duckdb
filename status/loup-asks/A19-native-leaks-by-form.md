@@ -53,6 +53,12 @@ Found later, without a case in the file:
 | `T?` returned by an overridden method | the object | an object that the method fills, or a field of the base class |
 | `let text = made(); return this.refuses(text);` with a virtual `refuses` | the text | call, then `return false;` |
 
+**A struct in a field.** For three classes of our program the generated `__loup_runtime_finalize` calls `loup_arc_release`
+for a field that holds a struct, which does nothing for one, where the other classes get `__loup_runtime_vobj_free`. In one
+of them (`RowGroupCollection.metadataPointer`) the module did not import the type that it named, which the checker lets
+pass; for the others (`LogReader.checkpointId`, `TimestampRangeState.increment`) we know no reason. A module that names
+a type without importing it should be an error.
+
 `stats = narrowed(…, stats)` and `return this.refuses(text)` show only in our whole program: small ones of the same
 form are clean.
 
