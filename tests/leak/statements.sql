@@ -3,6 +3,8 @@
 -- setup: CREATE TABLE lists AS SELECT i, range(i % 5) AS l, {'a': i, 'b': 'x' || i} AS st, MAP {i: 'm'} AS m FROM range(200) t(i);
 -- setup: CREATE TABLE keyed (id INTEGER PRIMARY KEY, v VARCHAR);
 -- setup: INSERT INTO keyed SELECT i, 'v' || i FROM range(100) t(i);
+-- setup: CREATE TABLE referring (id INTEGER PRIMARY KEY, k INTEGER REFERENCES keyed (id));
+-- setup: INSERT INTO referring VALUES (1, 1), (2, 2);
 -- setup: CREATE VIEW seen AS SELECT g, sum(i) AS total FROM big GROUP BY g;
 -- setup: CREATE MACRO twice(a) AS a * 2;
 -- setup: COPY big TO 'big.parquet';
@@ -80,6 +82,18 @@ CREATE SCHEMA other; CREATE VIEW other.v AS SELECT 1; CREATE SEQUENCE other.q; S
 CREATE TYPE mood AS ENUM ('a', 'b'); SELECT 'a'::mood; DROP TYPE mood;
 ATTACH 'other.db' AS o; CREATE OR REPLACE TABLE o.t AS FROM big; CHECKPOINT o; SELECT sum(i) FROM o.t; DETACH o;
 ATTACH ':memory:' AS o; CREATE TABLE o.t AS FROM small; DETACH o;
+
+-- foreign keys, and statements that fail
+INSERT INTO referring VALUES (3, 3); DELETE FROM referring WHERE id = 3;
+-- fails: INSERT INTO referring VALUES (3, 1000);
+-- fails: DELETE FROM keyed WHERE id = 2;
+UPDATE keyed SET id = id + 1000 WHERE id > 90; UPDATE keyed SET id = id - 1000 WHERE id > 1000;
+-- fails: INSERT INTO keyed VALUES (5, 'again');
+-- fails: SELECT nothing FROM small;
+-- fails: SELECT 'x'::INTEGER FROM small;
+SELECT max(k) FROM (SELECT i + 1 AS k, g FROM big) GROUP BY g ORDER BY g LIMIT 2;
+ALTER TABLE lists ADD COLUMN extra INTEGER; ALTER TABLE lists DROP COLUMN extra;
+ALTER TABLE lists ALTER i TYPE INTEGER; ALTER TABLE lists ALTER i TYPE BIGINT;
 
 -- files
 SELECT count(*), sum(i) FROM 'big.csv';

@@ -259,6 +259,12 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   text of `x.returnType.toString()` where fields of that name have different types: write `let t: LogicalType = …` first.
 - `field = if (c) { this.text } else { made }` leaks the new string natively; so does `if (c) { panic(text); }` for the
   local `text`, whichever way it goes. A `let` for the `if`, and `throw`, are fine.
+- A list that one `return` gives out stays natively at every other `return` of the function
+  (`if (c) { return []; } return out;`): use one `return`, or a function with `edits out: list[…]` that says whether.
+  `field = if (c) { a } else { b }` keeps the list that the field had before: write an assignment in each branch.
+- A method with a list as a parameter needs a name that no other class has: `DataTable.fetch(…, columns, …)` left the
+  list with everything in it at each call, since other classes have a `fetch` (it kept dropped tables, and block
+  verification failed). Hand a list of a virtual call or a list literal to a virtual method through a `let`.
 - `catch (E as error) { if (…) { throw error; } }` leaks the error natively when it is not thrown again: keep it in an
   option and look at it after the `catch` (measured in a small program, E07.41).
 - **A method called on an inherited field leaks a count of what it gives when that is an option or a list**, natively

@@ -54,6 +54,12 @@ Found later, without a case in the file:
 | `let text = made(); this.refuses(text);` in a class that has subclasses | the text | a function that calls the method |
 | `this.kept = if (c) { this.text } else { a + b };` | the new text | a `let` for the `if` |
 | `let text = a + b; if (c) { panic(text); }` | the text, also when `c` is false | `throw` |
+| `this.items = if (c) { this.other } else { made() };` for a list | the list the field had before | an assignment in each branch |
+| `var out = …; if (c) { return []; } return out;` | `out` at every `return` that gives something else | one `return` |
+| `table.fetch(…, columns, …)` with a `list[T]`, where other classes have a `fetch` too | the list: retained before the call, freed by nobody | a name that only one class has |
+| `keys.initializeEmpty(other.getTypes())` with a virtual `getTypes` | the list | bind it first |
+| `join.setProjectionMap(1, [offset])` with a virtual method | the list | bind it first |
+| `indexes.addIndex(UnboundIndex(…))` where two classes have an `addIndex` | the object | bind it first |
 
 **A struct in a field.** For three classes of our program the generated `__loup_runtime_finalize` calls `loup_arc_release`
 for a field that holds a struct, which does nothing for one, where the other classes get `__loup_runtime_vobj_free`. In one
