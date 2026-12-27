@@ -79,6 +79,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   (`let c: T = x!;`); never assign a cast to an existing variable. `x!.method(…)` leaks the object it returns, also in
   `let next = x!.method(…)`: put `x!` in a `let` first. So do `Some(call().field)` and `if (c) { call() } else { y }`
   as an argument, and `call().field` inside an `if` expression: bind the result of the call first.
+- Write the type of a `let` that takes an item of a list or a field, when a method is called on it that returns a list
+  or takes one: `let child: LogicalOperator = op.children[i]; let bindings = child.columnBindings();`. Without the type
+  the list is not given back.
 - A method that writes a `var` field is a `modifier`; calling one on anything but `self` needs `safe { }`.
 - A module-level `let` initialised from an imported const sees `None`: build such tables lazily.
 - Natively every `Result`/`Option` return heap-allocates: keep them off per-row paths. So does a returned struct: a

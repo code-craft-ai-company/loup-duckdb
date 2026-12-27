@@ -49,6 +49,7 @@ Found later, without a case in the file:
 | `f(Some(table.rows().info.indexes))` | the object of `rows()` | a `let` for each step |
 | `f(if (c) { made() } else { t })` | the object of `made()` | a `let` with its type for the `if` |
 | `if (c) { found(name).text } else { "" }` | the object of `found(name)` | bind the call first |
+| `let child = op.children[i]; let all = child.columns();`, also with a field in place of the item, where another class has a method of that name | the list | write the type: `let child: Operator = op.children[i];` |
 | `T?` returned by an overridden method | the object | an object that the method fills, or a field of the base class |
 | `let text = made(); return this.refuses(text);` with a virtual `refuses` | the text | call, then `return false;` |
 
