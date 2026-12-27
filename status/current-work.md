@@ -1164,3 +1164,11 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   cipher module: writing needs `SET force_mbedtls_unsafe = true`, for httpfs, which upstream wants for it, is not there.
   The cipher is the runtime's (`source/lib/crypto/aes.loup`, ask A9), slow and not constant-time until Loup has its
   replacement. Tests: `tests/regress/test/{storage/encrypted_files,parquet/encrypted_parquet_files}.test`.
+- E21.20: a scan leaves out the files of partitions that a join does not need (DynamicFilterPushdown). E13.9: the block
+  allocator (`block_allocator_memory`, `storage/block_allocator.loup`), and idle threads give unused memory back. The row
+  groups of a checkpoint are written by several threads. E05.13: table references of rows in memory can be written.
+- Whole-vector loops for data with NULLs, hash tables, strings of joins and groups, and sort keys (E35.19;
+  `platform/host/os/{row_loops,string_loops}.lphc`). To be measured with the next build.
+- `test/sql` with one and with four threads: 3341 pass, 14 fail (all but three ZSTD), 41 skip, 17 unsupported; the other
+  directories: 687 pass, one waits for Brotli.
+- Programs that render a value of any type are refused together with `loup.compress`: ask A23.
