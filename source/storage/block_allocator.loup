@@ -1,0 +1,241 @@
+@mode(host.dual)
+
+# Memory for buffers of the size of a block, out of one range of addresses that is reserved for them (the setting
+# block_allocator_memory; without it the memory comes from the allocator of everything else).
+# Upstream: src/storage/block_allocator.cpp, src/include/duckdb/storage/block_allocator.hpp.
+#
+# Upstream gives each thread up to 256 blocks of its own over its two shared queues. Here all threads take from two
+# stacks under one lock, held for a few instructions: a block is taken far less often than small memory. So nothing is
+# left behind by a thread that ends, and ThreadFlush has nothing to give back.
+
+from common.allocator import (Allocator, flushAll);
+from common.exception import (InvalidInputException);
+from common.numeric import (unsignedLess);
+from os.memory import (checksBlocks, copyMemory, dropPages, freePages, getPages, load32, store32, store8);
+from platform.thread import (Lock);
+
+## The interpreter really allocates what is reserved, so a larger range is refused there, as by a system without room.
+const MOST_WHEN_CHECKED: int = 16777216;
+const PAGE_SIZE: int = 4096;
+const ID_BYTES: int = 4;
+
+## BlockQueue: the numbers of blocks, the last one first.
+class BlockStack {
+    let address: int;
+    pub var count: int = 0;
+
+    pub func constructor(address: int) { this.address = address; }
+
+    pub modifier func push(id: int) {
+        store32(this.address + this.count * ID_BYTES, id);
+        this.count = this.count + 1;
+    }
+
+    ## Only when there is one.
+    pub modifier func pop(): int {
+        this.count = this.count - 1;
+        return load32(this.address + this.count * ID_BYTES);
+    }
+}
+
+pub class BlockAllocator : Allocator implements Finalizable {
+    let blockSize: int;
+    ## Of addresses. How much of it may be used is `physicalSize`.
+    pub let virtualSize: int;
+    pub var physicalSize: int = 0;
+    let lock: Lock;
+    ## 0 until the setting is used.
+    var space: int = 0;
+    ## The room of the two stacks.
+    var ids: int = 0;
+    ## Blocks that have no memory of the system yet, or not any more.
+    var untouched: BlockStack;
+    ## Blocks that were in use.
+    var touched: BlockStack;
+
+    pub func constructor(blockSize: int, virtualSize: int) {
+        super();
+        this.blockSize = blockSize;
+        this.virtualSize = (virtualSize + blockSize - 1) / blockSize * blockSize;
+        this.lock = Lock();
+        this.untouched = BlockStack(0);
+        this.touched = BlockStack(0);
+    }
+
+    pub modifier func finalize(): void {
+        if (this.space != 0) {
+            freePages(this.space, this.virtualSize);
+            freePages(this.ids, this.idRoom() * 2);
+            this.space = 0;
+        }
+    }
+
+    ## The bytes of one stack, in whole pages.
+    func idRoom(): int {
+        let bytes = this.virtualSize / this.blockSize * ID_BYTES;
+        return (bytes + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE;
+    }
+
+    modifier func reserveSpace(): void {
+        if (checksBlocks() and this.virtualSize > MOST_WHEN_CHECKED) {
+            return;
+        }
+        let ids = getPages(this.idRoom() * 2);
+        if (ids == 0) {
+            return;
+        }
+        let space = getPages(this.virtualSize);
+        if (space == 0) {
+            freePages(ids, this.idRoom() * 2);
+            return;
+        }
+        this.ids = ids;
+        this.untouched = BlockStack(ids);
+        this.touched = BlockStack(ids + this.idRoom());
+        this.space = space;
+    }
+
+    modifier func resizeLocked(size: int): void {
+        if (size != 0 and this.space == 0) {
+            this.reserveSpace();
+            if (this.space == 0) {
+                return;
+            }
+        }
+        if (unsignedLess(size, this.physicalSize)) {
+            throw InvalidInputException("The \"block_allocator_size\" setting cannot be reduced (current: "
+                + this.physicalSize.to_string() + ")");
+        }
+        if (unsignedLess(this.virtualSize, size)) {
+            throw InvalidInputException("The \"block_allocator_size\" setting cannot be greater than the virtual "
+                + "memory size (virtual memory size: " + this.virtualSize.to_string() + ")");
+        }
+        let stack = this.untouched;
+        let start = this.physicalSize / this.blockSize;
+        let end = size / this.blockSize;
+        # so that the first of them is on top
+        for (i in 0..(end - start)) {
+            safe { stack.push(end - 1 - i); }
+        }
+        this.physicalSize = size;
+    }
+
+    ## Resize: the setting can only grow.
+    pub safe func resize(size: int) {
+        let me = this;
+        me.lock.acquire();
+        try {
+            me.resizeLocked(size);
+        } finally {
+            me.lock.release();
+        }
+    }
+
+    func isInPool(a: int): bool {
+        return this.space != 0 and a >= this.space and a < this.space + this.virtualSize;
+    }
+
+    ## 0 when all blocks are in use.
+    func takeBlock(): int {
+        let touched = this.touched;
+        let untouched = this.untouched;
+        var id = -1;
+        var isNew = false;
+        this.lock.acquire();
+        if (touched.count > 0) {
+            safe { id = touched.pop(); }
+        } else if (untouched.count > 0) {
+            safe { id = untouched.pop(); }
+            isNew = true;
+        }
+        this.lock.release();
+        if (id < 0) {
+            return 0;
+        }
+        let a = this.space + id * this.blockSize;
+        if (isNew) {
+            # OnFirstAllocation: the system gives the pages now
+            for (i in 0..(this.blockSize / PAGE_SIZE)) {
+                store8(a + i * PAGE_SIZE, 0);
+            }
+        }
+        return a;
+    }
+
+    override func allocate(size: int): int {
+        if (size == this.blockSize and this.physicalSize != 0) {
+            let a = this.takeBlock();
+            if (a != 0) {
+                return a;
+            }
+        }
+        return super.allocate(size);
+    }
+
+    override func free(a: int, size: int): void {
+        if (not this.isInPool(a)) {
+            super.free(a, size);
+            return;
+        }
+        let stack = this.touched;
+        let id = (a - this.space) / this.blockSize;
+        this.lock.acquire();
+        safe { stack.push(id); }
+        this.lock.release();
+    }
+
+    override func reallocate(a: int, oldSize: int, size: int): int {
+        if (oldSize == size) {
+            return a;
+        }
+        if (this.space == 0 or (not this.isInPool(a) and size != this.blockSize)) {
+            return super.reallocate(a, oldSize, size);
+        }
+        let b = this.allocate(size);
+        if (b != 0) {
+            copyMemory(b, a, if (oldSize < size) { oldSize } else { size });
+            this.free(a, oldSize);
+        }
+        return b;
+    }
+
+    ## FreeInternal: gives the memory of unused blocks back to the system, `extra` bytes at most.
+    func freeUnused(extra: int) {
+        let touched = this.touched;
+        let untouched = this.untouched;
+        var ids: list[int] = [];
+        this.lock.acquire();
+        while (touched.count > 0 and ids.length() < extra / this.blockSize) {
+            var id = 0;
+            safe { id = touched.pop(); }
+            ids.push(id);
+        }
+        this.lock.release();
+        if (ids.length() == 0) {
+            return;
+        }
+        ids.sort(func(a: int, b: int): int { a - b });
+        # one call for blocks beside each other
+        var start = 0;
+        for (i in 1..(ids.length() + 1)) {
+            if (i < ids.length() and ids[i] == ids[i - 1] + 1) {
+                continue;
+            }
+            dropPages(this.space + ids[start] * this.blockSize, (i - start) * this.blockSize);
+            start = i;
+        }
+        this.lock.acquire();
+        for (id in ids) {
+            safe { untouched.push(id); }
+        }
+        this.lock.release();
+    }
+
+    ## FlushAll. With `extra`, of an allocation that is about to follow, blocks give back that much, too.
+    pub func flush(extra: int = -1) {
+        if (this.physicalSize != 0 and extra >= 0) {
+            this.freeUnused(extra);
+        }
+        flushAll();
+    }
+}
