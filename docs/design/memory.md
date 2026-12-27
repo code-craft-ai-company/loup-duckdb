@@ -11,7 +11,8 @@ takes 0.5 ns, an element of a `list[int]` 2.3 ns. So:
   a local for as long; vectors and blocks do this through the object they hold (`VectorBuffer`, `BufferHandle`).
 - **Per-row code makes no objects.** It takes addresses and counts. What it has to return goes into a buffer.
 - **The allocator** gives sizes up to 512 KiB from classes (four for each doubling, at most a fifth wasted), cut from
-  chunks of 4 MiB that stay with the process, and larger ones from the system directly. Blocks up to 2 KiB may come
+  chunks of 4 MiB that stay with the process, and larger ones from the system. A free one of up to 16 MiB is
+  kept for the next one of its size (at most 16 and 32 MiB in all, until `flushAll`). Blocks up to 2 KiB may come
   from the runtime's own heap (`getSmall`, `freeSmall`: zeroed, aligned to 8 bytes), which keeps a cache per thread.
   Upstream's callers know the size of what they free, so blocks have no header. Addresses are aligned to 16 bytes,
   blocks of 4 KiB and more to 4 KiB (direct I/O).
