@@ -1139,3 +1139,17 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   nothing encrypted is written, all as upstream (`common/encryption_types.loup`, part of E13.45). Reading an encrypted
   file still waits for AES (ask A9).
 - `test/sql` with one thread: 3328 pass, 27 fail (22 of them ZSTD and encryption), 41 skip, 17 unsupported.
+
+## 2026-12-27: all older plans, leaks of whole programs, loops without jumps (E35.6, E35.19, E35.22, E35.23) (cloud session)
+
+- E35.6: the results for the plans of all 15 releases from v1.1.0 to v1.5.5 agree with the reference, but for what waits
+  for ZSTD and encryption.
+- `test/sql` with one thread: 3330 pass, 25 fail (all but three of them ZSTD, brotli or encryption), 41 skip, 17
+  unsupported. The other directories: 685 pass, 3 wait for ZSTD. `tests/regress`: all pass.
+- TPC-H at scale 1, one thread: 2.0 times the reference's time (4.06 s against 2.00 s); the slowest by ratio are 1 and 19
+  (2.4). Loops of the build after that one: arithmetic of BIGINT and DOUBLE, the rows of a filter and the ends of CSV
+  values with AVX2, Snappy a word at a time, `(a < b) as int` in place of an `if`, which the compiler turns into a jump.
+- The leak test that scans tables stays at the same memory. What kept lists and options: a `let` without a written type
+  that takes an item of a list, and a list in a `let` whose items go on to another object (docs/conventions.md, ask A19).
+- **Building needs a patched front end where there are less than 13 GB of memory** (asks A16 and A21): with it the
+  program takes 6.4 GB and about 35 minutes.
