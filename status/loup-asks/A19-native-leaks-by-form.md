@@ -81,3 +81,21 @@ each caller of the function that passes it on (our `loadString`, `source/platfor
 **What we ask.** That each of these gives back what it takes, and the cases as tests of the leak gate. And that the line
 which `LOUP_ARC_LIVE` prints at exit has the strings and lists too (`__loup_runtime_arc_census_get` 4 and 5): a program
 that loses only strings shows `total=0 vobj=0` today.
+
+## Given back twice: the text of a method whose first form only throws (new in f17bc6479)
+
+With main be28d835a this was right; with f17bc6479 the string goes to `__loup_runtime_str_free` and then to
+`__loup_runtime_any_drop_value`, at each assignment and at the end of the function, and the memory is used after it is
+freed. It does not happen when `q` of `Body` is abstract, nor when it returns a string on some path.
+
+```loup
+@mode(host.native)
+class Body { pub func constructor() {} pub func q(p: int): string { throw Exception("none"); } }
+class Name : Body {
+    let name: string;
+    pub func constructor(n: string) { super(); this.name = n; }
+    pub override func q(p: int): string { return this.name + p.to_string(); }
+}
+func one(b: Body, p: int): string { let text = b.q(p); return text + "!"; }
+func main() { let b = Name("a"); for (i in 0..3) { println(one(b, i)); } }
+```
