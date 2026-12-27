@@ -45,9 +45,15 @@ Found later, without a case in the file:
 | `footer().columns[i]`, `footer().meta.columns[i]` | the owner, or the list | a `let` for each step |
 | `var columns = parameterList;` in the callee | the caller's list | copy in a loop |
 | `stats = narrowed(…, stats)` | the list before | an object that holds the list |
+| `let next = this.list!.at(i);` (a call on a forced option) | the object that `at` returns | `let list = this.list!;` first |
+| `f(Some(table.rows().info.indexes))` | the object of `rows()` | a `let` for each step |
+| `f(if (c) { made() } else { t })` | the object of `made()` | a `let` with its type for the `if` |
+| `if (c) { found(name).text } else { "" }` | the object of `found(name)` | bind the call first |
+| `T?` returned by an overridden method | the object | an object that the method fills, or a field of the base class |
 | `let text = made(); return this.refuses(text);` with a virtual `refuses` | the text | call, then `return false;` |
 
-The last two show only in our whole program: small ones of the same form are clean.
+`stats = narrowed(…, stats)` and `return this.refuses(text)` show only in our whole program: small ones of the same
+form are clean.
 
 And a string that an `extern native "c"` function returns gets a second holder at
 each caller of the function that passes it on (our `loadString`, `source/platform/host/os/memory.lphc`).
