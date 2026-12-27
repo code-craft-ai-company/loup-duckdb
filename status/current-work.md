@@ -1182,3 +1182,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   statement kept its files open and did not bind again; `vacuum_rebuild_indexes` made empty indexes;
   `debug_verify_vector='variant_vector'`; `PRAGMA profiling_output` with a disabled file system. Still to run:
   force_storage_restart and wal_verification, where the runner itself failed.
+- Loops of vector instructions for hashes, partitions and addresses of rows (E35.19). Opening a database makes a third
+  fewer instructions: descriptions of functions stay texts until `duckdb_functions()` asks, and names go into shorter
+  runs of a catalog set.
+- More lists and one table entry that errors kept (E35.22): a failed foreign key check kept the other table alive, and
+  with it its blocks after DROP TABLE. Timestamps before 1677 as nanoseconds and in strftime as upstream's.
