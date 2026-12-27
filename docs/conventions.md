@@ -161,7 +161,11 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - an object made in the arguments of `super(...)`: bind it to a `let` before `super`;
   - an optional object that a constructor passes on to another constructor: set it with a method afterwards;
   - `return Some(list);` inside a `try`: return after it;
-  - `keys = keys.slice(1, 2);` for a local `var`: the slice is never freed (into a field it is). Use a new `let`.
+  - `keys = keys.slice(1, 2);` for a local `var`: the slice is never freed (into a field it is). Use a new `let`;
+  - a list from a method that subclasses override, bound to a `let` in an inner block or a constructor and passed on to
+    another call: get it in a small function of its own (`bindingsOf(op)`, `typesOfTable(table)`);
+  - `let entry = indexes.find(…)!;` of a call whose result is fresh: the object keeps one holder too many (here a dropped
+    table's blocks stayed in use). Use `match`.
   Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
   toolchain whose exit report also counts strings, lists and tuples.
 - Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its
