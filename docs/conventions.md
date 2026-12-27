@@ -189,6 +189,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   In the whole program the finalizer of a class can take a struct field for an object and never free it, so numbers are
   the safe choice. Import each type a module names: one that is missing passes the check.
 - `5 as string` crashes natively; a number's text is `n.to_string()`.
+- `(a < b) as int` works only natively: under `loup test` it fails with "value is not an instance of 'int'". Shared code says
+  `bit(a < b)` (os.numbers) or `storeBool(address, a < b)` (os.memory), which are no jumps natively either.
 - A struct that an `abstract func` returns leaks natively, as a string or list does: give the method a body instead.
 - A `var` that starts with one object and gets another inside an `if` and a `match` leaked the object natively (the type
   of a value in `deserialize_parser.loup`): move the choice into a function that returns.
