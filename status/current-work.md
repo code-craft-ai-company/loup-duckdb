@@ -1168,7 +1168,9 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   allocator (`block_allocator_memory`, `storage/block_allocator.loup`), and idle threads give unused memory back. The row
   groups of a checkpoint are written by several threads. E05.13: table references of rows in memory can be written.
 - Whole-vector loops for data with NULLs, hash tables, strings of joins and groups, and sort keys (E35.19;
-  `platform/host/os/{row_loops,string_loops}.lphc`). To be measured with the next build.
+  `platform/host/os/{row_loops,string_loops}.lphc`). Measured with one thread at scale 1: TPC-DS 1.78 times the
+  reference's time (18.3 s against 10.3 s; before 2.68), TPC-H 1.47 (before 1.6). No query of TPC-DS is above 2.9 but
+  41, which takes 26 ms.
 - `test/sql` with one and with four threads: 3341 pass, 14 fail (all but three ZSTD), 41 skip, 17 unsupported; the other
   directories: 687 pass, one waits for Brotli.
 - Programs that render a value of any type are refused together with `loup.compress`: ask A23.
