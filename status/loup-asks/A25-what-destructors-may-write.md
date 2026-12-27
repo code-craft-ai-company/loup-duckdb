@@ -66,3 +66,10 @@ func main() {
    `if (word == 0) { return 0; }` first in `any_release` and `any_drop_value`.
 2. The table of kept registry leaves (`__loup_runtime_regc_tab`, 64 a registry) covers 1 MiB of addresses. Our objects lie
    further apart: 10.1 of 82 million look-ups walk the three levels, 1.0 %. **What we ask:** 1,024 leaves a registry.
+
+With both changes TPC-DS takes 162.4 G instructions (3.8 % fewer).
+
+3. The short ways of `loup_arc_alloc` and `loup_arc_release` are for programs without the object registry. One field of
+   type `Any` anywhere turns it on, and then each object takes `arc_alloc_full`, `arc_release_full` and two calls for its
+   bit. **What we ask:** where the leaf of the address is a kept one, set and clear the bit in place. A program that makes
+   200,000 pairs of objects and asks them for their class: 259 M instructions in place of 308 M.

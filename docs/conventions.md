@@ -299,6 +299,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   takes: `let own = objects;` first, then `own.slice(…)` (small program, E28).
 - A struct that is built in the arguments of a call, or assigned again to a `var`, leaks natively. Small ones can be
   numbers with their parts in the bits (`source/lib/re2/compile.loup`).
+- A local list goes to a method through a variable of the class that declares it (`let anyJoin: LogicalJoin = join;`
+  `anyJoin.setProjectionMap(0, kept);`): through a class that inherits the method it was never given back (ask A19).
 - `let t = f(x);` of a `func f(…): string?` never gives the text back natively when a branch stands between it and its
   use: match the call itself, or return an object (`usedPattern` in `regexp_util.loup`).
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes

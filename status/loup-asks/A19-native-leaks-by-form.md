@@ -118,3 +118,12 @@ func one(i: int): V {
 }
 func main() { var t = 0; for (i in 0..900) { let v = one(i); t = t + v.text.byteLength(); } println(t.to_string()); }
 ```
+
+## A local list given to a method that the class inherits (main f17bc6479, seen only in the whole program)
+
+`func updateConditions(join: LogicalComparisonJoin) { var all = join.joinStats; … let changed = join; safe {
+changed.setJoinStatistics(all); } }`: the copy in `all` is never dropped, nor are the three lists that another function
+gives to `setProjectionMap` of a `LogicalComparisonJoin` that it has made. Both methods are declared in the class above,
+`LogicalJoin`; all calls through a `LogicalJoin` or a `LogicalOperator` drop their list. A program of four classes of the
+same form is clean, so we have no small case. What finds it: every result of `__loup_runtime_value_copy` and
+`__loup_runtime_list_new` in the module's LLVM text whose register reaches no drop, `ret` or store into an object.
