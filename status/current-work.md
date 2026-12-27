@@ -1187,3 +1187,15 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   runs of a catalog set.
 - More lists and one table entry that errors kept (E35.22): a failed foreign key check kept the other table alive, and
   with it its blocks after DROP TABLE. Timestamps before 1677 as nanoseconds and in strftime as upstream's.
+- **The toolchain is Loup's main f17bc6479** (`tools/toolchain-main.txt`), with patches for memory (A16, A21), the atomic
+  release (A14) and two short ways of the runtime (A25). It reads fields without holding them, but a list in a field is
+  copied by a loop over it, so loops over fields count (docs/conventions.md, "Reads that copy a list"). It gives the text
+  of a method back twice whose first form only throws (ask A19); no method of ours has that form now.
+- TPC-DS at scale 1 with one thread: 1.37 times the reference's time (14.2 s against 10.4 s, beside a build).
+- The configurations force_storage_restart, wal_verification and block_verification of `test/configs` agree with plain
+  `test/sql` but for `tpch/dbgen_error.test`, which needs more than one thread, and one file that ran out of address
+  space beside a build.
+- `type == LogicalType::VARCHAR` of upstream compares the whole type: a JSON column got the statistics, filters and sort
+  keys of a text (`LogicalType.isPlainText`). `EXPLAIN` of several statements at once names them.
+- Large blocks that are free are kept for the next one of their size (`platform/allocator.loup`), filters over NULLs and
+  grouped extremes of HUGEINT run without calls for each row, and extensions can add encodings of CSV files.
