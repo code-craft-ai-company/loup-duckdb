@@ -83,6 +83,12 @@ Parquet files written by C DuckDB must decode, and the reverse.
 | Snappy | raw block format (and framing format) | Parquet SNAPPY (the default for Parquet written by DuckDB) |
 | Brotli (RFC 7932) | with the built-in static dictionary | Parquet BROTLI |
 
+**In use since 2026-12-27:** the Zstandard decoder of `loup.compress` (Loup's main), through `source/lib/zstd/zstd.loup`
+and `source/platform/*/os/zstd_frames`: Parquet pages, `.zst` files, `zstd` segments. Acceptance (E36.19): 2,376 frames
+of zstd 1.5.6 at levels -131072 to 22, one-shot and streamed, with and without checksum and size, of text, tables,
+programs and noise, three quarters of them damaged: every whole frame decodes to the same bytes, nothing is accepted
+that libzstd refuses, and 24 damaged frames are refused that libzstd reads. Compressing waits for the encoder.
+
 Codecs specific to DuckDB stay here (E14): RLE, bit-packing, frame-of-reference, dictionary,
 FSST, ALP/ALPRD, Chimp, Patas and roaring.
 

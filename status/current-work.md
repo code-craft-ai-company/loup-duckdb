@@ -1146,10 +1146,16 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   for ZSTD and encryption.
 - `test/sql` with one thread: 3330 pass, 25 fail (all but three of them ZSTD, brotli or encryption), 41 skip, 17
   unsupported. The other directories: 685 pass, 3 wait for ZSTD. `tests/regress`: all pass.
-- TPC-H at scale 1, one thread: 2.0 times the reference's time (4.06 s against 2.00 s); the slowest by ratio are 1 and 19
-  (2.4). Loops of the build after that one: arithmetic of BIGINT and DOUBLE, the rows of a filter and the ends of CSV
-  values with AVX2, Snappy a word at a time, `(a < b) as int` in place of an `if`, which the compiler turns into a jump.
+- TPC-H at scale 1, one thread: 1.6 times the reference's time (3.64 s against 2.22 s), from 2.1 the day before; the
+  slowest by ratio are 16 (2.3) and 19 (2.0). What did it: loops without jumps (the compiler turns a small `if` into
+  one), AVX2 for sums, products, the rows of a filter, hashes, the Bloom filter of a join and the ends of CSV values,
+  prefetching for hash tables of more than 65,536 entries, FSST texts decoded in place.
 - The leak test that scans tables stays at the same memory. What kept lists and options: a `let` without a written type
   that takes an item of a list, and a list in a `let` whose items go on to another object (docs/conventions.md, ask A19).
 - **Building needs a patched front end where there are less than 13 GB of memory** (asks A16 and A21): with it the
   program takes 6.4 GB and about 35 minutes.
+- **ZSTD can be read** (E14.16, E23.30, E29.5 in part, E36.19): the decoder of the runtime's package `loup.compress` is
+  used for Parquet pages, `.zst` files and segments with `compression 'zstd'`. LOUP_HOME needs that package, see
+  `tools/toolchain-main.txt`. Writing it waits for the package's encoder, and so do compressed temporary files.
+- The 5,000 rounds of the leak tests for rollbacks and for temporary tables stay at the same memory (E35.23). What still
+  leaked: a fresh string that is only passed to a virtual method, for one (docs/conventions.md, ask A19).

@@ -1,0 +1,274 @@
+@mode(host.dual)
+
+# Strings of a vector compressed together with Zstandard, for long ones.
+# Upstream: src/storage/compression/zstd.cpp, src/include/duckdb/storage/compression/zstd/zstd.hpp.
+# A segment: for each vector of 2048 rows where it is (the block's id, 8 bytes, or -1 for the segment's own block; the
+# offset, 4 bytes), its size and its compressed size (8 bytes each); then the vectors: the sizes of the strings
+# (4 bytes each) and a frame of what they are together. A frame goes on in the block whose id is at the end of the last.
+#
+# Not ported here yet: writing (E14.16), which waits for the encoder of the Loup runtime (ask A8).
+
+from common.allocator import (AllocatedData, defaultAllocator, emptyData);
+from common.enum_util import (COMPRESSION_TYPE_COMPRESSION_ZSTD);
+from common.exception import (InternalException, InvalidInputException);
+from common.types.logical_type import (PHYSICAL_TYPE_VARCHAR);
+from common.types.string_type import (setString);
+from common.types.vector import (stringBuffer, Vector);
+from lib.zstd.zstd import (ZSTD_OUTPUT_SIZE, ZstdDecoder, zstdErrorName);
+from os.memory import (load32, load32At, load64, load64At);
+from storage.buffer.block_handle import (BlockHandle, BlockManager, BufferHandle);
+from storage.compression.string_uncompressed import (stringStateOf, UncompressedStringSegmentState);
+from storage.storage_info import (INVALID_BLOCK);
+from storage.table.column_segment import (AnalyzeOptions, BlockIdVisitor, ColumnFetchState, ColumnScanState,
+    ColumnSegment, ColumnSegmentState, CompressedSegmentState, CompressionFunction, pinBlock, SegmentScanState);
+
+## ZSTD_VECTOR_SIZE
+const VECTOR_ROWS: int = 2048;
+const BLOCK_ID_SIZE: int = 8;
+
+func alignedTo(offset: int, size: int): int {
+    return (offset + size - 1) / size * size;
+}
+
+## ZSTDScanState and ZSTDVectorScanState
+class ZstdScanState : SegmentScanState {
+    let segment: ColumnSegment;
+    let state: UncompressedStringSegmentState;
+    let blocks: BlockManager;
+    let decoder: ZstdDecoder;
+    let rows: int;
+    ## Where the four lists of the segment begin.
+    let blockIds: int;
+    let offsets: int;
+    let sizes: int;
+    let compressedSizes: int;
+    ## The vector that is being read, and the blocks it was in so far.
+    var vector: int = -1;
+    var pinned: list[BufferHandle] = [];
+    var lengths: int = 0;
+    var vectorRows: int = 0;
+    var row: int = 0;
+    var compressedSize: int = 0;
+    ## How much of the frame was given to the decoder, with what it has now.
+    var given: int = 0;
+    var passed: AllocatedData;
+
+    pub func constructor(segment: ColumnSegment, handle: BufferHandle) {
+        super(Some(handle));
+        let block = segment.block!;
+        this.segment = segment;
+        this.state = stringStateOf(segment);
+        this.blocks = block.getBlockManager();
+        this.decoder = ZstdDecoder();
+        this.rows = segment.count;
+        this.passed = emptyData();
+        let vectors = (this.rows + VECTOR_ROWS - 1) / VECTOR_ROWS;
+        let base = handle.ptr() + segment.offset;
+        let offsetsAt = vectors * 8;
+        let sizesAt = alignedTo(offsetsAt + vectors * 4, 8);
+        this.blockIds = base;
+        this.offsets = base + offsetsAt;
+        this.sizes = base + sizesAt;
+        this.compressedSizes = base + sizesAt + vectors * 8;
+    }
+
+    func loadBlock(blockId: int): BufferHandle {
+        let block = this.state.handleOf(this.blocks, blockId);
+        let handle = pinBlock(this.segment.bufferManager, block);
+        return handle;
+    }
+
+    ## LoadVector: at its row `row`.
+    safe func load(vector: int, row: int) {
+        let me = this;
+        if (me.vector == vector and me.row == row) {
+            return;
+        }
+        me.pinned = [];
+        me.vector = vector;
+        me.row = 0;
+        let first = vector * VECTOR_ROWS;
+        me.vectorRows = if (me.rows - first < VECTOR_ROWS) { me.rows - first } else { VECTOR_ROWS };
+        me.compressedSize = load64At(me.compressedSizes, vector);
+        let blockId = load64At(me.blockIds, vector);
+        let blockOffset = load32At(me.offsets, vector);
+        var start = 0;
+        var offset = blockOffset;
+        if (blockId == INVALID_BLOCK) {
+            start = me.block();
+            offset = offset + me.segment.offset;
+        } else {
+            let handle = me.loadBlock(blockId);
+            start = handle.ptr();
+            me.pinned.push(handle);
+        }
+        offset = alignedTo(offset, 4);
+        me.lengths = start + offset;
+        let lengthsSize = me.vectorRows * 4;
+        offset = offset + lengthsSize;
+        let blockSize = me.blocks.blockSize();
+        # with the id of the next block at the end, if it does not fit into this one
+        let goesOn = blockOffset + lengthsSize + me.compressedSize > me.segment.size - BLOCK_ID_SIZE;
+        let room = blockSize - offset - (if (goesOn) { BLOCK_ID_SIZE } else { 0 });
+        let size = if (me.compressedSize < room) { me.compressedSize } else { room };
+        me.given = size;
+        let decoder = me.decoder;
+        decoder.reset();
+        decoder.setInput(start + offset, size);
+        if (row > 0) {
+            me.pass(row);
+        }
+    }
+
+    ## LoadNextPageForVector
+    safe func nextBlock() {
+        let me = this;
+        let decoder = me.decoder;
+        if (decoder.input != decoder.inputEnd) {
+            throw InternalException(
+                "(ZSTDScanState::LoadNextPageForVector) Trying to load the next page before consuming the current one");
+        }
+        let blockId = load64(decoder.inputEnd);
+        let handle = me.loadBlock(blockId);
+        me.pinned.push(handle);
+        let room = me.segment.size - BLOCK_ID_SIZE;
+        let left = me.compressedSize - me.given;
+        let size = if (left < room) { left } else { room };
+        me.given = me.given + size;
+        decoder.setInput(handle.ptr(), size);
+    }
+
+    ## DecompressString
+    safe func decompress(target: int, size: int) {
+        let me = this;
+        if (size == 0) {
+            return;
+        }
+        let decoder = me.decoder;
+        decoder.setOutput(target, size);
+        while (true) {
+            let error = decoder.run();
+            if (error != 0) {
+                throw InvalidInputException("ZSTD Decompression failed: " + zstdErrorName(error));
+            }
+            if (decoder.output == decoder.outputEnd or decoder.frameEnded) {
+                return;
+            }
+            me.nextBlock();
+        }
+    }
+
+    ## How long `count` strings from the current one are together.
+    func sizeOf(count: int): int {
+        let lengths = this.lengths + this.row * 4;
+        var size = 0;
+        for (i in 0..count) {
+            size = size + load32At(lengths, i);
+        }
+        return size;
+    }
+
+    ## Skip
+    safe func pass(count: int) {
+        let me = this;
+        if (not me.passed.isSet()) {
+            me.passed = defaultAllocator().newData(ZSTD_OUTPUT_SIZE);
+        }
+        var left = me.sizeOf(count);
+        while (left > 0) {
+            let size = if (left < ZSTD_OUTPUT_SIZE) { left } else { ZSTD_OUTPUT_SIZE };
+            me.decompress(me.passed.address, size);
+            left = left - size;
+        }
+        me.row = me.row + count;
+    }
+
+    ## ScanInternal: the next `count` strings of the vector to the string_t at `out`.
+    safe func read(count: int, result: Vector, out: int) {
+        let me = this;
+        let size = me.sizeOf(count);
+        let kept = stringBuffer(result);
+        let arena = kept.heap.arena;
+        var text = arena.allocate(size);
+        me.decompress(text, size);
+        let lengths = me.lengths + me.row * 4;
+        for (i in 0..count) {
+            let length = load32At(lengths, i);
+            setString(out + i * 16, text, length);
+            text = text + length;
+        }
+        me.row = me.row + count;
+    }
+
+    ## ScanPartial
+    pub safe func scan(start: int, count: int, result: Vector, resultOffset: int) {
+        let me = this;
+        var done = 0;
+        while (done < count) {
+            let row = start + done;
+            me.load(row / VECTOR_ROWS, row % VECTOR_ROWS);
+            let left = me.vectorRows - me.row;
+            let some = if (count - done < left) { count - done } else { left };
+            me.read(some, result, result.data + (resultOffset + done) * 16);
+            done = done + some;
+        }
+    }
+}
+
+func zstdScanOf(state: ColumnScanState): ZstdScanState {
+    let found = state.scanState!;
+    return found as ZstdScanState;
+}
+
+pub class Zstd : CompressionFunction {
+    pub func constructor() { super(COMPRESSION_TYPE_COMPRESSION_ZSTD, PHYSICAL_TYPE_VARCHAR); }
+
+    pub override func canAnalyze(options: AnalyzeOptions): bool { return false; }
+
+    pub override func initScan(segment: ColumnSegment): SegmentScanState {
+        let block = segment.block!;
+        let handle = pinBlock(segment.bufferManager, block);
+        return ZstdScanState(segment, handle);
+    }
+
+    pub override func scanVector(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector) {
+        let texts = zstdScanOf(state);
+        texts.scan(state.positionInSegment(), count, result, 0);
+    }
+
+    pub override func scanPartial(segment: ColumnSegment, state: ColumnScanState, count: int, result: Vector,
+        resultOffset: int) {
+        let texts = zstdScanOf(state);
+        texts.scan(state.positionInSegment(), count, result, resultOffset);
+    }
+
+    pub override func fetchRow(segment: ColumnSegment, state: ColumnFetchState, row: int, result: Vector,
+        resultIndex: int) {
+        let handle = state.handleOf(segment);
+        let texts = ZstdScanState(segment, handle);
+        texts.scan(row, 1, result, resultIndex);
+    }
+
+    pub override func initSegment(segment: ColumnSegment, blockId: int,
+        state: ColumnSegmentState?): CompressedSegmentState? {
+        let out = UncompressedStringSegmentState();
+        match (state) {
+            Some(stored) => { out.setOnDiskBlocks(stored.blocks); }
+            None => {}
+        }
+        return Some(out);
+    }
+
+    pub override func serializeState(segment: ColumnSegment): ColumnSegmentState? {
+        let state = stringStateOf(segment);
+        if (state.onDiskBlocks.length() == 0) { return None; }
+        return Some(ColumnSegmentState(state.onDiskBlocks));
+    }
+
+    pub override func visitBlockIds(segment: ColumnSegment, visitor: BlockIdVisitor) {
+        let state = stringStateOf(segment);
+        for (id in state.onDiskBlocks) {
+            visitor.visit(id);
+        }
+    }
+}

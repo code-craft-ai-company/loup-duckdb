@@ -12,7 +12,7 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A5-runtime-libm.md | ak_3FT9NFEWQJTR | filed 2026-12-19, received 2026-12-20, open (Loup work item wi_HHZAW0ZXFDTH) |
 | A6-build-table-package.md | ak_0VWM8SNRVYKJ | accepted 2026-12-20 (Loup work item wi_FA97GJ2WJ3DX): Loup to build the shared table package (follows A1) |
 | A7-build-json-document-api.md | ak_C3FSHTN1TS4C | accepted 2026-12-20 (wi_3DHBZ0GF1916): Loup to build the system.json document API (follows A2) |
-| A8-build-codec-package.md | ak_W6AV2BKYAAJR | accepted 2026-12-20 (wi_9R045W8105DT): Loup to build the codec package (follows A3) |
+| A8-build-codec-package.md | ak_W6AV2BKYAAJR | accepted 2026-12-20 (wi_9R045W8105DT): Loup to build the codec package (follows A3). 2026-12-27: its Zstandard decoder (cz.4) is in use here and accepted; next we need the encoder (cz.5) |
 | A9-crypto-gaps-and-lite.md | ak_MTBRD33RQND5 | accepted 2026-12-20 (wi_SHXYRY4GP9P6): Loup to close loup#3479 and ship ciphers in Lite (follows A4) |
 | A10-packages-before-release.md | ak_2SFVGVS5C03W | accepted 2026-12-20 (wi_YV9MJGT2JRG3): merged packages usable before a Lite release |
 | A5-followup-loup-builds.md | (A5 thread) | posted 2026-12-20: Loup to build the libm, not us |
