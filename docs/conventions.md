@@ -299,6 +299,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   takes: `let own = objects;` first, then `own.slice(…)` (small program, E28).
 - A struct that is built in the arguments of a call, or assigned again to a `var`, leaks natively. Small ones can be
   numbers with their parts in the bits (`source/lib/re2/compile.loup`).
+- `let t = f(x);` of a `func f(…): string?` never gives the text back natively when a branch stands between it and its
+  use: match the call itself, or return an object (`usedPattern` in `regexp_util.loup`).
 - What leaked can be read from the memory of a native program at its exit: an object starts with the four bytes
   `4C 4F 53 4F`, its reference count, its weak count and the number of its class, and the program's text has
   `Name=C<number>#` for each class (the runtime's `loup_arc_alloc`). With gdb stopped at `exit_group`, the names and the

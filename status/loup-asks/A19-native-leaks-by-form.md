@@ -99,3 +99,22 @@ class Name : Body {
 func one(b: Body, p: int): string { let text = b.q(p); return text + "!"; }
 func main() { let b = Name("a"); for (i in 0..3) { println(one(b, i)); } }
 ```
+
+## A `string?` in a `let` that is used after a branch (f17bc6479)
+
+The text of `f` is never given back: 720 of 900 stay. Without the line with `n` nothing stays, and nothing when the call
+is matched directly (`match (f(i)) { … }`).
+
+```loup
+@mode(host.native)
+class V { pub let text: string; pub let b: bool; pub func constructor(t: string, b: bool) { this.text = t; this.b = b; } }
+func f(i: int): string? { if (i % 5 == 0) { return None; } let v = V("a" + i.to_string(), true); return Some(v.text); }
+func opt(i: int): int { if (i > 990) { throw Exception("x"); } return i & 1; }
+func one(i: int): V {
+    let t = f(i);
+    var n = 0;
+    if (i % 3 == 0) { n = opt(i); }
+    return V(t ?? "", t.is_some());
+}
+func main() { var t = 0; for (i in 0..900) { let v = one(i); t = t + v.text.byteLength(); } println(t.to_string()); }
+```
