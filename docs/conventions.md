@@ -122,8 +122,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   `source/common/string_util.loup`.
 - Natively the string (or list) that a method returns is freed by its caller only if **every** method of that name, in
   every class of the program, returns one: the compiler decides it by the bare name (`user_str_methods_g` in
-  `codegen_llvm.loup` of the loup repository). Five `toString` methods that only threw made the texts of others leak
-  (measured in the parser, not reproduced in a small program), as does an `abstract func`. So a `toString` that is not
+  `codegen_llvm.loup` of the loup repository). Five `asString` methods that only threw made the texts of others leak
+  (measured in the parser, not reproduced in a small program), as does an `abstract func`. So a `asString` that is not
   supported ends with `return` (`noText` of `source/common/exception.loup`), a base class gets a body (`return "";`,
   `return [];`), and no name returns a string in one class and something else in another. Abstract methods that return
   objects, `int`, `bool` or nothing are fine. A cast of a call's result (`o.copy() as T`) and a chain like
@@ -154,7 +154,7 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     throw: cast in a function of its own;
   - `var out = a;` for a list, then `out = …` in a loop: the first copy stays. `return other;` while a local list
     exists: that list stays. Handle such a case before the list is made, or in a function of its own;
-  - a `toString` that an abstract class only inherits from two levels up (`AlterInfo`): give it one of its own;
+  - a `asString` that an abstract class only inherits from two levels up (`AlterInfo`): give it one of its own;
   - a field's list or string as a direct argument (`f(tree, self.g.actions)`) of a call that throws: bind it first.
   - an object read from a list (`let v = xs[i];`, `for (v in o.xs)`) when a later call in its scope throws: give the
     part that can throw a function of its own with `v` as a parameter;
@@ -172,9 +172,16 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     table's blocks stayed in use). Use `match`.
   Small tests of single patterns often do not leak, so measure the real code. E05.59 measured it with a copy of the
   toolchain whose exit report also counts strings, lists and tuples.
-- Natively `self.text.byteAt(i)` kept and released the scanner's text for each byte, over half of its time, while its
-  field was called `sql`; under another name (`sourceText`) the build leaves that out. Not reduced: a small test with a
-  field of the same name in two classes does not show it. Look for `value_hold` in the LLVM text of hot code.
+- **Reads that copy a list.** The compiler thinks that any destructor may write any field (ask A25), so natively, outside
+  start-up code and other code that runs rarely:
+  - `for (x in a.items)` copies `items`, and so does `f(a.items)` or `let items = a.items`: write
+    `for (i in 0..a.items.length()) { let x = a.items[i]; …`, and pass `a` instead of its list. A loop over a local list
+    or a parameter copies nothing.
+  - `a.items[i + 1]`, `x[y[i]]`, `x[x.length() - 1]`, `x.push(i + 1)` hold and release the list, about 590 instructions:
+    put the index or the value in a `let` first (numbers need this only with Loup before c245f6455).
+  - Never name a method `toString`, `to_string`, `render`, `repr`, `compareTo` or `hashCode`: the compiler takes it for one
+    that any list read may call. Ours are called `asString` and `draw`.
+  Look for `value_hold` and `value_copy` in the LLVM text of hot code.
 - A list of lists written as one literal, `[["a"], [], ["b", "c"]][k]`, crashed natively: use texts and `split`.
 - `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).
@@ -265,7 +272,7 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   A list of objects from a call leaks as an argument of a method that can be overridden, not of a plain function.
   So does a new string whose class has subclasses: `let text = made(); this.refuses(text);`. Hand it to a function that
   calls the method (`refuseCast(this, text)`); each failed cast left its message in memory before. The same holds for the
-  text of `x.returnType.toString()` where fields of that name have different types: write `let t: LogicalType = …` first.
+  text of `x.returnType.asString()` where fields of that name have different types: write `let t: LogicalType = …` first.
 - `field = if (c) { this.text } else { made }` leaks the new string natively; so does `if (c) { panic(text); }` for the
   local `text`, whichever way it goes. A `let` for the `if`, and `throw`, are fine.
 - A list that one `return` gives out stays natively at every other `return` of the function
