@@ -1174,3 +1174,11 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - `test/sql` with one and with four threads: 3341 pass, 14 fail (all but three ZSTD), 41 skip, 17 unsupported; the other
   directories: 687 pass, one waits for Brotli.
 - Programs that render a value of any type are refused together with `loup.compress`: ask A23.
+- Planning (E35.19): no enum names that nobody reads, bit sets in the join order. TPC-DS 1.41 times the reference's time
+  (16.5 s against 11.6 s; 74 of the 99 queries within 2, one above 3), planning alone 2.8 (before 3.5), TPC-H 1.3 to 1.6.
+- Leaks of whole programs were looked for in the compiled program instead of by running statements: lists that a call
+  keeps, lists of a `return` that is not taken. The rules are in docs/conventions.md and ask A19.
+- The configurations of `test/configs` (E35.7) ran with the child of 2026-12-27. What they found, now fixed: a prepared
+  statement kept its files open and did not bind again; `vacuum_rebuild_indexes` made empty indexes;
+  `debug_verify_vector='variant_vector'`; `PRAGMA profiling_output` with a disabled file system. Still to run:
+  force_storage_restart and wal_verification, where the runner itself failed.
