@@ -1142,7 +1142,7 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 
 ## 2026-12-27: all older plans, leaks of whole programs, loops without jumps (E35.6, E35.19, E35.22, E35.23) (cloud session)
 
-- E35.6: the results for the plans of all 15 releases from v1.1.0 to v1.5.5 agree with the reference, but for what waits
+- E35.6: the results for the plans of all 15 releases from v1.1.0 to v1.4.4 agree with the reference, but for what waits
   for ZSTD and encryption.
 - `test/sql` with one thread: 3330 pass, 25 fail (all but three of them ZSTD, brotli or encryption), 41 skip, 17
   unsupported. The other directories: 685 pass, 3 wait for ZSTD. `tests/regress`: all pass.
