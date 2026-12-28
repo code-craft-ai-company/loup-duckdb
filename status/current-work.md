@@ -1285,3 +1285,25 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - `tests/shell/recorded` has the 439 runs of the shell that upstream's 392 pytest cases make, with the reference's
   answers; `tests/shell/run.loup` does them again. Our shell writes the same bytes in 438; the one that is left is about
   the runner (`tests/shell/accepted.tsv`).
+
+## 2026-12-28: the shell on a terminal, its speed and long sessions (E25.18–.21) (cloud session)
+
+- **E25.18:** `tests/shell/terminal` types 33 recorded sessions into our shell on a pseudo-terminal (editing, history,
+  search, completion, resizing, error marks); the screens equal those of the reference.
+- **E25.19:** upstream's `pytest tools/shell/tests` runs directly with our program: 391 pass, 3 are skipped, 1 fails.
+  The reference fails the same one here (`test_copy_csv_to_stderr['/dev/stderr']`).
+- **E25.20:** `tests/compat/perf/shell.loup`, scale factor 1, one thread, milliseconds:
+
+  | | reference | ours | |
+  |---|---|---|---|
+  | start | 29 | 35 | 120 % |
+  | a million rows as a box | 3011 | 1255 | 41 % |
+  | `.mode csv` of lineitem | 12479 | 8050 | 64 % |
+  | `.import` of lineitem | 6167 | 7339 | 119 % |
+
+  What helped: functions go into the catalog without a copy of their set, the tables of Unicode and of the grammar are
+  decoded from memory, whole numbers, decimals, dates and short DOUBLEs of a CSV file go into the vector without a text
+  between, a box is drawn line by line, and columns with a mask but no NULL are stored as whole blocks.
+- **E25.21:** `tools/leakcheck/shell_session.loup` runs `tests/leak/shell_session.txt` over and over. Two leaks came out
+  of it, both patterns of the native build (`docs/conventions.md`, ask A19): a tuple with a struct in it, and a field
+  assigned from an `if` expression. No object, text or list stays now, whatever the number of rounds.

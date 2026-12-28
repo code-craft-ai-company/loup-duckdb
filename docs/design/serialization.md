@@ -62,7 +62,7 @@ of the enclosing expression. In most places the value is pushed directly around 
 inside plans and catalog entries. There they are fields of the reader class of those modules, set when it is made,
 because there is one of each per call from outside. So nothing is popped, and what is missing is seen by the compiler.
 Plans have it as `PlanContext` (`source/planner/plan_context.loup`): it finds the tables and schemas that a plan names,
-and the binder overrides what it binds anew, the constraints of a table and what CREATE TABLE says.
+and asks the binder at work for what is bound anew, the constraints of a table and what CREATE TABLE says.
 
 ## Checks
 
