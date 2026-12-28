@@ -29,21 +29,44 @@ call to call, an exception became an error code, and finalizers ran at close.
 The prototype went around these by hand: the object of a *program* with `main` renamed, linked with the companion after
 its `static` was removed. That needs C, so it is not a way for this repository. Ask A17 is about these points.
 
-## How the API will be made
+## How the API is made
 
-- **Handles.** An opaque pointer (`duckdb_connection`, …) is the address of a block of 16 bytes: a kind, to find
-  mistakes, and a number. The number is the place of the Loup object in a table of the library, with a lock around it.
-  `duckdb_destroy_…` takes the object out of the table and frees the block. No address of a Loup object goes to C.
+`source/main/capi/*_c.loup` has every function of `duckdb.h` under its C name, as a Loup function on addresses
+(`host.dual`), so that tests can call them without C. One entry module per library will have the `@cexport` functions,
+which only pass on; it waits for ask A17.
+
+- **Parameters and results.** Pointers, and structs of up to 8 bytes (`duckdb_date`, `duckdb_time_tz`), are ints. A
+  larger struct (`duckdb_hugeint`, `duckdb_result`, `duckdb_string_t`) is the address of one. A function whose result is
+  a larger struct has a first parameter `out` for it. `duckdb_date` has 4 bytes with a sign: an entry function has to
+  extend the sign.
+- **Handles** (`handles.loup`). An opaque pointer (`duckdb_connection`, …) stands for a `CapiObject` in a table of the
+  library, with a lock around it. `duckdb_destroy_…` takes the object out of the table. No address of a Loup object
+  goes to C.
 - **Results** (`duckdb_result`) are structs of the caller. Their `internal_data` is a handle. Columns that the old API
   hands out as arrays are made on demand in blocks that the handle owns.
-- **Text** for C is a block of the C heap of the library, ends in a zero, and `duckdb_free` frees it.
+- **Text** for C is a block that ends in a zero. It belongs to its handle, or to the caller, who frees it with
+  `duckdb_free`, as upstream. Upstream takes that memory from `malloc`, and programs (its own tests too) free it with
+  `free`. A library therefore says with `setForeignHeap` which `malloc` and `free` the program has, before anything
+  else; without it blocks come from the runtime's heap.
 - **Vectors.** A `duckdb_vector` is the handle of a `Vector`; `duckdb_vector_get_data` is its data address, whose layout
   is upstream's already.
-- **Errors.** Each function catches `DuckDBException` and everything else, keeps the message with the handle, and
-  returns `DuckDBError`. Nothing may leave a `@cexport` function.
+- **Errors.** Each function catches every exception, and gives what upstream gives for it. Nothing may leave a function.
+- **Callbacks** (`callbacks.loup`). `callBack(address, …)` calls a function of the program through
+  `source/platform/host/os/callbacks.lphc`. A program in Loup gets a number for a function of its own from
+  `callbackOf`; numbers below 65536 are not addresses. `ForeignData` is a pointer of the program with its destructor.
+- **Functions that C gets from us** are the ones in the structs of Arrow (`release`, `get_next`, …). `exportedAddress`
+  gives their addresses, which a library has to say with `setExport` first.
+- **Arrow** (`arrow_structs.loup`). Our objects are written into structs of the C data interface, which own them until
+  their `release` is called. Structs of the program are read into objects, whose end releases them.
 - **Threads.** The engine has one thread until ask A14, so callbacks come on the thread of the caller.
-- **Where.** `source/main/capi/*.loup` has the API as Loup functions on addresses (`host.dual`), so that unit tests
-  can call them without C. One entry module per library has the `@cexport` functions, which only pass on.
 
-Upstream's `test/api/capi` can run against the library when A17 is answered. Until then the segment stays at p3, as the
-roadmap says.
+## Tests
+
+`tests/unit/main/capi` calls the functions from Loup; `tests/harness/c_memory.loup` makes the arrays and texts that a C
+program would have.
+
+Upstream's `test/api/capi` (155 test cases) ran against these functions on 2026-12-28, without A17. A bridge outside
+this repository maps a finished libOS program, with all functions of the C API in it, at its fixed addresses into
+upstream's `unittest`, and calls them by the addresses in its map. That works when three things hold: `fs` is swapped at
+each crossing (the runtime keeps its thread state there), the C side does not use `brk` (the runtime's heap does), and
+the parameters are put into 64-bit words. It is a way to test, not to ship: a library waits for A17.

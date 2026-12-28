@@ -1,0 +1,318 @@
+@mode(host.dual)
+
+# Results of the ADBC driver as streams of Arrow arrays, and what a connection of the driver holds.
+# Upstream: DuckDBAdbcStreamWrapper, get_schema, get_next, release, get_last_error, ErrorFromArrayStream and
+# DuckDBAdbcConnectionWrapper of src/common/adbc/adbc.cpp; src/include/duckdb/common/adbc/wrappers.hpp
+#
+# A connection runs one query at a time, but a program of ADBC may read several results by turns. Before a statement
+# runs, the results that are still open are therefore read to their ends, and their streams give what was kept.
+
+from common.adbc.adbc_error import (ADBC_ERROR_SIZE, ADBC_STATUS_CANCELLED, ADBC_STATUS_INTERNAL, ADBC_STATUS_OK,
+    fillStreamError, initializeError);
+from main.capi.arrow_c import (duckdb_data_chunk_to_arrow, duckdb_result_get_arrow_options, duckdb_to_arrow_schema);
+from main.capi.arrow_structs import (ARRAY_RELEASE, ARROW_ARRAY_SIZE, releaseStruct, STREAM_GET_NEXT,
+    STREAM_LAST_ERROR, STREAM_PRIVATE, STREAM_RELEASE);
+from main.capi.callbacks import (exportedAddress);
+from main.capi.error_data_c import (duckdb_error_data_error_type, duckdb_error_data_message);
+from main.capi.handles import (capiAllocate, capiAllocateZeros, capiFree, CapiObject, closeHandle, DUCKDB_ERROR,
+    DUCKDB_SUCCESS, newCText, newHandle, objectAt, textAt);
+from main.capi.result_c import (duckdb_column_count, duckdb_column_logical_type, duckdb_column_name,
+    duckdb_destroy_result, duckdb_fetch_chunk, duckdb_result_error, duckdb_result_error_type);
+from os.memory import (copyMemory, load64, load8, store64, store8);
+from platform.thread import (Lock);
+
+const RESULT_SIZE: int = 48;
+
+## IsInterruptError: InterruptException::INTERRUPT_MESSAGE
+pub func isInterruptError(message: int): bool { return message != 0 and textAt(message) == "Interrupted!"; }
+
+## DuckDBAdbcStreamWrapper
+pub class AdbcStream : CapiObject {
+    ## The duckdb_result.
+    pub let result: int;
+    ## The AdbcError that ErrorFromArrayStream gives.
+    pub let error: int;
+    pub var lastError: int = 0;
+    pub var statusCode: int = ADBC_STATUS_OK;
+    ## The connection in whose list this stream is; 0 when it is in none.
+    pub var connection: int = 0;
+    ## MaterializedData: the ArrowArray structs that are left, from `current` on.
+    var isMaterialized: bool = false;
+    var batches: list[int] = [];
+    var current: int = 0;
+
+    pub func constructor() {
+        super();
+        this.result = capiAllocateZeros(RESULT_SIZE);
+        this.error = capiAllocateZeros(ADBC_ERROR_SIZE);
+    }
+
+    pub safe func setConnection(connection: int) {
+        let me = this;
+        me.connection = connection;
+    }
+
+    safe func fail(message: int, statusCode: int, errorType: int) {
+        let me = this;
+        capiFree(me.lastError);
+        me.lastError = newCText(textAt(message));
+        me.statusCode = statusCode;
+        fillStreamError(me.error, me.lastError, errorType);
+    }
+
+    ## Writes the next array of the result to `out`: DUCKDB_ERROR for an error. After the last one nothing is written.
+    func fetch(out: int): int {
+        let chunk = duckdb_fetch_chunk(this.result);
+        if (chunk == 0) {
+            let message = duckdb_result_error(this.result);
+            if (message == 0 or load8(message) == 0) {
+                return DUCKDB_SUCCESS;
+            }
+            let statusCode = if (isInterruptError(message)) { ADBC_STATUS_CANCELLED } else { ADBC_STATUS_INTERNAL };
+            this.fail(message, statusCode, duckdb_result_error_type(this.result));
+            return DUCKDB_ERROR;
+        }
+        let options = duckdb_result_get_arrow_options(this.result);
+        let failure = duckdb_data_chunk_to_arrow(options, chunk, out);
+        closeHandle(options);
+        closeHandle(chunk);
+        if (failure == 0) {
+            return DUCKDB_SUCCESS;
+        }
+        let message = duckdb_error_data_message(failure);
+        if (message != 0 and load8(message) != 0) {
+            this.fail(message, ADBC_STATUS_INTERNAL, duckdb_error_data_error_type(failure));
+        }
+        closeHandle(failure);
+        return DUCKDB_ERROR;
+    }
+
+    ## get_next
+    pub safe func next(out: int): int {
+        let me = this;
+        store64(out + ARRAY_RELEASE, 0);
+        if (not me.isMaterialized) {
+            return me.fetch(out);
+        }
+        if (me.current >= me.batches.length()) {
+            return if (me.lastError != 0) { DUCKDB_ERROR } else { DUCKDB_SUCCESS };
+        }
+        let batch = me.batches[me.current];
+        me.current = me.current + 1;
+        copyMemory(out, batch, ARROW_ARRAY_SIZE);
+        capiFree(batch);
+        return DUCKDB_SUCCESS;
+    }
+
+    ## Reads the rest of the result: one step of MaterializeStreams.
+    pub safe func materialize() {
+        let me = this;
+        if (me.isMaterialized) {
+            return;
+        }
+        var isOpen = true;
+        while (isOpen) {
+            let batch = capiAllocateZeros(ARROW_ARRAY_SIZE);
+            isOpen = me.fetch(batch) == DUCKDB_SUCCESS and load64(batch + ARRAY_RELEASE) != 0;
+            if (isOpen) {
+                me.batches.push(batch);
+            } else {
+                releaseStruct(batch, ARRAY_RELEASE);
+                capiFree(batch);
+            }
+        }
+        me.isMaterialized = true;
+    }
+
+    pub override safe func released() {
+        for (i in this.current..this.batches.length()) {
+            let batch = this.batches[i];
+            releaseStruct(batch, ARRAY_RELEASE);
+            capiFree(batch);
+        }
+        duckdb_destroy_result(this.result);
+        capiFree(this.result);
+        capiFree(this.lastError);
+        initializeError(this.error);
+        capiFree(this.error);
+    }
+}
+
+func adbcStreamAt(handle: int): AdbcStream {
+    let object = objectAt(handle);
+    let own: AdbcStream = object as AdbcStream;
+    return own;
+}
+
+# ---- the functions of the stream
+
+## get_schema
+func schemaOfResultStream(stream: int, out: int, c: int, d: int, e: int, f: int): int {
+    if (stream == 0 or load64(stream + STREAM_PRIVATE) == 0 or out == 0) {
+        return DUCKDB_ERROR;
+    }
+    let result = adbcStreamAt(load64(stream + STREAM_PRIVATE)).result;
+    let count = duckdb_column_count(result);
+    let types = capiAllocate(count * 8);
+    let names = capiAllocate(count * 8);
+    for (i in 0..count) {
+        store64(types + i * 8, duckdb_column_logical_type(result, i));
+        store64(names + i * 8, duckdb_column_name(result, i));
+    }
+    let options = duckdb_result_get_arrow_options(result);
+    let failure = duckdb_to_arrow_schema(options, types, names, count, out);
+    closeHandle(options);
+    for (i in 0..count) {
+        closeHandle(load64(types + i * 8));
+    }
+    capiFree(types);
+    capiFree(names);
+    if (failure != 0) {
+        closeHandle(failure);
+        return DUCKDB_ERROR;
+    }
+    return DUCKDB_SUCCESS;
+}
+
+## get_next
+func nextOfResultStream(stream: int, out: int, c: int, d: int, e: int, f: int): int {
+    if (stream == 0 or load64(stream + STREAM_PRIVATE) == 0 or out == 0) {
+        return DUCKDB_ERROR;
+    }
+    return adbcStreamAt(load64(stream + STREAM_PRIVATE)).next(out);
+}
+
+## get_last_error
+func errorOfResultStream(stream: int, b: int, c: int, d: int, e: int, f: int): int {
+    if (stream == 0 or load64(stream + STREAM_PRIVATE) == 0) {
+        return 0;
+    }
+    return adbcStreamAt(load64(stream + STREAM_PRIVATE)).lastError;
+}
+
+## release
+func releaseResultStream(stream: int, b: int, c: int, d: int, e: int, f: int): int {
+    if (stream == 0 or load64(stream + STREAM_RELEASE) == 0) {
+        return 0;
+    }
+    let handle = load64(stream + STREAM_PRIVATE);
+    if (handle != 0) {
+        let own = adbcStreamAt(handle);
+        if (own.connection != 0) {
+            adbcConnectionAt(own.connection).unregisterStream(handle);
+        }
+        closeHandle(handle);
+    }
+    store64(stream + STREAM_PRIVATE, 0);
+    store64(stream + STREAM_RELEASE, 0);
+    return 0;
+}
+
+func releaseResultStreamAddress(): int { return exportedAddress("releaseResultStream", releaseResultStream); }
+
+## Makes the ArrowArrayStream at `out` one that reads the result.
+pub func giveStream(own: AdbcStream, connection: int, out: int) {
+    let handle = newHandle(own);
+    store64(out + STREAM_PRIVATE, handle);
+    store64(out, exportedAddress("schemaOfResultStream", schemaOfResultStream));
+    store64(out + STREAM_GET_NEXT, exportedAddress("nextOfResultStream", nextOfResultStream));
+    store64(out + STREAM_RELEASE, releaseResultStreamAddress());
+    store64(out + STREAM_LAST_ERROR, exportedAddress("errorOfResultStream", errorOfResultStream));
+    if (connection != 0) {
+        own.setConnection(connection);
+        adbcConnectionAt(connection).registerStream(handle);
+    }
+}
+
+## ErrorFromArrayStream: the error of a stream of ours, or 0.
+pub func errorFromArrayStream(stream: int, status: int): int {
+    if (stream == 0 or load64(stream + STREAM_PRIVATE) == 0
+        or load64(stream + STREAM_RELEASE) != releaseResultStreamAddress()) {
+        return 0;
+    }
+    let own = adbcStreamAt(load64(stream + STREAM_PRIVATE));
+    if (own.lastError == 0) {
+        return 0;
+    }
+    if (status != 0) {
+        store8(status, own.statusCode);
+    }
+    return own.error;
+}
+
+# ---- connections
+
+## DuckDBAdbcConnectionWrapper
+pub class AdbcConnection : CapiObject {
+    ## The variable of the duckdb_connection, which is 0 before ConnectionInit.
+    pub let connectionVariable: int;
+    ## `options` of upstream, where only one key can be: ADBC_CONNECTION_OPTION_AUTOCOMMIT. "" when it is not there.
+    pub var autocommitOption: string = "";
+    let streamLock: Lock;
+    ## The handles of the open streams.
+    var streams: list[int] = [];
+
+    pub func constructor() {
+        super();
+        this.connectionVariable = capiAllocateZeros(8);
+        this.streamLock = Lock();
+    }
+
+    ## The duckdb_connection
+    pub func connection(): int { return load64(this.connectionVariable); }
+
+    pub safe func setAutocommitOption(value: string) {
+        let me = this;
+        me.autocommitOption = value;
+    }
+
+    pub safe func registerStream(stream: int) {
+        let me = this;
+        me.streamLock.acquire();
+        me.streams.push(stream);
+        me.streamLock.release();
+    }
+
+    pub safe func unregisterStream(stream: int) {
+        let me = this;
+        me.streamLock.acquire();
+        var kept: list[int] = [];
+        for (i in 0..me.streams.length()) {
+            if (me.streams[i] != stream) {
+                kept.push(me.streams[i]);
+            }
+        }
+        me.streams = kept;
+        me.streamLock.release();
+    }
+
+    pub func materializeStreams() {
+        this.streamLock.acquire();
+        try {
+            for (i in 0..this.streams.length()) {
+                adbcStreamAt(this.streams[i]).materialize();
+            }
+        } finally {
+            this.streamLock.release();
+        }
+    }
+
+    ## DetachAndClearStreams: the streams stay usable without the connection.
+    pub safe func detachStreams() {
+        let me = this;
+        me.streamLock.acquire();
+        for (i in 0..me.streams.length()) {
+            adbcStreamAt(me.streams[i]).setConnection(0);
+        }
+        me.streams = [];
+        me.streamLock.release();
+    }
+
+    pub override safe func released() { capiFree(this.connectionVariable); }
+}
+
+pub func adbcConnectionAt(handle: int): AdbcConnection {
+    let object = objectAt(handle);
+    let own: AdbcConnection = object as AdbcConnection;
+    return own;
+}

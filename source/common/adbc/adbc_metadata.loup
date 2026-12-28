@@ -1,0 +1,312 @@
+@mode(host.dual)
+
+# What the ADBC driver tells about a database: its schemas, tables, columns and constraints, and the sizes of tables.
+# Upstream: ConnectionGetObjects, ConnectionGetTableSchema, ConnectionGetTableTypes, ConnectionGetStatistics and
+# ConnectionGetStatisticNames of src/common/adbc/adbc.cpp. The queries are in object_queries.loup.
+
+from common.adbc.adbc_error import (ADBC_STATUS_INTERNAL, ADBC_STATUS_INVALID_ARGUMENT, ADBC_STATUS_INVALID_STATE,
+    ADBC_STATUS_OK, setError);
+from common.adbc.adbc_statement import (queryInternal);
+from common.adbc.adbc_stream import (adbcConnectionAt);
+from common.adbc.manual_array import (addBuffer, arrayChild, fillNullTexts, fillTexts, initArray, ManualBatch);
+from common.adbc.nanoarrow.schema import (initSchema, schemaChild);
+from common.adbc.object_queries import (OBJECTS_CATALOGS, OBJECTS_COLUMNS, OBJECTS_DB_SCHEMAS, OBJECTS_TABLES,
+    TABLE_SIZES);
+from common.format import (formatMessage, formatText);
+from lib.fmt.writer import (FormatArg);
+from main.capi.arrow_structs import (ARROW_STREAM_SIZE, releaseStruct, STREAM_RELEASE);
+from main.capi.callbacks import (callBack);
+from main.capi.capi_internal import (connectionAt);
+from main.capi.handles import (capiAllocateZeros, capiFree, textAt);
+from main.query_result import (QueryResult);
+from os.memory import (fillMemory, load64, store16, store32, store8, storeDouble);
+from parser.keyword_helper import (writeOptionallyQuoted, writeQuoted);
+
+# The depths of ConnectionGetObjects
+const ADBC_OBJECT_DEPTH_COLUMNS: int = 0;
+const ADBC_OBJECT_DEPTH_CATALOGS: int = 1;
+const ADBC_OBJECT_DEPTH_DB_SCHEMAS: int = 2;
+const ADBC_OBJECT_DEPTH_TABLES: int = 3;
+
+const ADBC_STATISTIC_ROW_COUNT_KEY: int = 6;
+
+const TABLE_TYPES: list[string] = ["LOCAL TABLE", "BASE TABLE", "VIEW"];
+
+## createFilter: a pattern of LIKE; everything for none.
+func filterOf(text: int): string { return if (text == 0) { "'%'" } else { writeQuoted(textAt(text)) }; }
+
+func filled(lines: list[string], filters: list[string]): string {
+    var values: list[FormatArg] = [];
+    for (i in 0..filters.length()) {
+        values.push(formatText(filters[i]));
+    }
+    return formatMessage(lines.join("\n"), values);
+}
+
+## The condition for the array of types, which ends with a 0; "" for none. None, with an error, for a type that
+## no table has.
+func tableTypeCondition(tableTypes: int, error: int): string? {
+    if (tableTypes == 0 or load64(tableTypes) == 0) {
+        return Some("");
+    }
+    var quoted: list[string] = [];
+    var at = tableTypes;
+    while (load64(at) != 0) {
+        let name = textAt(load64(at));
+        if (TABLE_TYPES.indexOf(name) < 0) {
+            setError(error, "Table type must be \"LOCAL TABLE\", \"BASE TABLE\" or \"VIEW\": \"" + name + "\"");
+            return None;
+        }
+        quoted.push(writeQuoted(name));
+        at = at + 8;
+    }
+    return Some(" AND table_type IN (" + quoted.join(", ") + ")");
+}
+
+pub func connectionGetObjects(connection: int, depth: int, catalog: int, schema: int, table: int, tableTypes: int,
+    column: int, out: int, error: int): int {
+    let catalogs = filterOf(catalog);
+    let schemas = filterOf(schema);
+    let tables = filterOf(table);
+    let columns = filterOf(column);
+    match (tableTypeCondition(tableTypes, error)) {
+        Some(types) => {
+            var query = "";
+            if (depth == ADBC_OBJECT_DEPTH_CATALOGS) {
+                query = filled(OBJECTS_CATALOGS, [catalogs]);
+            } else if (depth == ADBC_OBJECT_DEPTH_DB_SCHEMAS) {
+                query = filled(OBJECTS_DB_SCHEMAS, [schemas, catalogs]);
+            } else if (depth == ADBC_OBJECT_DEPTH_TABLES) {
+                query = filled(OBJECTS_TABLES, [tables, types, schemas, catalogs]);
+            } else if (depth == ADBC_OBJECT_DEPTH_COLUMNS) {
+                query = filled(OBJECTS_COLUMNS, [columns, columns, tables, types, schemas, catalogs]);
+            } else {
+                setError(error, "Invalid value of Depth");
+                return ADBC_STATUS_INVALID_ARGUMENT;
+            }
+            return queryInternal(connection, out, query, error);
+        }
+        None => { return ADBC_STATUS_INVALID_ARGUMENT; }
+    }
+}
+
+pub func connectionGetTableTypes(connection: int, out: int, error: int): int {
+    return queryInternal(connection, out, "SELECT DISTINCT table_type FROM information_schema.tables ORDER BY "
+        + "table_type", error);
+}
+
+func textOr(address: int, other: string): string {
+    let text = if (address == 0) { "" } else { textAt(address) };
+    return if (text == "") { other } else { text };
+}
+
+## Writes the ArrowSchema of a table to `schema`.
+pub func connectionGetTableSchema(connection: int, catalog: int, dbSchema: int, table: int, schema: int, error: int):
+    int {
+    if (connection == 0) {
+        setError(error, "Connection is not set");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    let name = textOr(table, "");
+    if (name == "") {
+        setError(error, "AdbcConnectionGetTableSchema: must provide table_name");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    var query = "SELECT * FROM ";
+    let home = textOr(catalog, "");
+    if (home != "") {
+        query = query + writeOptionallyQuoted(home) + ".";
+    }
+    query = query + writeOptionallyQuoted(textOr(dbSchema, "main")) + "." + writeOptionallyQuoted(name) + " LIMIT 0;";
+    let stream = capiAllocateZeros(ARROW_STREAM_SIZE);
+    let status = queryInternal(connection, stream, query, error);
+    if (status == ADBC_STATUS_OK) {
+        callBack(load64(stream), stream, schema);
+        releaseStruct(stream, STREAM_RELEASE);
+    }
+    capiFree(stream);
+    return status;
+}
+
+# ---- statistics
+
+## The tables with a known size, in the order of their catalogs and schemas: `catalogEnds` and `schemaEnds` have, for
+## each of these, how many schemas and tables there are up to its end.
+class TableSizes {
+    pub var catalogs: list[string] = [];
+    pub var catalogEnds: list[int] = [];
+    pub var schemas: list[string] = [];
+    pub var schemaEnds: list[int] = [];
+    pub var tables: list[string] = [];
+    pub var sizes: list[int] = [];
+
+    pub func constructor() {}
+
+    pub safe func add(catalog: string, schema: string, table: string, size: int) {
+        let me = this;
+        let isNewCatalog = me.catalogs.length() == 0 or me.catalogs[me.catalogs.length() - 1] != catalog;
+        if (isNewCatalog) {
+            me.catalogs.push(catalog);
+            me.catalogEnds.push(me.schemas.length());
+        }
+        if (isNewCatalog or me.schemas[me.schemas.length() - 1] != schema) {
+            me.schemas.push(schema);
+            me.schemaEnds.push(me.tables.length());
+            me.catalogEnds[me.catalogEnds.length() - 1] = me.schemas.length();
+        }
+        me.tables.push(table);
+        me.sizes.push(size);
+        me.schemaEnds[me.schemaEnds.length() - 1] = me.tables.length();
+    }
+}
+
+## BuildGetStatisticsSchema
+func statisticsSchema(schema: int) {
+    initSchema(schema, "+s", "", 2);
+    initSchema(schemaChild(schema, 0), "u", "catalog_name");
+    initSchema(schemaChild(schema, 1), "+l", "catalog_db_schemas", 1, false);
+    let dbSchema = schemaChild(schemaChild(schema, 1), 0);
+    initSchema(dbSchema, "+s", "item", 2);
+    initSchema(schemaChild(dbSchema, 0), "u", "db_schema_name");
+    initSchema(schemaChild(dbSchema, 1), "+l", "db_schema_statistics", 1, false);
+    let statistics = schemaChild(schemaChild(dbSchema, 1), 0);
+    initSchema(statistics, "+s", "item", 5);
+    initSchema(schemaChild(statistics, 0), "u", "table_name", 0, false);
+    initSchema(schemaChild(statistics, 1), "u", "column_name");
+    initSchema(schemaChild(statistics, 2), "s", "statistic_key", 0, false);
+    let value = schemaChild(statistics, 3);
+    initSchema(value, "+ud:0,1,2,3", "statistic_value", 4, false);
+    initSchema(schemaChild(value, 0), "l", "int64");
+    initSchema(schemaChild(value, 1), "L", "uint64");
+    initSchema(schemaChild(value, 2), "g", "float64");
+    initSchema(schemaChild(value, 3), "z", "binary");
+    initSchema(schemaChild(statistics, 4), "b", "statistic_is_approximate", 0, false);
+}
+
+## A list for each end, whose lists go from the end before to this one. Gives the child.
+func initLists(array: int, ends: list[int], childBuffers: int, childChildren: int): int {
+    let count = ends.length();
+    initArray(array, count, 2, 1);
+    let offsets = addBuffer(array, 1, 4 * (count + 1));
+    var last = 0;
+    for (i in 0..count) {
+        last = ends[i];
+        store32(offsets + (i + 1) * 4, last);
+    }
+    let child = arrayChild(array, 0);
+    initArray(child, last, childBuffers, childChildren);
+    return child;
+}
+
+## BuildGetStatisticsArray
+func statisticsArray(array: int, sizes: TableSizes) {
+    let count = sizes.tables.length();
+    initArray(array, sizes.catalogs.length(), 1, 2);
+    let catalogs = sizes.catalogs;
+    fillTexts(arrayChild(array, 0), catalogs);
+    let catalogEnds = sizes.catalogEnds;
+    let dbSchema = initLists(arrayChild(array, 1), catalogEnds, 1, 2);
+    let schemas = sizes.schemas;
+    fillTexts(arrayChild(dbSchema, 0), schemas);
+    let schemaEnds = sizes.schemaEnds;
+    let statistics = initLists(arrayChild(dbSchema, 1), schemaEnds, 1, 5);
+    let tables = sizes.tables;
+    fillTexts(arrayChild(statistics, 0), tables);
+    fillNullTexts(arrayChild(statistics, 1), count);
+    let keys = arrayChild(statistics, 2);
+    initArray(keys, count, 2);
+    let keyData = addBuffer(keys, 1, 2 * count);
+    let value = arrayChild(statistics, 3);
+    initArray(value, count, 2, 4);
+    let typeIds = addBuffer(value, 0, count);
+    let offsets = addBuffer(value, 1, 4 * count);
+    initArray(arrayChild(value, 0), 0, 2);
+    initArray(arrayChild(value, 1), 0, 2);
+    initArray(arrayChild(value, 2), count, 2);
+    let numbers = addBuffer(arrayChild(value, 2), 1, 8 * count);
+    initArray(arrayChild(value, 3), 0, 3);
+    addBuffer(arrayChild(value, 3), 1, 4);
+    for (i in 0..count) {
+        store16(keyData + i * 2, ADBC_STATISTIC_ROW_COUNT_KEY);
+        # float64_value
+        store8(typeIds + i, 2);
+        store32(offsets + i * 4, i);
+        storeDouble(numbers + i * 8, sizes.sizes[i] as float);
+    }
+    let approximate = arrayChild(statistics, 4);
+    initArray(approximate, count, 2);
+    fillMemory(addBuffer(approximate, 1, (count + 7) / 8), 255, (count + 7) / 8);
+}
+
+func checkOutput(connection: int, out: int, error: int): int {
+    if (connection == 0 or load64(connection) == 0) {
+        setError(error, "Connection is invalid");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    if (out == 0) {
+        setError(error, "Output parameter was not provided");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    return ADBC_STATUS_OK;
+}
+
+## The number of rows of each table is all that is told; it is always marked as an estimate.
+pub func connectionGetStatistics(connection: int, catalog: int, schema: int, table: int, approximate: int, out: int,
+    error: int): int {
+    let status = checkOutput(connection, out, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    let own = adbcConnectionAt(load64(connection));
+    if (own.connection() == 0) {
+        setError(error, "Connection is not initialized");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    own.materializeStreams();
+    let query = filled(TABLE_SIZES, [filterOf(catalog), filterOf(schema), filterOf(table)]);
+    let result = connectionAt(own.connection()).query(query);
+    if (result.hasError()) {
+        setError(error, result.errorMessage());
+        return ADBC_STATUS_INTERNAL;
+    }
+    let sizes = TableSizes();
+    while (addSizes(result, sizes)) {}
+    let batch = ManualBatch();
+    statisticsSchema(batch.schema);
+    statisticsArray(batch.array, sizes);
+    return batch.give(out, error);
+}
+
+## Adds the tables of the next chunk; false when there is none.
+func addSizes(result: QueryResult, sizes: TableSizes): bool {
+    match (result.fetch()) {
+        Some(chunk) => {
+            for (row in 0..chunk.count) {
+                let size = chunk.getValue(3, row);
+                if (not size.isNull and size.number >= 0) {
+                    sizes.add(chunk.getValue(0, row).text, chunk.getValue(1, row).text, chunk.getValue(2, row).text,
+                        size.number);
+                }
+            }
+            return chunk.count > 0;
+        }
+        None => { return false; }
+    }
+}
+
+## Statistics of the driver itself, beside those of ADBC: there are none.
+pub func connectionGetStatisticNames(connection: int, out: int, error: int): int {
+    let status = checkOutput(connection, out, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    let batch = ManualBatch();
+    initSchema(batch.schema, "+s", "", 2);
+    initSchema(schemaChild(batch.schema, 0), "u", "statistic_name", 0, false);
+    initSchema(schemaChild(batch.schema, 1), "s", "statistic_key", 0, false);
+    initArray(batch.array, 0, 1, 2);
+    let names: list[string] = [];
+    fillTexts(arrayChild(batch.array, 0), names);
+    initArray(arrayChild(batch.array, 1), 0, 2);
+    return batch.give(out, error);
+}

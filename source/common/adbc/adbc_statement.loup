@@ -1,0 +1,885 @@
+@mode(host.dual)
+
+# Statements of the ADBC driver: queries, prepared statements with bound values, and filling tables.
+# Upstream: StatementNew … StatementSetOptionDouble, Ingest and QueryInternal of src/common/adbc/adbc.cpp; the
+# wrappers for appenders and chunks of src/include/duckdb/common/adbc/adbc.hpp are try/finally here.
+#
+# AdbcStatement is { void *private_data, private_driver }. Every function gives an AdbcStatusCode.
+
+from common.adbc.adbc_error import (ADBC_STATUS_ALREADY_EXISTS, ADBC_STATUS_CANCELLED, ADBC_STATUS_INTERNAL,
+    ADBC_STATUS_INVALID_ARGUMENT, ADBC_STATUS_INVALID_STATE, ADBC_STATUS_NOT_FOUND, ADBC_STATUS_NOT_IMPLEMENTED,
+    ADBC_STATUS_OK, appendErrorDetails, checkResult, setError, setErrorText, takeErrorData);
+from common.adbc.adbc_stream import (adbcConnectionAt, AdbcStream, giveStream, isInterruptError);
+from common.adbc.nanoarrow.single_batch_array_stream import (batchToArrayStream);
+from common.adbc.options import (ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_APPEND,
+    ADBC_INGEST_OPTION_MODE_CREATE, ADBC_INGEST_OPTION_MODE_CREATE_APPEND, ADBC_INGEST_OPTION_MODE_REPLACE,
+    ADBC_INGEST_OPTION_TARGET_CATALOG, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA, ADBC_INGEST_OPTION_TARGET_TABLE,
+    ADBC_INGEST_OPTION_TEMPORARY, ADBC_OPTION_VALUE_DISABLED, ADBC_OPTION_VALUE_ENABLED, enabledText, giveOption,
+    optionNotFound);
+from common.string_util import (characterIsSpace);
+from common.types.data_chunk import (DataChunk);
+from function.table.arrow.arrow_type_info import (ArrowTableSchema);
+from main.capi.appender_c import (duckdb_append_data_chunk, duckdb_appender_create_ext, duckdb_appender_destroy,
+    duckdb_appender_error_data);
+from main.capi.arrow_c import (arrowTypesAt, duckdb_connection_get_arrow_options, duckdb_data_chunk_from_arrow,
+    duckdb_destroy_arrow, duckdb_execute_prepared_arrow, duckdb_query_arrow_error, duckdb_schema_from_arrow,
+    duckdb_to_arrow_schema);
+from main.capi.arrow_structs import (ARRAY_RELEASE, ARROW_ARRAY_SIZE, ARROW_SCHEMA_SIZE, ARROW_STREAM_SIZE,
+    releaseStruct, SCHEMA_RELEASE, STREAM_GET_NEXT, STREAM_RELEASE);
+from main.capi.callbacks import (callBack);
+from main.capi.capi_internal import (connectionAt);
+from main.capi.data_chunk_c import (chunkAt);
+from main.capi.duckdb_c import (duckdb_interrupt, duckdb_query);
+from main.capi.duckdb_value_c import (newValue);
+from main.capi.error_data_c import (duckdb_error_data_error_type, duckdb_error_data_message);
+from main.capi.handles import (capiAllocateZeros, capiFree, CapiObject, closeHandle, destroyHandleAt, DUCKDB_ERROR,
+    DUCKDB_SUCCESS, newCText, newHandle, objectAt, textAt);
+from main.capi.helper_c import (DUCKDB_TYPE_SQLNULL);
+from main.capi.logical_types_c import (duckdb_create_logical_type);
+from main.capi.prepared_c import (duckdb_bind_value, duckdb_clear_bindings, duckdb_destroy_extracted,
+    duckdb_destroy_prepare, duckdb_execute_prepared_streaming, duckdb_extract_statements,
+    duckdb_extract_statements_error, duckdb_prepare_error, duckdb_prepare_extracted_statement,
+    duckdb_prepared_statement_column_count, duckdb_prepared_statement_column_logical_type,
+    duckdb_prepared_statement_column_name, preparedAt);
+from main.capi.result_c import (duckdb_destroy_result, duckdb_result_error, duckdb_result_error_type,
+    duckdb_rows_changed);
+from os.memory import (copyMemory, load64, load8, store64);
+from parser.keyword_helper import (writeOptionallyQuoted);
+
+const RESULT_SIZE: int = 48;
+const STATEMENT_SIZE: int = 16;
+
+# IngestionMode
+const INGESTION_MODE_CREATE: int = 0;
+const INGESTION_MODE_APPEND: int = 1;
+const INGESTION_MODE_REPLACE: int = 2;
+const INGESTION_MODE_CREATE_APPEND: int = 3;
+
+## By their numbers
+const INGESTION_MODES: list[string] = [ADBC_INGEST_OPTION_MODE_CREATE, ADBC_INGEST_OPTION_MODE_APPEND,
+    ADBC_INGEST_OPTION_MODE_REPLACE, ADBC_INGEST_OPTION_MODE_CREATE_APPEND];
+
+## DuckDBAdbcStatementWrapper
+class AdbcStatement : CapiObject {
+    ## The handle of the AdbcConnection
+    pub let owner: int;
+    ## The duckdb_connection
+    pub let connection: int;
+    ## The variable of the duckdb_prepared_statement
+    pub let prepared: int;
+    ## The ArrowArrayStream with the bound values or the rows for a table; it is empty when its release is 0.
+    pub let stream: int;
+    pub var tableName: string? = None;
+    pub var catalog: string? = None;
+    pub var schema: string? = None;
+    pub var ingestionMode: int = INGESTION_MODE_CREATE;
+    pub var isTemporary: bool = false;
+
+    pub func constructor(owner: int) {
+        super();
+        this.owner = owner;
+        this.connection = adbcConnectionAt(owner).connection();
+        this.prepared = capiAllocateZeros(8);
+        this.stream = capiAllocateZeros(ARROW_STREAM_SIZE);
+    }
+
+    pub safe func setTableName(name: string) {
+        let me = this;
+        me.tableName = Some(name);
+    }
+
+    pub safe func setCatalog(name: string) {
+        let me = this;
+        me.catalog = Some(name);
+    }
+
+    pub safe func setSchema(name: string) {
+        let me = this;
+        me.schema = Some(name);
+    }
+
+    ## A temporary table has no catalog and no schema of its own.
+    pub safe func setTemporary(value: bool) {
+        let me = this;
+        me.isTemporary = value;
+        if (value) {
+            me.catalog = None;
+            me.schema = None;
+        }
+    }
+
+    pub safe func setIngestionMode(mode: int) {
+        let me = this;
+        me.ingestionMode = mode;
+    }
+
+    pub func hasStream(): bool { return load64(this.stream + STREAM_RELEASE) != 0; }
+
+    pub func releaseStream() {
+        releaseStruct(this.stream, STREAM_RELEASE);
+        store64(this.stream + STREAM_RELEASE, 0);
+    }
+
+    ## Reads the open results of the connection to their ends.
+    pub func materializeStreams() {
+        if (this.owner != 0) {
+            adbcConnectionAt(this.owner).materializeStreams();
+        }
+    }
+
+    pub override safe func released() {
+        duckdb_destroy_prepare(this.prepared);
+        capiFree(this.prepared);
+        this.releaseStream();
+        capiFree(this.stream);
+    }
+}
+
+func adbcStatementAt(handle: int): AdbcStatement {
+    let object = objectAt(handle);
+    let own: AdbcStatement = object as AdbcStatement;
+    return own;
+}
+
+## The checks that every function starts with: ADBC_STATUS_OK when there is a statement.
+func checkStatement(statement: int, error: int): int {
+    if (statement == 0) {
+        setError(error, "Missing statement object");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    if (load64(statement) == 0) {
+        setError(error, "Invalid statement object");
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    return ADBC_STATUS_OK;
+}
+
+func invalidArgument(error: int, message: string): int {
+    setError(error, message);
+    return ADBC_STATUS_INVALID_ARGUMENT;
+}
+
+pub func statementNew(connection: int, statement: int, error: int): int {
+    if (connection == 0) {
+        return invalidArgument(error, "Missing connection object");
+    }
+    if (load64(connection) == 0) {
+        return invalidArgument(error, "Invalid connection object");
+    }
+    if (statement == 0) {
+        return invalidArgument(error, "Missing statement object");
+    }
+    let own = AdbcStatement(load64(connection));
+    store64(statement, newHandle(own));
+    return ADBC_STATUS_OK;
+}
+
+pub func statementRelease(statement: int, error: int): int {
+    destroyHandleAt(statement);
+    return ADBC_STATUS_OK;
+}
+
+pub func statementCancel(statement: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    let own = adbcStatementAt(load64(statement));
+    if (own.connection == 0) {
+        return invalidArgument(error, "Invalid statement object");
+    }
+    duckdb_interrupt(own.connection);
+    return ADBC_STATUS_OK;
+}
+
+# ---- schemas
+
+## Writes the schema of columns to the ArrowSchema at `out`. Destroys the types.
+func giveColumns(connection: int, types: int, names: int, count: int, out: int, error: int): int {
+    let options = capiAllocateZeros(8);
+    duckdb_connection_get_arrow_options(connection, options);
+    let failure = duckdb_to_arrow_schema(load64(options), types, names, count, out);
+    for (i in 0..count) {
+        closeHandle(load64(types + i * 8));
+        capiFree(load64(names + i * 8));
+    }
+    capiFree(types);
+    capiFree(names);
+    destroyHandleAt(options);
+    capiFree(options);
+    if (failure != 0) {
+        takeErrorData(error, failure);
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    }
+    return ADBC_STATUS_OK;
+}
+
+pub func statementExecuteSchema(statement: int, schema: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (schema == 0) {
+        return invalidArgument(error, "Missing schema object");
+    }
+    let own = adbcStatementAt(load64(statement));
+    let prepared = load64(own.prepared);
+    if (prepared == 0) {
+        setError(error, "Must call StatementSetSqlQuery before StatementExecuteSchema");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    own.materializeStreams();
+    let count = duckdb_prepared_statement_column_count(prepared);
+    let types = capiAllocateZeros(count * 8);
+    let names = capiAllocateZeros(count * 8);
+    for (i in 0..count) {
+        store64(types + i * 8, duckdb_prepared_statement_column_logical_type(prepared, i));
+        let name = duckdb_prepared_statement_column_name(prepared, i);
+        store64(names + i * 8, if (name == 0) { newCText("") } else { name });
+    }
+    return giveColumns(own.connection, types, names, count, schema, error);
+}
+
+## The parameters: their names are their numbers from 0, their types are not known.
+pub func statementGetParameterSchema(statement: int, schema: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (schema == 0) {
+        return invalidArgument(error, "Missing schema object");
+    }
+    let own = adbcStatementAt(load64(statement));
+    let prepared = load64(own.prepared);
+    if (prepared == 0 or preparedAt(prepared).statement.hasError()) {
+        return invalidArgument(error, "Invalid prepared statement wrapper");
+    }
+    let count = preparedAt(prepared).statement.properties().parameterCount;
+    let types = capiAllocateZeros(count * 8);
+    let names = capiAllocateZeros(count * 8);
+    for (i in 0..count) {
+        store64(types + i * 8, duckdb_create_logical_type(DUCKDB_TYPE_SQLNULL));
+        store64(names + i * 8, newCText(i.to_string()));
+    }
+    return giveColumns(own.connection, types, names, count, schema, error);
+}
+
+# ---- filling a table
+
+## BuildCreateTableSQL
+func createTableSql(catalog: string, schema: string, table: string, columns: ArrowTableSchema, mode: int,
+    isTemporary: bool): string {
+    var sql = if (mode == INGESTION_MODE_REPLACE) { "CREATE OR REPLACE " } else { "CREATE " };
+    if (isTemporary) {
+        sql = sql + "TEMP ";
+    }
+    sql = sql + "TABLE ";
+    if (mode == INGESTION_MODE_CREATE_APPEND) {
+        sql = sql + "IF NOT EXISTS ";
+    }
+    if (not isTemporary) {
+        sql = sql + writeOptionallyQuoted(catalog) + "." + writeOptionallyQuoted(schema) + ".";
+    }
+    sql = sql + writeOptionallyQuoted(table) + " (";
+    for (i in 0..columns.types.length()) {
+        if (i > 0) {
+            sql = sql + ", ";
+        }
+        let columnType = columns.types[i];
+        sql = sql + writeOptionallyQuoted(columns.names[i]) + " " + columnType.asString();
+    }
+    return sql + ");";
+}
+
+## Makes the table that the rows go to, unless the mode is to append.
+func createTable(own: AdbcStatement, catalog: string, schema: string, table: string, columns: ArrowTableSchema,
+    error: int): int {
+    if (own.ingestionMode == INGESTION_MODE_APPEND) {
+        return ADBC_STATUS_OK;
+    }
+    let sql = newCText(createTableSql(catalog, schema, table, columns, own.ingestionMode, own.isTemporary));
+    let result = capiAllocateZeros(RESULT_SIZE);
+    var status = ADBC_STATUS_OK;
+    if (duckdb_query(own.connection, sql, result) == DUCKDB_ERROR) {
+        let message = duckdb_result_error(result);
+        setErrorText(error, message);
+        appendErrorDetails(error, duckdb_result_error_type(result));
+        if (isInterruptError(message)) {
+            status = ADBC_STATUS_CANCELLED;
+        } else if (own.ingestionMode == INGESTION_MODE_CREATE and message != 0
+            and textAt(message).contains("already exists")) {
+            status = ADBC_STATUS_ALREADY_EXISTS;
+        } else {
+            status = ADBC_STATUS_INTERNAL;
+        }
+    }
+    duckdb_destroy_result(result);
+    capiFree(result);
+    capiFree(sql);
+    return status;
+}
+
+func missingTable(table: string): string { return "Table \"" + table + "\" does not exist"; }
+
+func setIngestError(error: int, table: string, message: string) {
+    setError(error, if (message == "" or message.contains("could not be found")) { missingTable(table) } else {
+        message });
+}
+
+func messageOf(errorData: int): string {
+    let message = duckdb_error_data_message(errorData);
+    return if (message == 0) { "" } else { textAt(message) };
+}
+
+## Takes the error of the appender.
+func appenderError(appender: int, table: string, error: int): int {
+    let failure = duckdb_appender_error_data(appender);
+    setIngestError(error, table, messageOf(failure));
+    let isInterrupt = isInterruptError(duckdb_error_data_message(failure));
+    appendErrorDetails(error, duckdb_error_data_error_type(failure));
+    closeHandle(failure);
+    return if (isInterrupt) { ADBC_STATUS_CANCELLED } else { ADBC_STATUS_INTERNAL };
+}
+
+## Appends all arrays of the stream. `array` is room for one.
+func appendRows(own: AdbcStatement, types: int, appender: int, array: int, table: string, rowsAffected: int,
+    error: int): int {
+    let chunkVariable = capiAllocateZeros(8);
+    var affected = 0;
+    var status = ADBC_STATUS_OK;
+    nextArray(own.stream, array);
+    while (status == ADBC_STATUS_OK and load64(array + ARRAY_RELEASE) != 0) {
+        let failure = duckdb_data_chunk_from_arrow(own.connection, array, types, chunkVariable);
+        if (failure != 0) {
+            takeErrorData(error, failure);
+        }
+        let chunk = load64(chunkVariable);
+        if (chunk != 0) {
+            affected = affected + chunkAt(chunk).count;
+        }
+        if (duckdb_append_data_chunk(appender, chunk) != DUCKDB_SUCCESS) {
+            status = appenderError(appender, table, error);
+        } else {
+            nextArray(own.stream, array);
+        }
+        destroyHandleAt(chunkVariable);
+    }
+    capiFree(chunkVariable);
+    if (status == ADBC_STATUS_OK and rowsAffected != 0) {
+        store64(rowsAffected, affected);
+    }
+    return status;
+}
+
+## Releases the array at `array` and gets the next one of the stream.
+func nextArray(stream: int, array: int) {
+    releaseStruct(array, ARRAY_RELEASE);
+    store64(array + ARRAY_RELEASE, 0);
+    callBack(load64(stream + STREAM_GET_NEXT), stream, array);
+}
+
+func currentCatalog(connection: int): string {
+    let result = connectionAt(connection).query("SELECT current_catalog()");
+    if (result.hasError()) {
+        return "memory";
+    }
+    match (result.fetch()) {
+        Some(chunk) => {
+            let value = chunk.getValue(0, 0);
+            return if (value.isNull or value.text == "") { "memory" } else { value.text };
+        }
+        None => { return "memory"; }
+    }
+}
+
+## Ingest, of a statement with a stream and a table name
+func ingest(own: AdbcStatement, table: string, rowsAffected: int, error: int): int {
+    if (own.connection == 0) {
+        return invalidArgument(error, "Missing connection object");
+    }
+    if (own.isTemporary and own.schema != None) {
+        setError(error, "Temporary option is not supported with schema");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    if (own.isTemporary and own.catalog != None) {
+        setError(error, "Temporary option is not supported with catalog");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    var schema = match (own.schema) { Some(name) => { name } None => { "main" } };
+    var catalog = "temp";
+    if (not own.isTemporary) {
+        catalog = match (own.catalog) { Some(name) => { name } None => { currentCatalog(own.connection) } };
+    }
+    let types = capiAllocateZeros(8);
+    let schemaStruct = capiAllocateZeros(ARROW_SCHEMA_SIZE);
+    let array = capiAllocateZeros(ARROW_ARRAY_SIZE);
+    let appender = capiAllocateZeros(8);
+    try {
+        callBack(load64(own.stream), own.stream, schemaStruct);
+        let failure = duckdb_schema_from_arrow(own.connection, schemaStruct, types);
+        if (failure != 0) {
+            takeErrorData(error, failure);
+            return ADBC_STATUS_INTERNAL;
+        }
+        let status = createTable(own, catalog, schema, table, arrowTypesAt(load64(types)).table, error);
+        if (status != ADBC_STATUS_OK) {
+            return status;
+        }
+        if (not openTable(own, catalog, schema, table, appender, error)) {
+            return ADBC_STATUS_INTERNAL;
+        }
+        return appendRows(own, load64(types), load64(appender), array, table, rowsAffected, error);
+    } finally {
+        releaseStruct(array, ARRAY_RELEASE);
+        # writes the rows that are left; upstream drops an error of this, too
+        duckdb_appender_destroy(appender);
+        capiFree(appender);
+        releaseStruct(schemaStruct, SCHEMA_RELEASE);
+        destroyHandleAt(types);
+        capiFree(types);
+        capiFree(schemaStruct);
+        capiFree(array);
+    }
+}
+
+## AppenderWrapper: puts the appender of the table into the variable `out`.
+func openTable(own: AdbcStatement, catalog: string, schema: string, table: string, out: int, error: int): bool {
+    let catalogText = newCText(catalog);
+    # the schema of a temporary table is left open
+    let schemaText = if (own.isTemporary) { 0 } else { newCText(schema) };
+    let tableText = newCText(table);
+    let state = duckdb_appender_create_ext(own.connection, catalogText, schemaText, tableText, out);
+    capiFree(catalogText);
+    capiFree(schemaText);
+    capiFree(tableText);
+    if (state == DUCKDB_SUCCESS) {
+        return true;
+    }
+    if (load64(out) == 0) {
+        setError(error, missingTable(table));
+        return false;
+    }
+    let failure = duckdb_appender_error_data(load64(out));
+    let message = messageOf(failure);
+    setIngestError(error, table, message);
+    if (message != "") {
+        appendErrorDetails(error, duckdb_error_data_error_type(failure));
+    }
+    closeHandle(failure);
+    return false;
+}
+
+# ---- running
+
+## Binds the one row of the chunk.
+func bindRow(prepared: int, chunk: DataChunk, error: int): int {
+    duckdb_clear_bindings(prepared);
+    for (column in 0..chunk.columnCount()) {
+        let value = newValue(chunk.getValue(column, 0));
+        let state = duckdb_bind_value(prepared, column + 1, value);
+        closeHandle(value);
+        if (state != DUCKDB_SUCCESS) {
+            setErrorText(error, duckdb_prepare_error(prepared));
+            return ADBC_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    return ADBC_STATUS_OK;
+}
+
+func checkRow(chunkHandle: int, parameters: int, error: int): int {
+    if (chunkHandle == 0 or chunkAt(chunkHandle).count == 0) {
+        return invalidArgument(error, "Please provide a non-empty chunk to be bound");
+    }
+    let chunk = chunkAt(chunkHandle);
+    if (chunk.count != 1) {
+        setError(error, "Binding multiple rows at once is not supported yet");
+        return ADBC_STATUS_NOT_IMPLEMENTED;
+    }
+    if (chunk.columnCount() > parameters) {
+        return invalidArgument(error, "Input data has more column than prepared statement has parameters");
+    }
+    return ADBC_STATUS_OK;
+}
+
+func runPrepared(prepared: int, result: int, error: int): int {
+    if (duckdb_execute_prepared_streaming(prepared, result) == DUCKDB_SUCCESS) {
+        return ADBC_STATUS_OK;
+    }
+    let message = duckdb_result_error(result);
+    setErrorText(error, message);
+    appendErrorDetails(error, duckdb_result_error_type(result));
+    return if (isInterruptError(message)) { ADBC_STATUS_CANCELLED } else { ADBC_STATUS_INVALID_ARGUMENT };
+}
+
+## Runs the statement for each array of the stream, which has one row of values. The last result stays.
+func runWithValues(own: AdbcStatement, prepared: int, parameters: int, result: int, error: int): int {
+    let types = capiAllocateZeros(8);
+    let schemaStruct = capiAllocateZeros(ARROW_SCHEMA_SIZE);
+    let array = capiAllocateZeros(ARROW_ARRAY_SIZE);
+    let chunkVariable = capiAllocateZeros(8);
+    try {
+        callBack(load64(own.stream), own.stream, schemaStruct);
+        let failure = duckdb_schema_from_arrow(own.connection, schemaStruct, types);
+        if (failure != 0) {
+            takeErrorData(error, failure);
+            return ADBC_STATUS_INVALID_ARGUMENT;
+        }
+        nextArray(own.stream, array);
+        while (load64(array + ARRAY_RELEASE) != 0) {
+            let refused = duckdb_data_chunk_from_arrow(own.connection, array, load64(types), chunkVariable);
+            if (refused != 0) {
+                takeErrorData(error, refused);
+                return ADBC_STATUS_INVALID_ARGUMENT;
+            }
+            var status = checkRow(load64(chunkVariable), parameters, error);
+            if (status == ADBC_STATUS_OK) {
+                status = bindRow(prepared, chunkAt(load64(chunkVariable)), error);
+            }
+            if (status == ADBC_STATUS_OK) {
+                duckdb_destroy_result(result);
+                status = runPrepared(prepared, result, error);
+            }
+            if (status != ADBC_STATUS_OK) {
+                return status;
+            }
+            destroyHandleAt(chunkVariable);
+            nextArray(own.stream, array);
+        }
+        return ADBC_STATUS_OK;
+    } finally {
+        destroyHandleAt(chunkVariable);
+        capiFree(chunkVariable);
+        releaseStruct(array, ARRAY_RELEASE);
+        releaseStruct(schemaStruct, SCHEMA_RELEASE);
+        destroyHandleAt(types);
+        capiFree(types);
+        capiFree(schemaStruct);
+        capiFree(array);
+    }
+}
+
+pub func statementExecuteQuery(statement: int, out: int, rowsAffected: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    let own = adbcStatementAt(load64(statement));
+    if (own.connection == 0) {
+        setError(error, "Invalid connection");
+        return ADBC_STATUS_INVALID_STATE;
+    }
+    own.materializeStreams();
+    if (rowsAffected != 0) {
+        store64(rowsAffected, 0);
+    }
+    if (own.hasStream()) {
+        match (own.tableName) {
+            Some(table) => { return ingest(own, table, rowsAffected, error); }
+            None => {}
+        }
+    }
+    let prepared = load64(own.prepared);
+    if (prepared == 0) {
+        if (out != 0) {
+            for (i in 0..ARROW_STREAM_SIZE / 8) {
+                store64(out + i * 8, 0);
+            }
+        }
+        return ADBC_STATUS_OK;
+    }
+    return runQuery(own, prepared, out, rowsAffected, error);
+}
+
+func runQuery(own: AdbcStatement, prepared: int, out: int, rowsAffected: int, error: int): int {
+    let answer = AdbcStream();
+    let statement = preparedAt(prepared).statement;
+    let parameters = if (statement.hasError()) { 0 } else { statement.properties().parameterCount };
+    let status = if (own.hasStream() and parameters > 0) {
+        runWithValues(own, prepared, parameters, answer.result, error)
+    } else {
+        runPrepared(prepared, answer.result, error)
+    };
+    if (status == ADBC_STATUS_OK) {
+        if (rowsAffected != 0) {
+            let changed = duckdb_rows_changed(answer.result);
+            store64(rowsAffected, if (changed > 0) { changed } else { -1 });
+        }
+        if (out != 0) {
+            giveStream(answer, own.owner, out);
+            return ADBC_STATUS_OK;
+        }
+    }
+    answer.released();
+    return status;
+}
+
+pub func statementPrepare(statement: int, error: int): int { return checkStatement(statement, error); }
+
+func isBlank(text: int): bool {
+    var at = text;
+    while (load8(at) != 0) {
+        if (not characterIsSpace(load8(at))) {
+            return false;
+        }
+        at = at + 1;
+    }
+    return true;
+}
+
+## Runs one of the statements before the last one.
+func runEarlierStatement(connection: int, statements: int, index: int, error: int): int {
+    let prepared = capiAllocateZeros(8);
+    let answer = capiAllocateZeros(8);
+    let state = duckdb_prepare_extracted_statement(connection, statements, index, prepared);
+    var status = checkResult(state, error, duckdb_prepare_error(load64(prepared)));
+    if (status == ADBC_STATUS_OK) {
+        if (duckdb_execute_prepared_arrow(load64(prepared), answer) != DUCKDB_SUCCESS) {
+            setErrorText(error, if (load64(answer) == 0) { 0 } else { duckdb_query_arrow_error(load64(answer)) });
+            status = ADBC_STATUS_INVALID_ARGUMENT;
+        }
+        duckdb_destroy_arrow(answer);
+    }
+    duckdb_destroy_prepare(prepared);
+    capiFree(prepared);
+    capiFree(answer);
+    return status;
+}
+
+## Runs all statements but the last one, and prepares that.
+pub func statementSetSqlQuery(statement: int, query: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (query == 0) {
+        return invalidArgument(error, "Missing query");
+    }
+    if (isBlank(query)) {
+        return invalidArgument(error, "No statements found");
+    }
+    let own = adbcStatementAt(load64(statement));
+    own.materializeStreams();
+    own.releaseStream();
+    duckdb_destroy_prepare(own.prepared);
+    let statements = capiAllocateZeros(8);
+    try {
+        let count = duckdb_extract_statements(own.connection, query, statements);
+        let failure = duckdb_extract_statements_error(load64(statements));
+        if (failure != 0) {
+            setErrorText(error, failure);
+            return ADBC_STATUS_INTERNAL;
+        }
+        if (count == 0) {
+            # only comments, for example
+            return ADBC_STATUS_OK;
+        }
+        for (i in 0..count - 1) {
+            let state = runEarlierStatement(own.connection, load64(statements), i, error);
+            if (state != ADBC_STATUS_OK) {
+                return state;
+            }
+        }
+        let state = duckdb_prepare_extracted_statement(own.connection, load64(statements), count - 1, own.prepared);
+        return checkResult(state, error, duckdb_prepare_error(load64(own.prepared)));
+    } finally {
+        duckdb_destroy_extracted(statements);
+        capiFree(statements);
+    }
+}
+
+pub func statementBind(statement: int, values: int, schema: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (values == 0) {
+        return invalidArgument(error, "Missing values object");
+    }
+    if (schema == 0) {
+        return invalidArgument(error, "Invalid schemas object");
+    }
+    let own = adbcStatementAt(load64(statement));
+    own.releaseStream();
+    return batchToArrayStream(values, schema, own.stream, error);
+}
+
+## Takes the stream.
+pub func statementBindStream(statement: int, values: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (values == 0) {
+        return invalidArgument(error, "Missing values object");
+    }
+    let own = adbcStatementAt(load64(statement));
+    own.releaseStream();
+    copyMemory(own.stream, values, ARROW_STREAM_SIZE);
+    store64(values + STREAM_RELEASE, 0);
+    return ADBC_STATUS_OK;
+}
+
+# ---- options
+
+func setTemporary(own: AdbcStatement, value: string, error: int): int {
+    if (value != ADBC_OPTION_VALUE_ENABLED and value != ADBC_OPTION_VALUE_DISABLED) {
+        return invalidArgument(error, "ADBC_INGEST_OPTION_TEMPORARY, can only be ADBC_OPTION_VALUE_ENABLED or "
+            + "ADBC_OPTION_VALUE_DISABLED");
+    }
+    own.setTemporary(value == ADBC_OPTION_VALUE_ENABLED);
+    return ADBC_STATUS_OK;
+}
+
+func setMode(own: AdbcStatement, value: string, error: int): int {
+    for (i in 0..INGESTION_MODES.length()) {
+        if (INGESTION_MODES[i] == value) {
+            own.setIngestionMode(i);
+            return ADBC_STATUS_OK;
+        }
+    }
+    return invalidArgument(error, "Invalid ingestion mode");
+}
+
+pub func statementSetOption(statement: int, key: int, value: int, error: int): int {
+    let status = checkStatement(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (key == 0) {
+        return invalidArgument(error, "Missing key object");
+    }
+    return setStatementOption(adbcStatementAt(load64(statement)), textAt(key), textAt(value), error);
+}
+
+func setStatementOption(own: AdbcStatement, key: string, value: string, error: int): int {
+    if (key == ADBC_INGEST_OPTION_TEMPORARY) {
+        return setTemporary(own, value, error);
+    }
+    if (key == ADBC_INGEST_OPTION_MODE) {
+        return setMode(own, value, error);
+    }
+    if (key == ADBC_INGEST_OPTION_TARGET_TABLE) {
+        own.setTableName(value);
+    } else if (key == ADBC_INGEST_OPTION_TARGET_DB_SCHEMA) {
+        own.setSchema(value);
+    } else if (key == ADBC_INGEST_OPTION_TARGET_CATALOG) {
+        own.setCatalog(value);
+    } else {
+        return invalidArgument(error, "Statement Set Option " + key + " is not yet accepted by DuckDB");
+    }
+    return ADBC_STATUS_OK;
+}
+
+func checkForOption(statement: int, error: int): int {
+    return if (statement == 0 or load64(statement) == 0) { invalidArgument(error, "Invalid statement object") } else {
+        ADBC_STATUS_OK };
+}
+
+func giveOptionIfSet(key: string, option: string?, value: int, length: int, error: int): int {
+    match (option) {
+        Some(text) => { return giveOption(text, value, length, error); }
+        None => {}
+    }
+    setError(error, "Option not set: " + key);
+    return ADBC_STATUS_NOT_FOUND;
+}
+
+pub func statementGetOption(statement: int, key: int, value: int, length: int, error: int): int {
+    let status = checkForOption(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (key == 0) {
+        return invalidArgument(error, "Missing key");
+    }
+    let own = adbcStatementAt(load64(statement));
+    let name = textAt(key);
+    if (name == ADBC_INGEST_OPTION_TARGET_TABLE) {
+        return giveOptionIfSet(name, own.tableName, value, length, error);
+    }
+    if (name == ADBC_INGEST_OPTION_TEMPORARY) {
+        return giveOption(enabledText(own.isTemporary), value, length, error);
+    }
+    if (name == ADBC_INGEST_OPTION_TARGET_DB_SCHEMA) {
+        return giveOptionIfSet(name, own.schema, value, length, error);
+    }
+    if (name == ADBC_INGEST_OPTION_TARGET_CATALOG) {
+        return giveOptionIfSet(name, own.catalog, value, length, error);
+    }
+    if (name == ADBC_INGEST_OPTION_MODE) {
+        return giveOption(INGESTION_MODES[own.ingestionMode], value, length, error);
+    }
+    return optionNotFound(error, key);
+}
+
+pub func statementGetOptionBytes(statement: int, key: int, value: int, length: int, error: int): int {
+    let status = checkForOption(statement, error);
+    return if (status != ADBC_STATUS_OK) { status } else { optionNotFound(error, key) };
+}
+
+pub func statementGetOptionDouble(statement: int, key: int, value: int, error: int): int {
+    return statementGetOptionBytes(statement, key, value, 0, error);
+}
+
+pub func statementGetOptionInt(statement: int, key: int, value: int, error: int): int {
+    let status = checkForOption(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        return status;
+    }
+    if (key == 0) {
+        return invalidArgument(error, "Missing key");
+    }
+    if (textAt(key) == ADBC_INGEST_OPTION_TEMPORARY) {
+        store64(value, if (adbcStatementAt(load64(statement)).isTemporary) { 1 } else { 0 });
+        return ADBC_STATUS_OK;
+    }
+    return optionNotFound(error, key);
+}
+
+pub func statementSetOptionBytes(statement: int, key: int, value: int, length: int, error: int): int {
+    setError(error, "SetOptionBytes is not supported for statement");
+    return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+
+pub func statementSetOptionInt(statement: int, key: int, value: int, error: int): int {
+    if (key == 0) {
+        return invalidArgument(error, "Missing key");
+    }
+    let isSwitch = textAt(key) == ADBC_INGEST_OPTION_TEMPORARY;
+    let text = newCText(if (isSwitch) { enabledText(value != 0) } else { value.to_string() });
+    let status = statementSetOption(statement, key, text, error);
+    capiFree(text);
+    return status;
+}
+
+pub func statementSetOptionDouble(statement: int, key: int, value: float, error: int): int {
+    setError(error, "SetOptionDouble is not supported for statement");
+    return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+
+pub func statementExecutePartitions(statement: int, schema: int, partitions: int, rowsAffected: int, error: int): int {
+    setError(error, "Execute Partitions are not supported in DuckDB");
+    return ADBC_STATUS_NOT_IMPLEMENTED;
+}
+
+# ---- queries of the driver itself
+
+## QueryInternal: writes the result of the query to the ArrowArrayStream at `out`.
+pub func queryInternal(connection: int, out: int, query: string, error: int): int {
+    let statement = capiAllocateZeros(STATEMENT_SIZE);
+    let text = newCText(query);
+    var status = statementNew(connection, statement, error);
+    if (status == ADBC_STATUS_OK) {
+        status = statementSetSqlQuery(statement, text, error);
+    }
+    if (status == ADBC_STATUS_OK) {
+        status = statementExecuteQuery(statement, out, 0, error);
+    }
+    statementRelease(statement, error);
+    if (status != ADBC_STATUS_OK) {
+        setError(error, "unable to initialize statement");
+    }
+    capiFree(text);
+    capiFree(statement);
+    return status;
+}
