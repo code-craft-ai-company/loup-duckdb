@@ -1328,3 +1328,19 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   the interpreter's lane that stand in module globals; one that the table does not know fails.
 - E34.3 depends on one question to the authors of the runtime's Helios seam: whether a thread start of a hosted program
   sets the globals to zero (ask H8). E34.4 and everything after it wait for that seam and for programs of our size.
+
+## 2026-12-28: short lists, another race, extension operators (E15.19, E24.31, E35.4, E35.19) (cloud session)
+
+- **E15.19:** two connections that alter the same table at the same time could crash with four threads: both wrote the
+  table's compression types, and an assignment to a counted field frees the old value without a lock. They are written
+  once now. The test that crashed within ten runs went through 120.
+- **E35.4:** with that build (one crash aside) `force_storage_restart`, `wal_verification`, `block_verification` and four
+  threads fail in no file of `test/sql` that does not fail for a known reason (one thread instead of several, the
+  address space of this machine).
+- **E35.19:** TPC-DS at scale factor 1 takes 1.26 times the reference's time (one thread); the slowest query by ratio is
+  40 with 2.1. FSST decodes blocks of texts at once, `mode` and `histogram` count values that come again without a
+  lookup, JSON is made column by column, and `UNNEST`, lambdas and list aggregates find the elements of many short lists
+  in one loop.
+- An extension can bring operators along: `LogicalExtensionOperator` and `OperatorExtension.readOperator`
+  (`tests/unit/main/extension_test.lpscr`, not yet run natively).
+- **E35.5:** `LOUP_DUCKDB_PROFILE=vector_size_512` builds with vectors of 512 rows (`tools/profiles`); not yet built.
