@@ -1343,4 +1343,23 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   in one loop.
 - An extension can bring operators along: `LogicalExtensionOperator` and `OperatorExtension.readOperator`
   (`tests/unit/main/extension_test.lpscr`, not yet run natively).
-- **E35.5:** `LOUP_DUCKDB_PROFILE=vector_size_512` builds with vectors of 512 rows (`tools/profiles`); not yet built.
+- **E35.5:** `LOUP_DUCKDB_PROFILE=vector_size_512` builds with vectors of 512 rows (`tools/profiles`); built and run, see below.
+
+## 2026-12-28: vectors of 512 rows, long runs of connections, small queries (E15.19, E24.39, E35.5, E35.24) (cloud session)
+
+- **E35.5:** the runner built with `LOUP_DUCKDB_PROFILE=vector_size_512` goes through the 3,413 `.test` files of
+  `test/sql` under upstream's `vector_size_512.json`: 3,299 pass, 100 are skipped, and the 14 that fail are those that
+  fail with 2,048 rows too. The `.test_slow` files are still to be run.
+- **E15.19:** ten runs with four threads of the 104 files with concurrent loops: no crash and no failure; one file ran
+  out of its time once, beside a build. A run of each with a runner that traps a block freed twice is under way.
+- **E24.39:** new rounds in `tests/harness/memory_leaks.loup`: connections (every second one closed within a
+  transaction), prepared statements, results left in the middle, interrupted queries, a database opened again from the
+  instance cache. 100,000 rounds of the first two and of the interrupted queries end with the memory of the 20,000th.
+  Two leaks came out: a result left in the middle kept its query (a task that waits for room in the result and the
+  query held each other), and each checkpoint of a table kept 80 bytes. Both are fixed and have to be seen in a build.
+- **E35.24:** the runner takes `--rounds N FILE` and runs the listed test files one after the other in one process, with
+  the memory after each. Not yet run.
+- **E24.38:** `tools/benchmark` has upstream's benchmarks that are C++ programs too; that program is not yet built.
+- **E35.19:** a query of one small table took 1.5 times the reference's time, most of it before the first row: the
+  optimizer made its patterns, the parser copied the marks of its grammar and the client its properties for each query.
+  They are made once now. Windows, JSON arrays of numbers and lists got faster loops. To be measured with the next build.
