@@ -138,3 +138,34 @@ same form is clean, so we have no small case. What finds it: every result of `__
 - `objectOf(handle).field.method()` with a method that returns a text, a list or an object: what `objectOf` returned
   stays. The same for `if (c) { objectOf(handle).field } else { … }`.
 - A text bound in a `try` block, or made in the arguments of a call there, when the call throws.
+
+## Two forms with a small program (main f17bc6479, 2026-12-28)
+
+`LOUP_ARC_LIVE=1` after 300 calls; without the calls it is `total=0 vobj=0 val=4 str=5`.
+
+```loup
+class Holder { pub var name: string = ""; pub func constructor() {} }
+struct Place { name: string; at: int; }
+
+safe func byIf(asked: Holder, i: int) {         # val=303 str=304: the old text of the field stays each time
+    let held = asked;
+    let text = "a" + i.to_string();
+    held.name = if (i % 2 == 0) { text } else { "b" + i.to_string() };
+}
+safe func byLet(asked: Holder, i: int) {        # nothing stays
+    let held = asked;
+    let text = "a" + i.to_string();
+    let next: string = if (i % 2 == 0) { text } else { "b" + i.to_string() };
+    held.name = next;
+}
+func find(i: int): tuple[Place?, string] {      # vobj=200 val=204 str=205: each struct stays, with its text
+    if (i % 3 == 0) { return (None, "none " + i.to_string()); }
+    return (Some(Place(name = "c" + i.to_string(), at = i)), "");
+}
+func use(i: int): int {
+    let (found, error) = find(i);
+    return match (found) { Some(place) => { place.name.byteLength() } None => { error.byteLength() } };
+}
+```
+
+With a class in place of the struct `Place` nothing stays.

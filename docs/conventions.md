@@ -139,6 +139,10 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - `out = this.f(…)` for a `var` that holds an object keeps the old object: `let next: T = this.f(…); out = next;`,
     and the same for the first value of such a `var`;
   - a list literal of variables, or an `if` expression, written directly as an argument: bind it to a `let` first;
+  - `o.field = if (c) { a } else { b };` for a string, list or object keeps the old value of the field: bind the `if`
+    to a typed `let` first;
+  - a function that returns `tuple[T?, X]` with a struct `T` keeps that (and its strings): return `T?`, and
+    give the rest by another function or an `edits` parameter (found in the dot commands of the shell);
   - a call's list or string written directly as an argument, or a `for` directly over it: bind it first;
   - a method inherited from another file that returns a list: use a function (`listItems`, `expressionsOf`), also as
     a wrapper around the method;
