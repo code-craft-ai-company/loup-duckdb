@@ -42,10 +42,15 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.wide_loops`: + - * of numbers of 128 bits, and DECIMALs scaled up to 128 bits. Each gives how many rows it has
   done, so that the caller finds the one that overflows and raises its error;
 - `os.moment_loops`: means, variances, covariances, products and sums of DOUBLE values, rounded in upstream's order;
+- `os.key_loops`, `os.digest_loops`: comparing and moving sort keys, and the blocks of MD5 and SHA;
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes,
   terminals and the standard streams;
+- `os.pseudo_terminal` (host only): a program on a terminal of its own, for the tests of the shell (E25.18);
+- `os.callbacks` (host only): calls a function by its address, for the C API;
 - `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread
   (docs/design/threads.md).
+
+Which of these Helios has today, and what stands in for the rest, is the table of docs/design/helios.md.
 
 Clocks come from the runtime's `system.time`, the environment from the prelude's `env`: both work on every lane.
 

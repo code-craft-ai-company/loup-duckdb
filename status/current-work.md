@@ -1314,3 +1314,15 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   hashes of the eight tables that were compared are equal. Scale factor 10 is still to be measured.
 - 50 rounds of both at scale factor 0.1 with `overwrite=true`, and of the functions for queries and answers, leave no
   object behind. In a database in memory `dbgen` with `overwrite=true` keeps growing, by the same amount as upstream's.
+
+## 2026-12-28: what Helios offers and lacks, module globals (E34.1, E34.2, drafts for E34.5) (cloud session)
+
+- `docs/design/helios.md`: every service of `os.*` against the helios repository of today, what a program has to be
+  granted, and what stands in for the rest. Size and memory stop a first program (an image may have 160 KiB, ours has
+  38.7 MB; a heap 576 KiB), then files past 1 MiB; a rename does not replace a file; AVX registers are not kept.
+- `docs/helios-asks.md`: twelve asks as drafts, H1 to H12. **The lead files them** (GitHub issues of helios, label
+  `Loup Ask`), some join asks of loup-sqlite and of Loup's web server.
+- `tools/lint/thread_globals.loup`, step `lint` of `tools/ci.loup`: the 5 caches, 11 pieces of state and 6 variables of
+  the interpreter's lane that stand in module globals; one that the table does not know fails.
+- E34.3 depends on one question to the authors of the runtime's Helios seam: whether a thread start of a hosted program
+  sets the globals to zero (ask H8). E34.4 and everything after it wait for that seam and for programs of our size.
