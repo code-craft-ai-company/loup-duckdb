@@ -76,7 +76,7 @@ itself), `env(name)`, the `io.fs` calls and `/usr/bin/timeout` as a wrapper all 
   reference build from its own copy of the source tree (`$LOUP_DUCKDB_SCRATCH/reference/src-deterministic`, never
   `third_party/`), and the result is stored as data. A replay backend (`tests/harness/backend/reference.loup`) serves
   those outcomes to the runner. The numeric comparison, which needs the engine's casts, is approximated there in
-  Loup (integers and decimals exactly, FLOAT and DOUBLE under ApproxEqual); the Loup engine does it exactly. Files with concurrent loops cannot be replayed: their threads
+  Loup (integers and decimals exactly, FLOAT and DOUBLE under ApproxEqual); the Loup engine does it exactly. Files with concurrent loops cannot be replayed (the Loup engine runs them, each iteration in a thread): their threads
   print interleaved (a header, then another thread's header, then a result), so a result cannot be tied to its
   command. They are checked on the Loup engine only.
 
