@@ -10,6 +10,9 @@
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
 | `compat/bwc/` | plans that older releases of DuckDB wrote, run here | `loup run tests/compat/bwc/bwc.loup -- --recorded DIR --version vX.Y.Z` |
 | `shell/` | upstream's 392 tests of the shell, recorded with the reference (E25.22) | `loup run tests/shell/run.loup -- --work NEWDIR` |
+| `shell/terminal/` | the line editor on a pseudo-terminal: 33 sessions recorded with the reference (E25.18) | `cd tests/shell/terminal; loup build --runtime libos -o ../../../build/terminal`, then `build/terminal --ours build/duckdb --work NEWDIR` |
+| `compat/perf/shell.loup` | how long the shell takes to start, to draw, to export and to import (E25.20) | `loup run tests/compat/perf/shell.loup -- --reference PROGRAM` |
+| `leak/shell_session.txt` | the statements of a long session of the shell, which must leave nothing behind (E25.21) | `loup run tools/leakcheck/shell_session.loup` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
 | `harness/memory_leaks.loup` | upstream's memory leak tests | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
 
