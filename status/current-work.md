@@ -1238,4 +1238,15 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   were kept without the lock that upstream has (`vector_hash.loup`). They are left there under a lock now.
 - All TPC-H queries 10 times and all TPC-DS queries 8 times with four threads give what one thread gives, but for
   TPC-DS 39 (sums of DOUBLE in another order).
+- **`ATTACH OR REPLACE` from several connections** (`concurrent_attach_or_replace`, 5 of 40 runs): the old database was
+  detached before the new one had its name, so another connection could find none. Both happen in one step now
+  (`DatabaseInstance.replaceDatabase`).
+- **All locks of upstream were compared with ours.** Two more were missing: the statistics of GeoParquet columns, and
+  the append lock of the old table in `ALTER ... TYPE` (upstream locks the new table there, which nobody else has).
+- Inserting into a table with a PRIMARY KEY took five times as long as in upstream, most of it for finding the buffer of
+  a node: an allocator of an ART has a table of the addresses now (`fixed_size_allocator.loup`).
+- **JSON** (600,000 rows of lineitem): writing took 4.2 times and reading 3.4 to 5.3 times as long as upstream. The end
+  of a text, of a line and of what needs no escape are found 16 bytes at a time (`os.string_loops`), numbers and keys
+  are written without texts of Loup, and `ColumnNames` keeps which name was last at a place of the objects. The three
+  points above and this one are to be measured with the next build.
 
