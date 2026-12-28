@@ -1222,3 +1222,20 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - Design notes for casts, the ART, connections and transactions (E18.8, E17.1, E24.1, E24.2, E15.1). Whether a cast
   should keep the function that its binding chose was measured for numbers: it would not pay.
 - Readers of files can leave out deleted rows (`DeleteFilter`), which the formats of data lakes need.
+
+## 2026-12-28: races with four threads (E15.19) (cloud session)
+
+- Child c42 (before the loops of the last part): all 57 files of tests/regress and all of test/sql but the 14 known ones;
+  `force_storage_restart` and `wal_verification` show nothing but the two accepted files besides those. Of the 104 files
+  with concurrent loops, run with `threads=4`, 99 passed, 2 were skipped and 3 were open. Two of these were races:
+- **A log that could not be replayed** ("Conflict on tuple deletion!", `concurrent_checkpoint_deletes_insert`, about 1
+  run in 100 to 300). A concurrent checkpoint makes fewer version ids of what every transaction sees. Upstream takes the
+  lowest start of the active transactions for that, which can be later than the checkpoint: a row deleted after the
+  checkpoint then counts as deleted for all, is written to the file, and is in the log of the next checkpoint as well.
+  Ours takes the checkpoint if that is earlier (`collection_checkpoint.loup`). Upstream has the same code, so it can
+  probably happen there too; 25 runs did not show it.
+- **A crash in GROUP BY after a perfect hash join** (`tpch_concurrent_operations`, TPC-H 16): the hashes of a dictionary
+  were kept without the lock that upstream has (`vector_hash.loup`). They are left there under a lock now.
+- All TPC-H queries 10 times and all TPC-DS queries 8 times with four threads give what one thread gives, but for
+  TPC-DS 39 (sums of DOUBLE in another order).
+
