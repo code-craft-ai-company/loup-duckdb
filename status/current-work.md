@@ -1199,3 +1199,19 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   keys of a text (`LogicalType.isPlainText`). `EXPLAIN` of several statements at once names them.
 - Large blocks that are free are kept for the next one of their size (`platform/allocator.loup`), filters over NULLs and
   grouped extremes of HUGEINT run without calls for each row, and extensions can add encodings of CSV files.
+
+## 2026-12-28: concurrent tests, and what the small queries spent (E00.20, E15.19, E35.19) (cloud session)
+
+- **The runner does concurrent loops** (E00.20). Of upstream's 104 files that have one, 98 pass, 2 are skipped, and 4 are
+  open: `attach_concurrent_detach_mix` found a race (a database that another connection detaches while a statement lists
+  it; it stays open for that statement now), `concurrent_append_scan_blob` needs far more memory than upstream, and
+  `concurrent_checkpoint_wal_optimistic_index` and `concurrent_load_delete` pass but take 4 to 9 times as long.
+- Upstream's 750 slow files are running for the first time. Found and fixed: `force_compression` took Chimp and Patas,
+  the vacuum of row groups was not in `CUMULATIVE_VACUUM_TIME`, and INSERT INTO t SELECT * FROM t in a transaction with
+  one thread ended with an internal error (upstream with a segmentation fault). Those that write ZSTD wait for its encoder.
+- Some 150 small queries on a million rows were compared with the reference, and what called a function for each row got
+  a loop: SHA and MD5 (with the processor's instructions), remainders, casts, bit operations, extremes, dates and their
+  parts, `strftime`, `UNNEST`, lambdas over lists, nested values to text, `format`, `list_concat`, `ILIKE`, `time_bucket`.
+  Before, some of them took 10 to 70 times the reference's time; few are above 5 now.
+- TPC-DS at scale 1 with one thread: 1.29 times the reference's time (12.7 s against 9.9 s, beside a build).
+- Accepted with one thread: COPY TO Parquet of a UNION ALL has another order of rows than with several (upstream too).
