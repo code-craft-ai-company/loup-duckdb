@@ -41,6 +41,7 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.row_loops` (native only): the innermost loops of `os.table_loops` in instructions, as bytes (ask A18).
 - `os.wide_loops`: + - * of numbers of 128 bits, and DECIMALs scaled up to 128 bits. Each gives how many rows it has
   done, so that the caller finds the one that overflows and raises its error;
+- `os.moment_loops`: means, variances, covariances, products and sums of DOUBLE values, rounded in upstream's order;
 - `os.process`: process id, working directory, free disk space, physical memory, usable processors, random bytes,
   terminals and the standard streams;
 - `os.threads`: wait on a word of memory, with a time limit, and wake the waiters; the number of the running thread
