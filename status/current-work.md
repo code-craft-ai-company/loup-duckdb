@@ -1202,9 +1202,10 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 
 ## 2026-12-28: concurrent tests, and what the small queries spent (E00.20, E15.19, E35.19) (cloud session)
 
-- **The runner does concurrent loops** (E00.20). Of upstream's 104 files that have one, 98 pass, 2 are skipped, and 4 are
-  open: `attach_concurrent_detach_mix` found a race (a database that another connection detaches while a statement lists
-  it; it stays open for that statement now), `concurrent_append_scan_blob` needs far more memory than upstream, and
+- **The runner does concurrent loops** (E00.20). Of upstream's 104 files that have one, 98 passed, 2 were skipped, and 4
+  were open: `attach_concurrent_detach_mix` found a race (a database that another connection detaches while a statement
+  lists it; it stays open for that statement now, and 100 runs passed), `concurrent_append_scan_blob` took far more
+  memory than upstream (rows that the runner kept; to be confirmed with the next build of the runner), and
   `concurrent_checkpoint_wal_optimistic_index` and `concurrent_load_delete` pass but take 4 to 9 times as long.
 - Upstream's 750 slow files are running for the first time. Found and fixed: `force_compression` took Chimp and Patas,
   the vacuum of row groups was not in `CUMULATIVE_VACUUM_TIME`, and INSERT INTO t SELECT * FROM t in a transaction with
@@ -1215,3 +1216,9 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   Before, some of them took 10 to 70 times the reference's time; few are above 5 now.
 - TPC-DS at scale 1 with one thread: 1.29 times the reference's time (12.7 s against 9.9 s, beside a build).
 - Accepted with one thread: COPY TO Parquet of a UNION ALL has another order of rows than with several (upstream too).
+- The whole of `test/sql` with the runner of this morning: 3357 pass, 41 are skipped, 14 fail as before, and
+  `concurrent_reads_while_altering` ran out of time beside a build; alone it passes, but in 34 s against 0.1 s. To be
+  measured again with the next build of the runner, which no longer writes out rows that nobody compares.
+- Design notes for casts, the ART, connections and transactions (E18.8, E17.1, E24.1, E24.2, E15.1). Whether a cast
+  should keep the function that its binding chose was measured for numbers: it would not pay.
+- Readers of files can leave out deleted rows (`DeleteFilter`), which the formats of data lakes need.

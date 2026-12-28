@@ -11,8 +11,9 @@ How `source/function/cast/` does what upstream's `src/function/cast/` does.
 | `CastFunctionSet` | `CastFunctionSet`; the connection has a subclass that knows the settings and the time zone |
 | `CastFunctionSet::RegisterCastFunction` | `CastRegistry`, asked before the casts of the engine |
 
-- **No bound function.** The choice is made again for each vector; whether binding it would pay has not been measured.
-  What is chosen anew as well is how the fields of two STRUCTs match and which member of a UNION is the target. Errors
+- **No bound function.** The choice is made again for each vector. For INTEGER to DOUBLE that is 1,640 instructions
+  for 2,048 rows, 3 % of the cast itself (callgrind, 2026-12-28), so binding it would not pay. What is chosen anew as
+  well is how the fields of two STRUCTs match and which member of a UNION is the target; that was not measured. Errors
   that upstream finds while it binds (`checkNestedCast`) are found in `getCastFunction` here too.
 - **One kernel for CAST and TRY_CAST.** A kernel says for each row whether there is a value. If not, it told
   `CastParameters.assignError` why: that throws for a CAST, and for a TRY_CAST and for readers of files it keeps the
