@@ -31,8 +31,7 @@ the abstract class, `ScanCast` in `column_scan.loup` the only one.
 ## Ways to store a segment
 
 `compressionFunctionOf(compression, physicalType)` gives the object for a way and a type. A segment asks it for
-everything; only the uncompressed ways can be appended to. There are the uncompressed ways of numbers, validity and
-strings, constants, and empty validity; the others come with E14.
+everything; only the uncompressed ways can be appended to. Which ways there are says `compression.md`.
 
 ## Blocks and the header
 

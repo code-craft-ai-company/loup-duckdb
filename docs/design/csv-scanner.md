@@ -15,7 +15,7 @@ How CSV files are read, and where the Loup modules differ from upstream (E21.1).
 | `HivePartitioning::ApplyFiltersToFileList` | `multi_file_pushdown.loup` |
 
 - **A format is an object,** `CsvFormat` for CSV, where upstream has a template. It makes the readers, and one object
-  serves all scans of the function. The formats of E22 and E23 are further subclasses.
+  serves all scans of the function. JSON and Parquet are further subclasses.
 - **There is no `MultiFileReader` class.** Only the lakehouse extensions have readers of their own, so what it does
   are functions that get the name of the function for their messages.
 - **A column is a number,** without upstream's types for global and local ones; the comments say which it is.

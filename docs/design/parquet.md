@@ -59,5 +59,4 @@ statistics of TIME_NS are not used, and `parquet_metadata` shows `file_offset` b
 
 ## Not here yet
 
-Encrypted files (E23.36, with E33), ZSTD and Brotli, writing batches in order with many
-threads (E21.25), the log of row groups (E03), partition data for the optimizer.
+Writing pages with ZSTD (E23.30), and Brotli in both directions (E23.47): both wait for the Loup runtime.

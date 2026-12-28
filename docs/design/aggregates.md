@@ -13,9 +13,9 @@ address and a number of bytes, never an object. **The number is upstream's `size
 rows are, and with that when a hash table is split. What the bytes mean is up to the function.
 
 What does not fit goes into the arena of the call (`AggregateInput.arena`), which lives as long as the states. A string
-in a state is a `string_t`: a short one stands there itself, a long one lies in the arena. Upstream has some of them on
-the heap and needs destructors for these; here no function needs one so far. `hasDestructor` and `destroyAll` are there
-for functions that will (`quantile`).
+in a state is a `string_t`: a short one stands there itself, a long one lies in the arena. The few functions whose
+state holds memory of its own (`histogram`, `mode`, `quantile`, `approx_top_k`, `bitstring_agg` and their like) say so
+with `hasDestructor`, and `destroyAll` frees it.
 
 ## The classes
 
@@ -62,6 +62,7 @@ use before it asks for more partitions ("external").
 | --- | --- |
 | `PhysicalUngroupedAggregate` | no groups, and every function has a simple update |
 | `PhysicalPerfectHashAggregate` | the statistics of the groups give at most 2^12 combinations |
+| `PhysicalPartitionedAggregate` | the source comes partitioned by the groups, as files in hive partitions do |
 | `PhysicalHashAggregate` | everything else: GROUP BY, grouping sets, DISTINCT |
 
 DISTINCT aggregates first put their arguments in a radix table of their own (`DistinctAggregateData`; those with the
@@ -90,9 +91,10 @@ Upstream has a class per pair of types. Here one kernel copies values of any siz
 as they are, everything else as a sort key (`arg_min_max.loup`). With a count, a state is a heap of keys and values
 (`minmax_n_helpers.loup`), as for `min(x, n)`.
 
-## Not there yet
+## Exported states
 
-Exported states (`EXPORT_STATE`: E19.3), the aggregate over partitions that the source already has (E10.11).
+`EXPORT_STATE` gives the bytes of a state, and `combine` and `finalize` go on with them
+(`source/function/scalar/system/aggregate_export.loup`).
 
 ## Tests
 

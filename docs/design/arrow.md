@@ -5,15 +5,16 @@ what the schemas and buffers contain, byte for byte. How they are held is our ow
 
 ## Objects instead of C structs
 
-The C data interface passes structs of pointers with a `release` callback in them. Loup has no function pointers to
-give to others and no C callers yet, so `source/common/arrow/arrow.loup` has classes:
+The C data interface passes structs of pointers with a `release` callback in them. The engine has no use for these, so
+`source/common/arrow/arrow.loup` has classes:
 
 - `ArrowSchema`: format, name, flags, metadata, children, dictionary.
 - `ArrowArray`: length, null count, offset, `buffers` (addresses), children, dictionary.
 - `ArrowArrayStream`: `getSchema()` and `getNext()`, None at the end. `checkedSchema()` and `checkedNext()` add the
   words that arrow_scan's errors have upstream.
 
-Structs for other languages are for the C API (E27.15 on), which will be made from these objects.
+The structs themselves are only at the border: `source/main/capi/arrow_structs.loup` writes them from these objects for
+the C API and ADBC, and makes objects of those that come in.
 
 ## Who frees what
 

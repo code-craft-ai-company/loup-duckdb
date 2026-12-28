@@ -117,8 +117,9 @@ binder makes a `PivotRef` of its own, which has the values already.
 - **COPY:** a format is a `CopyFunction` (`source/function/copy_function.loup`), whose `CopyBody` has the functions that
   upstream keeps as pointers, with a `has…` for each one that can be missing. `bind_copy_options.loup` binds the
   options and compares them with those of the format. EXPORT is a COPY for each table below a `LogicalExport`, in an order in
-  which foreign keys find their tables (`source/execution/operator/persistent/export_entries.loup`). Formats themselves
-  come with E21; the tests have some of their own (`tests/harness/copy_formats.loup`).
+  which foreign keys find their tables (`source/execution/operator/persistent/export_entries.loup`). The formats
+  are in `source/function/table/copy_csv.loup`, `source/function/copy_blob.loup` and the JSON and Parquet extensions;
+  the tests have some of their own (`tests/harness/copy_formats.loup`).
 
 ## Errors
 

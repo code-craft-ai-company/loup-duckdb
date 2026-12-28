@@ -59,10 +59,10 @@ Upstream's `SerializationData` is a set of stacks that whoever calls `Deserializ
 database, the catalog, bound parameters, the type of an enclosing value, a compression method, an enum such as the type
 of the enclosing expression. In most places the value is pushed directly around one call. There it is an argument here:
 `readValue(parentType)` is the first case. The context, the database, the catalog and the parameters are needed deep
-inside plans and catalog entries. They will be fields of the reader class of those modules, set when it is made,
+inside plans and catalog entries. There they are fields of the reader class of those modules, set when it is made,
 because there is one of each per call from outside. So nothing is popped, and what is missing is seen by the compiler.
 Plans have it as `PlanContext` (`source/planner/plan_context.loup`): it finds the tables and schemas that a plan names,
-and the binder will override what it binds anew, the constraints of a table and what CREATE TABLE says.
+and the binder overrides what it binds anew, the constraints of a table and what CREATE TABLE says.
 
 ## Checks
 
