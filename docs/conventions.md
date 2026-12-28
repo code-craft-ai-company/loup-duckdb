@@ -243,6 +243,14 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   classes (`copyOptional` for parsed and for bound expressions, E07.9): search `source/` before naming a function.
   Even two that both return a `LogicalType` leaked once one of them called itself (`commonType`, E07.29).
 - An object built in the arguments of `super(...)` leaks natively: let the constructor take it.
+- So does an object built in the arguments of a call when another module has a class of the same name (`NotKernel` in
+  `UnaryBody(NotKernel(size))`; found with the C API, which opens many databases). Search `source/` before naming a
+  class; the LLVM text shows the renamed ones as `loup.__qtN_Name`.
+- `connectionAt(handle).statement.names()`: the object that the function gave out stays when a method of its field
+  returns a text, a list or an object. Bind the object first. A list of objects that a call returns right into the
+  arguments of another one is freed without its elements: bind it first, too.
+- A text made inside `try` stays when what follows throws, and in some forms always: do the work in a function of its
+  own that the `try` calls.
 - Two classes whose methods have the same name and number of parameters, one returning nothing and the other a `bool`:
   the native build stops at calls of the first with `E_OWN_UNKNOWN_TYPE` once a program has both (`insert` of `TextMap`
   and of `ExpressionMap`, E07.9). Give one of them another name.

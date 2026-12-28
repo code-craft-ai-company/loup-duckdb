@@ -127,3 +127,14 @@ gives to `setProjectionMap` of a `LogicalComparisonJoin` that it has made. Both 
 `LogicalJoin`; all calls through a `LogicalJoin` or a `LogicalOperator` drop their list. A program of four classes of the
 same form is clean, so we have no small case. What finds it: every result of `__loup_runtime_value_copy` and
 `__loup_runtime_list_new` in the module's LLVM text whose register reaches no drop, `ret` or store into an object.
+
+## Four forms that the C API showed (main f17bc6479, seen only in the whole program, 2026-12-28)
+
+- Two classes of the same name in different modules. An object of the one that the compiler renames (`loup.__qtN_X`),
+  made in the arguments of a call, is released only where the call throws: `UnaryBody(NotKernel(size))` keeps the
+  kernel, `BinaryBody(ShiftKernel(…))` beside it does not. Two small programs of this form are clean.
+- `f(objects())`, where `objects` returns a `list[Value]`: the list goes to `__loup_runtime_list_free`, without the
+  descriptor of its elements, so the elements stay. With `let all = objects(); f(all);` they go.
+- `objectOf(handle).field.method()` with a method that returns a text, a list or an object: what `objectOf` returned
+  stays. The same for `if (c) { objectOf(handle).field } else { … }`.
+- A text bound in a `try` block, or made in the arguments of a call there, when the call throws.

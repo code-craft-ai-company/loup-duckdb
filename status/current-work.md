@@ -1263,6 +1263,11 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   `$10`; the error of a close was not logged; a table function could be registered twice; the kind of an appender's
   error; the dictionary of a top-level Arrow array; the engine was not freed after `duckdb_prepared_statement_column_name`
   and after opening with a config (a field of a call's result, natively).
-- The ADBC driver (E27.24–.26, `source/common/adbc/`) is written, with unit tests for its parts. Upstream's 64 cases are
-  next, through the same bridge.
+- The ADBC driver (E27.24–.26, `source/common/adbc/`): **all 64 cases of upstream's `test/api/adbc` pass** the same way,
+  with no open handle at the end. 27 kinds of calls, ten times each, leave no object behind.
+- Every database left 49 objects behind when it was closed (classes with one name, `docs/conventions.md`): fixed, to be
+  confirmed by the next build.
+- fuzz with SQL up to seed 80000: three differences, all fixed: the error position of names with brackets
+  (`FROM a[1].b x`), `DELETE FROM t SET …`, and the message of `PRAGMA enable_profiling(name = value)`
+  (`tests/regress/test/parser/refused_names.test`).
 
