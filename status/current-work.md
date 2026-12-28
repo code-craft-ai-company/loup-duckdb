@@ -1249,4 +1249,20 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   of a text, of a line and of what needs no escape are found 16 bytes at a time (`os.string_loops`), numbers and keys
   are written without texts of Loup, and `ColumnNames` keeps which name was last at a place of the objects. The three
   points above and this one are to be measured with the next build.
+- Ten runs of the 104 files with concurrent loops (child c43, `threads=4`): 1008 pass, 20 are skipped, 10 ran out of time
+  (all `concurrent_checkpoint_wal_optimistic_index`), 2 fail (both the `ATTACH OR REPLACE` race above, which was fixed
+  after this child was built).
+
+## 2026-12-28: the C API (E27.16–.23) (cloud session)
+
+- `source/main/capi/*_c.loup` has all 546 functions of `duckdb.h`. The table for extensions in C is generated from
+  upstream's header (`tools/codegen/extension_api.loup`) and names the same 546.
+- **All 156 cases of upstream's `test/api/capi` pass** against a finished program of ours, through a bridge outside this
+  repository (`docs/design/c-abi.md`, Tests). Shipping a library still waits for ask A17.
+- What these tests found: text for C has to come from the program's `malloc`; `duckdb_nparams` with parameters such as
+  `$10`; the error of a close was not logged; a table function could be registered twice; the kind of an appender's
+  error; the dictionary of a top-level Arrow array; the engine was not freed after `duckdb_prepared_statement_column_name`
+  and after opening with a config (a field of a call's result, natively).
+- The ADBC driver (E27.24–.26, `source/common/adbc/`) is written, with unit tests for its parts. Upstream's 64 cases are
+  next, through the same bridge.
 

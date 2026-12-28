@@ -58,7 +58,24 @@ which only pass on; it waits for ask A17.
   gives their addresses, which a library has to say with `setExport` first.
 - **Arrow** (`arrow_structs.loup`). Our objects are written into structs of the C data interface, which own them until
   their `release` is called. Structs of the program are read into objects, whose end releases them.
+- **Extensions in C** get a struct with all these functions (`duckdb_ext_api_v1`). `extension_api.loup` has the names of
+  its members in their order, generated from upstream's header; nothing uses it before extensions can be loaded (D7).
 - **Threads.** The engine has one thread until ask A14, so callbacks come on the thread of the caller.
+
+## ADBC
+
+`source/common/adbc/` is the driver behind `duckdb_adbc_init`, on top of the C API and made like it: functions on
+addresses, with `AdbcStatusCode` as their results.
+
+- `duckdb_adbc_init` writes the addresses of the functions into the program's `AdbcDriver`, as `exportedAddress` gives
+  them. A library has to say them with `setExport` first; a function without an address answers "not implemented".
+- `private_data` of a database, a connection and a statement is a handle. A result stream has one too.
+- An `AdbcError` owns its message. Its `release` says which of our three ways to give it back applies: message, message
+  with details, or details alone (the message of a stream stays with the stream).
+- A connection has at most one result that is still running. Before another statement runs, the open streams of the
+  connection are read to their ends and kept in memory (`materializeStreams`).
+- The queries of GetObjects are upstream's texts (`object_queries.loup`). GetInfo and the statistics are Arrow arrays
+  that the driver fills itself (`manual_array.loup`).
 
 ## Tests
 
