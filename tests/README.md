@@ -14,7 +14,7 @@
 | `compat/perf/shell.loup` | how long the shell takes to start, to draw, to export and to import (E25.20) | `loup run tests/compat/perf/shell.loup -- --reference PROGRAM` |
 | `leak/shell_session.txt` | the statements of a long session of the shell, which must leave nothing behind (E25.21) | `loup run tools/leakcheck/shell_session.loup` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
-| `harness/memory_leaks.loup` | upstream's memory leak tests | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
+| `harness/memory_leaks.loup` | upstream's memory leak tests, and rounds of connections, statements, interrupted queries and reopened databases (E24.39) | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
 
 `loup run tools/ci.loup --` runs everything: build, generated modules, unit tests (interpreted, and those of the
 platform layer natively too), and the suite against the last scoreboard. It is what the state of main means (E00.4).
