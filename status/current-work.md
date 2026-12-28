@@ -1307,6 +1307,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E25.21:** `tools/leakcheck/shell_session.loup` runs `tests/leak/shell_session.txt` over and over. Two leaks came out
   of it, both patterns of the native build (`docs/conventions.md`, ask A19): a tuple with a struct in it, and a field
   assigned from an `if` expression. No object, text or list stays now, whatever the number of rounds.
+  The resident memory still grows by up to 8 MB in a long session and then stops: entries of buffers that are gone wait
+  in the queues of the buffer pool until a queue has more than 32,768 of them, as upstream.
 
 ## 2026-12-28: generating TPC-H and TPC-DS data (E26.23, E26.24) (cloud session)
 
