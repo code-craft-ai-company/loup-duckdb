@@ -1279,3 +1279,9 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   only then says that this program runs no native libraries. `tests/regress/test/main/install_extension_files.test`.
 - `source/lib/crypto/rsa.loup` checks the signatures (RSA with 2048 bits, PKCS #1 v1.5); upstream's test of mbedtls
   passes. The 39 keys are generated: `tools/codegen/public_keys.loup`.
+
+## 2026-12-28: the tests of the shell without Python (E25.22) (cloud session)
+
+- `tests/shell/recorded` has the 439 runs of the shell that upstream's 392 pytest cases make, with the reference's
+  answers; `tests/shell/run.loup` does them again. Our shell writes the same bytes in 438; the one that is left is about
+  the runner (`tests/shell/accepted.tsv`).

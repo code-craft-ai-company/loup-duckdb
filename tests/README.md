@@ -9,6 +9,7 @@
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
 | `compat/bwc/` | plans that older releases of DuckDB wrote, run here | `loup run tests/compat/bwc/bwc.loup -- --recorded DIR --version vX.Y.Z` |
+| `shell/` | upstream's 392 tests of the shell, recorded with the reference (E25.22) | `loup run tests/shell/run.loup -- --work NEWDIR` |
 | `leak/` | statements whose memory is counted | `loup run tools/leakcheck/leakcheck.loup --` |
 | `harness/memory_leaks.loup` | upstream's memory leak tests | the test program: `PROGRAM --memory-leak-tests "*" 10000 DIR` |
 
@@ -25,3 +26,8 @@ A file of `regress/` must pass on the reference too: `cd tests/regress`, then up
 `compat/bwc/bwc.loup` compares what our engine gives for the plans of an older release with what the reference gave.
 `--again DIR` names a second run of the reference: lines in which it differs from itself are left out.
 `compat/bwc/accepted.tsv` lists the tests that still differ for a reason outside of the engine, with the reason.
+
+`shell/recorded` has every run of the shell that upstream's pytest files make (`tools/shell/tests`): what goes in and
+what the reference wrote. `shell/run.loup` does them again with our shell and compares the bytes; its header describes
+the format. The recording was made by running pytest with a program in place of the shell that passed everything on to
+the reference.
