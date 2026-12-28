@@ -1351,7 +1351,7 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   `test/sql` under upstream's `vector_size_512.json`: 3,299 pass, 100 are skipped, and the 14 that fail are those that
   fail with 2,048 rows too. The `.test_slow` files are still to be run.
 - **E15.19:** ten runs with four threads of the 104 files with concurrent loops: no crash and no failure; one file ran
-  out of its time once, beside a build. A run of each with a runner that traps a block freed twice is under way.
+  out of its time once, beside a build. A runner that traps a block freed twice ran each five times and trapped none.
 - **E24.39:** new rounds in `tests/harness/memory_leaks.loup`: connections (every second one closed within a
   transaction), prepared statements, results left in the middle, interrupted queries, a database opened again from the
   instance cache. 100,000 rounds of the first two and of the interrupted queries end with the memory of the 20,000th.
