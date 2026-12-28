@@ -1307,3 +1307,10 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E25.21:** `tools/leakcheck/shell_session.loup` runs `tests/leak/shell_session.txt` over and over. Two leaks came out
   of it, both patterns of the native build (`docs/conventions.md`, ask A19): a tuple with a struct in it, and a field
   assigned from an `if` expression. No object, text or list stays now, whatever the number of rounds.
+
+## 2026-12-28: generating TPC-H and TPC-DS data (E26.23, E26.24) (cloud session)
+
+- One thread, scale factor 1, into a file, beside a build: `dbgen` 21.6 s (reference 22.2), `dsdgen` 17.5 s (22.7). The
+  hashes of the eight tables that were compared are equal. Scale factor 10 is still to be measured.
+- 50 rounds of both at scale factor 0.1 with `overwrite=true`, and of the functions for queries and answers, leave no
+  object behind. In a database in memory `dbgen` with `overwrite=true` keeps growing, by the same amount as upstream's.
