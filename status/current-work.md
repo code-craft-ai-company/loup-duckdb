@@ -1271,3 +1271,11 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   (`FROM a[1].b x`), `DELETE FROM t SET …`, and the message of `PRAGMA enable_profiling(name = value)`
   (`tests/regress/test/parser/refused_names.test`).
 
+
+## 2026-12-28: files of extensions (E33.10, E33.11, rest of E24.31) (cloud session)
+
+- `INSTALL` from a file or from a repository in a folder checks and copies the file, with its `.info` file, and `UPDATE
+  EXTENSIONS` installs again what came from a repository; `LOAD` checks what a file was built for and who signed it, and
+  only then says that this program runs no native libraries. `tests/regress/test/main/install_extension_files.test`.
+- `source/lib/crypto/rsa.loup` checks the signatures (RSA with 2048 bits, PKCS #1 v1.5); upstream's test of mbedtls
+  passes. The 39 keys are generated: `tools/codegen/public_keys.loup`.

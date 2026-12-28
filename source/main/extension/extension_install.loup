@@ -1,27 +1,51 @@
 @mode(host.dual)
 
-# Where extensions are installed, and what INSTALL and UPDATE EXTENSIONS answer.
+# Where extensions are installed: INSTALL and UPDATE EXTENSIONS.
 # Upstream: src/main/extension/extension_install.cpp; UpdateExtensions, UpdateExtension and UpdateExtensionInternal of
 # src/main/extension/extension_helper.cpp.
 # Upstream's extensions are native libraries for its C++ and C interfaces, which a program without libc cannot run
-# (D2). What this port has of them is part of the program. INSTALL looks for a file as upstream does and gives
-# upstream's errors when there is none; it does not install one that is there. Not ported here yet: a repository in the
-# network, for which upstream's HTTP client is needed; it counts as one that cannot be reached.
+# (D2). What this port has of them is part of the program. INSTALL still checks and copies the file of an extension, as
+# upstream does, for the other programs that share the folder. Not ported here yet: a repository in the network, for
+# which upstream's HTTP client is needed; it counts as one that cannot be reached.
 
 from catalog.catalog_entry import (ClientContextBase);
-from common.exception import (InvalidInputException, IOException, NotImplementedException);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.engine_enums import (EXTENSION_INSTALL_MODE_CUSTOM_PATH, EXTENSION_INSTALL_MODE_REPOSITORY,
+    EXTENSION_INSTALL_MODE_UNKNOWN);
+from common.enum_util import (LOAD_TYPE_FORCE_INSTALL);
+from common.enums.file_compression_type import (FILE_COMPRESSION_GZIP);
+from common.error_data import (errorOf);
+from common.exception import (DuckDBException, InvalidInputException, IOException);
+from common.file_open_flags import (FileOpenFlags, FILE_FLAGS_APPEND, FILE_FLAGS_ENABLE_EXTENSION_INSTALL,
+    FILE_FLAGS_FILE_CREATE_NEW, FILE_FLAGS_READ, FILE_FLAGS_WRITE);
 from common.file_opener import (FileOpener, givenSetting, settingText);
-from common.file_system import (extractBaseName, expandPath, FileSystem, getHomeDirectory, isRemoteFile, joinPath);
-from common.string_util import (candidatesMessage, lower, topNJaroWinkler);
+from common.file_system import (extractBaseName, expandPath, FileHandle, FileSystem, getHomeDirectory, joinPath);
+from common.string_util import (candidatesMessage, lower, splitText, topNJaroWinkler);
+from common.types.uuid import (randomUuidText);
+from function.cast.value_cast import (booleanOfValue);
 from main.extension.extension_alias import (applyExtensionAlias, extensionAliasCount, getExtensionAlias);
 from main.extension.extension_helper import (defaultExtensionNames);
-from main.extension_install_info import (CORE_REPOSITORY_URL, tryGetRepositoryUrl);
+from main.extension.extension_metadata import (EXTENSION_FOOTER_SIZE, isSignedExtension, ParsedExtensionMetaData);
+from main.extension_install_info import (CORE_REPOSITORY_URL, ExtensionInstallInfo, repositoryName,
+    tryGetRepositoryUrl, tryReadInfoFile, writeInfoFile);
 from main.version import (DUCKDB_PLATFORM, DUCKDB_VERSION);
+from os.memory import (copyMemory, load8);
 from parser.parsed_data.load_info import (LoadInfo);
+
+const READ_STEP: int = 1048576;
+const GZIP_HEADER_SIZE: int = 10;
 
 ## IsFullPath
 pub func isFullPath(extension: string): bool {
     return extension.contains(".") or extension.contains("/") or extension.contains("\\");
+}
+
+## The value of a setting that is on or off; `normally` where nobody knows it.
+pub func isSettingOn(opener: FileOpener?, name: string, normally: bool): bool {
+    return match (givenSetting(opener, name)) {
+        Some(value) => { booleanOfValue(value) }
+        None => { normally }
+    };
 }
 
 ## GetExtensionDirectoryPath: where extensions of this version and platform are looked for, the first one first.
@@ -83,83 +107,321 @@ pub func extensionSuggestions(name: string): (bool, string) {
     return (false, candidatesMessage(closest, "Candidate extensions"));
 }
 
-func cannotInstall(name: string): NotImplementedException {
-    return NotImplementedException("Extension \"" + name + "\" cannot be installed: this build of DuckDB has its "
-        + "extensions built in and does not run native libraries");
+## The bytes of a whole file, as they are stored.
+pub func readExtensionFile(files: FileSystem, path: string): AllocatedData {
+    let handle = files.openFile(path, FileOpenFlags(FILE_FLAGS_READ), None);
+    try {
+        let size = handle.getFileSize();
+        let data = defaultAllocator().newData(size);
+        handle.readAt(data.address, size, 0);
+        return data;
+    } finally {
+        safe { handle.close(); }
+    }
 }
 
-## DirectInstallExtension
-func installFromFile(files: FileSystem, name: string, path: string) {
-    var file = path;
-    var exists = files.fileExists(file, None);
+func isGzip(data: AllocatedData): bool {
+    let a = data.address;
+    return data.size >= GZIP_HEADER_SIZE and load8(a) == 31 and load8(a + 1) == 139 and load8(a + 2) == 8;
+}
+
+## The bytes that the handle still gives, in pieces of READ_STEP bytes, and how many they are.
+func readPieces(handle: FileHandle, edits pieces: list[AllocatedData]): int {
+    var total = 0;
+    while (true) {
+        let piece = defaultAllocator().newData(READ_STEP);
+        let count = handle.read(piece.address, READ_STEP);
+        if (count == 0) {
+            break;
+        }
+        pieces.push(piece);
+        total = total + count;
+        var room = count;
+        while (room < READ_STEP) {
+            let more = handle.read(piece.address + room, READ_STEP - room);
+            if (more == 0) {
+                break;
+            }
+            room = room + more;
+            total = total + more;
+        }
+    }
+    return total;
+}
+
+## UncompressGZIPString, of the file itself.
+func readCompressedFile(files: FileSystem, path: string): AllocatedData {
+    let handle = files.openFile(path, FileOpenFlags(FILE_FLAGS_READ, 0, FILE_COMPRESSION_GZIP), None);
+    var pieces: list[AllocatedData] = [];
+    var size = 0;
+    try {
+        size = readPieces(handle, edits: pieces);
+    } finally {
+        safe { handle.close(); }
+    }
+    if (size == 0) {
+        throw IOException("Failed to uncompress");
+    }
+    let data = defaultAllocator().newData(size);
+    for (i in 0..pieces.length()) {
+        let start = i * READ_STEP;
+        let piece = pieces[i];
+        let count = if (size - start < READ_STEP) { size - start } else { READ_STEP };
+        copyMemory(data.address + start, piece.address, count);
+    }
+    return data;
+}
+
+## CheckExtensionMetadataOnInstall: gives the version of the extension.
+func checkedVersion(opener: FileOpener?, data: AllocatedData, name: string): string {
+    if (data.size < EXTENSION_FOOTER_SIZE) {
+        throw IOException("Failed to install '" + name + "', file too small to be a valid DuckDB extension!");
+    }
+    let metadata = ParsedExtensionMetaData(data.address + data.size - EXTENSION_FOOTER_SIZE);
+    let mismatch = metadata.invalidMetadataError();
+    if (mismatch != "" and not isSettingOn(opener, "allow_extensions_metadata_mismatch", false)) {
+        throw IOException("Failed to install '" + name + "'\n" + mismatch);
+    }
+    return metadata.knownVersion();
+}
+
+## WriteExtensionFiles: writes both files under other names first, so that nobody finds half of one.
+func writeExtensionFiles(files: FileSystem, opener: FileOpener?, tempPath: string, path: string, data: AllocatedData,
+    info: ExtensionInstallInfo) {
+    if (not isSettingOn(opener, "allow_unsigned_extensions", false)
+        and not isSignedExtension(data.address, data.size, isSettingOn(opener, "allow_community_extensions", true))) {
+        throw IOException("Attempting to install an extension file that doesn't have a valid signature, see "
+            + "https://duckdb.org/docs/stable/operations_manual/securing_duckdb/securing_extensions");
+    }
+    let flags = FILE_FLAGS_WRITE | FILE_FLAGS_READ | FILE_FLAGS_APPEND | FILE_FLAGS_FILE_CREATE_NEW
+        | FILE_FLAGS_ENABLE_EXTENSION_INSTALL;
+    let target = files.openFile(tempPath, FileOpenFlags(flags), None);
+    try {
+        let _ = target.write(data.address, data.size);
+    } finally {
+        safe { target.close(); }
+    }
+    writeInfoFile(files, tempPath + ".info", info);
+    files.moveFile(tempPath + ".info", path + ".info", None);
+    files.moveFile(tempPath, path, None);
+}
+
+## ExtensionInstallOptions
+pub class ExtensionInstallOptions {
+    ## The address of the repository to install from, or "" for the usual one.
+    pub let repository: string;
+    pub let version: string;
+    pub let forceInstall: bool;
+    pub let throwOnOriginMismatch: bool;
+
+    pub func constructor(repository: string, version: string = "", forceInstall: bool = false,
+        throwOnOriginMismatch: bool = false) {
+        this.repository = repository;
+        this.version = version;
+        this.forceInstall = forceInstall;
+        this.throwOnOriginMismatch = throwOnOriginMismatch;
+    }
+}
+
+## DirectInstallExtension: from a file. `repository` is where it was looked for, or "".
+func installFromFile(files: FileSystem, opener: FileOpener?, name: string, source: string, repository: string,
+    tempPath: string, path: string): ExtensionInstallInfo {
+    var file = source;
+    var exists = files.fileExists(file, opener);
     if (not exists and file.ends_with(".gz")) {
         file = file.substring(0, file.length() - 3);
-        exists = files.fileExists(file, None);
+        exists = files.fileExists(file, opener);
     }
     if (not exists) {
         throw IOException("Failed to install local extension \"" + name + "\", no access to the file at PATH \"" + file
             + "\"\n");
     }
-    throw cannotInstall(name);
+    var data: AllocatedData = readExtensionFile(files, file);
+    if (isGzip(data)) {
+        data = readCompressedFile(files, file);
+    }
+    let version = checkedVersion(opener, data, name);
+    let mode = if (repository == "") { EXTENSION_INSTALL_MODE_CUSTOM_PATH } else { EXTENSION_INSTALL_MODE_REPOSITORY };
+    let info = ExtensionInstallInfo(mode, file, repository, version, "");
+    writeExtensionFiles(files, opener, tempPath, path, data, info);
+    return info;
 }
 
 ## InstallFromHttpUrl
-func installFromUrl(name: string, url: string) {
+func cannotDownload(name: string, url: string): IOException {
     let suggestions = extensionSuggestions(name);
-    throw IOException("Failed to download extension \"" + name + "\" at URL \"" + url + "\"\n" + suggestions.1
+    return IOException("Failed to download extension \"" + name + "\" at URL \"" + url + "\"\n" + suggestions.1
         + "\nFor more info, visit https://duckdb.org/docs/stable/extensions/troubleshooting?version=" + DUCKDB_VERSION
         + "&platform=" + DUCKDB_PLATFORM + "&extension=" + name + " (ERROR Could not establish connection)");
 }
 
-## InstallExtension
-pub func installExtensionFor(files: FileSystem, opener: FileOpener?, info: LoadInfo) {
-    let extension = info.filename;
-    let folder = extensionDirectory(files, opener);
+## ThrowErrorOnMismatchingExtensionOrigin
+func checkOrigin(files: FileSystem, path: string, name: string, extension: string, repository: string) {
+    let info = tryReadInfoFile(files, path + ".info", name);
+    if (info.mode != EXTENSION_INSTALL_MODE_REPOSITORY) {
+        return;
+    }
+    var wanted = "";
+    if (repository != "" and info.repositoryUrl != repository) {
+        wanted = "repository '" + repository;
+    } else if (isFullPath(extension)) {
+        wanted = "custom_path '" + extension;
+    } else {
+        return;
+    }
+    throw InvalidInputException("Installing extension '" + name + "' failed. The extension is already installed but "
+        + "the origin is different.\nCurrently installed extension is from repository '" + info.repositoryUrl
+        + "', while the extension to be installed is from " + wanted
+        + "'.\nTo solve this rerun this command with `FORCE INSTALL`");
+}
+
+## InstallExtensionInternal. Gives nothing when the extension is installed already.
+func installInto(files: FileSystem, opener: FileOpener?, folder: string, extension: string,
+    options: ExtensionInstallOptions): ExtensionInstallInfo? {
     let name = applyExtensionAlias(extractBaseName(extension));
-    var repository = info.repository;
-    if (repository != "" and info.repoIsAlias) {
-        repository = tryGetRepositoryUrl(repository);
+    let path = joinPath(folder, name + ".duckdb_extension");
+    let tempPath = path + ".tmp-" + randomUuidText() + ".duckdb_extension";
+    if (files.fileExists(path, None) and not options.forceInstall) {
+        if (options.throwOnOriginMismatch and not isSettingOn(opener, "allow_extensions_metadata_mismatch", false)
+            and files.fileExists(path + ".info", None)) {
+            checkOrigin(files, path, name, extension, options.repository);
+        }
+        return None;
     }
-    if (files.fileExists(joinPath(folder, name + ".duckdb_extension"), None)) {
-        throw cannotInstall(name);
-    }
+    files.tryRemoveFile(tempPath, None);
     if (isFullPath(extension)) {
-        if (repository != "") {
+        if (options.repository != "") {
             throw InvalidInputException("Cannot pass both a repository and a full path url");
         }
-        if (isRemoteFile(extension)) {
-            installFromUrl(name, extension);
+        if (extension.starts_with("http://")) {
+            throw cannotDownload(name, extension);
         }
-        installFromFile(files, extension, extension);
+        return Some(installFromFile(files, opener, extension, extension, "", tempPath, path));
     }
+    var repository = options.repository;
     if (repository == "") {
         repository = settingText(opener, "custom_extension_repository", "");
     }
     if (repository == "") {
         repository = CORE_REPOSITORY_URL;
     }
-    let versioned = if (info.version == "") { "" } else { "/" + name + "/" + info.version };
+    let versioned = if (options.version == "") { "" } else { "/" + name + "/" + options.version };
     let url = repository + versioned + "/" + DUCKDB_VERSION + "/" + DUCKDB_PLATFORM + "/" + name
         + ".duckdb_extension.gz";
-    if (isRemoteFile(repository)) {
-        installFromUrl(name, url);
+    if (repository.starts_with("http://")) {
+        throw cannotDownload(name, url);
     }
-    installFromFile(files, name, url);
+    return Some(installFromFile(files, opener, name, url, repository, tempPath, path));
 }
 
-## InstallExtension, as PhysicalLoad calls it.
+## InstallExtension
+pub func installExtensionFor(files: FileSystem, opener: FileOpener?, extension: string,
+    options: ExtensionInstallOptions): ExtensionInstallInfo? {
+    let folder = extensionDirectory(files, opener);
+    return installInto(files, opener, folder, extension, options);
+}
+
+## INSTALL and FORCE INSTALL, as PhysicalLoad runs them.
 pub func installExtension(context: ClientContextBase, info: LoadInfo) {
-    installExtensionFor(context.fileSystem(), context.fileOpener(), info);
+    var repository = info.repository;
+    if (repository != "" and info.repoIsAlias) {
+        repository = tryGetRepositoryUrl(repository);
+    }
+    let options = ExtensionInstallOptions(repository, info.version, info.loadType == LOAD_TYPE_FORCE_INSTALL, true);
+    installExtensionFor(context.fileSystem(), context.fileOpener(), info.filename, options);
+}
+
+## ExtensionUpdateResult
+pub class ExtensionUpdateResult {
+    pub let name: string;
+    pub var repository: string = "";
+    ## The name of the ExtensionUpdateResultTag.
+    pub var tag: string = "UNKNOWN";
+    pub var previousVersion: string = "";
+    pub var installedVersion: string = "";
+
+    pub func constructor(name: string) { this.name = name; }
+}
+
+## UpdateExtensionInternal, for an extension whose file is there.
+safe func updateOne(context: ClientContextBase, folder: string, path: string, name: string): ExtensionUpdateResult {
+    let files = context.fileSystem();
+    let opener = context.fileOpener();
+    let result = ExtensionUpdateResult(name);
+    if (not files.fileExists(path + ".info", None)) {
+        result.tag = "MISSING_INSTALL_INFO";
+        return result;
+    }
+    let data = readExtensionFile(files, path);
+    let metadata = metadataOfFile(data, path);
+    if (not metadata.appearsValid() and not isSettingOn(opener, "allow_extensions_metadata_mismatch", false)) {
+        throw IOException("Failed to update extension: '" + name + "', the metadata of the extension appears invalid! "
+            + "To resolve this, either reinstall the extension using 'FORCE INSTALL " + name
+            + "', manually remove the file '" + path + "', or enable 'SET allow_extensions_metadata_mismatch=true'");
+    }
+    result.previousVersion = metadata.knownVersion();
+    let info = tryReadInfoFile(files, path + ".info", name);
+    if (info.mode == EXTENSION_INSTALL_MODE_UNKNOWN) {
+        result.tag = "MISSING_INSTALL_INFO";
+        return result;
+    }
+    if (info.mode != EXTENSION_INSTALL_MODE_REPOSITORY) {
+        result.tag = "NOT_A_REPOSITORY";
+        result.installedVersion = result.previousVersion;
+        return result;
+    }
+    let repository = if (info.repositoryUrl == "") { CORE_REPOSITORY_URL } else { info.repositoryUrl };
+    result.repository = repositoryName(repository);
+    let options = ExtensionInstallOptions(repository, "", true, false);
+    try {
+        match (installInto(files, opener, folder, name, options)) {
+            Some(installed) => { result.installedVersion = installed.version; }
+            None => {}
+        }
+    } catch (DuckDBException as e) {
+        errorOf(e).raise("Extension updating failed when trying to install '" + name + "', original error: ");
+    }
+    if (result.installedVersion == "") {
+        result.tag = "REDOWNLOADED";
+    } else if (result.installedVersion != result.previousVersion) {
+        result.tag = "UPDATED";
+    } else {
+        result.tag = "NO_UPDATE_AVAILABLE";
+    }
+    return result;
+}
+
+## ParseExtensionMetaData, of a file.
+pub func metadataOfFile(data: AllocatedData, path: string): ParsedExtensionMetaData {
+    if (data.size < EXTENSION_FOOTER_SIZE) {
+        throw InvalidInputException("File '" + path + "' is not a DuckDB extension. Valid DuckDB extensions must be at "
+            + "least " + EXTENSION_FOOTER_SIZE.to_string() + " bytes");
+    }
+    return ParsedExtensionMetaData(data.address + data.size - EXTENSION_FOOTER_SIZE);
 }
 
 ## UpdateExtensions and UpdateExtension: all extensions that are installed, or those with these names.
-pub func updateExtensions(context: ClientContextBase, names: list[string]) {
-    let folder = extensionDirectory(context.fileSystem(), context.fileOpener());
+pub func updateExtensions(context: ClientContextBase, names: list[string]): list[ExtensionUpdateResult] {
+    let files = context.fileSystem();
+    let folder = extensionDirectory(files, context.fileOpener());
+    var out: list[ExtensionUpdateResult] = [];
     for (name in names) {
-        if (not context.fileSystem().fileExists(joinPath(folder, name + ".duckdb_extension"), None)) {
+        let path = joinPath(folder, name + ".duckdb_extension");
+        if (not files.fileExists(path, None)) {
             throw InvalidInputException("Failed to update the extension '" + name
                 + "', the extension is not installed!");
         }
-        throw cannotInstall(name);
+        out.push(updateOne(context, folder, path, name));
     }
+    if (names.length() == 0) {
+        let listing = files.listFiles(folder, None);
+        for (file in listing.files) {
+            if (file.path.ends_with(".duckdb_extension")) {
+                let path = joinPath(folder, file.path);
+                let parts = splitText(file.path, ".");
+                out.push(updateOne(context, folder, path, parts[0]));
+            }
+        }
+    }
+    return out;
 }
