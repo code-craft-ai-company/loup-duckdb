@@ -17,11 +17,13 @@ from common.enum_util import (CATALOG_TYPE_AGGREGATE_FUNCTION_ENTRY, EXPRESSION_
 from common.error_data import (errorOf);
 from common.exception import (BinderException, InternalException, NotImplementedException,
     ParameterNotResolvedException);
+from common.numeric import (byteSwap32, floatOfBits);
 from common.operator.comparison_operators import (comparisonOf);
 from common.operator.integer_access import (isSignedInteger, isSmallInteger);
 from common.types.logical_type import (collationOf, listType, LogicalType, PHYSICAL_TYPE_ARRAY, PHYSICAL_TYPE_DOUBLE,
-    PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INVALID, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT, PHYSICAL_TYPE_VARCHAR,
-    physicalTypeSize);
+    PHYSICAL_TYPE_FLOAT, PHYSICAL_TYPE_INT128, PHYSICAL_TYPE_INVALID, PHYSICAL_TYPE_LIST, PHYSICAL_TYPE_STRUCT,
+    PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
+from common.types.string_type import (compareStrings);
 from common.types.vector import (addStringT, Vector);
 from common.vector_operations.aggregate_executor import (AggregateInput, AggregateKernel);
 from common.vector_operations.binary_executor import (BinaryTest);
@@ -36,9 +38,9 @@ from function.function import (ArgumentList, FunctionData, NoFunctionData);
 from function.function_binder import (COLLATION_TYPE_ALL_COLLATIONS, FunctionBinder);
 from function.function_set import (AggregateFunctionSet);
 from function.scalar.create_sort_key import (decodeSortKey, OrderModifiers);
-from os.memory import (freeSmall, getSmall, load64At, load8, loadDouble, loadDoubleAt, store8);
+from os.memory import (freeSmall, getSmall, load32, load64At, load8, loadDouble, loadDoubleAt, store8);
 from os.table_loops import (scatterBestHuge);
-from os.vector_loops import (extremesOfNumbers);
+from os.vector_loops import (bestRealsOfBlocks, extremesOfNumbers, nextWithPrefix);
 from parser.qualified_name import (DEFAULT_SCHEMA);
 
 func comparisonFor(isMax: bool): int {
@@ -64,6 +66,42 @@ func bestDouble(input: int, count: int, isMax: bool): int {
         }
     }
     return at;
+}
+
+func realAt(a: int, size: int): float { return if (size == 8) { loadDouble(a) } else { floatOfBits(load32(a)) }; }
+
+## Writes the greatest or the least of `count` > 0 DOUBLEs or FLOATs to `out`. False if there is a NaN, or if the best
+## is 0, which has two signs: the first in the rows is the right one then.
+func bestOfReals(input: int, size: int, count: int, isMax: bool, out: int): bool {
+    let lanes = getSmall(32);
+    let done = bestRealsOfBlocks(input, size, count, isMax, lanes);
+    var place = if (done > 0) { lanes } else { input };
+    var best = realAt(place, size);
+    if (done < 0 or best != best) {
+        freeSmall(lanes, 32);
+        return false;
+    }
+    if (done > 0) {
+        for (i in 1..32 / size) {
+            let v = realAt(lanes + i * size, size);
+            if (if (isMax) { v > best } else { v < best }) {
+                best = v;
+                place = lanes + i * size;
+            }
+        }
+    }
+    var isKnown = true;
+    for (i in done..count) {
+        let v = realAt(input + i * size, size);
+        isKnown = isKnown and v == v;
+        if (if (isMax) { v > best } else { v < best }) {
+            best = v;
+            place = input + i * size;
+        }
+    }
+    copyValue(out, place, size);
+    freeSmall(lanes, 32);
+    return isKnown and best != 0.0;
 }
 
 ## MinOperation and MaxOperation: the value, then whether it is set.
@@ -107,12 +145,24 @@ class MinMaxKernel : AggregateKernel {
             extremesOfNumbers(input, this.inputSize, isSignedInteger(physical), count, extremes);
             this.take(state, if (this.isMax) { extremes + 8 } else { extremes });
             freeSmall(extremes, 16);
-        } else if (physical == PHYSICAL_TYPE_DOUBLE) {
-            this.take(state, bestDouble(input, count, this.isMax));
-        } else {
-            for (i in 0..count) {
-                this.take(state, input + i * this.inputSize);
+        } else if (physical == PHYSICAL_TYPE_DOUBLE or physical == PHYSICAL_TYPE_FLOAT) {
+            let best = getSmall(16);
+            if (bestOfReals(input, this.inputSize, count, this.isMax, best)) {
+                this.take(state, best);
+            } else if (physical == PHYSICAL_TYPE_DOUBLE) {
+                this.take(state, bestDouble(input, count, this.isMax));
+            } else {
+                this.takeEach(state, input, count);
             }
+            freeSmall(best, 16);
+        } else {
+            this.takeEach(state, input, count);
+        }
+    }
+
+    func takeEach(state: int, input: int, count: int) {
+        for (i in 0..count) {
+            this.take(state, input + i * this.inputSize);
         }
     }
 
@@ -149,9 +199,11 @@ class MinMaxKernel : AggregateKernel {
 ## MinOperationString and MaxOperationString
 class MinMaxStringKernel : AggregateKernel {
     let better: BinaryTest;
+    let wantsGreatest: bool;
 
     pub func constructor(isMax: bool) {
         super(STRING_STATE_SIZE, 16);
+        this.wantsGreatest = isMax;
         this.better = comparisonOf(comparisonFor(isMax), PHYSICAL_TYPE_VARCHAR);
     }
 
@@ -164,6 +216,42 @@ class MinMaxStringKernel : AggregateKernel {
             storeStateString(state, input, data);
         } else if (this.better.test(input, state)) {
             storeStateString(state, input, data);
+        }
+    }
+
+    ## Most strings are out by their first four bytes.
+    pub override func updateRows(state: int, input: int, count: int, data: AggregateInput) {
+        var p = input;
+        let end = input + count * 16;
+        if (count > 0 and load8(state + STRING_STATE_IS_SET) == 0) {
+            this.update(state, p, true, 1, data);
+            p = p + 16;
+        }
+        let wanted = if (this.wantsGreatest) { 1 } else { 0 };
+        while (p < end) {
+            p = nextWithPrefix(p, end, byteSwap32(load32(state + 4)), wanted);
+            if (p < end) {
+                let order = compareStrings(p, state);
+                if (if (this.wantsGreatest) { order > 0 } else { order < 0 }) {
+                    storeStateString(state, p, data);
+                }
+                p = p + 16;
+            }
+        }
+    }
+
+    pub override func scatterRows(states: int, input: int, count: int, data: AggregateInput) {
+        for (i in 0..count) {
+            let state = load64At(states, i);
+            let given = input + i * 16;
+            if (load8(state + STRING_STATE_IS_SET) != 0) {
+                let order = compareStrings(given, state);
+                if (if (this.wantsGreatest) { order > 0 } else { order < 0 }) {
+                    storeStateString(state, given, data);
+                }
+            } else {
+                this.update(state, given, true, 1, data);
+            }
         }
     }
 
