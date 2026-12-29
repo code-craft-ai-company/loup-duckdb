@@ -1416,3 +1416,26 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   and `gamma` they showed: `date_trunc('isoyear')` of the earliest dates, the order of the errors of `date_diff`,
   `->` right before a sign (another operator to upstream's lexer), `1e` (a BIGINT), objects of a VARIANT whose names
   repeat, `substring_grapheme` that ends before the text, the precision of `round` given as a text. All fixed.
+- **E35.19, later the same day.** One thread, a million rows or `lineitem` at SF1, seconds, before and after, and the
+  reference's:
+
+  | What | Before | After | Reference |
+  |---|---|---|---|
+  | `json_structure(j)` with `GROUP BY` | 15.0 | 1.43 | 3.93 |
+  | `json_transform` of 16 members | 1.23 | 1.05 | 0.48 to 0.62 |
+  | `histogram(l_orderkey, range(…))` | 0.21 | 0.05 | 0.05 |
+  | `histogram` of dates | 0.36 | 0.08 | 0.10 |
+
+  Of 276 small queries (n6) all are within 2.4 times, but for `sin`, `log10`, `ln` and `exp` (Loup's `core.math`, about
+  3 times) and a product with a table of five rows.
+- Written, tested alone, and to be measured in the next build: members of a VARIANT looked up without a text for each,
+  DISTINCT aggregates over windows, decoding of LZ4 (4 to 6 times as fast as before) and deflate (2 times), packing of
+  bits, the dictionary, differences and split bytes of the Parquet writer by the batch, states of new groups copied
+  from the first one, `first()`, and texts of DOUBLE values with few decimals (19 ns for 106 ns).
+- **Two faults of that work, found by the checks of the build and by the fuzz of JSON files:** a DECIMAL in a shredded
+  VARIANT could not be put together, and a JSON document of more than 350 values, read from a file, could end the
+  program (the room for the values did not grow by whole values). Both have tests now
+  (`tests/regress/test/variant/stored_types_put_together.test`, `test_many_members` in `tests/unit/lib/yyjson_test.lpscr`).
+- **E35.15:** 9,982 calls over time zones and calendars show no real difference. Difference tests with one thread up to
+  seed 58420, statements up to 105950, JSON up to 82300, CSV up to 82250, Parquet up to 80950. What differs in
+  damaged Parquet files is which of two GZIP errors is told.
