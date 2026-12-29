@@ -188,7 +188,14 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     put the index or the value in a `let` first (numbers need this only with Loup before c245f6455).
   - Never name a method `toString`, `to_string`, `render`, `repr`, `compareTo` or `hashCode`: the compiler takes it for one
     that any list read may call. Ours are called `asString` and `draw`.
-  Look for `value_hold` and `value_copy` in the LLVM text of hot code.
+  - A list that is a value of a dictionary (`known = dict[key]`) or that a call gives (`var out = bindings(x)`) is copied
+    too: keep it in a small class, or fill a list of the caller (`edits out: list[T]`, called as `f(edits: out)`).
+  Look for `value_copy` in the LLVM text of hot code; `value_hold` only counts one more holder.
+- **Time that grows with the square.** Besides those copies: a text that grows by `out = out + part` in a loop (collect the
+  parts and `join` them), and a function that gives a list literal of many constants, which it makes anew for each call
+  (a `let` of the module). Measure a new statement at a size and at four times that size.
+- `addInt32`, `addInt64` and the like in `os.loops` give **true for an overflow**. A loop with an interpreted and a native
+  form needs a test with every size that is used, run in both lanes (`tests/unit/native.loup`).
 - A list of lists written as one literal, `[["a"], [], ["b", "c"]][k]`, crashed natively: use texts and `split`.
 - `loup check <folder>` prints nothing and succeeds even when files have errors: check each file.
 - Parameters are read-only, also their fields: copy one to a `let` first (`let target = p; safe { target.x = 1; }`).

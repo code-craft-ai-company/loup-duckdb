@@ -1467,3 +1467,17 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E35.5:** with the test runner of the 29th all 3,413 files of `test/sql` give the 14 known failures;
   `index/art/create_drop/test_art_long_keys.test_slow` and `outofcore/buffer_managed_query_result.test_slow`, which ran
   out of memory before, pass.
+- **E35.19, measured again** with the build that has those changes: of the 48 kinds of statements none grows with the
+  square any more where the reference does not; at 1,000 parts most take 1 to 5 times as long as in the reference, one
+  0.6 (`FILTER`), the slowest 6 (`greatest`, calls inside calls). 1,000 rows of `VALUES` take 0.03 s.
+- **E35.19, compressed columns.** The benchmarks of `micro/compression` showed what is slow: comparisons of numbers of 1
+  and 2 bytes and of reals, bits that become bytes (Roaring), ALPRD, constant and packed numbers of 1 and 2 bytes,
+  running and plain sums, run-length columns under a selection, texts of digits that become numbers, and every
+  column with NULLs while it is stored (row by row in five places). All are loops now, with tests in both lanes
+  (`tests/unit/platform/short_number_loops_test.lpscr`, `string_loops_test.lpscr`). To be measured with the next build.
+- Checks of that build: the leak checks are clean, all files of `tests/regress` and 455 shell sessions agree with the
+  reference; the grids of dates, texts and JSON show no difference. In the grid of numbers the last digits of `cbrt`
+  and `gamma` differ, and comparisons with `-x` for a BIGNUM constant of more than 12 bytes, where upstream compares
+  bytes that nobody wrote (`BignumIntermediate::Negate` leaves the prefix of its string unset). One fault was found: the
+  message for `PRAGMA` with the name of a table macro.
+- Difference tests up to seed 59220, statements up to 108050, JSON up to 83300, CSV up to 83050, Parquet up to 81400.
