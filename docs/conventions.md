@@ -251,8 +251,8 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   `UnaryBody(NotKernel(size))`; found with the C API, which opens many databases). Search `source/` before naming a
   class; the LLVM text shows the renamed ones as `loup.__qtN_Name`.
 - `connectionAt(handle).statement.names()`: the object that the function gave out stays when a method of its field
-  returns a text, a list or an object. Bind the object first. A list of objects or texts that a call returns right into the
-  arguments of another one is freed without its elements: bind it first, too.
+  returns a text, a list or an object. Bind the object first. A list of objects or texts that a call returns right into
+  the arguments of another one is freed without its elements: bind it first, too.
 - A text made inside `try` stays when what follows throws, and in some forms always: do the work in a function of its
   own that the `try` calls.
 - Two classes whose methods have the same name and number of parameters, one returning nothing and the other a `bool`:
