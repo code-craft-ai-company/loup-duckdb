@@ -1407,3 +1407,12 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   and `= ANY` took the time zone and the JSON of the session where upstream does not, a BIGNUM went to nested types as
   a text, numbers beyond 64 bits in commands of the shell ended it. What stays: last digits of `cbrt`, `gamma`,
   `lgamma` and `tanh`, object ids, and which of two errors comes first with threads.
+- **E35.24:** the test runner itself kept memory from file to file: 32 KB for each directory listed (Loup's `fs.listDir`
+  and `fs.removeDir`, ask A26) and the text of every value of a result. Both are gone, as are four lists for each join
+  that was written and read back under `verify_serializer`. Three rounds over the folders of `test/sql` for joins, windows,
+  types and functions now end with the memory they began with.
+- **E35.15, grids:** 160,000 more expressions, each function or operator with each of a list of odd values: dates and times,
+  JSON documents and paths, texts, formats, numbers of all types, constant arguments. Outside the last digits of `cbrt`
+  and `gamma` they showed: `date_trunc('isoyear')` of the earliest dates, the order of the errors of `date_diff`,
+  `->` right before a sign (another operator to upstream's lexer), `1e` (a BIGINT), objects of a VARIANT whose names
+  repeat, `substring_grapheme` that ends before the text, the precision of `round` given as a text. All fixed.
