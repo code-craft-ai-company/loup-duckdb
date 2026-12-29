@@ -1439,3 +1439,31 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E35.15:** 9,982 calls over time zones and calendars show no real difference. Difference tests with one thread up to
   seed 58420, statements up to 105950, JSON up to 82300, CSV up to 82250, Parquet up to 80950. What differs in
   damaged Parquet files is which of two GZIP errors is told.
+
+## 2026-12-29, second half: how the time grows with the size of a statement
+
+- **E35.19, statements with many parts.** 48 kinds of statements and 46 kinds of data, each at a size and at four times
+  that size, reference and ours side by side (scripts outside the repository). What grew with the square of the size:
+
+  | What | Before | Reference | Why |
+  |---|---|---|---|
+  | `INSERT … VALUES` of 1,000 rows | 5.2 s | 0.006 s | the rows were gone over for every expression of a row |
+  | `concat`, `greatest`, `struct_pack` with 1,000 arguments | 0.07 to 0.14 s | 0.01 to 0.02 s | the list of arguments was copied for each |
+  | `CASE` with 1,000 branches | 0.09 s | 0.02 s | its text grew by one branch at a time |
+  | 1,000 aggregates without `GROUP BY` | 0.14 s | 0.03 s | the columns of all were copied for each one and each chunk |
+  | statements with 1,000 named parameters | 15 times | | a name was made lower case for each comparison |
+  | Parquet files with 2,000 columns | 0.86 s | 0.09 s | the list of columns was copied for each |
+  | Parquet files with 4,000 row groups | 1.31 s | 0.17 s | the list of row groups was copied for each; now 0.17 s |
+
+  All have the same cause, a list that is read out of an object or a dictionary and so copied (docs/conventions.md),
+  or a text that grows in a loop. They are changed; the times are taken again with the next build.
+- `RANGE` frames look for a bound from the one of the row before, in steps that grow; upstream searches the whole
+  partition for the end of each frame. System views write into the columns of the result. The lists of time zones are
+  made once, not for each cast of a text to `TIMESTAMPTZ`.
+- **Two faults of this week's loops, found by the tests written with them** when the build that has them ran:
+  `date + integer` beyond the last date gave a wrong date for "Date out of range" (the loop's answer "it overflowed" was
+  read as "it is done"), and `mode()` over frames of BIGINT values counted single bytes (`widenTo64` knew no 8 bytes
+  natively, though its interpreted form did). A loop with two forms needs a test with every size.
+- **E35.5:** with the test runner of the 29th all 3,413 files of `test/sql` give the 14 known failures;
+  `index/art/create_drop/test_art_long_keys.test_slow` and `outofcore/buffer_managed_query_result.test_slow`, which ran
+  out of memory before, pass.
