@@ -1474,10 +1474,33 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   and 2 bytes and of reals, bits that become bytes (Roaring), ALPRD, constant and packed numbers of 1 and 2 bytes,
   running and plain sums, run-length columns under a selection, texts of digits that become numbers, and every
   column with NULLs while it is stored (row by row in five places). All are loops now, with tests in both lanes
-  (`tests/unit/platform/short_number_loops_test.lpscr`, `string_loops_test.lpscr`). To be measured with the next build.
+  (`tests/unit/platform/short_number_loops_test.lpscr`, `string_loops_test.lpscr`). The build of the evening, in
+  seconds with one thread (the files that were written have the same content and the same segments as the reference's):
+
+  | Read | Reference | Before | Now |
+  |---|---|---|---|
+  | BOOLEAN in Roaring, `where a is true` | 0.043 | 0.181 | 0.053 |
+  | the same with NULLs | 0.056 | 0.318 | 0.061 |
+  | ALPRD | 0.063 | 0.147 | 0.054 |
+  | bitpacking, delta | 0.044 | 0.213 | 0.030 |
+  | bitpacking, constant | 0.025 | 0.048 | 0.024 |
+
+  Storing them takes 0.9 to 1.9 times as long as in the reference.
 - Checks of that build: the leak checks are clean, all files of `tests/regress` and 455 shell sessions agree with the
   reference; the grids of dates, texts and JSON show no difference. In the grid of numbers the last digits of `cbrt`
   and `gamma` differ, and comparisons with `-x` for a BIGNUM constant of more than 12 bytes, where upstream compares
   bytes that nobody wrote (`BignumIntermediate::Negate` leaves the prefix of its string unset). One fault was found: the
   message for `PRAGMA` with the name of a table macro.
 - Difference tests up to seed 59220, statements up to 108050, JSON up to 83300, CSV up to 83050, Parquet up to 81400.
+- **A fault of the loops for columns with NULLs**, found by the first run of the test suite with them: `(1 << 63) - 1` for
+  a mask of 63 bits ended 14 upstream tests and three of ours with "arithmetic overflow" (docs/conventions.md).
+- **More that was slow:** program start and every short query over a database file (a table of all types was made to copy
+  one list, 14 %), rows of constants in `VALUES`, common parts of long chains of `+` or `||` (1,000 operands: now
+  quicker than the reference, whose hashes put all of them into two buckets), copies with `PARTITION_BY` (the values of
+  each row were looked up; now a row goes where an earlier one of its chunk with the same bytes went: a third of the
+  instructions), `length`, texts that become short lists and nested values that become texts, and every single `Value`,
+  which made an empty list for the children that it does not have (125 ns, now 21).
+- Checked with that build: all files of `tests/regress`, 455 shell sessions, the grids and the leak checks as before.
+  Difference tests up to seed 59420, statements up to 109550, JSON up to 83500, CSV up to 83250, Parquet up to 82120.
+  They found that BETWEEN is the name of a column in `rows between and 1 preceding` (the grammar has it now), and a
+  Parquet file whose column has no metadata, which ended the program.
