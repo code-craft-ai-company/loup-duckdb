@@ -269,6 +269,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   class there (`let f: SimpleFunction = scalar; f.setArguments(types)`). Change the elements one by one, or take the
   object by its own class. Lists of objects written in the arguments of a call (`f([e])`) leak too: bind them first.
 
+- An `Option[E]`, where a value of the enum `E` holds an object, keeps that object natively: give `E` a value for
+  "nothing" instead (`Outcome.Ended` of the test runner).
+
 - Leaks of the SELECT binder (E07.27), each seen as an object that stays when a query fails or succeeds:
   - a list of objects that a function fills while calls can throw. Keep it in an object with a method that adds
     (`SelectedColumns`, `BoundValues`, `BoundOrderModifier`), and return the field at the end;

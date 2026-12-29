@@ -174,3 +174,26 @@ func use(i: int): int {
 ```
 
 With a class in place of the struct `Place` nothing stays.
+
+## An option around an enum that holds an object (main 7a73127f8, 2026-12-29)
+
+After 100 calls 100 objects of `Out` stay, with their lists, if `next` gives `Option[Oc]`; none if it gives `Oc`.
+
+```loup
+class Out { pub let names: list[string]; pub func constructor(names: list[string]) { this.names = names; } }
+enum Oc { Ran(result: Out), Done }
+interface Stream { modifier func next(): Option[Oc]; }
+class Texts implements Stream {
+    var n: int = 0;
+    pub func constructor() {}
+    pub modifier func next(): Option[Oc] {
+        self.n = self.n + 1;
+        return Some(Oc.Ran(Out(["b" + self.n.to_string()])));
+    }
+}
+func use(s: Stream): int {
+    var o: Option[Oc] = None;
+    safe { o = s.next(); }
+    return match (o) { Some(x) => { match (x) { Oc.Ran(r) => { r.names.length() } Oc.Done => { 0 } } } None => { 0 } };
+}
+```
