@@ -2,194 +2,614 @@
 
 # Puts the shredded and the unshredded parts of VARIANT values together again.
 # Upstream: src/storage/table/variant/variant_unshredding.cpp.
+# There a tree of VariantValue is made for every row, and then written (VariantValue::ToVARIANT). Here every column of
+# the shredded part first tells what each of its rows is (ROW_...), and the rows are then written straight from the
+# columns, in the order of such a tree: every value before its children, the members by the bytes of their names.
 
-from common.enum_util import (LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_STRUCT, VARIANT_LOGICAL_TYPE_ARRAY,
-    VARIANT_LOGICAL_TYPE_OBJECT);
-from common.types.logical_type import (structInfo);
-from common.types.selection_vector import (selectedRow, selectionWithRoom);
-from common.types.string_type import (stringAt);
-from common.types.value import (sqlNull);
-from common.types.variant.variant_value import (missingVariant, toVariantVector, variantArray, variantObject,
-    variantPrimitive, VariantValue);
-from common.types.variant.variant_vector import (primitiveValueAt, VariantReader, variantReader);
-from common.types.vector import (constantIsNull, listBuffer, structChild, structChildCount, Vector);
-from os.memory import (load32At, load64, store32At);
+from common.allocator import (AllocatedData, defaultAllocator);
+from common.enum_util import (LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DECIMAL, LOGICAL_TYPE_ID_LIST,
+    LOGICAL_TYPE_ID_STRUCT, VARIANT_LOGICAL_TYPE_ARRAY, VARIANT_LOGICAL_TYPE_BOOL_FALSE, VARIANT_LOGICAL_TYPE_BOOL_TRUE,
+    VARIANT_LOGICAL_TYPE_DECIMAL, VARIANT_LOGICAL_TYPE_OBJECT, VARIANT_LOGICAL_TYPE_VARIANT_NULL);
+from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR);
+from common.exception import (NotImplementedException);
+from common.serializer.varint import (encodeUnsigned, varintSize);
+from common.types.geometry import (BlobWriter);
+from common.types.logical_type import (decimalScale, decimalWidth, PHYSICAL_TYPE_VARCHAR, physicalTypeSize, structInfo);
+from common.types.string_type import (bytesOfText, compareStrings, stringData, stringSize);
+from common.types.value import (variantTypeOf);
+from common.types.variant.variant import (variantContentSize);
+from common.types.variant.variant_vector import (variantChildren, variantData, variantKeys, VariantReader,
+    variantReader, variantValues);
+from common.types.vector import (addString, addStringT, constantIsNull, flatSetNull, listBuffer, listChild,
+    structChild, structChildCount, UnifiedVectorFormat, Vector, VectorListBuffer);
+from os.memory import (copyMemory, fillMemory, load8, load16, load32, load32At, load64, store8, store16, store32,
+    store32At, store64);
 
-func nullVariant(): VariantValue {
-    let none = sqlNull();
-    return variantPrimitive(none);
-}
+# What a row of a shredded column is.
+## An object has no such member.
+const ROW_MISSING: int = 0;
+const ROW_NULL: int = 1;
+## All of it is in the typed value.
+const ROW_TYPED: int = 2;
+## All of it is among the unshredded values.
+const ROW_LEFT: int = 3;
+## An object of which some members are typed and the others unshredded.
+const ROW_MIXED: int = 4;
 
-## UnshreddedVariantValue; `place` is that of the value, from 1; 0 stands for a missing one.
-func leftValue(reader: VariantReader, row: int, place: int): VariantValue {
-    if (not reader.isValid(row)) {
-        return nullVariant();
+const KIND_NUMBER: int = 0;
+const KIND_BOOLEAN: int = 1;
+const KIND_TEXT: int = 2;
+const KIND_OBJECT: int = 3;
+const KIND_ARRAY: int = 4;
+
+## Rows for which there is room from the start, for every column.
+const ROOM_LIMIT: int = 262144;
+
+## A typed value with the places of what is left of it, if there are any.
+class ShreddedColumn {
+    pub let kind: int;
+    ## Of the typed value: VARIANT_LOGICAL_TYPE_...
+    pub let typeId: int;
+    pub let width: int;
+    pub let scale: int;
+    ## The bytes of a number.
+    pub let size: int;
+    pub let typed: UnifiedVectorFormat;
+    pub let places: UnifiedVectorFormat?;
+    pub let states: AllocatedData;
+    ## The members in the order of the bytes of their names, or the elements.
+    pub var children: list[ShreddedColumn] = [];
+    ## The string_t of the names. Their text belongs to the result.
+    pub let names: AllocatedData;
+
+    pub func constructor(typed: Vector, places: UnifiedVectorFormat?, count: int) {
+        let t = typed.valueType;
+        this.typed = typed.toUnifiedFormat(count);
+        this.places = places;
+        this.states = defaultAllocator().newData(if (count > 0) { count } else { 1 });
+        let isObject = t.id == LOGICAL_TYPE_ID_STRUCT;
+        let isArray = t.id == LOGICAL_TYPE_ID_LIST;
+        let isDecimal = t.id == LOGICAL_TYPE_ID_DECIMAL;
+        let typeId = if (isObject) { VARIANT_LOGICAL_TYPE_OBJECT } else if (isArray) {
+            VARIANT_LOGICAL_TYPE_ARRAY } else { variantTypeOf(t.id) };
+        if (typeId < 0) {
+            let name = t.asString();
+            throw NotImplementedException("Invalid LogicalType (" + name + ") for ConvertToVariant");
+        }
+        this.typeId = typeId;
+        this.width = if (isDecimal) { decimalWidth(t) } else { 0 };
+        this.scale = if (isDecimal) { decimalScale(t) } else { 0 };
+        this.size = if (isObject or isArray) { 0 } else { physicalTypeSize(t.internalType()) };
+        this.kind = if (isObject) { KIND_OBJECT } else if (isArray) { KIND_ARRAY } else if (
+            t.id == LOGICAL_TYPE_ID_BOOLEAN) { KIND_BOOLEAN } else if (t.internalType() == PHYSICAL_TYPE_VARCHAR) {
+            KIND_TEXT } else { KIND_NUMBER };
+        let names = if (isObject) { structChildCount(typed) } else { 0 };
+        this.names = defaultAllocator().newData(names * 16 + 16);
     }
-    if (place == 0) {
-        return missingVariant();
+
+    pub func stateOf(i: int): int { return load8(this.states.address + i); }
+
+    pub func nameAt(k: int): int { return this.names.address + k * 16; }
+
+    ## The place of what is left of a row among the unshredded values, from 1.
+    pub func placeOf(i: int): int {
+        return match (this.places) {
+            Some(format) => load32At(format.data, format.index(i)),
+            None => 0
+        };
     }
-    let value = place - 1;
-    let typeId = reader.getTypeId(row, value);
-    let isObject = typeId == VARIANT_LOGICAL_TYPE_OBJECT;
-    if (not isObject and typeId != VARIANT_LOGICAL_TYPE_ARRAY) {
-        let plain = primitiveValueAt(reader, row, value);
-        return variantPrimitive(plain);
+
+    ## Adds a member behind those with smaller names.
+    pub safe func addMember(column: ShreddedColumn, name: string, keys: Vector) {
+        let me = this;
+        let count = this.children.length();
+        let bytes = bytesOfText(name);
+        let last = this.nameAt(count);
+        addString(keys, last, bytes.address, name.byteLength());
+        var at = count;
+        while (at > 0 and compareStrings(last, this.nameAt(at - 1)) < 0) {
+            at = at - 1;
+        }
+        me.children.push(column);
+        if (at == count) {
+            return;
+        }
+        let first = load64(last);
+        let second = load64(last + 8);
+        for (var k = count; k > at; k = k - 1) {
+            me.children[k] = me.children[k - 1];
+            copyMemory(this.nameAt(k), this.nameAt(k - 1), 16);
+        }
+        me.children[at] = column;
+        store64(this.nameAt(at), first);
+        store64(this.nameAt(at) + 8, second);
     }
-    let out = if (isObject) { variantObject() } else { variantArray() };
-    let first = reader.firstElement(row, value);
-    for (child in first..first + reader.elementCount(row, value)) {
-        let inner = leftValue(reader, row, reader.getValuesIndex(row, child) + 1);
-        safe {
-            if (isObject) {
-                let name = stringAt(reader.keyOfChild(row, child));
-                out.addChild(name, inner);
-            } else {
-                out.addItem(inner);
+
+    pub safe func setElements(column: ShreddedColumn) {
+        let me = this;
+        me.children.push(column);
+    }
+
+    ## An object is missing when all of its members are.
+    func findMembers(count: int) {
+        let states = this.states.address;
+        fillMemory(states, ROW_MISSING, count);
+        for (k in 0..this.children.length()) {
+            let member = this.children[k];
+            let own = member.states.address;
+            for (i in 0..count) {
+                if (load8(own + i) != ROW_MISSING) {
+                    store8(states + i, ROW_TYPED);
+                }
             }
         }
     }
-    return out;
-}
 
-func unshredLeaf(typed: Vector, count: int): list[VariantValue] {
-    let format = typed.toUnifiedFormat(count);
-    var out: list[VariantValue] = [];
-    for (i in 0..count) {
-        if (format.isValid(i)) {
-            let value = typed.getValue(i);
-            out.push(variantPrimitive(value));
+    ## Tells what every row is, once the children know it.
+    pub func findStates(count: int) {
+        let states = this.states.address;
+        if (this.kind == KIND_OBJECT) {
+            this.findMembers(count);
         } else {
-            out.push(nullVariant());
+            fillMemory(states, ROW_TYPED, count);
         }
-    }
-    return out;
-}
-
-func allNull(count: int): list[VariantValue] {
-    var out: list[VariantValue] = [];
-    for (i in 0..count) {
-        out.push(nullVariant());
-    }
-    return out;
-}
-
-## `rows`: the address of the rows of the VARIANT that the values belong to; 0 for the first ones.
-func unshredObject(reader: VariantReader, typed: Vector, count: int, rows: int): list[VariantValue] {
-    if (typed.isConstant() and constantIsNull(typed)) {
-        # a scan leaves the fields as they are then
-        return allNull(count);
-    }
-    let info = structInfo(typed.valueType);
-    let format = typed.toUnifiedFormat(count);
-    var out: list[VariantValue] = [];
-    for (i in 0..count) {
-        out.push(missingVariant());
-    }
-    for ((field, name) in info.childNames.enumerate()) {
-        let values = unshred(reader, structChild(typed, field), count, rows);
-        for (i in 0..count) {
-            if (not values[i].isMissing()) {
-                if (not format.isValid(i)) {
-                    out[i] = nullVariant();
-                } else if (out[i].isMissing()) {
-                    out[i] = variantObject();
-                }
-                let object = out[i];
-                if (not object.isNull()) {
-                    safe {
-                        object.addChild(name, values[i]);
-                    }
+        if (this.typed.validity.words != 0) {
+            for (i in 0..count) {
+                if (load8(states + i) != ROW_MISSING and not this.typed.isValid(i)) {
+                    store8(states + i, ROW_NULL);
                 }
             }
         }
+        this.findLeft(count);
     }
-    return out;
-}
 
-func unshredArray(reader: VariantReader, typed: Vector, count: int, rows: int): list[VariantValue] {
-    if (typed.isConstant() and constantIsNull(typed)) {
-        return allNull(count);
-    }
-    let holder = listBuffer(typed);
-    let size = holder.size;
-    let format = typed.toUnifiedFormat(count);
-    let owners = selectionWithRoom(if (size > 0) { size } else { 1 });
-    for (i in 0..count) {
-        if (format.isValid(i)) {
-            let entry = format.data + format.index(i) * 16;
-            let first = load64(entry);
-            for (at in first..first + load64(entry + 8)) {
-                store32At(owners.rows, at, selectedRow(rows, i));
-            }
-        }
-    }
-    let elements = unshred(reader, holder.child, size, owners.rows);
-    var out: list[VariantValue] = [];
-    for (i in 0..count) {
-        if (format.isValid(i)) {
-            let entry = format.data + format.index(i) * 16;
-            let first = load64(entry);
-            let array = variantArray();
-            for (at in first..first + load64(entry + 8)) {
-                safe {
-                    array.addItem(elements[at]);
-                }
-            }
-            out.push(array);
-        } else {
-            out.push(nullVariant());
-        }
-    }
-    return out;
-}
-
-func unshredTyped(reader: VariantReader, typed: Vector, count: int, rows: int): list[VariantValue] {
-    if (typed.valueType.id == LOGICAL_TYPE_ID_STRUCT) {
-        let made = unshredObject(reader, typed, count, rows);
-        var out = made;
-        return out;
-    }
-    if (typed.valueType.id == LOGICAL_TYPE_ID_LIST) {
-        let made = unshredArray(reader, typed, count, rows);
-        var out = made;
-        return out;
-    }
-    return unshredLeaf(typed, count);
-}
-
-func unshred(reader: VariantReader, shredded: Vector, count: int, rows: int): list[VariantValue] {
-    if (shredded.valueType.id != LOGICAL_TYPE_ID_STRUCT) {
-        let made = unshredTyped(reader, shredded, count, rows);
-        var out = made;
-        return out;
-    }
-    let made = unshredTyped(reader, structChild(shredded, 0), count, rows);
-    var out = made;
-    if (structChildCount(shredded) < 2) {
-        return out;
-    }
-    let places = structChild(shredded, 1);
-    let format = places.toUnifiedFormat(count);
-    for (i in 0..count) {
-        if (format.isValid(i)) {
-            let place = load32At(format.data, format.index(i));
-            if (place == 0) {
-                out[i] = missingVariant();
-            } else {
-                let left = leftValue(reader, selectedRow(rows, i), place);
-                let typed = out[i];
-                if (typed.isNull()) {
-                    out[i] = left;
-                } else {
-                    # an object of which only some members have been shredded
-                    for ((member, name) in left.keys.enumerate()) {
-                        safe {
-                            typed.addChild(name, left.children[member]);
+    ## The same for the rows of which something is left.
+    pub func findLeft(count: int) {
+        let states = this.states.address;
+        match (this.places) {
+            Some(format) => {
+                for (i in 0..count) {
+                    if (format.isValid(i)) {
+                        let state = load8(states + i);
+                        if (load32At(format.data, format.index(i)) == 0) {
+                            store8(states + i, ROW_MISSING);
+                        } else if (state == ROW_NULL) {
+                            store8(states + i, ROW_LEFT);
+                        } else if (state == ROW_TYPED and this.kind == KIND_OBJECT) {
+                            store8(states + i, ROW_MIXED);
                         }
                     }
                 }
             }
+            None => {}
         }
+    }
+}
+
+func shreddedColumn(shredded: Vector, count: int, keys: Vector): ShreddedColumn {
+    let isPair = shredded.valueType.id == LOGICAL_TYPE_ID_STRUCT;
+    let typed: Vector = if (isPair) { structChild(shredded, 0) } else { shredded };
+    var places: UnifiedVectorFormat? = None;
+    if (isPair and structChildCount(shredded) > 1) {
+        let second = structChild(shredded, 1);
+        let format = second.toUnifiedFormat(count);
+        places = Some(format);
+    }
+    let out = ShreddedColumn(typed, places, count);
+    if (typed.isConstant() and constantIsNull(typed)) {
+        # a scan leaves the children as they are then
+        fillMemory(out.states.address, ROW_NULL, count);
+        out.findLeft(count);
+        return out;
+    }
+    if (out.kind == KIND_OBJECT) {
+        let info = structInfo(typed.valueType);
+        for ((field, name) in info.childNames.enumerate()) {
+            let member = shreddedColumn(structChild(typed, field), count, keys);
+            out.addMember(member, name, keys);
+        }
+    } else if (out.kind == KIND_ARRAY) {
+        let holder = listBuffer(typed);
+        let elements = shreddedColumn(holder.child, holder.size, keys);
+        out.setElements(elements);
+    }
+    out.findStates(count);
+    return out;
+}
+
+## The rows of the result, one after the other.
+class UnshreddedRows {
+    let result: Vector;
+    let reader: VariantReader;
+    let keys: Vector;
+    let keyHolder: VectorListBuffer;
+    let children: Vector;
+    let childHolder: VectorListBuffer;
+    let values: Vector;
+    let valueHolder: VectorListBuffer;
+    # Of all rows: how many there are, and for how many there is room.
+    var keyCount: int = 0;
+    var childCount: int = 0;
+    var valueCount: int = 0;
+    var keyRoom: int = 0;
+    var childRoom: int = 0;
+    var valueRoom: int = 0;
+    # Where the row began.
+    var firstKey: int = 0;
+    var firstChild: int = 0;
+    var firstValue: int = 0;
+    # The addresses of the elements of the lists.
+    var keyTexts: int = 0;
+    var keysIndex: int = 0;
+    var valuesIndex: int = 0;
+    var typeIds: int = 0;
+    var byteOffsets: int = 0;
+    ## The data of the row.
+    let data: BlobWriter = BlobWriter();
+    ## Members of objects in the order of their names, for the objects that are being written.
+    let order: BlobWriter = BlobWriter();
+
+    pub func constructor(result: Vector, reader: VariantReader) {
+        this.result = result;
+        this.reader = reader;
+        this.keys = variantKeys(result);
+        this.keyHolder = listBuffer(this.keys);
+        this.children = variantChildren(result);
+        this.childHolder = listBuffer(this.children);
+        this.values = variantValues(result);
+        this.valueHolder = listBuffer(this.values);
+    }
+
+    pub safe func makeRoom(keys: int, children: int, values: int) {
+        let me = this;
+        if (keys > this.keyRoom) {
+            this.keyHolder.reserve(keys);
+            me.keyRoom = this.keyHolder.capacity;
+            me.keyTexts = this.keyHolder.child.data;
+        }
+        if (children > this.childRoom) {
+            this.childHolder.reserve(children);
+            me.childRoom = this.childHolder.capacity;
+            me.keysIndex = structChild(this.childHolder.child, 0).data;
+            me.valuesIndex = structChild(this.childHolder.child, 1).data;
+        }
+        if (values > this.valueRoom) {
+            this.valueHolder.reserve(values);
+            me.valueRoom = this.valueHolder.capacity;
+            me.typeIds = structChild(this.valueHolder.child, 0).data;
+            me.byteOffsets = structChild(this.valueHolder.child, 1).data;
+        }
+    }
+
+    ## The next value; its content goes to `data`.
+    safe func start(typeId: int) {
+        let me = this;
+        let at = this.valueCount;
+        if (at >= this.valueRoom) {
+            this.makeRoom(0, 0, at + 1);
+        }
+        store8(this.typeIds + at, typeId);
+        store32(this.byteOffsets + at * 4, this.data.size);
+        me.valueCount = at + 1;
+    }
+
+    safe func varint(n: int) {
+        let data = this.data;
+        encodeUnsigned(data.room(varintSize(n)), n);
+    }
+
+    safe func bytes(a: int, n: int) {
+        let data = this.data;
+        copyMemory(data.room(n), a, n);
+    }
+
+    ## An ARRAY or OBJECT; gives the place of the first of its children, among those of all rows.
+    safe func startNested(typeId: int, count: int): int {
+        let me = this;
+        this.start(typeId);
+        this.varint(count);
+        let first = this.childCount;
+        if (count > 0) {
+            this.varint(first - this.firstChild);
+            if (first + count > this.childRoom) {
+                this.makeRoom(0, first + count, 0);
+            }
+            me.childCount = first + count;
+        }
+        return first;
+    }
+
+    ## The next value is this child, an element.
+    safe func element(child: int) {
+        flatSetNull(structChild(this.childHolder.child, 0), child);
+        store32(this.valuesIndex + child * 4, this.valueCount - this.firstValue);
+    }
+
+    ## The next value is this child, a member; `name` is a string_t, which the result has already if `isOwn`.
+    safe func member(child: int, name: int, isOwn: bool) {
+        let me = this;
+        let at = this.keyCount;
+        if (at >= this.keyRoom) {
+            this.makeRoom(at + 1, 0, 0);
+        }
+        let a = this.keyTexts + at * 16;
+        if (isOwn) {
+            store64(a, load64(name));
+            store64(a + 8, load64(name + 8));
+        } else {
+            addStringT(this.keyHolder.child, a, name);
+        }
+        store32(this.keysIndex + child * 4, at - this.firstKey);
+        store32(this.valuesIndex + child * 4, this.valueCount - this.firstValue);
+        me.keyCount = at + 1;
+    }
+
+    # ---- unshredded values
+
+    ## UnshreddedVariantValue
+    func writeLeft(row: int, value: int) {
+        let reader = this.reader;
+        let typeId = reader.getTypeId(row, value);
+        if (typeId == VARIANT_LOGICAL_TYPE_OBJECT) {
+            let from_ = this.order.size;
+            this.orderMembers(row, value);
+            this.writeMembers(row, None, 0, from_);
+            return;
+        }
+        if (typeId == VARIANT_LOGICAL_TYPE_ARRAY) {
+            let count = reader.elementCount(row, value);
+            let first = reader.firstElement(row, value);
+            let child = this.startNested(VARIANT_LOGICAL_TYPE_ARRAY, count);
+            for (i in 0..count) {
+                this.element(child + i);
+                this.writeLeft(row, reader.getValuesIndex(row, first + i));
+            }
+            return;
+        }
+        let a = reader.contentOf(row, value);
+        this.start(typeId);
+        this.bytes(a, variantContentSize(typeId, a));
+    }
+
+    ## Puts the places of the members of an unshredded object behind `order`, each name once.
+    safe func orderMembers(row: int, value: int) {
+        let reader = this.reader;
+        let order = this.order;
+        let base = order.size;
+        let count = reader.elementCount(row, value);
+        let first = reader.firstElement(row, value);
+        order.room(count * 4);
+        let places = order.address + base;
+        var found = 0;
+        for (child in first..first + count) {
+            let name = reader.keyOfChild(row, child);
+            var at = found;
+            var difference = 1;
+            while (at > 0 and difference > 0) {
+                difference = 0 - compareStrings(name, reader.keyOfChild(row, load32At(places, at - 1)));
+                if (difference > 0) {
+                    at = at - 1;
+                }
+            }
+            if (difference != 0) {
+                for (var k = found; k > at; k = k - 1) {
+                    store32At(places, k, load32At(places, k - 1));
+                }
+                store32At(places, at, child);
+                found = found + 1;
+            }
+        }
+        order.size = base + found * 4;
+    }
+
+    ## Writes an object of the unshredded members that `order` has from `from_`, and of the typed ones of row `i`.
+    ## Takes the places off `order` again.
+    func writeMembers(row: int, column: ShreddedColumn?, i: int, from_: int) {
+        let left = (this.order.size - from_) / 4;
+        match (column) {
+            Some(typed) => { this.writeMixed(row, typed, i, from_, left); }
+            None => {
+                let child = this.startNested(VARIANT_LOGICAL_TYPE_OBJECT, left);
+                for (k in 0..left) {
+                    this.writeLeftMember(row, load32(this.order.address + from_ + k * 4), child + k);
+                }
+            }
+        }
+        safe {
+            let order = this.order;
+            order.size = from_;
+        }
+    }
+
+    func writeLeftMember(row: int, member: int, child: int) {
+        this.member(child, this.reader.keyOfChild(row, member), false);
+        this.writeLeft(row, this.reader.getValuesIndex(row, member));
+    }
+
+    ## A typed member hides an unshredded one with its name.
+    func writeMixed(row: int, column: ShreddedColumn, i: int, from_: int, left: int) {
+        var both = 0;
+        var k = 0;
+        for (field in 0..column.children.length()) {
+            if (column.children[field].stateOf(i) != ROW_MISSING) {
+                while (k < left and this.compareLeft(row, from_, k, column, field) < 0) {
+                    k = k + 1;
+                }
+                if (k < left and this.compareLeft(row, from_, k, column, field) == 0) {
+                    both = both + 1;
+                }
+            }
+        }
+        var child = this.startNested(VARIANT_LOGICAL_TYPE_OBJECT, typedMembers(column, i) + left - both);
+        k = 0;
+        for (field in 0..column.children.length()) {
+            let typed = column.children[field];
+            if (typed.stateOf(i) != ROW_MISSING) {
+                while (k < left and this.compareLeft(row, from_, k, column, field) < 0) {
+                    this.writeLeftMember(row, load32(this.order.address + from_ + k * 4), child);
+                    child = child + 1;
+                    k = k + 1;
+                }
+                if (k < left and this.compareLeft(row, from_, k, column, field) == 0) {
+                    k = k + 1;
+                }
+                this.member(child, column.nameAt(field), true);
+                this.write(typed, i, row);
+                child = child + 1;
+            }
+        }
+        while (k < left) {
+            this.writeLeftMember(row, load32(this.order.address + from_ + k * 4), child);
+            child = child + 1;
+            k = k + 1;
+        }
+    }
+
+    func compareLeft(row: int, from_: int, k: int, column: ShreddedColumn, field: int): int {
+        let member = load32(this.order.address + from_ + k * 4);
+        return compareStrings(this.reader.keyOfChild(row, member), column.nameAt(field));
+    }
+
+    # ---- typed values
+
+    ## Row `i` of a column, which belongs to row `row` of the VARIANT. ConvertValue.
+    func write(column: ShreddedColumn, i: int, row: int) {
+        let state = column.stateOf(i);
+        if (state == ROW_TYPED) {
+            this.writeTyped(column, i, row);
+        } else if (state == ROW_NULL or state == ROW_MISSING or (state == ROW_LEFT and not this.reader.isValid(row))) {
+            this.start(VARIANT_LOGICAL_TYPE_VARIANT_NULL);
+        } else if (state == ROW_LEFT) {
+            this.writeLeft(row, column.placeOf(i) - 1);
+        } else {
+            let from_ = this.order.size;
+            let value = column.placeOf(i) - 1;
+            if (this.reader.isValid(row) and this.reader.getTypeId(row, value) == VARIANT_LOGICAL_TYPE_OBJECT) {
+                this.orderMembers(row, value);
+            }
+            this.writeMembers(row, Some(column), i, from_);
+        }
+    }
+
+    func writeTyped(column: ShreddedColumn, i: int, row: int) {
+        let place = column.typed.index(i);
+        let kind = column.kind;
+        if (kind == KIND_NUMBER) {
+            this.start(column.typeId);
+            if (column.typeId == VARIANT_LOGICAL_TYPE_DECIMAL) {
+                this.varint(column.width);
+                this.varint(column.scale);
+            }
+            this.writeNumber(column.typed.data + place * column.size, column.size);
+        } else if (kind == KIND_TEXT) {
+            let text = column.typed.data + place * 16;
+            this.start(column.typeId);
+            this.varint(stringSize(text));
+            this.bytes(stringData(text), stringSize(text));
+        } else if (kind == KIND_BOOLEAN) {
+            let isTrue = load8(column.typed.data + place) != 0;
+            this.start(if (isTrue) { VARIANT_LOGICAL_TYPE_BOOL_TRUE } else { VARIANT_LOGICAL_TYPE_BOOL_FALSE });
+        } else if (kind == KIND_OBJECT) {
+            var child = this.startNested(VARIANT_LOGICAL_TYPE_OBJECT, typedMembers(column, i));
+            for (field in 0..column.children.length()) {
+                let typed = column.children[field];
+                if (typed.stateOf(i) != ROW_MISSING) {
+                    this.member(child, column.nameAt(field), true);
+                    this.write(typed, i, row);
+                    child = child + 1;
+                }
+            }
+        } else {
+            let entry = column.typed.data + place * 16;
+            let first = load64(entry);
+            let count = load64(entry + 8);
+            let child = this.startNested(VARIANT_LOGICAL_TYPE_ARRAY, count);
+            for (k in 0..count) {
+                this.element(child + k);
+                this.write(column.children[0], first + k, row);
+            }
+        }
+    }
+
+    safe func writeNumber(from_: int, size: int) {
+        let data = this.data;
+        let to = data.room(size);
+        if (size == 4) {
+            store32(to, load32(from_));
+        } else if (size == 8) {
+            store64(to, load64(from_));
+        } else if (size == 2) {
+            store16(to, load16(from_));
+        } else if (size == 1) {
+            store8(to, load8(from_));
+        } else {
+            store64(to, load64(from_));
+            store64(to + 8, load64(from_ + 8));
+        }
+    }
+
+    # ---- rows
+
+    ## Whether all of a VARIANT is NULL.
+    func isNullRow(column: ShreddedColumn, i: int): bool {
+        let state = column.stateOf(i);
+        if (state == ROW_NULL or state == ROW_MISSING) {
+            return true;
+        }
+        if (state != ROW_LEFT) {
+            return false;
+        }
+        return not this.reader.isValid(i)
+            or this.reader.getTypeId(i, column.placeOf(i) - 1) == VARIANT_LOGICAL_TYPE_VARIANT_NULL;
+    }
+
+    ## VariantValue::ToVARIANT
+    pub safe func writeRows(column: ShreddedColumn, count: int) {
+        let me = this;
+        let data = this.data;
+        let texts = variantData(this.result);
+        for (i in 0..count) {
+            me.firstKey = this.keyCount;
+            me.firstChild = this.childCount;
+            me.firstValue = this.valueCount;
+            data.clear();
+            if (this.isNullRow(column, i)) {
+                flatSetNull(this.result, i);
+            } else {
+                this.write(column, i, i);
+            }
+            addString(texts, texts.data + i * 16, data.address, data.size);
+            setEntry(this.keys, i, this.firstKey, this.keyCount);
+            setEntry(this.children, i, this.firstChild, this.childCount);
+            setEntry(this.values, i, this.firstValue, this.valueCount);
+        }
+        this.keyHolder.setSize(this.keyCount);
+        this.childHolder.setSize(this.childCount);
+        this.valueHolder.setSize(this.valueCount);
+    }
+}
+
+func setEntry(list: Vector, row: int, first: int, end: int) {
+    store64(list.data + row * 16, first);
+    store64(list.data + row * 16 + 8, end - first);
+}
+
+## How many members of an object are typed.
+func typedMembers(column: ShreddedColumn, i: int): int {
+    var out = 0;
+    for (field in 0..column.children.length()) {
+        if (column.children[field].stateOf(i) != ROW_MISSING) {
+            out = out + 1;
+        }
+    }
+    return out;
+}
+
+## The columns of a shredded part.
+func columnsOf(column: ShreddedColumn): int {
+    var out = 1;
+    for (k in 0..column.children.length()) {
+        out = out + columnsOf(column.children[k]);
     }
     return out;
 }
@@ -197,6 +617,18 @@ func unshred(reader: VariantReader, shredded: Vector, count: int, rows: int): li
 ## VariantColumnData::UnshredVariantData: `input` is a STRUCT of the unshredded values and the shredded ones.
 pub func unshredVariants(input: Vector, output: Vector, count: int) {
     let reader = variantReader(structChild(input, 0), count);
-    let values = unshred(reader, structChild(input, 1), count, 0);
-    toVariantVector(values, output);
+    let rows = UnshreddedRows(output, reader);
+    let keys = listChild(variantKeys(output));
+    let column = shreddedColumn(structChild(input, 1), count, keys);
+    var room = columnsOf(column) * count;
+    if (room > ROOM_LIMIT) {
+        room = ROOM_LIMIT;
+    }
+    rows.makeRoom(room, room, room);
+    rows.writeRows(column, count);
+    if (count == 1) {
+        safe {
+            output.setVectorType(VECTOR_TYPE_CONSTANT_VECTOR);
+        }
+    }
 }
