@@ -194,6 +194,7 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
 - **Time that grows with the square.** Besides those copies: a text that grows by `out = out + part` in a loop (collect the
   parts and `join` them), and a function that gives a list literal of many constants, which it makes anew for each call
   (a `let` of the module). Measure a new statement at a size and at four times that size.
+- `(1 << n) - 1` overflows for n = 63 and is 0 for n = 64: the lowest n bits, n from 1 to 64, are `shiftRight(-1, 64 - n)`.
 - `addInt32`, `addInt64` and the like in `os.loops` give **true for an overflow**. A loop with an interpreted and a native
   form needs a test with every size that is used, run in both lanes (`tests/unit/native.loup`).
 - A list of lists written as one literal, `[["a"], [], ["b", "c"]][k]`, crashed natively: use texts and `split`.
