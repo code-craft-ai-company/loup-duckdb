@@ -1363,3 +1363,23 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E35.19:** a query of one small table took 1.5 times the reference's time, most of it before the first row: the
   optimizer made its patterns, the parser copied the marks of its grammar and the client its properties for each query.
   They are made once now. Windows, JSON arrays of numbers and lists got faster loops. To be measured with the next build.
+
+## 2026-12-29: Loup's main as the toolchain, functions row by row (D5, E35.5, E35.19) (cloud session)
+
+- **Toolchain:** `tools/toolchain-main.txt` names Loup's main of 2026-12-29 (`7a73127f8`, 1.36.2 to be). Of what it
+  brings:
+  - *Block loops* (`for (block in data by N)`) go over a list, `bytes` or a `buffer`. Our loops over rows go over
+    addresses of vectors and blocks, which they do not take, so none was replaced.
+  - *SIMD:* `native.simd` is still unfinished there (loup#4669, loup#4672); our loops in `source/platform/host/os` stay.
+  - *Builds in units* (`loup build --separate`) keep the objects of units that did not change. Only the back end gains
+    from it; the front end, nine tenths of our build, always runs whole.
+  - Of the leaks of ask A19 one is gone (an item of a list chosen by an `if`), thirteen are still there
+    (`status/loup-asks/A19-native-leaks-by-form.md`); the rules of `docs/conventions.md` stay.
+- **E35.19:** loops over whole vectors, or fewer steps for each row, for: bit operators and shifts, months added to
+  dates, `list()`, dates put together and cut, timestamps read and written, sort keys, ages and intervals, doubles
+  to integers, `random()`, `string_agg` of short texts, signs, rounding, `date_diff`, `printf` and `format` (a constant
+  format is read once), `url_encode`, maps (keys compared without a table), `hex`, `bin`, `to_base`, `flatten`.
+  To be measured with the next build.
+- **E35.5:** of the 25 `.test_slow` files that failed with 512 rows when four ran at once, 5 of the first 6 pass alone.
+  `copy/csv/test_copy_gzip_large_block.test_slow` fails: "Trying to seek a compressed CSV File". Open.
+- An extension that cannot be loaded is logged and told to the callbacks, as upstream does.

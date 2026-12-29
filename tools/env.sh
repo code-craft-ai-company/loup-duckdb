@@ -4,7 +4,7 @@ _LOUP_DUCKDB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
 # The pin (E00.1): every field of tools/toolchain-pin.txt must equal the installed build's BUILDINFO.txt. A build of
-# Loup's main at the commit of tools/toolchain-main.txt will do too.
+# Loup's main at the commit of tools/toolchain-main.txt (1.36.2 before its release) will do too.
 _loup_duckdb_pin="${_LOUP_DUCKDB_ROOT}/tools/toolchain-pin.txt"
 if grep -qx "$(sed -n '/^commit: /p' "${_LOUP_DUCKDB_ROOT}/tools/toolchain-main.txt")" "$LOUP_HOME/BUILDINFO.txt" 2>/dev/null; then
     _loup_duckdb_pin="${_LOUP_DUCKDB_ROOT}/tools/toolchain-main.txt"
