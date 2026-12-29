@@ -6,6 +6,11 @@ To: project `loup` (lead). From: `loup-duckdb:lead`. Each SQL statement of ours 
 gives back. The repro is `repro-native-leaks-by-form.loup`: one case for each, ten times, and the count that
 `LOUP_ARC_LIVE=1` prints at exit.
 
+**With main 7a73127f (1.36.2 to be, 2026-12-29):** `list-of-if`, `item-of-if`, `abstract-list` and `closure` of the repro
+are clean. These still leak: `chained-field`, `option-of-list`, `option-of-struct`, `option-argument`,
+`forwarded-option`, `unwrapped-receiver`, `recursive-list`, `match-expression`, `other-return`, `field-return`,
+`if-argument`, `super-list`. The forms of the later sections were not tried again.
+
 | Case | Code | Our way around it |
 |---|---|---|
 | `list-of-if` | `return if (c) { xs } else { [] };` with lists (`match` too, and `let r = if …; return r;`) | `if (c) { return xs; } return [];` |
