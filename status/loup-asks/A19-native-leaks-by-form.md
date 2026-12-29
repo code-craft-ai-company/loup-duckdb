@@ -197,3 +197,9 @@ func use(s: Stream): int {
     return match (o) { Some(x) => { match (x) { Oc.Ran(r) => { r.names.length() } Oc.Done => { 0 } } } None => { 0 } };
 }
 ```
+
+## An enum given by a method of an interface whose name another class has too (main 7a73127f8, 2026-12-29)
+
+`next(): Oc` of the interface above gives `Oc` and nothing stays. It all stays once the program has another class with a
+method `next()`, even if that class does not implement `Stream` and gives an `int`: the caller no longer frees what it
+got. Our test runner kept the rows of every query that way (30 MB for the 58 files of `test/sql/window`).
