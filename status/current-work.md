@@ -1381,5 +1381,5 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   format is read once), `url_encode`, maps (keys compared without a table), `hex`, `bin`, `to_base`, `flatten`.
   To be measured with the next build.
 - **E35.5:** of the 25 `.test_slow` files that failed with 512 rows when four ran at once, 5 of the first 6 pass alone.
-  `copy/csv/test_copy_gzip_large_block.test_slow` fails: "Trying to seek a compressed CSV File". Open.
+  `copy/csv/test_copy_gzip_large_block.test_slow` had failed beside a build for want of memory; its query passes alone.
 - An extension that cannot be loaded is logged and told to the callbacks, as upstream does.
