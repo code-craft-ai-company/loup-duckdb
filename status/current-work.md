@@ -1371,15 +1371,29 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   - *Block loops* (`for (block in data by N)`) go over a list, `bytes` or a `buffer`. Our loops over rows go over
     addresses of vectors and blocks, which they do not take, so none was replaced.
   - *SIMD:* `native.simd` is still unfinished there (loup#4669, loup#4672); our loops in `source/platform/host/os` stay.
-  - *Builds in units* (`loup build --separate`) keep the objects of units that did not change. Only the back end gains
-    from it; the front end, nine tenths of our build, always runs whole.
+  - *Builds in units* (`loup build --separate`) keep the objects of units that did not change (1,719 for the test
+    runner, 72 MB in `.loup-cache`). Only the back end gains from it, five minutes that become one; the front end, 40
+    minutes, always runs whole. The units call each other without inlining: such a program takes 2 to 2.5 times as long,
+    so it is for tests, not for what is measured or shipped.
   - Of the leaks of ask A19 one is gone (an item of a list chosen by an `if`), thirteen are still there
     (`status/loup-asks/A19-native-leaks-by-form.md`); the rules of `docs/conventions.md` stay.
 - **E35.19:** loops over whole vectors, or fewer steps for each row, for: bit operators and shifts, months added to
   dates, `list()`, dates put together and cut, timestamps read and written, sort keys, ages and intervals, doubles
   to integers, `random()`, `string_agg` of short texts, signs, rounding, `date_diff`, `printf` and `format` (a constant
-  format is read once), `url_encode`, maps (keys compared without a table), `hex`, `bin`, `to_base`, `flatten`.
-  To be measured with the next build.
+  format is read once), `url_encode`, maps (keys compared without a table), `hex`, `bin`, `to_base`, `flatten`,
+  the least and greatest of short numbers, places in lists, distances, single JSON values, `uuid()`, window values.
+  Of 210 small queries over a million rows the slowest against the reference is now `flatten`, 3.4 times (it was 5.0,
+  a join with a range of rows).
+- **E35.19, measured** (one thread, second run): TPC-H SF10 32.2 s, the reference 27.9 s (1.16 times, no query over 1.5);
+  TPC-DS SF1 13.1 s, the reference 10.1 s (1.30 times). E26.23 at SF1: `dbgen` 18.3 s and 17.9 s, `dsdgen` 18.9 s and
+  25.2 s.
+- **Memory:** free blocks go back to the system when it refuses more, so a query that ran out of memory no longer makes
+  the following ones fail.
+- **Grammar (E35.15):** every keyword of `duckdb_keywords()` was put in place of a word in 615 statements and the answers
+  compared with the reference's, 300,000 of them. It showed twenty rules that took too much, or told the wrong place:
+  a CTE called `recursive`, `DEFAULT DEFAULT`, two limits, the expressions without `NOT`, `COLLATE` and `AT TIME ZONE` of
+  `BETWEEN`, `POSITION`, `DEFAULT` and `PIVOT`, `FETCH FIRST`, `EXCEPT BY NAME`, names of storages of secrets, and more
+  (`tests/regress/test/parser/names_like_keywords.test`).
 - **E35.5:** of the 25 `.test_slow` files that failed with 512 rows when four ran at once, 5 of the first 6 pass alone.
   `copy/csv/test_copy_gzip_large_block.test_slow` had failed beside a build for want of memory; its query passes alone.
 - An extension that cannot be loaded is logged and told to the callbacks, as upstream does.
