@@ -1374,7 +1374,8 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   - *Builds in units* (`loup build --separate`) keep the objects of units that did not change (1,719 for the test
     runner, 72 MB in `.loup-cache`). Only the back end gains from it, five minutes that become one; the front end, 40
     minutes, always runs whole. The units call each other without inlining: such a program takes 2 to 2.5 times as long,
-    so it is for tests, not for what is measured or shipped.
+    so it is for tests, not for what is measured or shipped. After a day's changes in some thirty modules 611 of the
+    1,719 units were used again.
   - Of the leaks of ask A19 one is gone (an item of a list chosen by an `if`), thirteen are still there
     (`status/loup-asks/A19-native-leaks-by-form.md`); the rules of `docs/conventions.md` stay.
 - **E35.19:** loops over whole vectors, or fewer steps for each row, for: bit operators and shifts, months added to
@@ -1397,3 +1398,12 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E35.5:** of the 25 `.test_slow` files that failed with 512 rows when four ran at once, 5 of the first 6 pass alone.
   `copy/csv/test_copy_gzip_large_block.test_slow` had failed beside a build for want of memory; its query passes alone.
 - An extension that cannot be loaded is logged and told to the callbacks, as upstream does.
+- **E35.15, statements and values put together by rule** (scripts outside the repository, reference and ours side by
+  side): every setting, pragma, table function and reader option with odd values; 6,875 forms of `ALTER`, `CREATE`,
+  `DROP`, `COMMENT` and the like for every kind of entry; every command of the shell with 28 arguments; every scalar and
+  aggregate function (20,000 calls) and every operator and cast (24,000) with odd values of every type. What it
+  showed is fixed and has its test in `tests/regress`: `COPY ... (FORMAT json, ARRAY 1)` was refused, `arg_max(a, b
+  ORDER BY c)` failed for most types, `list_aggr(l, 'abs')` ended the program, the defaults of `lag` and `lead`, frames
+  and `= ANY` took the time zone and the JSON of the session where upstream does not, a BIGNUM went to nested types as
+  a text, numbers beyond 64 bits in commands of the shell ended it. What stays: last digits of `cbrt`, `gamma`,
+  `lgamma` and `tanh`, object ids, and which of two errors comes first with threads.
