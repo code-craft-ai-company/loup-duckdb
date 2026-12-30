@@ -38,7 +38,10 @@ errors, so a backend without Linux's error numbers maps its own to these. Whoeve
 - `os.table_loops`: loops over the rows and entries of hash tables (writing columns into rows and back, finding and
   adding groups and keys, following chains, partitions), as moving addresses without checks of overflow;
 - `os.string_loops`: lengths, copies into rows, hashes and equality of strings of 16 bytes, a whole column at a time.
-- `os.row_loops` (native only): the innermost loops of `os.table_loops` in instructions, as bytes (ask A18).
+- `os.row_loops` (native only): the innermost loops of `os.table_loops` in instructions.
+
+  Loops in instructions are written as Intel syntax in `asm { … }`, with labels (`"next:"`, `"jnz next"`). An
+  instruction that Loup's assembler does not know stands as `.byte …` with what it is behind it (ask A18).
 - `os.wide_loops`: + - * of numbers of 128 bits, and DECIMALs scaled up to 128 bits. Each gives how many rows it has
   done, so that the caller finds the one that overflows and raises its error;
 - `os.moment_loops`: means, variances, covariances, products and sums of DOUBLE values, rounded in upstream's order;

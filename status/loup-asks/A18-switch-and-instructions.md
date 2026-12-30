@@ -26,3 +26,15 @@ gives the same bits (IEEE 754 defines them). We ask that `sqrt` become `sqrtsd`/
 
 **3. Forms in the assembler.** `sqrtsd xmm, xmm` and `mul r64` are refused ("operand form not supported"). We write them
 as `.byte` in `source/platform/host/os/numbers.lphc` until they are known.
+
+Loup's main of 2026-12-30 (711dce5fd) assembles SSE4.2, AVX2, FMA and AES by name (loup#3963): 7,200 of our 7,600 lines of
+bytes are instructions now, and give the same bytes. These forms, 364 lines, are still refused:
+
+- general: `mul r64`, `div r32`, `idiv r64`, `bswap r32/r64`, `cmc`, `setCC r8/m8` (some), `cmp r8, imm`, `or r8, r8`,
+  `mov al, m8`;
+- scalar reals: `sqrtsd xmm, xmm`, `movsd`/`movss` to memory, `movhpd m, xmm`, `cvtsi2sd xmm, r64`, `cvtsi2ss xmm, m`,
+  `cvtsd2si`/`cvtss2si r, m`, `ucomisd xmm, m64`; the x87 `fild`, `fmul`, `fadd`, `faddp`, `fdivrp`, `fstp`;
+- AVX: `vcmppd`/`vcmpps` with a number or by name (`vcmpunordpd`, `vcmpltpd`), `vblendvpd`, `vroundpd`/`vroundps`,
+  `vmovmskpd`/`vmovmskps`, `vpgatherdd`/`vpgatherdq`, `vbroadcastsd ymm, m`, `vpinsrb` from memory, `vmovhps`,
+  `vfnmadd231pd`;
+- SHA: `sha1rnds4`, `sha1nexte`, `sha1msg1`, `sha1msg2`, `sha256rnds2`, `sha256msg1`, `sha256msg2`.
