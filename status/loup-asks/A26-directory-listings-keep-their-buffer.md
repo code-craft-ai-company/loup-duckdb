@@ -28,3 +28,7 @@ child's path (two `str_concat` each), nor `sep`.
 
 **What we ask.** Free them. The engine is not hit, as it lists directories through `source/platform`; our test runner
 was (100 KB for each test file) and now does the same.
+
+**With main 711dce5fd (2026-12-30)** the buffer of 32 KB is given back (loup#4722). The list that `fs.listDir` returns is
+not: 3,000 calls for a directory with 152 names, each `let all = fs.listDir("/etc"); let n = all.length();`, leave 3,000
+lists and 456,000 strings at exit (`LOUP_ARC_LIVE=1`: `val=456004 str=456005 coll=3000`), 12 KB for each call.

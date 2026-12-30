@@ -1514,3 +1514,15 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   aggregate stayed above a projection, since `list_aggregate` always counted as a function that can fail.
 - `tools/lint/thread_globals.loup` also counts module-level objects that a function makes (26 rows more, none wrong).
 - Encrypted files work, at about 0.75 MB/s: `loup.crypto` has AES over lists only (ask A9).
+
+## 2026-12-30: Loup's main again, loops written as instructions (D5, E35.19) (cloud session)
+
+- **Toolchain:** `tools/toolchain-main.txt` names Loup's main of 2026-12-30 (`711dce5fd`, 1.36.3 to be). The engine and
+  the shell compile unchanged. Of what it brings:
+  - *Instructions by name:* its assembler knows SSE4.2, AVX2, FMA and AES (loup#3963). Our loops in
+    `source/platform/host/os` stood there as bytes; 7,200 of 7,600 lines are instructions with labels now, checked block
+    by block: the bytes are the same. The other 364 wait (`status/loup-asks/A18-switch-and-instructions.md`).
+  - *Block loops* (`for (block in data by N) { … } tail (rest) { … }`) are read in place and without bounds checks now,
+    still only over a list, `bytes` or a `buffer`. Our loops go over addresses: none was replaced.
+  - *`loup.simd`* has CRC-32C, GF(2^8) and BLAKE3, none of which the engine computes over long ranges.
+  - One more leak of ask A19 is gone, eleven are left; `fs.listDir` gives its buffer back, but not its list (ask A26).

@@ -11,6 +11,8 @@ are clean. These still leak: `chained-field`, `option-of-list`, `option-of-struc
 `forwarded-option`, `unwrapped-receiver`, `recursive-list`, `match-expression`, `other-return`, `field-return`,
 `if-argument`, `super-list`. The forms of the later sections were not tried again.
 
+**With main 711dce5fd (1.36.3 to be, 2026-12-30):** `recursive-list` is clean too, the other eleven still leak.
+
 | Case | Code | Our way around it |
 |---|---|---|
 | `list-of-if` | `return if (c) { xs } else { [] };` with lists (`match` too, and `let r = if …; return r;`) | `if (c) { return xs; } return [];` |
