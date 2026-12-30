@@ -1638,3 +1638,11 @@ file of odd length is not looked at here; upstream reads one byte past the end.
 New in `tests/regress`: `add_column_to_table_of_query`, `volatile_check`, `odd_options`, `odd_values`,
 `fill_at_the_ends_of_the_types`, `functions_of_types`, `only_a_byte_order_mark`, `long_line_after_skipped_rows`,
 `signs_of_nan`, `seconds_with_nulls`.
+
+Also compared: profiles in every format with their settings; the proposals of `sql_auto_complete` (150,000); many files
+at once with differing columns, hive partitions and filters (11,000 statements); every CSV file of upstream's data with
+buffers a few bytes longer than its longest line; the output modes of the shell with random results (278,000 lines).
+Mended: a phase without its own metric has no name in a profile; an unknown column in `hive_types` is reported in
+upstream's order; a STRUCT with fewer fields in the files that are left ended the program; a damaged Parquet page with
+fewer than 0 values; an empty piece in the coloured footer of a box.
+New in `tests/regress`: `phases_without_a_name`, `unknown_hive_types`, `fields_missing_in_the_file_left`.
