@@ -1588,5 +1588,4 @@ types that nobody has named yet. Found on the way:
 - `ALTER TABLE` keeps the column names as the table spells them, also in the log;
 - `-storage-version` of the shell sets the setting `storage_compatibility_version`.
 
-New in `tests/regress`: (`index_functions_without_client`, `wal_of_altered_spelling`,
-`order_of_functions`). A native build of these changes was still to come when this was written.
+New in `tests/regress`: `index_functions_without_client`, `wal_of_altered_spelling`, `order_of_functions`. A native build of these changes was still to come when this was written.
