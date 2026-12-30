@@ -101,6 +101,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   Also: `let o: list[T]? = Some(xs);` before `f(o)`; `let found = other.method(); return found;` for a `string?`,
   `T?` or `list[T]?`; `let s = text!;` before `s.length()`; bind the option of a `match` that is used as a value; a
   recursive function does not return the list of its own call but fills a list that it made.
+  Loup's main 711dce5fd (the toolchain of `tools/toolchain-main.txt`) has mended five of the repro's forms: a list, or an
+  item of a list, returned by an `if`, a list from an `abstract func`, a closure, and the recursive list. The rules stay
+  until the pinned toolchain has them all.
 - A function that returns a list has **one** list variable that every `return` gives back (`out = []; return out;`, not
   `return [];` beside `return out;`): a local list that another `return` gives back is not freed at this one. The same
   holds for `return this.wanted;` beside `return out;`. A list chosen by an `if` inside a call's arguments leaks too.
@@ -188,6 +191,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     put the index or the value in a `let` first (numbers need this only with Loup before c245f6455).
   - Never name a method `toString`, `to_string`, `render`, `repr`, `compareTo` or `hashCode`: the compiler takes it for one
     that any list read may call. Ours are called `asString` and `draw`.
+  - An empty list costs some 800 instructions to make and free. Classes of which there are many share one empty object
+    instead of holding a list each: `NO_CHILDREN` of `Value`, `NO_CHILD_STATES`, `NO_LOCAL_STATE`. A small class that holds
+    the list can still be read as `x.children[i]`: `implements Index[int, T]` with `operator func [](i: int): T`.
   - A list that is a value of a dictionary (`known = dict[key]`) or that a call gives (`var out = bindings(x)`) is copied
     too: keep it in a small class, or fill a list of the caller (`edits out: list[T]`, called as `f(edits: out)`).
   Look for `value_copy` in the LLVM text of hot code; `value_hold` only counts one more holder.

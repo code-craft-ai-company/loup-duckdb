@@ -17,10 +17,12 @@ takes 0.5 ns, an element of a `list[int]` 2.3 ns. So:
   Upstream's callers know the size of what they free, so blocks have no header. Addresses are aligned to 16 bytes,
   blocks of 4 KiB and more to 4 KiB (direct I/O).
 - **Limits.** The buffer manager enforces `memory_limit` with a count for each `MemoryTag` (E13), before it allocates.
-  When the system has no memory left the allocator throws upstream's `Out of Memory Error`. Loup objects outside the
+  When the system has no memory left the allocator first gives its free blocks of whole pages back
+  (`giveBackFreeBlocks`) and asks again, then throws upstream's `Out of Memory Error`. Loup objects outside the
   buffer pool (plans, expressions, catalog entries) are not counted, like upstream's `new`.
 - **Zeroes.** New memory is not cleared, except where upstream clears it. Bytes that upstream writes to a file
-  without having set them are written as zeroes (D4).
+  without having set them are written as zeroes (D4): also the gap in a segment between what grows from its start
+  and what grows from its end (`clearGap` of `segment_writer.loup`), and the rest of an index's block.
 - **The interpreter** has no raw memory. The scripted lane emulates it: a block is made of lists of 64-bit words
   (pages of 4 KiB, made when they are written to), an address its number and an offset. An access outside a block or to
   a freed one fails there, which makes the unit tests a check of what the native code cannot check.

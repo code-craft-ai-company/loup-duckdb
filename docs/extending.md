@@ -37,7 +37,7 @@ per database; `duckdb_extensions()` shows it with its version and description.
 | `callbacks().registerPlanner` | a `PlannerExtension`: changes bound statements | `PlannerExtension` |
 | `callbacks().registerOptimizer` | an `OptimizerExtension`, before and after our optimizers | `OptimizerExtension` |
 | `callbacks().registerOperator` | an `OperatorExtension`: binds statements that the binder refuses | `OperatorExtension` |
-| `callbacks().registerStorage` | a `StorageExtension` for `ATTACH … (TYPE name)`; it fills a DuckDB catalog | `StorageExtension` |
+| `callbacks().registerStorage` | a `StorageExtension` for `ATTACH … (TYPE name)`; it fills a DuckDB catalog, and `onCheckpointStart`/`onCheckpointEnd` hear of its checkpoints | `StorageExtension` |
 | `callbacks().registerCallback` | an `ExtensionCallback`: hears of connections and of extensions that load | `ExtensionCallback` |
 
 `tests/harness/extensions/loadable_extension_demo.loup` uses most of these. It is the port of upstream's
