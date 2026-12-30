@@ -1542,8 +1542,28 @@ Found and fixed:
 - *Messages:* the order of the details of an error under `errors_as_json`; a missing file that `allowed_paths` names;
   the storage of the shell's log refuses a configuration; a name in a subquery of HAVING is a column of the outer tables
   before it is an alias of the outer SELECT.
-- *Values:* `round` of a small negative number gives `-0.0`; query 58 of TPC-DS as upstream's generated header has it.
+- *Values:* a limit of `equi_width_bins` that is a rounded negative zero stays `-0.0`; query 58 of
+  TPC-DS as upstream's generated header has it.
 - What a query collected (hash tables, sorted rows) is given back before its transaction ends, as upstream does it.
 
 Left as they are: `COMBINE(state, wrong BLOB)` fails with another message (upstream fails while it draws the plan), and
 the name of the hidden database of `read_duckdb` in an error begins with U+0080 instead of the single byte 0x80.
+
+## 2026-12-30: files and logs of upstream's tests compared byte for byte (D4) (cloud session)
+
+The same `.test` files ran once more with a database file (storage version v1.5.0, one thread, ZSTD off), and the
+`.duckdb` files and write-ahead logs of both programs were compared. The reference takes its random fields from a seed
+there and has zeros where upstream leaves memory as it was. 2,300 of 3,300 files that store anything were the same at
+once. Found and fixed:
+
+- *Log:* `ALTER` entries go through the undo buffer's format, the oldest one, so that types of casts are bound; the
+  option of an index is an INTEGER; the NULL of an added column whose default is computed is a VARCHAR.
+- *ALTER TABLE with `force_column_metadata_reuse`:* the next checkpoint writes only the new column of a row group; before,
+  it wrote all of them again.
+- *VARIANT:* a cast of an empty list counts the place of its elements, too, as upstream does.
+- *Segments:* the byte that FSST leaves behind the last code; zeros between the parts of DICT_FSST, ALP, ALPRD, Chimp,
+  Patas and Roaring segments, where stale memory of the process got to the file.
+- `verify_serializer` writes plans for the release of `storage_compatibility_version`.
+
+Not to be matched: what bit packing keeps for NULLs in the first group of a segment comes from memory that upstream
+never writes, and blocks that are free have old content.
