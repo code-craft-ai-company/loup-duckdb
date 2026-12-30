@@ -197,6 +197,9 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   - A list that is a value of a dictionary (`known = dict[key]`) or that a call gives (`var out = bindings(x)`) is copied
     too: keep it in a small class, or fill a list of the caller (`edits out: list[T]`, called as `f(edits: out)`).
   Look for `value_copy` in the LLVM text of hot code; `value_hold` only counts one more holder.
+- **Assigning a list that a call makes.** `this.types = this.resolveTypes();` moves the list; `let types =
+  this.resolveTypes(); this.types = types;` copies it, element by element. (Not for a result of `if` or `match`: those
+  need the typed `let`.)
 - **Time that grows with the square.** Besides those copies: a text that grows by `out = out + part` in a loop (collect the
   parts and `join` them), and a function that gives a list literal of many constants, which it makes anew for each call
   (a `let` of the module). Measure a new statement at a size and at four times that size.
