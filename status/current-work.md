@@ -1553,7 +1553,7 @@ the name of the hidden database of `read_duckdb` in an error begins with U+0080 
 
 The same `.test` files ran once more with a database file (storage version v1.5.0, one thread, ZSTD off), and the
 `.duckdb` files and write-ahead logs of both programs were compared. The reference takes its random fields from a seed
-there and has zeros where upstream leaves memory as it was. 2,300 of 3,300 files that store anything were the same at
+there and has zeros where upstream leaves memory as it was. 2,300 of 3,284 files that store anything were the same at
 once. Found and fixed:
 
 - *Log:* `ALTER` entries go through the undo buffer's format, the oldest one, so that types of casts are bound; the
@@ -1565,5 +1565,16 @@ once. Found and fixed:
   Patas and Roaring segments, where stale memory of the process got to the file.
 - `verify_serializer` writes plans for the release of `storage_compatibility_version`.
 
+- *FSST:* pieces that differ only in the zeros at their end tie in upstream's queue; ours then replays the set and the
+  queue of libstdc++, so that the same ones are chosen in the same order.
+- *Old formats (v0.10.2):* zeros in the gaps of Dictionary, FSST and Uncompressed text segments that are nearly full, and
+  behind the used part of an index's block that is loaded again.
+
+With these, of the 3,284 files that store something, 3,271 are the same with v1.5.0 (59 of them but for the NULLs below)
+and 3,254 with v0.10.2, where the last gaps were still open. For v0.10.2 our program was built with its random engine
+seeded like the reference's, because FSST measures a random sample. All 337 test files that write files with COPY or
+EXPORT were compared, too: Parquet, CSV and JSON are the same byte for byte, but for ZSTD and random values.
+
 Not to be matched: what bit packing keeps for NULLs in the first group of a segment comes from memory that upstream
-never writes, and blocks that are free have old content.
+never writes, as do the padding of exported aggregate states and parts of a VARIANT; blocks that are free have old
+content; last digits of `power`; table numbers in `test_alter_oid_stability`; measured times.
