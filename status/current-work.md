@@ -1630,7 +1630,11 @@ EXPLAIN in every format with optimizers switched off. Mended:
 - `fill()` computes in the type of the values, so far ends wrap as upstream's do;
 - `typeof` and `can_cast_implicitly` leave a parameter without a type, so what is wrong next to them is found.
 
-Left as they are: `chinese` and `dangi` in one process (upstream's ICU mixes up their caches), and the sign of NaN in
-covariances where upstream's compiled loops add in different orders.
+- a CSV file with nothing but a byte order mark, next to other files, ended the program;
+- the sign of NaN in covariances and Kahan sums is upstream's, whose loops with and without NULLs add in other orders.
+
+Left as it is: `chinese` and `dangi` in one process (upstream's ICU mixes up their caches). The last byte of a UTF-16
+file of odd length is not looked at here; upstream reads one byte past the end.
 New in `tests/regress`: `add_column_to_table_of_query`, `volatile_check`, `odd_options`, `odd_values`,
-`fill_at_the_ends_of_the_types`, `functions_of_types`.
+`fill_at_the_ends_of_the_types`, `functions_of_types`, `only_a_byte_order_mark`, `long_line_after_skipped_rows`,
+`signs_of_nan`.
