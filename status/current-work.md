@@ -1616,3 +1616,21 @@ RETURNING and star expressions. Found on the way and mended:
 - a cast to JSON stays one when the expression gets a collation.
 
 New in `tests/regress`: `union_members_of_json`, `nan_order_and_far_offsets`, `collate_json`.
+
+More random sessions, each compared with the reference: DDL (170,000 statements), COPY, partitioned writes, ATTACH and
+settings with odd values; whole database files and logs byte by byte after inserts, updates, deletes, ALTER, checkpoints
+and a recovery from a cut log (some 800 sessions; bytes that upstream leaves unset are found by running the reference
+twice with other memory contents); three connections with transactions that conflict (440 sessions, 2,700 failed
+commits); window functions with any frame, JSON functions, ICU time zones and calendars, prepared statements and macros;
+EXPLAIN in every format with optimizers switched off. Mended:
+
+- ADD COLUMN refuses a name that a table made by a query has; a volatile CHECK is computed twice; options of COPY and
+  read_csv that upstream does not check fail as they do there; `write_buffer_row_group_memory_limit` is a size;
+- the blocks of an index that is restored from the log, and the last block of long texts, held bytes of other blocks;
+- `fill()` computes in the type of the values, so far ends wrap as upstream's do;
+- `typeof` and `can_cast_implicitly` leave a parameter without a type, so what is wrong next to them is found.
+
+Left as they are: `chinese` and `dangi` in one process (upstream's ICU mixes up their caches), and the sign of NaN in
+covariances where upstream's compiled loops add in different orders.
+New in `tests/regress`: `add_column_to_table_of_query`, `volatile_check`, `odd_options`, `odd_values`,
+`fill_at_the_ends_of_the_types`, `functions_of_types`.
