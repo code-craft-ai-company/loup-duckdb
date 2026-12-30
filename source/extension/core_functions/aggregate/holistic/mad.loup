@@ -11,11 +11,12 @@ from common.exception import (NotImplementedException, OutOfRangeException);
 from common.numeric import (absoluteReal, floatBits, INT64_MIN, subWrap);
 from common.operator.integer_access import (loadSigned, storeInteger);
 from common.operator.interpolate import (interpolateInterval);
+from common.standard_sort import (ElementOrder, standardNthElement);
 from common.types.hugeint import (hugeint, magnitude, subtract128);
 from common.types.interval import (Interval, intervalFromMicros);
 from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_INT64);
 from common.types.vector import (flatSetNull, Vector);
-from common.vector_operations.aggregate_executor import (AggregateInput, SubFrames);
+from common.vector_operations.aggregate_executor import (AggregateInput, FrameVisitor, intersectFrames, SubFrames);
 from extension.core_functions.aggregate.holistic.quantile import (halfQuantile, includedRows, isIncluded,
     QuantileFunctions, QuantileKernel, QuantileReader);
 from extension.core_functions.aggregate.holistic.quantile_state import (QUANTILE_NUMBERS_DATE, QUANTILE_NUMBERS_DECIMAL,
@@ -26,6 +27,7 @@ from function.aggregate_function import (AggregateBinding, AggregateBody, Aggreg
 from function.aggregate_state import (StateFunctions, WindowLocal, WindowPartitionInput, WindowShared);
 from function.function import (ArgumentList, FunctionData);
 from function.function_set import (AggregateFunctionSet);
+from function.window.window_collection import (cursorOf, WindowCursor);
 from os.memory import (load64, store32, store64, storeDouble);
 
 const VALUES_NUMBERS: int = 0;
@@ -57,7 +59,7 @@ func storeInterval(a: int, v: Interval) {
 ## an INTERVAL.
 class MadKernel : QuantileKernel {
     let isTime: bool;
-    let distances: QuantileNumbers;
+    pub let distances: QuantileNumbers;
 
     pub func constructor(data: QuantileBindData, numbers: QuantileNumbers) {
         super(data, numbers, VALUES_NUMBERS, false, false);
@@ -153,6 +155,147 @@ class MadKernel : QuantileKernel {
     }
 }
 
+## QuantileReuseUpdater
+class NewRows : FrameVisitor {
+    let reader: MadReader;
+
+    pub func constructor(reader: MadReader) {
+        super();
+        this.reader = reader;
+    }
+
+    pub override func right(start: int, end: int) {
+        for (row in start..end) {
+            this.reader.add(row);
+        }
+    }
+}
+
+## By how far the rows are from the median.
+class DistanceOrder : ElementOrder {
+    let places: list[int];
+    let order: QuantileOrder;
+
+    pub func constructor(places: list[int], order: QuantileOrder) {
+        super();
+        this.places = places;
+        this.order = order;
+    }
+
+    pub override func isLess(a: int, b: int): bool { return this.order.isLess(this.places[a], this.places[b]); }
+}
+
+## The list of rows that upstream keeps from one frame to the next. It matters where EXCLUDE makes gaps and some rows
+## do not count: then rows of earlier frames can stay in it and are taken for rows of this one.
+class MadReader : QuantileReader {
+    var rows: list[int] = [];
+    var next: int = 0;
+    var previous: SubFrames? = None;
+
+    pub func constructor(cursor: WindowCursor) {
+        super(cursor);
+    }
+
+    pub safe func add(row: int) {
+        let me = this;
+        if (me.next < me.rows.length()) {
+            me.rows[me.next] = row;
+        } else {
+            me.rows.push(row);
+        }
+        me.next = me.next + 1;
+    }
+
+    pub func row(i: int): int { return this.rows[i]; }
+
+    ## ReuseIndexes, and the std::partition after it.
+    pub safe func moveTo(partition: WindowPartitionInput, frames: SubFrames) {
+        let me = this;
+        let room = frames.end(frames.count - 1) - frames.start(0);
+        while (me.rows.length() < room) {
+            me.rows.push(0);
+        }
+        me.next = 0;
+        match (me.previous) {
+            Some(before) => {
+                me.keepShared(before, frames);
+                if (me.next > 0) {
+                    let updater = NewRows(me);
+                    intersectFrames(before.address(), before.count, frames.address(), frames.count, updater);
+                }
+            }
+            None => {}
+        }
+        if (me.next == 0) {
+            for (f in 0..frames.count) {
+                for (row in frames.start(f)..frames.end(f)) {
+                    me.add(row);
+                }
+            }
+        }
+        me.partitionRows(partition, room);
+        let kept = SubFrames(frames.count);
+        for (f in 0..frames.count) {
+            kept.set(f, frames.start(f), frames.end(f));
+        }
+        me.previous = Some(kept);
+    }
+
+    ## The rows of the last frames that are also in these go to the front.
+    modifier func keepShared(before: SubFrames, frames: SubFrames) {
+        var next = 0;
+        for (p in 0..before.width()) {
+            let row = this.rows[p];
+            this.rows[next] = row;
+            for (f in 0..frames.count) {
+                if (frames.start(f) <= row and row < frames.end(f)) {
+                    next = next + 1;
+                    break;
+                }
+            }
+        }
+        this.next = next;
+    }
+
+    ## std::partition: those that count go to the front.
+    modifier func partitionRows(partition: WindowPartitionInput, count: int) {
+        var first = 0;
+        var last = count;
+        while (true) {
+            while (first < last and isIncluded(partition, this.cursor, this.rows[first])) {
+                first = first + 1;
+            }
+            last = last - 1;
+            while (first < last and not isIncluded(partition, this.cursor, this.rows[last])) {
+                last = last - 1;
+            }
+            if (first >= last) {
+                return;
+            }
+            let row = this.rows[first];
+            this.rows[first] = this.rows[last];
+            this.rows[last] = row;
+            first = first + 1;
+        }
+    }
+
+    ## std::nth_element of the rows from `begin` to `end`, whose distances begin at `distances`.
+    pub safe func arrange(distances: int, size: int, begin: int, nth: int, end: int, order: QuantileOrder) {
+        let me = this;
+        var places: list[int] = [];
+        var before: list[int] = [];
+        for (i in begin..end) {
+            places.push(distances + i * size);
+            before.push(me.rows[i]);
+        }
+        let compare = DistanceOrder(places, order);
+        let items = standardNthElement(compare, end - begin, nth - begin);
+        for (i in begin..end) {
+            me.rows[i] = before[items[i - begin]];
+        }
+    }
+}
+
 class MadFunctions : QuantileFunctions {
     let mad: MadKernel;
 
@@ -161,9 +304,22 @@ class MadFunctions : QuantileFunctions {
         this.mad = kernel;
     }
 
+    pub override func windowLocal(partition: WindowPartitionInput): WindowLocal {
+        let cursor = cursorOf(partition.collection, partition.columns[0]);
+        return MadReader(cursor);
+    }
+
+    ## The distances of these rows from the median, one after the other.
+    func writeDistances(reader: MadReader, count: int, median: int, target: int) {
+        for (i in 0..count) {
+            this.mad.writeDistance(reader.cursor.cell(reader.row(i), this.mad.inputSize), median,
+                target + i * this.mad.distanceSize());
+        }
+    }
+
     pub override func window(partition: WindowPartitionInput, shared_: WindowShared, local: WindowLocal,
         frames: SubFrames, result: Vector, row: int) {
-        let reader: QuantileReader = local as QuantileReader;
+        let reader: MadReader = local as MadReader;
         let count = includedRows(partition, reader.cursor, frames);
         if (count == 0) {
             flatSetNull(result, row);
@@ -178,6 +334,19 @@ class MadFunctions : QuantileFunctions {
         let room = defaultAllocator().newData(16 + count * width);
         let median = room.address;
         this.mad.storeMedian(values, values + 16, place, median);
+        if (frames.count > 1 and not (partition.filterMask.allValid() and partition.allValid[0])) {
+            reader.moveTo(partition, frames);
+            let distances = room.address + 16;
+            let order = QuantileOrder(this.mad.distances.physical, false);
+            this.writeDistances(reader, count, median, distances);
+            reader.arrange(distances, width, 0, place.low, count, order);
+            if (place.high != place.low) {
+                this.writeDistances(reader, count, median, distances);
+                reader.arrange(distances, width, place.low, place.high, count, order);
+            }
+            this.mad.writeMedian(distances, count, result, row);
+            return;
+        }
         var next = room.address + 16;
         for (f in 0..frames.count) {
             for (i in frames.start(f)..frames.end(f)) {
