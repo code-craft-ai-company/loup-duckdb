@@ -1588,4 +1588,12 @@ types that nobody has named yet. Found on the way:
 - `ALTER TABLE` keeps the column names as the table spells them, also in the log;
 - `-storage-version` of the shell sets the setting `storage_compatibility_version`.
 
-New in `tests/regress`: `index_functions_without_client`, `wal_of_altered_spelling`, `order_of_functions`. A native build of these changes was still to come when this was written.
+New in `tests/regress`: `index_functions_without_client`, `wal_of_altered_spelling`, `order_of_functions`. In the native
+build all system views, with their numbers, equal the reference's; differences that are left come from the reference's
+threads (with `threads = 1` they are gone).
+
+Statements with very many parts were compared with the reference at two sizes each, to see what grows faster than there.
+Searches one by one became tables: names of parameters, columns of a scan, of DISTINCT and of grouping, shared window
+arguments, equal window functions, plans that UNION branches have in common, columns of long chains of cross products.
+A UNION of many branches is one node from the start, and joins do not keep the filters of every level (600 joins of equal
+columns took 4 GB). With 4,000 columns such statements took 5 to 10 times as long as upstream, now 1.3 to 4.4 times.
