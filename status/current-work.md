@@ -1578,3 +1578,15 @@ EXPORT were compared, too: Parquet, CSV and JSON are the same byte for byte, but
 Not to be matched: what bit packing keeps for NULLs in the first group of a segment comes from memory that upstream
 never writes, as do the padding of exported aggregate states and parts of a VARIANT; blocks that are free have old
 content; last digits of `power`; table numbers in `test_alter_oid_stability`; measured times.
+
+The numbers of the catalog's entries (`oid`) follow upstream's, too, as they are in the write-ahead log and in the
+system views: functions, macros and collations are registered in upstream's order; the extensions that are linked in load
+after the main database is attached; a sort looks the types of its keys up by name, which makes the entries of built-in
+types that nobody has named yet. Found on the way:
+
+- an index over a function that needs the client (JSON, `list_aggr`) is refused: "Cannot use … in this context";
+- `ALTER TABLE` keeps the column names as the table spells them, also in the log;
+- `-storage-version` of the shell sets the setting `storage_compatibility_version`.
+
+New in `tests/regress`: (`index_functions_without_client`, `wal_of_altered_spelling`,
+`order_of_functions`). A native build of these changes was still to come when this was written.
