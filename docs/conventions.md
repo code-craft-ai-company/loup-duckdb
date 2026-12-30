@@ -394,3 +394,6 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
   gives the lock back, ours stays taken, and other threads then wait for ever.
 - The parser's matcher, the catalog and all else that queries share is used by worker threads too: a table that grows
   needs a lock even where upstream has none, if upstream has one table per parser and we have one for all.
+- Instructions in the loops of `source/platform/host/os` are written by name (Intel syntax, lower case, labels as
+  `"next:"`), one on each line. Only the forms listed in `status/loup-asks/A18-switch-and-instructions.md` stay as
+  `.byte` with the instruction in a comment.

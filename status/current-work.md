@@ -1526,3 +1526,24 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
     still only over a list, `bytes` or a `buffer`. Our loops go over addresses: none was replaced.
   - *`loup.simd`* has CRC-32C, GF(2^8) and BLAKE3, none of which the engine computes over long ranges.
   - One more leak of ask A19 is gone, eleven are left; `fs.listDir` gives its buffer back, but not its list (ask A26).
+
+## 2026-12-30: whole outputs and plans of upstream's tests compared (E35.6, E35.14) (cloud session)
+
+The test suite checks results, and of an error or a plan mostly a fragment. Now the statements of all 4,100 upstream
+`.test` files ran through both shells, one thread, and everything they print was compared: results with their headers,
+whole error messages, warnings of the log; and separately the plan of every query. Left are times, random values,
+identifiers of the catalog, the last digits of `gamma`, `pow` and `cbrt`, writing with ZSTD, and what is listed below.
+Found and fixed:
+
+- *Plans:* `list` and `histogram` without groups take a hash table; no IEJoin beside a materialized CTE; the estimated
+  rows of an ASOF join by loops; windows above a delim join stream; `date_part('epoch', x)` and `epoch(x)` are not the
+  same call. `tools/difftest` has `--plans yes`, which compares the plans of its random queries as well.
+- *Numbers of connections, queries and transactions* (`current_query_id()`, the log) count like upstream's.
+- *Messages:* the order of the details of an error under `errors_as_json`; a missing file that `allowed_paths` names;
+  the storage of the shell's log refuses a configuration; a name in a subquery of HAVING is a column of the outer tables
+  before it is an alias of the outer SELECT.
+- *Values:* `round` of a small negative number gives `-0.0`; query 58 of TPC-DS as upstream's generated header has it.
+- What a query collected (hash tables, sorted rows) is given back before its transaction ends, as upstream does it.
+
+Left as they are: `COMBINE(state, wrong BLOB)` fails with another message (upstream fails while it draws the plan), and
+the name of the hidden database of `read_duckdb` in an error begins with U+0080 instead of the single byte 0x80.
