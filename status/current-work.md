@@ -1597,3 +1597,9 @@ Searches one by one became tables: names of parameters, columns of a scan, of DI
 arguments, equal window functions, plans that UNION branches have in common, columns of long chains of cross products.
 A UNION of many branches is one node from the start, and joins do not keep the filters of every level (600 joins of equal
 columns took 4 GB). With 4,000 columns such statements took 5 to 10 times as long as upstream, now 1.3 to 4.4 times.
+
+Statements with values of every pair of types (some 60,000, and random ones) found casts and comparisons that seldom
+happen: BIGNUM and JSON in a join ran until the memory was used up; the keys of a MAP that is cast to JSON are in UTC;
+VARIANTs of different types, also inside lists, are compared with all casts (`ValueCasts` of `common/types/value.loup`).
+New in `tests/regress`: `casts_between_rare_types`, `map_keys_with_time_zone`. The shell writes its output when upstream's
+does (a full block, or before the next line is read), so an error can come before the rows of the statement in front of it.
