@@ -1646,3 +1646,25 @@ Mended: a phase without its own metric has no name in a profile; an unknown colu
 upstream's order; a STRUCT with fewer fields in the files that are left ended the program; a damaged Parquet page with
 fewer than 0 values; an empty piece in the coloured footer of a box.
 New in `tests/regress`: `phases_without_a_name`, `unknown_hive_types`, `fields_missing_in_the_file_left`.
+
+Values that are equal but look different, and single functions, were compared too: 0.0 and -0.0, NaN with either sign, `1
+month` and `30 days` in every aggregate, quantile, window and join; statements under small memory limits; `.dump`; and
+285,000 calls of the JSON functions with random documents and paths. Mended: quantiles take the one of several equal
+values that std::nth_element puts there, and give NaN the sign of the higher neighbour; a covariance of two different NaNs
+has upstream's sign; a STRUCT whose names differ in case only (`json_transform` makes them) is refused where it becomes a
+text, in the shell as well.
+New in `tests/regress`: `median_of_two_zeros`, `median_between_nans`, `covariance_of_nans`, `nan_in_windows`,
+`names_that_differ_in_case`.
+
+Speed: 220 queries, one thread each, over a table of a million rows (CPU time against the reference). Functions that took
+more than twice as long were rewritten:
+
+- `greatest`, `least`, `coalesce` and `CASE` work on whole vectors; `levenshtein` counts 64 characters at a time;
+  `jaro_similarity`, `hex`, `strftime`, `strptime` and substrings of plain text have loops of their own;
+- the JSON reader opens and closes nested containers in its loop; the shortest digits of a DOUBLE are made in one loop;
+- the CSV reader looks at 16 bytes at a time for the end of a value; RE2's one-pass search (`lib/re2/onepass.loup`) finds
+  the groups of simple patterns;
+- the segment trees of window aggregates combine their states in one loop; `ntile` computes the tiles once per partition.
+
+Left above twice the reference's time: `power`, `exp` and `atan2` (the runtime's `core.math`, ask A5) and recursive CTEs of
+very many steps with a row each.

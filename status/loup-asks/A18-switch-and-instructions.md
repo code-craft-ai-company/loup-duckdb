@@ -32,7 +32,7 @@ bytes are instructions now, and give the same bytes. These forms, 364 lines, are
 
 - general: `mul r64`, `div r32`, `idiv r64`, `bswap r32/r64`, `cmc`, `setCC r8/m8` (some), `cmp r8, imm`, `or r8, r8`,
   `mov al, m8`;
-- scalar reals: `sqrtsd xmm, xmm`, `movsd`/`movss` to memory, `movhpd m, xmm`, `cvtsi2sd xmm, r64`, `cvtsi2ss xmm, m`,
+- scalar reals: `sqrtsd xmm, xmm`, `ucomisd xmm, xmm`, `cmppd xmm, xmm, imm`, `movsd`/`movss` to memory and from it, `movhpd m, xmm`, `cvtsi2sd xmm, r64`, `cvtsi2ss xmm, m`,
   `cvtsd2si`/`cvtss2si r, m`, `ucomisd xmm, m64`; the x87 `fild`, `fmul`, `fadd`, `faddp`, `fdivrp`, `fstp`;
 - AVX: `vcmppd`/`vcmpps` with a number or by name (`vcmpunordpd`, `vcmpltpd`), `vblendvpd`, `vroundpd`/`vroundps`,
   `vmovmskpd`/`vmovmskps`, `vpgatherdd`/`vpgatherdq`, `vbroadcastsd ymm, m`, `vpinsrb` from memory, `vmovhps`,
