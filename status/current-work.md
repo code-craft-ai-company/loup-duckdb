@@ -1504,3 +1504,13 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   Difference tests up to seed 59420, statements up to 109550, JSON up to 83500, CSV up to 83250, Parquet up to 82120.
   They found that BETWEEN is the name of a column in `rows between and 1 preceding` (the grammar has it now), and a
   Parquet file whose column has no metadata, which ended the program.
+- **More loops and fewer objects** (to be measured with the next build): the heaps of `max(x, n)` and `arg_max(x, y, n)`
+  look once at a row that comes too late and move nothing for a key in its place; numbers that change their size
+  (enums, dictionaries, run lengths) are made eight at a time; expressions, scans of column data, events and recursive
+  CTEs share one empty list instead of making one for each object (a step of a recursive CTE made about 150 lists).
+- The build of that night (without those changes): leak checks, `tests/regress`, 455 shell sessions and the grids as
+  before; the whole of `test/sql` gives the 14 known failures. Difference tests up to seed 59670, statements up to
+  110150, JSON up to 83600, CSV up to 83350, Parquet up to 82270. They found one difference: a filter over a list
+  aggregate stayed above a projection, since `list_aggregate` always counted as a function that can fail.
+- `tools/lint/thread_globals.loup` also counts module-level objects that a function makes (26 rows more, none wrong).
+- Encrypted files work, at about 0.75 MB/s: `loup.crypto` has AES over lists only (ask A9).
