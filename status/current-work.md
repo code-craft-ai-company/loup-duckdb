@@ -1603,3 +1603,16 @@ happen: BIGNUM and JSON in a join ran until the memory was used up; the keys of 
 VARIANTs of different types, also inside lists, are compared with all casts (`ValueCasts` of `common/types/value.loup`).
 New in `tests/regress`: `casts_between_rare_types`, `map_keys_with_time_zone`. The shell writes its output when upstream's
 does (a full block, or before the next line is read), so an error can come before the rows of the statement in front of it.
+
+Random statements of more kinds were compared with the reference, and libraries on their own. Without a difference now:
+the compressors for Snappy, LZ4 and deflate (1,600 inputs), RE2 (220,000 patterns), `format`/`printf`, dates with time
+zones, geometry texts, nested types as texts, expressions of random functions and operators (30,000), and 36,500
+statements with PIVOT, UNPIVOT, QUALIFY, grouping sets, ASOF and LATERAL joins, recursive CTEs, ON CONFLICT, MERGE,
+RETURNING and star expressions. Found on the way and mended:
+
+- casts to a UNION look up the casts of its members in upstream's order, `JSON[]` among them;
+- LAG and LEAD take any offset; `reservoir_quantile` puts NaN where std::nth_element does (`standardNthElement`);
+- the sign of NaN in Kahan sums and covariances follows the order in which upstream's additions are compiled;
+- a cast to JSON stays one when the expression gets a collation.
+
+New in `tests/regress`: `union_members_of_json`, `nan_order_and_far_offsets`, `collate_json`.
