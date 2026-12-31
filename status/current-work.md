@@ -1744,5 +1744,10 @@ the runtime's AES (ask A9). The results of 10,000
 statements of upstream's tests and of 6,300 generated ones, read as Arrow tables through ADBC, are those of the
 reference's library but for times, last digits of the maths (A5), bytes that upstream leaves unwritten (`%n`), an
 internal error of upstream (`to_json` of a UNION that is NULL), what a limit of 5 GB of address space cut off, and one
-text of an error, which is mended in the source and waits for the next library.
+text of an error, which is mended.
 `json_serialize_sql` and `json_serialize_plan` with all their options give the same bytes for 9,000 random calls.
+
+`libduckdb.so` of 18:39 UTC: upstream's tests of the C API and of ADBC pass, and the suites of the Go, Ruby, Rust, Python
+and Node clients give what they give with the reference's library, but for one test of the Node bindings: it asks for a
+child of a STRUCT vector that is not there and expects the C++ exception that upstream lets out of the C function; ours
+gives 0.
