@@ -1683,3 +1683,14 @@ one to five changed bytes: sizes and places in damaged headers now count as upst
 out of range wraps. What still differs there reads a byte of leftover memory behind a page upstream. 18,000 changes of
 tables with keys and indexes of up to three columns, with transactions, checkpoints and reopened files: no difference.
 New in `tests/regress`: `bar_and_byte_sizes`.
+
+SQL of other projects, run through both programs: SQLite's sqllogictest collection (4.9 million statements of 413
+files), the regression tests of PostgreSQL (55,000 statements, most of which only one of the two dialects takes) and
+sqlglot's fixtures (9,400). What differed was the parser, so it was compared by itself: 57,000 statements of upstream's
+tests and 260,000 sentences made at random from upstream's bison grammar. Both now take the same sentences, make the
+same statement of each and answer the same error for each that has one mistake; of a sentence with two, the first found
+can differ. Mended: `= ANY`, `= ALL` and `IN` of `ARRAY(…)` and `EXISTS (…)`; INTO and FOR UPDATE inside INSERT, CREATE
+TABLE AS and views; an alias on a parenthesised join with USING; ESCAPE after GLOB; tests after `IS DISTINCT FROM`;
+a comparison after LAMBDA and after a NOT that is an operand; `+` before the numbers of a sequence; `float(25)`; PIVOT
+as the last thing in the parentheses of a join; options of WITH, VACUUM and samples.
+New: `tests/unit/parser/grammar_sentences.tsv` (1,486 of these sentences with the reference's answers).
