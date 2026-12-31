@@ -1770,3 +1770,11 @@ text of an error, which is mended.
 and Node clients give what they give with the reference's library, but for one test of the Node bindings: it asks for a
 child of a STRUCT vector that is not there and expects the C++ exception that upstream lets out of the C function; ours
 gives 0.
+
+Statements that change data, tables of 100,000 to 300,000 rows, 19 kinds, against the same reference: updates of a column
+2.0 to 2.4 times as long (3.2 to 3.9 before the version chains became arrays of row numbers), ON CONFLICT and INSERT OR
+REPLACE 1.3 times (2.8), MERGE and CREATE INDEX 1.1 to 1.2 times, deletes and an update of a key in half the time. An
+UPDATE from a join that gives each row many times is 10 times slower than upstream's in the build of 22:12; its sort is
+rewritten since, not measured yet. That build first read only every eighth new value of an updated column
+(a step in bytes where the loop counts values); `storage/versions_of_updated_rows.test` and `storage/fetched_rows.test`
+showed it, and it is mended.
