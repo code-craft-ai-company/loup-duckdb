@@ -1738,8 +1738,11 @@ more than the 6 GB of address space that the sweep gives it; the other folders o
 (Brotli), 9 skip; our own 161 regress files pass. The three files that crashed with the parser of `peg_parser` pass
 now.
 
-The same runner under upstream's configurations (`test/configs`): each has the failures that it had before and no crash.
-With `encryption` nothing runs, as writing encrypted files waits for the runtime's AES (ask A9). The results of 10,000
+The same runner under twelve of upstream's configurations (`test/configs`): no failure that the runner before did not
+have, and no crash. With `encryption` 3051 files fail, 346 are skipped and 16 pass, as writing encrypted files waits for
+the runtime's AES (ask A9). The results of 10,000
 statements of upstream's tests and of 6,300 generated ones, read as Arrow tables through ADBC, are those of the
-reference's library but for times, last digits of the maths (A5), and one text of an error, which is mended.
+reference's library but for times, last digits of the maths (A5), bytes that upstream leaves unwritten (`%n`), an
+internal error of upstream (`to_json` of a UNION that is NULL), what a limit of 5 GB of address space cut off, and one
+text of an error, which is mended in the source and waits for the next library.
 `json_serialize_sql` and `json_serialize_plan` with all their options give the same bytes for 9,000 random calls.
