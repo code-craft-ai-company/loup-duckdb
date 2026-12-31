@@ -1668,5 +1668,11 @@ took more than twice as long were rewritten:
 - the segment trees of window aggregates combine their states in one loop; `ntile` computes the tiles once per
   partition.
 
-Left above twice the reference's time: `power`, `exp` and `atan2` (the runtime's `core.math`, ask A5) and recursive
-CTEs of very many steps with a row each.
+Left above twice the reference's time: `power`, `exp`, `atan2`, `ln` and `sin` (the runtime's `core.math`, ask A5),
+functions that read a JSON text for each row (2 to 3 times), `json_serialize_sql` and recursive CTEs of very many steps
+with a row each.
+
+Small statements (thousands of them, each on a few rows) took three times as long as in the reference. What they cost
+is spread over planning, optimizing and parsing; now it is 2 to 3 times. The grammar's matcher keeps its numbers in raw
+memory (`common.raw_numbers`), rows of VALUES are moved instead of copied, rules that cannot match an expression are
+passed over by its class, and settings that binding asks for with each expression are looked up once.
