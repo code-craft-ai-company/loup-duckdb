@@ -397,6 +397,25 @@
   30 of 4,066 files pass (0.7 %), 24 of which run nothing on the reference either. Not done: posting the summary
   to the coordination channel (the lead's).
 
+
+The 750 `.test_slow` files of upstream with the test runner of 16:55 UTC, two at a time, 300 s and 7 GB of address space
+for each: 704 pass (557 on 2026-12-28), 22 are skipped, 24 do not pass:
+
+- eight write ZSTD, which waits for the runtime's encoder (ask A8);
+- seven pass when they run alone without the limits (`out_of_core_ie_join`, `test_window_sort`, `test_window_distinct`,
+  `csv_memory_management`, `csv_write_memory_limit`, `variant/tpch_sf1`, `roaring_bool_various_distributions`), up to 4.4
+  times slower than the reference, which uses several threads there;
+- three were faults of ours, mended since but not run again yet: samples of more than 46,340 rows ended with "arithmetic
+  overflow", `enable_external_file_cache = false` did nothing, and the runner took all memory to match a text of 100 MB
+  with a pattern (it uses our RE2 now, not `system.regex`);
+- six are left: figures of memory, a block of 8 GB, lists that do not fit into the memory of this machine, the order of
+  batches of several threads, a folder that is a link in the reference's checkout, and an extension that we link in.
+
+Statements that change rows took 2 to 4 times the reference's time when measured by themselves (updates, deletes with an
+index, ON CONFLICT, MERGE). Since then updates work on arrays of row numbers, the old rows of a DELETE or UPDATE come
+from a scan of their vector, and the rows that an UPDATE has seen are in a plain hash set; to be measured with the next
+build.
+
 ## Next
 
 1. Follow asks A5-A10 (`linkai_bot.py asks`); on a decline, promote that ask's fallbacks (E36.1).
