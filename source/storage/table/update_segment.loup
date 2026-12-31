@@ -7,18 +7,21 @@
 from common.allocator import (Allocator);
 from common.enum_util import (EXPRESSION_TYPE_COMPARE_EQUAL);
 from common.exception import (TransactionException);
+from common.fast_mem import (sameBytes);
 from common.numeric import (floatOfBits);
 from common.operator.comparison_operators import (comparisonOf);
 from common.standard_sort import (ElementOrder, standardOrder);
 from common.types.logical_type import (LogicalType, PHYSICAL_TYPE_BIT, PHYSICAL_TYPE_DOUBLE, PHYSICAL_TYPE_FLOAT,
     PHYSICAL_TYPE_VARCHAR, physicalTypeSize);
-from common.types.selection_vector import (SelectionVector, selectionWithRoom);
-from common.types.string_type import (isInlined, stringData, StringHeap, stringSize);
-from common.types.validity_mask import (rowIsValid);
+from common.types.selection_vector import (selectedRow, SelectionVector);
+from common.types.string_type import (isInlined, stringData, StringHeap, stringsEqual, stringSize);
+from common.types.validity_mask import (areAllValid, rowIsValid);
 from common.types.vector import (UnifiedVectorFormat, Vector);
-from common.vector_operations.binary_executor import (BinaryTest);
 from common.vector_size import (STANDARD_VECTOR_SIZE);
-from os.memory import (copyMemory, load8, load32, load32At, load64At, loadDouble, store32At, store64, storeBool);
+from os.memory import (copyMemory, load8, load32, load32At, load64At, loadDouble, store32At, store64,
+    storeBool);
+from os.table_loops import (pickValues, putValues);
+from os.vector_loops import (clearInvalidRows);
 from platform.allocator import (allocateBytes, freeBytes);
 from platform.thread import (Lock, SharedLock);
 from storage.buffer.block_handle import (BufferManager);
@@ -30,50 +33,37 @@ from transaction.transaction_data import (TransactionData);
 from transaction.undo_buffer_allocator import (UndoBufferAllocator);
 from transaction.update_info import (NEWEST_VERSION, UpdateInfo, updateInfoSize, UpdateTarget);
 
-class RowIdOrder : ElementOrder {
-    let sel: SelectionVector;
-    let ids: int;
+class RowOrder : ElementOrder {
+    let rows: int;
 
-    pub func constructor(sel: SelectionVector, ids: int) {
+    pub func constructor(rows: int) {
         super();
-        this.sel = sel;
-        this.ids = ids;
+        this.rows = rows;
     }
 
-    pub override func isLess(a: int, b: int): bool {
-        return load64At(this.ids, this.sel.get(a)) < load64At(this.ids, this.sel.get(b));
-    }
+    pub override func isLess(a: int, b: int): bool { return load32At(this.rows, a) < load32At(this.rows, b); }
 }
 
-## The rows of `sel` in the order of their ids, without those whose id is there already. Gives how many are left.
-## Upstream: SortSelectionVector.
-safe func sortByIds(sel: SelectionVector, count: int, ids: int): int {
-    var isSorted = true;
-    for (i in 1..count) {
-        if (load64At(ids, sel.get(i)) <= load64At(ids, sel.get(i - 1))) {
-            isSorted = false;
-            break;
-        }
-    }
-    if (isSorted) {
-        return count;
-    }
-    let order = RowIdOrder(sel, ids);
-    let places = standardOrder(order, count);
-    let sorted = selectionWithRoom(count);
+## `rows` in order and `places` with them (32 bits each), without the rows that are there already. Gives how many are
+## left. Upstream: SortSelectionVector.
+func sortRows(rows: int, places: int, count: int): int {
+    let order = RowOrder(rows);
+    let sorted = standardOrder(order, count);
+    let room = allocateBytes(count * 8);
     var kept = 0;
-    var before = 0;
-    for (place in places) {
-        let row = sel.get(place);
-        let id = load64At(ids, row);
-        if (kept == 0 or id != before) {
-            sorted.set(kept, row);
+    var before = -1;
+    for (at in sorted) {
+        let row = load32At(rows, at);
+        if (row != before) {
+            store32At(room, kept, row);
+            store32At(room + count * 4, kept, load32At(places, at));
             kept = kept + 1;
         }
-        before = id;
+        before = row;
     }
-    let target = sel;
-    target.initializeFrom(sorted);
+    copyMemory(rows, room, kept * 4);
+    copyMemory(places, room + count * 4, kept * 4);
+    freeBytes(room, count * 8);
     return kept;
 }
 
@@ -145,7 +135,12 @@ pub class UpdateSegment : UpdateTarget {
             copyMemory(result.data + offset * size, values, size * STANDARD_VECTOR_SIZE);
             return;
         }
-        for (i in 0..info.count) {
+        let count = info.count;
+        if (start == 0 and (count == 0 or load32At(rows, count - 1) < end)) {
+            putValues(values, size, result.data + offset * size, rows, count, size);
+            return;
+        }
+        for (i in 0..count) {
             let row = load32At(rows, i);
             if (row >= end) {
                 break;
@@ -329,7 +324,10 @@ pub class UpdateSegment : UpdateTarget {
         let stats = this.stats;
         var hasNull = false;
         var hasNoNull = false;
-        for (i in 0..count) {
+        if (words == 0) {
+            hasNoNull = count > 0;
+        }
+        for (i in 0..if (words == 0) { 0 } else { count }) {
             if (rowIsValid(words, update.index(i))) {
                 hasNoNull = true;
             } else {
@@ -374,53 +372,80 @@ pub class UpdateSegment : UpdateTarget {
         return kept;
     }
 
-    ## GetEffectiveUpdates: the rows of `sel` that get another value than they have.
-    safe func effectiveUpdates(update: UnifiedVectorFormat, ids: int, count: int, sel: SelectionVector, base: Vector,
-        firstId: int): int {
+    ## GetEffectiveUpdates: the rows that get another value than they have.
+    func effectiveUpdates(update: UnifiedVectorFormat, rows: int, places: int, count: int, base: Vector): int {
         let words = update.validity.words;
+        let baseWords = base.validity.words;
         let size = this.size;
         let isValidity = this.physical == PHYSICAL_TYPE_BIT;
+        if (isValidity and words == 0 and areAllValid(baseWords, STANDARD_VECTOR_SIZE)) {
+            return 0;
+        }
         let isDouble = this.physical == PHYSICAL_TYPE_DOUBLE;
         let isFloat = this.physical == PHYSICAL_TYPE_FLOAT;
-        let test: BinaryTest? = if (isValidity) { None } else {
-            Some(comparisonOf(EXPRESSION_TYPE_COMPARE_EQUAL, this.physical))
-        };
-        let out = selectionWithRoom(count);
+        let isText = this.physical == PHYSICAL_TYPE_VARCHAR;
+        let same = allocateBytes(count);
+        let room = if (isValidity) { 0 } else { count * size * 2 };
+        let values = if (room == 0) { 0 } else { allocateBytes(room) };
+        if (not isValidity and not isDouble and not isFloat and not isText) {
+            let equal = comparisonOf(EXPRESSION_TYPE_COMPARE_EQUAL, this.physical);
+            pickValues(update.data, 0, places, count, size, values);
+            pickValues(base.data, 0, rows, count, size, values + count * size);
+            equal.fill(values, size, values + count * size, size, same, count);
+            if (baseWords != 0) {
+                clearInvalidRows(baseWords, rows, count, same);
+            }
+        } else {
+            for (i in 0..count) {
+                let from_ = load32At(places, i);
+                let row = load32At(rows, i);
+                let isValid = rowIsValid(baseWords, row);
+                var isSame = false;
+                if (isValidity) {
+                    isSame = isValid == rowIsValid(words, from_);
+                } else if (isValid) {
+                    let a = update.data + from_ * size;
+                    let b = base.data + row * size;
+                    if (isText) {
+                        isSame = stringsEqual(a, b);
+                    } else if (isDouble) {
+                        # NaN is not the same as NaN here
+                        isSame = loadDouble(a) == loadDouble(b);
+                    } else {
+                        isSame = floatOfBits(load32(a)) == floatOfBits(load32(b));
+                    }
+                }
+                storeBool(same + i, isSame);
+            }
+        }
         var kept = 0;
         for (i in 0..count) {
-            let row = sel.get(i);
-            let from_ = update.index(row);
-            let original = load64At(ids, row) - firstId;
-            let isValid = rowIsValid(base.validity.words, original);
-            var isSame = false;
-            if (isValidity) {
-                isSame = isValid == rowIsValid(words, from_);
-            } else if (isValid) {
-                let a = update.data + from_ * size;
-                let b = base.data + original * size;
-                if (isDouble) {
-                    # NaN is not the same as NaN here
-                    isSame = loadDouble(a) == loadDouble(b);
-                } else if (isFloat) {
-                    isSame = floatOfBits(load32(a)) == floatOfBits(load32(b));
-                } else {
-                    let equal = test!;
-                    isSame = equal.test(a, b);
-                }
-            }
-            if (not isSame) {
-                out.set(kept, row);
+            if (load8(same + i) == 0) {
+                store32At(rows, kept, load32At(rows, i));
+                store32At(places, kept, load32At(places, i));
                 kept = kept + 1;
             }
         }
-        let target = sel;
-        target.initializeFrom(out);
+        freeBytes(same, count);
+        if (room != 0) {
+            freeBytes(values, room);
+        }
         return kept;
     }
 
+    ## The values of the update for `count` rows, one after another.
+    func copyUpdates(update: UnifiedVectorFormat, places: int, count: int, to: int) {
+        if (this.physical == PHYSICAL_TYPE_BIT) {
+            for (i in 0..count) {
+                storeBool(to + i, rowIsValid(update.validity.words, load32At(places, i)));
+            }
+        } else {
+            pickValues(update.data, 0, places, count, this.size, to);
+        }
+    }
+
     ## A value of the update.
-    func copyUpdate(update: UnifiedVectorFormat, row: int, to: int) {
-        let from_ = update.index(row);
+    func copyUpdate(update: UnifiedVectorFormat, from_: int, to: int) {
         if (this.physical == PHYSICAL_TYPE_BIT) {
             storeBool(to, rowIsValid(update.validity.words, from_));
         } else {
@@ -428,7 +453,17 @@ pub class UpdateSegment : UpdateTarget {
         }
     }
 
-    ## A value that the segments of the column have. What is in the place of a NULL is of no use.
+    ## The values that the segments of the column have. What is in the place of a NULL is of no use.
+    func copyBases(base: Vector, rows: int, count: int, to: int) {
+        if (this.physical == PHYSICAL_TYPE_BIT or this.physical == PHYSICAL_TYPE_VARCHAR) {
+            for (i in 0..count) {
+                this.copyBase(base, load32At(rows, i), to + i * this.size);
+            }
+        } else {
+            pickValues(base.data, 0, rows, count, this.size, to);
+        }
+    }
+
     func copyBase(base: Vector, row: int, to: int) {
         let isValid = rowIsValid(base.validity.words, row);
         if (this.physical == PHYSICAL_TYPE_BIT) {
@@ -446,8 +481,7 @@ pub class UpdateSegment : UpdateTarget {
     }
 
     ## CheckForConflicts: none of the rows may have a newer version of someone else. Gives the one of this transaction.
-    func ownVersion(first: UpdateInfo, transaction: TransactionData, ids: int, sel: SelectionVector, count: int,
-        firstId: int): UpdateInfo? {
+    func ownVersion(first: UpdateInfo, transaction: TransactionData, updated: int, count: int): UpdateInfo? {
         var own: UpdateInfo? = None;
         var at = first.next;
         while (true) {
@@ -462,7 +496,7 @@ pub class UpdateSegment : UpdateTarget {
                         var i = 0;
                         var j = 0;
                         while (i < count and j < info.count) {
-                            let id = load64At(ids, sel.get(i)) - firstId;
+                            let id = load32At(updated, i);
                             let row = load32At(rows, j);
                             if (id == row) {
                                 throw TransactionException("Conflict on update!");
@@ -480,14 +514,6 @@ pub class UpdateSegment : UpdateTarget {
             }
         }
         return own;
-    }
-
-    ## The rows' numbers in the vector.
-    func setRows(info: UpdateInfo, rows: int, ids: int, sel: SelectionVector, count: int, firstId: int) {
-        info.setCount(count);
-        for (i in 0..count) {
-            store32At(rows, i, load64At(ids, sel.get(i)) - firstId);
-        }
     }
 
     func newInfo(transaction: TransactionData, table: StoredTable, columnIndex: int, vectorIndex: int,
@@ -511,6 +537,8 @@ pub class UpdateSegment : UpdateTarget {
         valueCount: int, base: Vector, rowGroupStart: int) {
         let me = this;
         me.lock.acquire();
+        ## The numbers of the rows in their vector, and behind them where the update has their values: 32 bits each.
+        var rows = 0;
         try {
             let update = values.toUnifiedFormat(valueCount);
             let sel = SelectionVector();
@@ -520,14 +548,30 @@ pub class UpdateSegment : UpdateTarget {
             if (count == 0) {
                 return;
             }
-            count = sortByIds(sel, count, ids);
             let vectorIndex = (load64At(ids, sel.get(0)) - rowGroupStart) / STANDARD_VECTOR_SIZE;
             let firstId = rowGroupStart + vectorIndex * STANDARD_VECTOR_SIZE;
+            rows = allocateBytes(valueCount * 8);
+            let places = rows + valueCount * 4;
+            var isSorted = true;
+            var before = -1;
+            for (i in 0..count) {
+                let from_ = selectedRow(sel.rows, i);
+                let row = load64At(ids, from_) - firstId;
+                if (row <= before) {
+                    isSorted = false;
+                }
+                before = row;
+                store32At(rows, i, row);
+                store32At(places, i, selectedRow(update.rows, from_));
+            }
+            if (not isSorted) {
+                count = sortRows(rows, places, count);
+            }
             match (me.newest(vectorIndex)) {
                 Some(newest) => {
-                    let own = me.ownVersion(newest, transaction, ids, sel, count, firstId);
+                    let own = me.ownVersion(newest, transaction, rows, count);
                     match (own) {
-                        Some(node) => { me.mergeOld(newest, node, ids, sel, count, firstId, base); }
+                        Some(node) => { me.mergeOld(newest, node, rows, count, base); }
                         None => {
                             let node = me.newInfo(transaction, table, columnIndex, vectorIndex, rowGroupStart);
                             if (not transaction.transaction.is_none()) {
@@ -537,44 +581,43 @@ pub class UpdateSegment : UpdateTarget {
                             } else {
                                 newest.setNext(None);
                             }
-                            me.mergeOld(newest, node, ids, sel, count, firstId, base);
+                            me.mergeOld(newest, node, rows, count, base);
                         }
                     }
-                    me.mergeNew(newest, update, ids, sel, count, firstId);
+                    me.mergeNew(newest, update, rows, places, count);
                 }
                 None => {
-                    count = me.effectiveUpdates(update, ids, count, sel, base, firstId);
+                    count = me.effectiveUpdates(update, rows, places, count, base);
                     if (count == 0) {
                         return;
                     }
-                    me.addVector(transaction, table, columnIndex, vectorIndex, rowGroupStart, update, ids, sel, count,
-                        base);
+                    me.addVector(transaction, table, columnIndex, vectorIndex, rowGroupStart, update, rows, places,
+                        count, base);
                 }
             }
         } finally {
+            if (rows != 0) {
+                freeBytes(rows, valueCount * 8);
+            }
             me.lock.release();
         }
     }
 
     ## The first update of a vector.
     safe func addVector(transaction: TransactionData, table: StoredTable, columnIndex: int, vectorIndex: int,
-        rowGroupStart: int, update: UnifiedVectorFormat, ids: int, sel: SelectionVector, count: int, base: Vector) {
+        rowGroupStart: int, update: UnifiedVectorFormat, updated: int, places: int, count: int, base: Vector) {
         let me = this;
-        let firstId = rowGroupStart + vectorIndex * STANDARD_VECTOR_SIZE;
         let place = me.allocator.allocate(updateInfoSize(me.size));
         let newest = UpdateInfo(place, NEWEST_VERSION, columnIndex, vectorIndex, rowGroupStart);
         let node = me.newInfo(transaction, table, columnIndex, vectorIndex, rowGroupStart);
         let newestHandle = newest.pin();
         let nodeHandle = node.pin();
-        let rows = newest.rows(newestHandle);
-        me.setRows(newest, rows, ids, sel, count, firstId);
-        me.setRows(node, node.rows(nodeHandle), ids, sel, count, firstId);
-        let newValues = newest.valuesAt(newestHandle);
-        let oldValues = node.valuesAt(nodeHandle);
-        for (i in 0..count) {
-            me.copyUpdate(update, sel.get(i), newValues + i * me.size);
-            me.copyBase(base, load32At(rows, i), oldValues + i * me.size);
-        }
+        copyMemory(newest.rows(newestHandle), updated, count * 4);
+        newest.setCount(count);
+        copyMemory(node.rows(nodeHandle), updated, count * 4);
+        node.setCount(count);
+        me.copyUpdates(update, places, count, newest.valuesAt(newestHandle));
+        me.copyBases(base, updated, count, node.valuesAt(nodeHandle));
         if (not transaction.transaction.is_none()) {
             newest.setNext(Some(node));
         }
@@ -586,14 +629,18 @@ pub class UpdateSegment : UpdateTarget {
 
     ## The first half of MergeUpdateLoopInternal: what the rows had until now goes to the version of the transaction,
     ## unless that has something older for them.
-    func mergeOld(newest: UpdateInfo, node: UpdateInfo, ids: int, sel: SelectionVector, count: int, firstId: int,
-        base: Vector) {
+    func mergeOld(newest: UpdateInfo, node: UpdateInfo, updated: int, count: int, base: Vector) {
         let size = this.size;
-        let newestHandle = newest.pin();
         let nodeHandle = node.pin();
+        let nodeRows = node.rows(nodeHandle);
+        let nodeCount = node.count;
+        if (nodeCount == count and sameBytes(updated, nodeRows, count * 4)) {
+            return;
+        }
+        let newestHandle = newest.pin();
         let newestRows = newest.rows(newestHandle);
         let newestValues = newest.valuesAt(newestHandle);
-        let nodeRows = node.rows(nodeHandle);
+        let newestCount = newest.count;
         let nodeValues = node.valuesAt(nodeHandle);
         let room = (4 + size) * STANDARD_VECTOR_SIZE;
         let rows = allocateBytes(room);
@@ -602,31 +649,31 @@ pub class UpdateSegment : UpdateTarget {
         var inNewest = 0;
         var inNode = 0;
         for (i in 0..count) {
-            let row = load64At(ids, sel.get(i)) - firstId;
-            while (inNode < node.count and load32At(nodeRows, inNode) < row) {
+            let row = load32At(updated, i);
+            while (inNode < nodeCount and load32At(nodeRows, inNode) < row) {
                 store32At(rows, n, load32At(nodeRows, inNode));
                 copyValue(nodeValues + inNode * size, values + n * size, size);
                 n = n + 1;
                 inNode = inNode + 1;
             }
             store32At(rows, n, row);
-            if (inNode < node.count and load32At(nodeRows, inNode) == row) {
+            if (inNode < nodeCount and load32At(nodeRows, inNode) == row) {
                 copyValue(nodeValues + inNode * size, values + n * size, size);
                 n = n + 1;
                 inNode = inNode + 1;
                 continue;
             }
-            while (inNewest < newest.count and load32At(newestRows, inNewest) < row) {
+            while (inNewest < newestCount and load32At(newestRows, inNewest) < row) {
                 inNewest = inNewest + 1;
             }
-            if (inNewest < newest.count and load32At(newestRows, inNewest) == row) {
+            if (inNewest < newestCount and load32At(newestRows, inNewest) == row) {
                 copyValue(newestValues + inNewest * size, values + n * size, size);
             } else {
                 this.copyBase(base, row, values + n * size);
             }
             n = n + 1;
         }
-        while (inNode < node.count) {
+        while (inNode < nodeCount) {
             store32At(rows, n, load32At(nodeRows, inNode));
             copyValue(nodeValues + inNode * size, values + n * size, size);
             n = n + 1;
@@ -639,24 +686,28 @@ pub class UpdateSegment : UpdateTarget {
     }
 
     ## Its second half: the new values go to the first one of the chain.
-    func mergeNew(newest: UpdateInfo, update: UnifiedVectorFormat, ids: int, sel: SelectionVector, count: int,
-        firstId: int) {
+    func mergeNew(newest: UpdateInfo, update: UnifiedVectorFormat, updated: int, places: int, count: int) {
         let size = this.size;
         let handle = newest.pin();
         let oldRows = newest.rows(handle);
         let oldValues = newest.valuesAt(handle);
+        let oldCount = newest.count;
+        if (oldCount == count and sameBytes(updated, oldRows, count * 4)) {
+            this.copyUpdates(update, places, count, oldValues);
+            return;
+        }
         let room = (4 + size) * STANDARD_VECTOR_SIZE;
         let rows = allocateBytes(room);
         let values = rows + 4 * STANDARD_VECTOR_SIZE;
         var n = 0;
         var i = 0;
         var j = 0;
-        while (i < count or j < newest.count) {
-            let row = if (i < count) { load64At(ids, sel.get(i)) - firstId } else { STANDARD_VECTOR_SIZE };
-            let oldRow = if (j < newest.count) { load32At(oldRows, j) } else { STANDARD_VECTOR_SIZE };
+        while (i < count or j < oldCount) {
+            let row = if (i < count) { load32At(updated, i) } else { STANDARD_VECTOR_SIZE };
+            let oldRow = if (j < oldCount) { load32At(oldRows, j) } else { STANDARD_VECTOR_SIZE };
             if (row <= oldRow) {
                 store32At(rows, n, row);
-                this.copyUpdate(update, sel.get(i), values + n * size);
+                this.copyUpdate(update, load32At(places, i), values + n * size);
                 i = i + 1;
                 if (row == oldRow) {
                     j = j + 1;
