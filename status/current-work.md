@@ -1694,3 +1694,7 @@ TABLE AS and views; an alias on a parenthesised join with USING; ESCAPE after GL
 a comparison after LAMBDA and after a NOT that is an operand; `+` before the numbers of a sequence; `float(25)`; PIVOT
 as the last thing in the parentheses of a join; options of WITH, VACUUM and samples.
 New: `tests/unit/parser/grammar_sentences.tsv` (1,486 of these sentences with the reference's answers).
+
+Nested lists, rows and scalar subqueries took twice the time with each level (20 levels: seconds), as the grammar's
+matcher read a bracket once for each rule that begins with it. It now keeps what matched within a rule that failed
+(`MatchRun.keepLast`); 9,000 pairs of nested constructs were tried 40 to 60 deep, and statements parse 4% faster.
