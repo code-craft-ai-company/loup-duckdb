@@ -17,6 +17,7 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A10-packages-before-release.md | ak_2SFVGVS5C03W | accepted 2026-12-20 (wi_YV9MJGT2JRG3): merged packages usable before a Lite release |
 | A5-followup-loup-builds.md | (A5 thread) | posted 2026-12-20: Loup to build the libm, not us |
 | A11-native-processes.md | (not filed) | drafted 2026-12-20: native `io.proc` in Lite, processes on Helios; the lead files it |
+| A12-interpreter-loses-objects.md | (not filed) | drafted: the interpreter loses live objects; the lead files it |
 | A13-program-size.md | (not filed) | drafted 2026-12-22: a release with the fix of loup#2607 (large programs do not compile); the lead files it |
 | A14-atomic-collection-release.md | (not filed) | drafted 2026-12-24: releases of shared lists that lose counts between threads; the lead files it |
 | A15-field-called-as-function.md | (not filed) | drafted 2026-12-24: calling a field as a function passes the check and crashes natively; the lead files it |
@@ -25,6 +26,14 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A18-switch-and-instructions.md | (not filed) | drafted 2026-12-25: virtual calls cost a comparison for each class, `sqrt` in integers; the lead files it |
 | A19-native-leaks-by-form.md | (not filed) | drafted 2026-12-26: ten forms of code that leak natively, and strings and lists in the exit census; the lead files it |
 | A20-checks-that-cannot-fail.md | (not filed) | drafted 2026-12-26: checks for an exception after calls that cannot raise, sums computed twice; the lead files it |
+| A21-front-end-memory.md | (not filed) | drafted: each module keeps the tables of the whole program; the lead files it |
+| A22-int-as-string.md | (not filed) | drafted: `int as string` crashes natively; the lead files it |
+| A23-programs-that-render-any-refuse-compress.md | (not filed) | drafted: `loup.compress` beside `system.json` or `debug.assert`; the lead files it |
+| A24-objects-in-super-arguments-and-characters.md | (not filed) | drafted: objects made in the arguments of `super(…)` leak; characters of damaged text; the lead files it |
+| A25-what-destructors-may-write.md | (not filed) | drafted: one destructor that reaches far makes every read of a list a copy; the lead files it |
+| A26-directory-listings-keep-their-buffer.md | (not filed) | drafted: `fs.listDir` and `fs.removeDir` keep what they read with; the lead files it |
+| A27-object-route.md | (not filed) | drafted: shared libraries and programs with C data miss most optimisations; the lead files it |
+| A28-heap-that-cannot-grow.md | (not filed) | drafted 2026-12-31: a heap that cannot grow ends the process, also of a program that loaded our library; the lead files it |
 
 The user decided on 2026-12-20 that loup-duckdb does not contribute code to the loup repository: A6-A10 ask Loup
 to build what M-16-23 had left to us.
