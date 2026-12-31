@@ -98,8 +98,13 @@ addresses, with `AdbcStatusCode` as their results.
 `tests/unit/main/capi` calls the functions from Loup; `tests/harness/c_memory.loup` makes the arrays and texts that a C
 program would have.
 
-Upstream's `test/api/capi` (155 test cases) ran against these functions on 2026-12-28, without A17. A bridge outside
-this repository maps a finished libOS program, with all functions of the C API in it, at its fixed addresses into
-upstream's `unittest`, and calls them by the addresses in its map. That works when three things hold: `fs` is swapped at
-each crossing (the runtime keeps its thread state there), the C side does not use `brk` (the runtime's heap does), and
-the parameters are put into 64-bit words. It is a way to test, not to ship: a library waits for A17.
+Upstream's `test/api/capi` and `test/api/adbc`, built outside this repository against `libduckdb.so`, call the library
+as any C program does: on 2026-12-31 all of the ADBC tests passed (65) and all but one of the C API (156). The one left
+runs prepared statements of one connection in four threads; the connection is now kept until the result is there.
+
+The clients of DuckDB 1.5.6 for Go, Ruby, Rust and Node.js run their own tests with the library in place of upstream's;
+so does Python's ADBC driver manager. What they showed:
+
+- Arrow buffers lie at multiples of 16: Rust's Arrow refuses 128-bit numbers elsewhere.
+- Names, paths and queries can have bytes that are no UTF-8 (`textAt`); only values cannot (`checkedTextAt`).
+- An exception that leaves a function ends the process, as one of C++ does that leaves an `extern "C"` function.
