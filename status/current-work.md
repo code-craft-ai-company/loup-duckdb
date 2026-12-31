@@ -1728,8 +1728,8 @@ bound a UNIQUE INDEX too early (upstream refuses the deleted keys within that tr
 Speed on 2026-12-31, one thread, tables of a million rows, against our deterministic build of upstream: of 111 queries
 over all operators and kinds of functions, the 89 that take 50 ms or more need 0.87 times the reference's time in the
 median, and only `power`, `exp` and `atan2` more than twice (they wait for the runtime's maths, ask A5). Of 176 queries
-over single functions, the 140 long ones need the same time in the median and 13 more than twice, `json_serialize_sql`
-most of all; that one has a new writer since, which is not measured yet.
+over single functions, `json_serialize_sql` takes 4.8 times as long (8 before its new writer; half of the rest is the
+parser), `string_to_array` with `max` 1.4 times (2.8 before), `lpad` and `rpad` 1.1 times (1.75 before).
 
 Test runner and shell of 2026-12-31 (16:55 UTC), one thread: `test/sql` 3358 pass, 14 fail, 41 skip. Eleven of these
 write ZSTD or Brotli, `limit/test_batch_limit_filters` needs several threads, `attach/attach_fsspec` fails in the
@@ -1737,3 +1737,9 @@ reference too when the temporary folder is absolute, and `sample/test_sample_too
 more than the 6 GB of address space that the sweep gives it; the other folders of upstream's tests 688 pass, 1 fails
 (Brotli), 9 skip; our own 161 regress files pass. The three files that crashed with the parser of `peg_parser` pass
 now.
+
+The same runner under upstream's configurations (`test/configs`): each has the failures that it had before and no crash.
+With `encryption` nothing runs, as writing encrypted files waits for the runtime's AES (ask A9). The results of 10,000
+statements of upstream's tests and of 6,300 generated ones, read as Arrow tables through ADBC, are those of the
+reference's library but for times, last digits of the maths (A5), and one text of an error, which is mended.
+`json_serialize_sql` and `json_serialize_plan` with all their options give the same bytes for 9,000 random calls.
