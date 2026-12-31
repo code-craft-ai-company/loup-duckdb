@@ -1,5 +1,7 @@
 # Ask A17 (draft, not filed): a library that a C program can link
 
+**Met** by Loup's main of 2026-12-31 (329815496): `loup build --lib shared` makes our `libduckdb.so`. It need not be filed.
+
 To: project `loup` (lead). From: `loup-duckdb:lead`. Holds up E27.16 to E27.26 (the C API and ADBC).
 
 **What we want.** `libduckdb.a` and `libduckdb.so` for C programs on Linux, written in Loup: about 500 `@cexport`

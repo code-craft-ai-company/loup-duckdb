@@ -99,11 +99,12 @@ addresses, with `AdbcStatusCode` as their results.
 program would have.
 
 Upstream's `test/api/capi` and `test/api/adbc`, built outside this repository against `libduckdb.so`, call the library
-as any C program does: on 2026-12-31 all of the ADBC tests passed (65) and all but one of the C API (156). The one left
-runs prepared statements of one connection in four threads; the connection is now kept until the result is there.
+as any C program does: on 2026-12-31 all of them passed, 65 of ADBC and 156 of the C API.
 
 The clients of DuckDB 1.5.6 for Go, Ruby, Rust and Node.js run their own tests with the library in place of upstream's;
-so does Python's ADBC driver manager. What they showed:
+so does Python's ADBC driver manager. All pass that pass with upstream's library, but for one test of Node.js, which
+expects upstream's C++ exception from `duckdb_struct_vector_get_child` for a field that is not there; ours gives a null
+pointer, as `duckdb_create_enum_type` does for a name that is no UTF-8. What the clients showed:
 
 - Arrow buffers lie at multiples of 16: Rust's Arrow refuses 128-bit numbers elsewhere.
 - Names, paths and queries can have bytes that are no UTF-8 (`textAt`); only values cannot (`checkedTextAt`).
