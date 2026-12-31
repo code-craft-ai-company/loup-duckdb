@@ -1134,7 +1134,7 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   the profiler has TOTAL_MEMORY_ALLOCATED (`main/client_buffer_manager.loup`).
 - Faster: sort keys are sorted in one piece of memory (same order of equal keys as before), the partition loop of
   pdqsort, casts between integers and to DOUBLE by loops, NULLs of rows, the table of the perfect hash join.
-  To be measured with the next build.
+  Measured since: end of this file.
 - The options of ATTACH for encrypted databases are checked, `duckdb_databases()` shows them, and without httpfs
   nothing encrypted is written, all as upstream (`common/encryption_types.loup`, part of E13.45). Reading an encrypted
   file still waits for AES (ask A9).
@@ -1362,7 +1362,7 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
 - **E24.38:** `tools/benchmark` has upstream's benchmarks that are C++ programs too; that program is not yet built.
 - **E35.19:** a query of one small table took 1.5 times the reference's time, most of it before the first row: the
   optimizer made its patterns, the parser copied the marks of its grammar and the client its properties for each query.
-  They are made once now. Windows, JSON arrays of numbers and lists got faster loops. To be measured with the next build.
+  They are made once now. Windows, JSON arrays of numbers and lists got faster loops. Measured: end of this file.
 
 ## 2026-12-29: Loup's main as the toolchain, functions row by row (D5, E35.5, E35.19) (cloud session)
 
@@ -1504,7 +1504,7 @@ One thread, 1M rows of a memory table, times against the reference (`*` rows: fi
   Difference tests up to seed 59420, statements up to 109550, JSON up to 83500, CSV up to 83250, Parquet up to 82120.
   They found that BETWEEN is the name of a column in `rows between and 1 preceding` (the grammar has it now), and a
   Parquet file whose column has no metadata, which ended the program.
-- **More loops and fewer objects** (to be measured with the next build): the heaps of `max(x, n)` and `arg_max(x, y, n)`
+- **More loops and fewer objects** (measured: end of this file): the heaps of `max(x, n)` and `arg_max(x, y, n)`
   look once at a row that comes too late and move nothing for a key in its place; numbers that change their size
   (enums, dictionaries, run lengths) are made eight at a time; expressions, scans of column data, events and recursive
   CTEs share one empty list instead of making one for each object (a step of a recursive CTE made about 150 lists).
@@ -1724,3 +1724,9 @@ fault: after `enable_peg_parser()` some statements ended the program.
 Found by random statements since: quantiles over a window frame that ends before it begins read memory that was not
 theirs; read_csv with `columns` and more types than names went on to a fatal error; a DELETE right after opening a file
 bound a UNIQUE INDEX too early (upstream refuses the deleted keys within that transaction, and so do we now).
+
+Speed on 2026-12-31, one thread, tables of a million rows, against our deterministic build of upstream: of 111 queries
+over all operators and kinds of functions, the 89 that take 50 ms or more need 0.87 times the reference's time in the
+median, and only `power`, `exp` and `atan2` more than twice (they wait for the runtime's maths, ask A5). Of 176 queries
+over single functions, the 140 long ones need the same time in the median and 13 more than twice, `json_serialize_sql`
+most of all; that one has a new writer since, which is not measured yet.
