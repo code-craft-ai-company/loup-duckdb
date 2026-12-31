@@ -1669,8 +1669,7 @@ took more than twice as long were rewritten:
   partition.
 
 Left above twice the reference's time: `power`, `exp`, `atan2`, `ln` and `sin` (the runtime's `core.math`, ask A5),
-functions that read a JSON text for each row (2 to 3 times), `json_serialize_sql` and recursive CTEs of very many steps
-with a row each.
+functions that read a JSON text for each row (2 to 3 times), and `json_serialize_sql`.
 
 Small statements (thousands of them, each on a few rows) took three times as long as in the reference. What they cost
 is spread over planning, optimizing and parsing; now it is 2 to 3 times. The grammar's matcher keeps its numbers in raw

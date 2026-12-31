@@ -189,6 +189,12 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
     or a parameter copies nothing.
   - `a.items[i + 1]`, `x[y[i]]`, `x[x.length() - 1]`, `x.push(i + 1)` hold and release the list, about 590 instructions:
     put the index or the value in a `let` first (numbers need this only with Loup before c245f6455).
+  - The same holds for a call inside the brackets (`this.runs[this.runOf(name)]`).
+  - Lists of lists: `rows.push(makeRow())` moves the row, `rows.push(row)` copies it and each of its objects;
+    `rows[k].push(x)` and `rows[k][i] = x` work in place, `let row = rows[k]` copies, `for (x in this.rows[k])` does not.
+  - A loop that reads a few numbers of large tables at each step, as the grammar's matcher does, keeps them in
+    `RawNumbers` (`common.raw_numbers`): about 5 instructions for each instead of 60. Nothing checks a place there: -1,
+    which a list may have forgiven, reads what lies before.
   - Never name a method `toString`, `to_string`, `render`, `repr`, `compareTo` or `hashCode`: the compiler takes it for one
     that any list read may call. Ours are called `asString` and `draw`.
   - An empty list costs some 800 instructions to make and free. Classes of which there are many share one empty object
