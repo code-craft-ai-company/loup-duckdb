@@ -1713,3 +1713,14 @@ in `os/memory.lphc` for a call of C. The declaration is written differently now,
 with the toolchain before. The library still goes that way: ask A27 (`status/loup-asks/A27-object-route.md`) has the
 reason and a change that we measured, 10% to 50% less time for each call of the C API. With `libduckdb.so`, all of
 upstream's tests of the C API (156) and of ADBC (65) pass.
+
+The test suites of the clients for Go, Ruby, Rust and Node pass on `libduckdb.so` with the results that they have on
+upstream's library, but for one accepted case of Node's; upstream's tests of many threads (appends, prepared statements,
+attaching) were written again against the C API and end well. `docs/upstream-cpp-tests.md` lists every C++ test of
+upstream and where its behaviour is tested here (E35.11–.13). The 991 CSV files of upstream's tests, each read with six
+sizes of buffer just above its longest line, give the same rows. The suite under ten configurations showed one new
+fault: after `enable_peg_parser()` some statements ended the program.
+
+Found by random statements since: quantiles over a window frame that ends before it begins read memory that was not
+theirs; read_csv with `columns` and more types than names went on to a fatal error; a DELETE right after opening a file
+bound a UNIQUE INDEX too early (upstream refuses the deleted keys within that transaction, and so do we now).
