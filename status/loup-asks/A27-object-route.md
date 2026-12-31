@@ -21,6 +21,9 @@ legacy-c-runtime, whose `__loup_cc_data_block`, `__loup_cc_arrays_block` and `__
 1. A declaration whose `@symbol` names a function of the libOS does not bring in legacy-c-runtime.
 2. The test for data in assembly looks only at functions that the entry reaches.
 3. A shared library, and a program that is linked by way of an object, get the rules of the `exe:` path.
+4. `__loup_so_slot` of `shared_library_linux_x86_64.lphc` becomes two instructions at the place of its call. In a library
+   every test for an exception calls it, as do the runtime's heap and registries: 12% of all instructions of
+   `duckdb_prepare`, 24,000 calls each, and what the callers keep in registers has to move for them.
 
 **Measured** (x86-64, `select 1` in our shell, instructions of the whole run): 184.6 million by way of the object, 125.5
 million without. For 3 we set the rules of `compile_ll_to_exe_lv` in `compile_ll_to_obj_plan` in a scratch copy, with its
