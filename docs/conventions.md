@@ -315,6 +315,7 @@ loup-postgresql met these first; the repros are in `../loup-postgresql/status/lo
   So does a new string whose class has subclasses: `let text = made(); this.refuses(text);`. Hand it to a function that
   calls the method (`refuseCast(this, text)`); each failed cast left its message in memory before. The same holds for the
   text of `x.returnType.asString()` where fields of that name have different types: write `let t: LogicalType = …` first.
+- `for (x in if (c) { listOne() } else { listTwo() })` leaks the list natively: bind each list to a `let` of its own first.
 - `field = if (c) { this.text } else { made }` leaks the new string natively; so does `if (c) { panic(text); }` for the
   local `text`, whichever way it goes. A `let` for the `if`, and `throw`, are fine.
 - A list that one `return` gives out stays natively at every other `return` of the function
