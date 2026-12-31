@@ -1675,3 +1675,11 @@ Small statements (thousands of them, each on a few rows) took three times as lon
 is spread over planning, optimizing and parsing; now it is 2 to 3 times. The grammar's matcher keeps its numbers in raw
 memory (`common.raw_numbers`), rows of VALUES are moved instead of copied, rules that cannot match an expression are
 passed over by its class, and settings that binding asks for with each expression are looked up once.
+
+Files that other programs write: 1,300 Parquet files from pyarrow (every type it has, nested ones, all encodings, pages
+of both versions, INT96, bloom filters, page indexes) and 1,400 sets of such files with columns that differ, through
+`union_by_name`, hive folders and filters: the same results, errors and metadata as upstream. 4,000 of these files with
+one to five changed bytes: sizes and places in damaged headers now count as upstream's unsigned numbers do, and an INT96
+out of range wraps. What still differs there reads a byte of leftover memory behind a page upstream. 18,000 changes of
+tables with keys and indexes of up to three columns, with transactions, checkpoints and reopened files: no difference.
+New in `tests/regress`: `bar_and_byte_sizes`.
