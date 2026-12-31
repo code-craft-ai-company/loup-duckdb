@@ -1730,3 +1730,10 @@ over all operators and kinds of functions, the 89 that take 50 ms or more need 0
 median, and only `power`, `exp` and `atan2` more than twice (they wait for the runtime's maths, ask A5). Of 176 queries
 over single functions, the 140 long ones need the same time in the median and 13 more than twice, `json_serialize_sql`
 most of all; that one has a new writer since, which is not measured yet.
+
+Test runner and shell of 2026-12-31 (16:55 UTC), one thread: `test/sql` 3358 pass, 14 fail, 41 skip. Eleven of these
+write ZSTD or Brotli, `limit/test_batch_limit_filters` needs several threads, `attach/attach_fsspec` fails in the
+reference too when the temporary folder is absolute, and `sample/test_sample_too_big` passes when the runner may use
+more than the 6 GB of address space that the sweep gives it; the other folders of upstream's tests 688 pass, 1 fails
+(Brotli), 9 skip; our own 161 regress files pass. The three files that crashed with the parser of `peg_parser` pass
+now.
