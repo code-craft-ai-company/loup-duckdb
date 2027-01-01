@@ -8,6 +8,7 @@
 | `regress/` | our own `.test` files: what the random tests and the fuzzer found (E35.14) | `loup run tests/harness/run.loup -- --regress` |
 | `compat/` | the reference's verdicts, ours (`results.tsv`) and dated scoreboards | `loup run tests/compat/scoreboard.loup --` |
 | `compat/perf/` | how long upstream's benchmarks take, ours and the reference | `loup run tests/compat/perf/perf.loup -- --reference PROGRAM benchmark/micro` |
+| `compat/plans/` | plans, rows and join sizes of TPC-H, TPC-DS and the join order benchmark, ours and the reference (E08.4, E08.32) | `loup run tests/compat/plans/plans.loup -- --reference PROGRAM --database FILE --make tpch:1 tpch` |
 | `compat/bwc/` | plans that older releases of DuckDB wrote, run here | `loup run tests/compat/bwc/bwc.loup -- --recorded DIR --version vX.Y.Z` |
 | `shell/` | upstream's 392 tests of the shell, recorded with the reference (E25.22) | `loup run tests/shell/run.loup -- --work NEWDIR` |
 | `shell/terminal/` | the line editor on a pseudo-terminal: 33 sessions recorded with the reference (E25.18) | `cd tests/shell/terminal; loup build --runtime libos -o ../../../build/terminal`, then `build/terminal --ours build/duckdb --work NEWDIR` |

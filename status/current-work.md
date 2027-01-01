@@ -1883,3 +1883,15 @@ shifts of whole columns; `md5` and `translate` of short texts; the automaton of 
 FLOATs. Two mistakes were found on the way: `date_trunc` and `date_diff` in southern time zones at the turn of the year
 in which the last rule of the zone begins (`test/icu/first_year_of_a_final_rule.test`), and the place that an error of
 PIVOT names. The library of 16:20 UTC on Jan 1 passes the tests of its clients as before.
+
+**Plans and join sizes (E08.32, and E08.4 for these queries):** `tests/compat/plans/plans.loup` compares the plans
+(EXPLAIN as text and JSON, before and after the optimizer and the physical one), the rows, and what each hash join
+takes and gives. All 113 queries of the join order benchmark on the real IMDB data (1.8 GB of Parquet), the 22 of TPC-H
+and the 99 of TPC-DS, both at scale factor 1, are the same. On one thread: JOB 57.1 s (the reference 53.4 s), TPC-H
+3.0 s (2.6 s), TPC-DS 15.2 s (11.5 s). Loading the IMDB data takes 55 s (45 s), and with the random numbers pinned
+the file of 2 GB has the same size and the same segments; the bytes that differ are those under NULLs in columns of
+integers, which upstream does not initialize.
+
+A mistake of the shell of 17:14 UTC on Jan 1 was found and corrected: a partition named `007` was taken for a number
+(the strict cast refuses zeros in front). Random changes of the catalog (views, macros, sequences, types, comments,
+in transactions, reopened, exported and imported): 2,300 scripts, no differences.
