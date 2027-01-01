@@ -1831,4 +1831,11 @@ same as upstream's.
 Random statements since: 430 batches of new seeds over 27 kinds. One fault of ours: `DELETE … USING … RETURNING` (and
 MERGE with DELETE) when a row comes again after an earlier chunk has deleted it. Upstream v1.5.6 has the same fault: it
 gives rows with the texts of others, or crashes. Here it crashed too, and now gives the deleted rows
-(`tests/regress/test/storage/deleted_rows_that_come_again.test`, on which upstream crashes). Not in a build yet.
+(`tests/regress/test/storage/deleted_rows_that_come_again.test`, on which upstream crashes). The same for `UPDATE … FROM`
+of a key when some rows are of the transaction: an internal error here, none upstream (`updated_rows_that_come_again`).
+
+Test runner of 2027-01-01 (07:25 UTC), before these two fixes: `test/sql` as before, and all regress files but the one
+on the deleted rows. Shell of 08:00 UTC, with both: no leak, known differences only. 320 scripts of changes joined with
+repeated rows: 13 differ, all at a statement where upstream crashes, runs out of memory or gives the wrong rows. 360
+scripts without repeated rows: none differ. Windowed quantiles with EXCLUDE now take at most 2.3 times upstream's time
+(before 8.2), the text of a BIT 1.7 (before 3.7).
