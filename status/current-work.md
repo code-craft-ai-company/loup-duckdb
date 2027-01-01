@@ -1806,3 +1806,7 @@ Since then (shell of 2027-01-01, 02:10 UTC), against the same reference, one thr
   other side without memory, so that `hash`, copies and nested types end the program or give an INTERNAL error, and an
   ASOF RIGHT JOIN in which nothing matches never ends. Ours copied the first one; both give their rows now
   (`planner/outer_joins_by_two_orders_without_matches.test`, whose results are those of upstream's other join).
+- Written after that runner: windowed quantiles of a column with NULLs count the rows of
+  a frame 64 at a time (6 to 8 times the reference's time before), `concat` goes through its arguments one after the
+  other, nested loop joins mark the matches of a whole selection at once. 68 queries over columns full of NULLs take at
+  most 2.7 times the reference's time.
