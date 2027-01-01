@@ -413,3 +413,7 @@ When this project hits a new one, add it here and to `CLAUDE.md`, with a repro i
 - Instructions in the loops of `source/platform/host/os` are written by name (Intel syntax, lower case, labels as
   `"next:"`), one on each line. Only the forms listed in `status/loup-asks/A18-switch-and-instructions.md` stay as
   `.byte` with the instruction in a comment.
+
+Taking a key out of a `dict` costs about 75 instructions for each entry that the dictionary has (1.36.3, natively). A
+dictionary that can become long and loses entries one by one keeps places in `IntPlaces` (`source/common/int_places.loup`).
+`==` of two objects of classes asks whether they are the same object.
