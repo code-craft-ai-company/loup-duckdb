@@ -1801,3 +1801,8 @@ Since then (shell of 2027-01-01, 02:10 UTC), against the same reference, one thr
   and `arg_max` of columns, sliding quantiles, the case of every character, truth values over groups and windows.
 - Test runner of 2027-01-01 (03:00 UTC): `test/sql` 3358 pass, 14 fail, 41 skip, the same files as before; all 177 of our
   regress files pass.
+- Random joins by order (100 sessions of up to 80 queries: types, NULLs, filters, all kinds of joins, and windowed
+  quantiles) found two faults of upstream's: an outer IEJoin whose first rows have no match leaves the columns of the
+  other side without memory, so that `hash`, copies and nested types end the program or give an INTERNAL error, and an
+  ASOF RIGHT JOIN in which nothing matches never ends. Ours copied the first one; both give their rows now
+  (`planner/outer_joins_by_two_orders_without_matches.test`, whose results are those of upstream's other join).
