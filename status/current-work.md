@@ -1821,3 +1821,14 @@ times and the joins at which upstream ends.
   EXCLUDE leaves empty no longer sends quantiles through the tree (up to 8 times the reference's time); short lists of
   entries are sorted by insertion; Arrow results copy texts and lists by whole columns, and a value given to an appender
   of the C API needs no function object.
+
+Library of 2027-01-01 (06:30 UTC): every client suite and upstream's C API and ADBC tests give what they gave before.
+An Arrow result of 1,000 rows takes 1.2 ms (upstream 0.9; before 1.8), 1,000 appended rows 2.0 ms (upstream 1.1; before
+2.4), `duckdb_prepare` 0.23 ms (upstream 0.04). Of 8,571 statements read through Arrow two differ, both of a table of
+120 million HUGEINTs under a limit of 5 GB of address space: ours reserves addresses ahead, and resident memory is the
+same as upstream's.
+
+Random statements since: 430 batches of new seeds over 27 kinds. One fault of ours: `DELETE … USING … RETURNING` (and
+MERGE with DELETE) when a row comes again after an earlier chunk has deleted it. Upstream v1.5.6 has the same fault: it
+gives rows with the texts of others, or crashes. Here it crashed too, and now gives the deleted rows
+(`tests/regress/test/storage/deleted_rows_that_come_again.test`, on which upstream crashes). Not in a build yet.
