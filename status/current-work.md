@@ -1875,3 +1875,11 @@ of rows that were updated before are written in place, `UPDATE … FROM` a cross
 (before three times as much). In the source, not in a shell yet: approximate quantiles and SUMMARIZE over one state,
 `list_sort` of numbers, strftime and strptime with formats of a fixed length, timestamps with intervals, `date_diff`,
 decimals to integers, texts looked up in lists and maps. 999 small CSV files of upstream read in 13,005 ways: the same.
+
+66 more queries compared (time zones, intervals, UUIDs, arrays, maps, regular expressions): the slowest was 5 times
+upstream's time. In the source since then, not in a shell yet: differences, buckets and formats of TIMESTAMP WITH TIME
+ZONE go by the clock instead of a calendar that finds all its fields; UUIDs, sums of intervals, products of arrays and
+shifts of whole columns; `md5` and `translate` of short texts; the automaton of regular expressions; the texts of short
+FLOATs. Two mistakes were found on the way: `date_trunc` and `date_diff` in southern time zones at the turn of the year
+in which the last rule of the zone begins (`test/icu/first_year_of_a_final_rule.test`), and the place that an error of
+PIVOT names. The library of 16:20 UTC on Jan 1 passes the tests of its clients as before.
