@@ -1853,3 +1853,19 @@ Wide queries: a script that makes each kind of query four times as wide found wo
 structs (1,200 fields: 15 times upstream's time), filters on many columns, GROUP BY ALL and a top-N over 1,200 columns.
 The main cause was `dict.remove` of Loup, which costs as much as the dictionary is long; `source/common/int_places.loup`
 stands in for it, also for the blocks of a file and the temporary blocks.
+
+Scripts that widen a query or multiply its files, schemas and values (`union all`, CTEs, windows, literals, CSV, Parquet
+and JSON files) found the next ones, all gone in the shell of 13:00 UTC on Jan 1: DESCRIBE of 1,200 columns took 27 times
+upstream's time and now 3.7, 1,200 Parquet files read with a filter on the folder 6.8 and now 3.2, with `union_by_name`
+5.3 and now below 2.6, as is a glob over 1,200 folders (7.6). Most queries of these scripts take 1 to 2.5 times
+upstream's time; what is left above 3 are statements of a few milliseconds, spread thin over the planner.
+
+COPY with PARTITION_BY into 457 to 2,000 folders, with few open files and early flushes: 6,855 files of CSV, Parquet and
+JSON, the same bytes and names as upstream's. Sorts, joins, groups, windows and updates of 3 million rows in 180 MB:
+the same results in 1.2 times upstream's time.
+
+The direct cast of a UNION to VARCHAR goes by the tag alone, as upstream's does: `constant_or_null` of a UNION and NULL
+gave NULL (`tests/regress/test/types/union_texts.test`).
+
+Slow tests: `window/test_window_distinct` and `window/test_window_sort`, which ran out of memory, pass since the hashing
+of wide partitions was changed: 710 of 750.
