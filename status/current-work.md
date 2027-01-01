@@ -1799,3 +1799,5 @@ Since then (shell of 2027-01-01, 02:10 UTC), against the same reference, one thr
 - `test/sql` under eleven of upstream's configurations with the runner of 2026-12-31: no failure that is new.
 - New in `tests/regress` (177 files): FLOAT comparisons and division, `greatest` of all types, joins by order, `arg_min`
   and `arg_max` of columns, sliding quantiles, the case of every character, truth values over groups and windows.
+- Test runner of 2027-01-01 (03:00 UTC): `test/sql` 3358 pass, 14 fail, 41 skip, the same files as before; all 177 of our
+  regress files pass.
