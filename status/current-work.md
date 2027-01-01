@@ -1806,7 +1806,18 @@ Since then (shell of 2027-01-01, 02:10 UTC), against the same reference, one thr
   other side without memory, so that `hash`, copies and nested types end the program or give an INTERNAL error, and an
   ASOF RIGHT JOIN in which nothing matches never ends. Ours copied the first one; both give their rows now
   (`planner/outer_joins_by_two_orders_without_matches.test`, whose results are those of upstream's other join).
-- Written after that runner: windowed quantiles of a column with NULLs count the rows of
-  a frame 64 at a time (6 to 8 times the reference's time before), `concat` goes through its arguments one after the
-  other, nested loop joins mark the matches of a whole selection at once. 68 queries over columns full of NULLs take at
-  most 2.7 times the reference's time.
+- Windowed quantiles of a column with NULLs count the rows of a frame 64 at a time, `concat` goes through its arguments
+  one after the other (2.5 times the reference's time before, now 0.4 to 1.1), nested loop joins mark the matches of a
+  whole selection at once.
+
+Test runner and shell of 2027-01-01 (05:00 and 05:50 UTC), which have all of the above: all 179 regress files pass,
+`test/sql` has the same 14 failures, nothing leaks, and the shell gives the reference's output but for error texts with
+times and the joins at which upstream ends.
+
+- Three lists of queries that had not been timed: 72 over dates, lists, maps, structs and formats take at most 1.7 times
+  the reference's time; 26 statements that change tables with indexes at most 1.3 times (a `TRUNCATE` of such a table a
+  seventeenth); 37 over BIT, hashes and encodings at most 2.4 times, but for the text of a BIT (3.7), since changed.
+- Written after that shell, tested by themselves: the text of a BIT eight digits at a time; a part of a window frame that
+  EXCLUDE leaves empty no longer sends quantiles through the tree (up to 8 times the reference's time); short lists of
+  entries are sorted by insertion; Arrow results copy texts and lists by whole columns, and a value given to an appender
+  of the C API needs no function object.
