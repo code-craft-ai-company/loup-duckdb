@@ -1774,7 +1774,14 @@ gives 0.
 Statements that change data, tables of 100,000 to 300,000 rows, 19 kinds, against the same reference: updates of a column
 2.0 to 2.4 times as long (3.2 to 3.9 before the version chains became arrays of row numbers), ON CONFLICT and INSERT OR
 REPLACE 1.3 times (2.8), MERGE and CREATE INDEX 1.1 to 1.2 times, deletes and an update of a key in half the time. An
-UPDATE from a join that gives each row many times is 10 times slower than upstream's in the build of 22:12; its sort is
-rewritten since, not measured yet. That build first read only every eighth new value of an updated column
-(a step in bytes where the loop counts values); `storage/versions_of_updated_rows.test` and `storage/fetched_rows.test`
-showed it, and it is mended.
+UPDATE from a join that gives each row many times 3.3 times (10 before its sort worked on numbers in memory).
+
+Found by our own regress files on the way, and mended: updates of chosen rows that read only every eighth new value, and
+full heaps of texts (`arg_max(text, number, n)`) whose slots shared their memory. The back end of Loup's main of December
+31 exchanges the operands of additions, which turned the sign of NaN of `sum` and `avg`: where the order shows it is an
+instruction of the platform lane now (`addInOrder`, `sumAll`), and `aggregate/signs_of_nans.test` watches it.
+
+Test runner of 2026-12-31 (23:44 UTC), one thread: `test/sql` 3358 pass, 14 fail, 41 skip, the other folders 1 failure
+(Brotli), the same as before; `test_16213`, `external_file_cache_parquet_tpch` and `test_art_long_keys`, slow tests that
+failed before, pass. Our own regress files are 167; the shell of 2027-01-01 (00:25 UTC) gives the reference's output for
+all of them.
