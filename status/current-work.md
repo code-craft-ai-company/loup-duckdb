@@ -1869,3 +1869,9 @@ gave NULL (`tests/regress/test/types/union_texts.test`).
 
 Slow tests: `window/test_window_distinct` and `window/test_window_sort`, which ran out of memory, pass since the hashing
 of wide partitions was changed: 710 of 750.
+
+Since then (shell of 14:40 UTC on Jan 1, test runner of 13:30 UTC: `test/sql` as before, all regress files pass): updates
+of rows that were updated before are written in place, `UPDATE … FROM` a cross join now takes less time than upstream
+(before three times as much). In the source, not in a shell yet: approximate quantiles and SUMMARIZE over one state,
+`list_sort` of numbers, strftime and strptime with formats of a fixed length, timestamps with intervals, `date_diff`,
+decimals to integers, texts looked up in lists and maps. 999 small CSV files of upstream read in 13,005 ways: the same.
