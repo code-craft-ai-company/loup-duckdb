@@ -1845,3 +1845,11 @@ Found by queries over tables whose sizes are around chunk borders, with nested t
 upstream refuses them (`tests/regress/test/function/coalesce_of_arrays.test`; in the source, not in a build yet). The
 other differences are upstream's: left joins on two inequalities that crash, and a top-N over VARIANT that is wrong in
 about half of its runs.
+
+Upstream's slow tests with the runner of 08:20 UTC on Jan 1: 708 of 750 pass (704 before), 22 are skipped, none that
+passed before fails. The ones left: ZSTD and Brotli writing, the time limit of 300 s, memory, a server.
+
+Wide queries: a script that makes each kind of query four times as wide found work that grew with the square: fields of
+structs (1,200 fields: 15 times upstream's time), filters on many columns, GROUP BY ALL and a top-N over 1,200 columns.
+The main cause was `dict.remove` of Loup, which costs as much as the dictionary is long; `source/common/int_places.loup`
+stands in for it, also for the blocks of a file and the temporary blocks.
