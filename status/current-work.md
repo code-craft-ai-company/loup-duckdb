@@ -1785,3 +1785,17 @@ Test runner of 2026-12-31 (23:44 UTC), one thread: `test/sql` 3358 pass, 14 fail
 (Brotli), the same as before; `test_16213`, `external_file_cache_parquet_tpch` and `test_art_long_keys`, slow tests that
 failed before, pass. Our own regress files are 167; the shell of 2027-01-01 (00:25 UTC) gives the reference's output for
 all of them.
+
+Since then (shell of 2027-01-01, 02:10 UTC), against the same reference, one thread:
+
+- Joins by order (`a.x < b.y`) take 0.5 to 0.7 times the reference's time (1.5 to 1.8 before); joins of a few rows by
+  order, `greatest`/`least` of every type, FLOAT arithmetic and comparisons, `arg_min`/`arg_max` of integers and windowed
+  medians and quantiles over sliding frames no longer stand out (3.5 to 9 times before). What is left of the operators and
+  functions tried takes at most about three times as long, most of it in window frames of a few rows; only `power`, `exp`
+  and `atan2` take more (ask A5).
+- `%` of two NaNs, `nextafter`, and `pow` of a NaN below zero give the sign that upstream's compiled code gives.
+- `libduckdb.so` of 01:24 UTC: the C API tests, the ADBC tests (65) and the Go, Ruby, Rust and Node suites as before. A
+  call of `duckdb_prepare` still takes 7 times as long (218 µs against 32), appends and Arrow results 2 to 3 times.
+- `test/sql` under eleven of upstream's configurations with the runner of 2026-12-31: no failure that is new.
+- New in `tests/regress` (177 files): FLOAT comparisons and division, `greatest` of all types, joins by order, `arg_min`
+  and `arg_max` of columns, sliding quantiles, the case of every character, truth values over groups and windows.
