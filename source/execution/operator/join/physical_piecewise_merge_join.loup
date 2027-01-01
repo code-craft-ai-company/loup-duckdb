@@ -5,6 +5,7 @@
 # src/include/duckdb/execution/operator/join/physical_piecewise_merge_join.hpp.
 
 from catalog.catalog_entry import (ClientContextBase);
+from common.allocator import (AllocatedData, defaultAllocator);
 from common.engine_enums import (OPERATOR_RESULT_TYPE_FINISHED, OPERATOR_RESULT_TYPE_HAVE_MORE_OUTPUT,
     OPERATOR_RESULT_TYPE_NEED_MORE_INPUT, PHYSICAL_OPERATOR_TYPE_PIECEWISE_MERGE_JOIN,
     SINK_COMBINE_RESULT_TYPE_FINISHED, SINK_FINALIZE_TYPE_NO_OUTPUT_POSSIBLE, SINK_FINALIZE_TYPE_READY,
@@ -25,6 +26,7 @@ from common.types.vector import (vectorReferring);
 from common.vector_size import (STANDARD_VECTOR_SIZE);
 from execution.expression_executor import (ExpressionExecutor);
 from execution.expression_executor.execute_comparison import (selectComparison);
+from execution.nested_loop_join.nested_loop_join import (repeatRow);
 from execution.operator.aggregate.ungrouped_aggregate_state import (GlobalUngroupedStates, UngroupedStates);
 from execution.operator.join.comparison_conditions import (sideExecutor);
 from execution.operator.join.join_filter_pushdown import (JoinFilterPushdownInfo);
@@ -37,6 +39,7 @@ from execution.operator.join.sorted_join_table import (LocalSortedTable, repin, 
 from execution.physical_operator import (CachingOperatorState, ExecutionContext, PhysicalOperator, Pipeline);
 from execution.physical_operator_states import (GlobalOperatorState, GlobalSinkState, GlobalSourceState, LocalSinkState,
     LocalSourceState, OperatorSinkInput, OperatorSourceInput, OperatorState);
+from os.memory import (copyMemory, load32At, store32At, store64At);
 from parallel.event import (Event);
 from parallel.interrupt import (InterruptState);
 from planner.bound_result_modifier import (BoundOrderByNode);
@@ -66,6 +69,18 @@ class MergeJoinLocalState : LocalSinkState {
     }
 }
 
+## Writes `count` row numbers from `first` on.
+func countRows(first: int, to: int, count: int) {
+    var both = first | ((first + 1) << 32);
+    for (i in 0..count / 2) {
+        store64At(to, i, both);
+        both = both + 0x200000002;
+    }
+    if ((count & 1) == 1) {
+        store32At(to, count - 1, first + count - 1);
+    }
+}
+
 class PiecewiseMergeJoinState : CachingOperatorState {
     let context: ClientContextBase;
     let conditions: list[JoinCondition];
@@ -84,7 +99,9 @@ class PiecewiseMergeJoinState : CachingOperatorState {
     pub let rightRows: DataChunk;
     pub let rightKeys: DataChunk;
     pub let rightExecutor: ExpressionExecutor;
+    ## The right rows of the next pairs, each of them once, and which of them each pair has.
     pub let rightNumbers: RowNumbers;
+    pub let rightPlaces: AllocatedData;
     pub let places: RowNumbers;
     # where the merge is
     pub var firstFetch: bool = true;
@@ -125,6 +142,7 @@ class PiecewiseMergeJoinState : CachingOperatorState {
         this.rightKeys = DataChunk();
         this.rightKeys.initialize(keyTypes);
         this.rightNumbers = RowNumbers();
+        this.rightPlaces = defaultAllocator().newData(STANDARD_VECTOR_SIZE * 4);
         this.places = RowNumbers();
     }
 
@@ -193,17 +211,34 @@ class PiecewiseMergeJoinState : CachingOperatorState {
         var l = me.leftPosition;
         var r = me.rightPosition;
         var known = me.knownMatches;
+        var distinct = 0;
+        let lefts = left.rows;
+        let rights = me.rightPlaces.address;
         var rightKey = me.rightIterator.inBlock(me.rightBlock, r);
         while (true) {
-            if (l < known or (l < leftNotNull and isKeyBefore(me.leftIterator.at(l), rightKey, kind, strict))) {
-                left.set(count, l);
-                me.rightNumbers.set(count, r);
-                count = count + 1;
+            # those that are known, as many as fit
+            var end = count;
+            if (l < known) {
+                let room = STANDARD_VECTOR_SIZE - count;
+                let more = if (known - l < room) { known - l } else { room };
+                countRows(l, lefts + count * 4, more);
+                end = count + more;
+                l = l + more;
+            }
+            while (end < STANDARD_VECTOR_SIZE and l >= known and l < leftNotNull
+                and isKeyBefore(me.leftIterator.at(l), rightKey, kind, strict)) {
+                store32At(lefts, end, l);
+                end = end + 1;
                 l = l + 1;
+            }
+            if (end > count) {
+                me.rightNumbers.set(distinct, r);
+                repeatRow(distinct, rights + count * 4, end - count);
+                distinct = distinct + 1;
+                count = end;
                 if (count == STANDARD_VECTOR_SIZE) {
                     break;
                 }
-                continue;
             }
             known = l;
             r = r + 1;
@@ -216,7 +251,7 @@ class PiecewiseMergeJoinState : CachingOperatorState {
         me.leftPosition = l;
         me.rightPosition = r;
         me.knownMatches = known;
-        me.rightNumbers.setCount(count);
+        me.rightNumbers.setCount(distinct);
         return count;
     }
 }
@@ -447,6 +482,12 @@ pub class PhysicalPiecewiseMergeJoin : PhysicalRangeJoin {
         let block = own.rightBlock;
         sliceSortedPayload(own.rightRows, right, own.rightIterator, block, own.rightNumbers, own.rightScan,
             own.places);
+        let places = own.rightPlaces.address;
+        if (own.rightNumbers.count < count) {
+            let rights = selectionWithRoom(STANDARD_VECTOR_SIZE);
+            copyMemory(rights.rows, places, count * 4);
+            own.rightRows.slice(rights, count);
+        }
         chunk.reset();
         chunk.sliceOf(own.leftRows, left, count);
         let width = own.leftRows.columnCount();
@@ -481,14 +522,18 @@ pub class PhysicalPiecewiseMergeJoin : PhysicalRangeJoin {
                 chunk.slice(passed, passedCount);
             }
         }
-        for (i in 0..passedCount) {
-            own.outer.setMatch(left.get(passed.get(i)));
+        if (passed.rows == 0) {
+            own.outer.setMatches(left, passedCount);
+        } else if (own.outer.enabled) {
+            for (i in 0..passedCount) {
+                own.outer.setMatch(left.get(passed.get(i)));
+            }
         }
         match (right.found) {
             Some(found) => {
                 let first = block * STANDARD_VECTOR_SIZE;
                 for (i in 0..passedCount) {
-                    found.set(first + own.rightNumbers.get(passed.get(i)));
+                    found.set(first + own.rightNumbers.get(load32At(places, passed.get(i))));
                 }
             }
             None => {}
