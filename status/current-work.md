@@ -1895,3 +1895,14 @@ integers, which upstream does not initialize.
 A mistake of the shell of 17:14 UTC on Jan 1 was found and corrected: a partition named `007` was taken for a number
 (the strict cast refuses zeros in front). Random changes of the catalog (views, macros, sequences, types, comments,
 in transactions, reopened, exported and imported): 2,300 scripts, no differences.
+
+All 1,390 calls of scalar functions and 1,119 of aggregates that the functions' own signatures allow were run in eight
+and fifteen shapes each (no row, one row, NULLs only, CASE, TRY, FILTER, DISTINCT, ordered, frames that are empty,
+grouping sets). This found one mistake: `corr`, `covar_*` and `regr_*` read past their input when a FILTER let no row
+through (`test/aggregate/two_arguments_without_rows.test`). What else differs are last digits of maths (A5).
+
+In the source, not in a shell yet: recursive CTEs keep the events and executors of a step; plain values of CSV files
+are written and read a line at a time; Snappy compresses in one loop; numbers of Parquet dictionaries, Snappy's short
+elements, FSST rows, booleans of Roaring containers, integers divided by one number. The library of 20:51 UTC on Jan 1
+passes the tests of its clients and upstream's C++ tests as before. Upstream's partitioned COPY with 1,000 partitions
+spills as many blocks as ours, but compresses them with ZSTD, which waits for A8.
