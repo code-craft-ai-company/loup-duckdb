@@ -6,16 +6,21 @@
 from catalog.catalog_entry import (ClientContextBase);
 from common.engine_enums import (SOURCE_RESULT_TYPE_FINISHED);
 from common.enum_util import (LOGICAL_TYPE_ID_ANY, LOGICAL_TYPE_ID_BIGINT, LOGICAL_TYPE_ID_SQLNULL,
-    LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_USMALLINT, LOGICAL_TYPE_ID_VARCHAR,
-    ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_BY_NULL_TYPE_ORDER_DEFAULT, orderByNullTypeFromString, ORDER_TYPE_ASCENDING,
-    ORDER_TYPE_DESCENDING, ORDER_TYPE_ORDER_DEFAULT, orderTypeFromString);
+    LOGICAL_TYPE_ID_TIME_TZ, LOGICAL_TYPE_ID_UINTEGER, LOGICAL_TYPE_ID_UNKNOWN, LOGICAL_TYPE_ID_USMALLINT,
+    LOGICAL_TYPE_ID_VARCHAR, ORDER_BY_NULL_TYPE_NULLS_FIRST, ORDER_BY_NULL_TYPE_ORDER_DEFAULT, ORDER_TYPE_ASCENDING,
+    ORDER_TYPE_DESCENDING, ORDER_TYPE_ORDER_DEFAULT, orderByNullTypeFromString, orderTypeFromString);
 from common.enums.vector_type import (VECTOR_TYPE_CONSTANT_VECTOR, VECTOR_TYPE_FLAT_VECTOR);
 from common.exception import (InternalException, InvalidInputException);
+from common.integer_sort import (sortIntegers);
+from common.numeric import (floatBits, floatOfBits, INT64_MIN);
+from common.operator.integer_access import (isSignedInteger, isSmallInteger, loadSigned, loadUnsigned, storeInteger);
 from common.sort.sort import (Sort);
 from common.string_util import (upper);
 from common.types.data_chunk import (DataChunk);
-from common.types.logical_type import (listType, LogicalType, nestedChildType);
-from common.types.selection_vector import (SelectionVector, selectionWithRoom);
+from common.types.logical_type import (listType, LogicalType, nestedChildType, PHYSICAL_TYPE_DOUBLE,
+    PHYSICAL_TYPE_FLOAT, physicalTypeSize);
+from common.types.selection_vector import (selectedRow, SelectionVector, selectionWithRoom);
+from common.types.validity_mask import (rowIsValid);
 from common.types.vector import (copyVector, flatSetNull, listBuffer, Vector, vectorReferring);
 from common.vector_size import (STANDARD_VECTOR_SIZE);
 from execution.expression_executor import (evaluateScalar);
@@ -23,13 +28,16 @@ from execution.expression_executor_state import (ExpressionState);
 from function.function import (ArgumentList, FunctionData);
 from function.function_set import (ScalarFunctionSet);
 from function.scalar_function import (ScalarBinding, ScalarBody, ScalarFunction);
-from os.memory import (load32At, load64, store16At, store32At, store64, store64At);
+from os.memory import (load32, load32At, load64, loadDouble, store16At, store32, store32At, store64, store64At,
+    storeDoubleAt);
+from os.table_loops import (flipReals);
 from planner.binder.query_node.bind_modifiers import (resolveNullOrder, resolveOrder);
 from planner.bound_result_modifier import (BoundOrderByNode);
 from planner.expression import (Expression);
 from planner.expression.bound_cast_expression import (addArrayCastToList);
 from planner.expression.bound_function_expression import (BoundFunctionExpression);
 from planner.expression.bound_reference_expression import (BoundReferenceExpression);
+from platform.allocator import (allocateBytes, freeBytes);
 
 class ListSortBindData : FunctionData {
     pub let orderType: int;
@@ -137,6 +145,95 @@ func sortedPlaces(info: ListSortBindData, lists: Vector, count: int, total: int)
     return out;
 }
 
+## The type of elements that are sorted as numbers: PHYSICAL_TYPE_..., -1 for others.
+func numbersIn(info: ListSortBindData): int {
+    let t = info.childType;
+    if (info.isGradeUp or t.id == LOGICAL_TYPE_ID_TIME_TZ) {
+        return -1;
+    }
+    let physical = t.internalType();
+    let isNumber = isSmallInteger(physical) or physical == PHYSICAL_TYPE_DOUBLE or physical == PHYSICAL_TYPE_FLOAT;
+    return if (isNumber) { physical } else { -1 };
+}
+
+## Sorts the numbers of each list by themselves, as equal ones are the same, and writes them to `target` list after list.
+## False if there is a NaN or -0.0, whose order is that of Sort; nothing is written then.
+func sortNumbersOf(info: ListSortBindData, physical: int, lists: Vector, count: int, total: int,
+    target: Vector): bool {
+    let source = listBuffer(lists);
+    let elements = source.child.toUnifiedFormat(source.size);
+    let size = physicalTypeSize(physical);
+    let isReal = physical == PHYSICAL_TYPE_DOUBLE or physical == PHYSICAL_TYPE_FLOAT;
+    let isSigned = isReal or isSignedInteger(physical);
+    let turned = if (isSigned) { 0 } else { INT64_MIN };
+    let numbers = allocateBytes(total * 8);
+    ## For each list, how many numbers it has without the NULLs.
+    let counts = allocateBytes(count * 4);
+    let words = elements.validity.words;
+    var n = 0;
+    for (i in 0..count) {
+        let before = n;
+        if (lists.validity.rowIsValid(i)) {
+            let first = load64(lists.data + i * 16);
+            for (k in first..first + load64(lists.data + i * 16 + 8)) {
+                let at = selectedRow(elements.rows, k);
+                if (rowIsValid(words, at)) {
+                    let place = elements.data + at * size;
+                    if (physical == PHYSICAL_TYPE_FLOAT) {
+                        storeDoubleAt(numbers, n, floatOfBits(load32(place)));
+                    } else {
+                        let v = if (isSigned) { loadSigned(place, size) } else { loadUnsigned(place, size) };
+                        store64At(numbers, n, v ^ turned);
+                    }
+                    n = n + 1;
+                }
+            }
+        }
+        store32At(counts, i, n - before);
+    }
+    if (isReal and not flipReals(numbers, numbers + n * 8, 8)) {
+        freeBytes(numbers, total * 8);
+        freeBytes(counts, count * 4);
+        return false;
+    }
+    var at = numbers;
+    for (i in 0..count) {
+        let behind = at + load32At(counts, i) * 8;
+        sortIntegers(at, behind);
+        at = behind;
+    }
+    if (isReal) {
+        flipReals(numbers, numbers + n * 8, 8);
+    }
+    let isDescending = info.orderType == ORDER_TYPE_DESCENDING;
+    let nullsFirst = info.nullOrder == ORDER_BY_NULL_TYPE_NULLS_FIRST;
+    at = numbers;
+    var row = 0;
+    for (i in 0..count) {
+        let found = load32At(counts, i);
+        let length = if (lists.validity.rowIsValid(i)) { load64(lists.data + i * 16 + 8) } else { 0 };
+        let nulls = length - found;
+        let valued = if (nullsFirst) { row + nulls } else { row };
+        for (k in 0..nulls) {
+            flatSetNull(target, if (nullsFirst) { row + k } else { row + found + k }, true);
+        }
+        for (k in 0..found) {
+            let from_ = at + (if (isDescending) { found - 1 - k } else { k }) * 8;
+            let to = target.data + (valued + k) * size;
+            if (physical == PHYSICAL_TYPE_FLOAT) {
+                store32(to, floatBits(loadDouble(from_)));
+            } else {
+                storeInteger(to, size, load64(from_) ^ turned);
+            }
+        }
+        at = at + found * 8;
+        row = row + length;
+    }
+    freeBytes(numbers, total * 8);
+    freeBytes(counts, count * 4);
+    return true;
+}
+
 ## ListSortFunction
 class ListSortBody : ScalarBody {
     pub func constructor() { super(); }
@@ -167,7 +264,8 @@ class ListSortBody : ScalarBody {
         }
         let holder = listBuffer(result);
         holder.reserve(total);
-        if (total > 0) {
+        let physical = numbersIn(info);
+        if (total > 0 and (physical < 0 or not sortNumbersOf(info, physical, lists, count, total, holder.child))) {
             let order = sortedPlaces(info, lists, count, total);
             if (info.isGradeUp) {
                 putPlaces(lists, order, count, holder.child);
