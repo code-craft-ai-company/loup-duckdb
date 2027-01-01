@@ -1839,3 +1839,9 @@ on the deleted rows. Shell of 08:00 UTC, with both: no leak, known differences o
 repeated rows: 13 differ, all at a statement where upstream crashes, runs out of memory or gives the wrong rows. 360
 scripts without repeated rows: none differ. Windowed quantiles with EXCLUDE now take at most 2.3 times upstream's time
 (before 8.2), the text of a BIT 1.7 (before 3.7).
+
+Found by queries over tables whose sizes are around chunk borders, with nested types, in memory and in files (about
+30,000 statements): COALESCE and IFNULL gave a result for fixed-size arrays when the first argument has no NULL, where
+upstream refuses them (`tests/regress/test/function/coalesce_of_arrays.test`; in the source, not in a build yet). The
+other differences are upstream's: left joins on two inequalities that crash, and a top-N over VARIANT that is wrong in
+about half of its runs.
