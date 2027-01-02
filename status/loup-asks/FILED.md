@@ -34,6 +34,8 @@ Asks to project `loup` through Link-AI (`linkai_bot.py ask loup ...`), one per f
 | A26-directory-listings-keep-their-buffer.md | (not filed) | drafted: `fs.listDir` and `fs.removeDir` keep what they read with; the lead files it |
 | A27-object-route.md | (not filed) | drafted: shared libraries and programs with C data miss most optimisations; the lead files it |
 | A28-heap-that-cannot-grow.md | (not filed) | drafted 2026-12-31: a heap that cannot grow ends the process, also of a program that loaded our library; the lead files it |
+| A29-dict-remove.md | (not filed) | drafted 2027-01-01: `dict.remove` goes through all entries; the lead files it |
+| A30-stack-check.md | (not filed) | drafted 2027-01-02: 88% of our functions check the stack at their entry; the lead files it |
 
 The user decided on 2026-12-20 that loup-duckdb does not contribute code to the loup repository: A6-A10 ask Loup
 to build what M-16-23 had left to us.
