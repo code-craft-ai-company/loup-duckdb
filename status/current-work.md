@@ -1931,3 +1931,10 @@ digits of maths (A5) and internal errors differ.
 take 6 and 8% fewer instructions, with the same results: ask A31. In the source, not in a shell yet: small functions
 over raw memory that cannot throw, short texts searched 16 places at a time, runs of values in segment trees, negation
 and times by whole chunks, and answers of regular expressions from known states.
+
+**Do not use the shell of 02:32 or the test runner of 03:10 (Jan 2) further:** the sweep of `test/sql` found that their
+window frames give `min` and `max` of lists and structs the values instead of their sort keys: wrong results, or a
+crash. Corrected in the source; `test/window/aggregates_of_any_type_in_frames.test` holds 428 queries of 24 aggregates
+over 19 types. Nothing else in `test/sql` changed with the new toolchain. The same queries showed that `kurtosis` and
+`x ** 4` differ in last digits where the power is just above 2^53: 9751^4 lies in the middle between two doubles, Loup
+takes the even one as it should, and glibc the other (A5).
