@@ -1951,3 +1951,17 @@ no difference.
 
 Test runner of 05:16 UTC on Jan 2: `test/sql` 3,358 pass, 41 skipped, 14 fail (all accepted ones); own regress files all
 pass.
+
+The shell of 06:54 UTC on Jan 2 passes its checks and leaks nothing. **It writes an object without members of a VARIANT
+as `}` instead of `{}`** (found by damaged Parquet files; corrected in the source,
+`test/variant/objects_without_members.test`). New in it: sort keys from and into columns by one loop each, invalid UTF-8
+in arguments, names and truncated texts as upstream has it. 400 random queries, 1,500 random scripts and 1,000 damaged
+SQL, CSV and JSON inputs: no new difference. Two damaged database files end both programs, upstream's too, by the same
+statement.
+
+The slow tests with the runner of 05:16: 709 of 750 pass. What did not and is not in the lists above was the runner's
+own time, which hashed 300 million values one by one. The runner of 07:37 hashes whole columns:
+`test/sql/window/test_window_sort.test_slow` takes 34 s instead of 414 s.
+
+In the source, not in a shell yet: JSON into columns without a list for each, `url_encode` by one loop, `last_day` from
+the day of the month, the Jaro functions with one memory for a chunk.
