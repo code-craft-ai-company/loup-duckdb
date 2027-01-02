@@ -1987,3 +1987,34 @@ repeated statements give the trees of upstream's parser.
 
 In the source, not in a shell yet: windows ordered by VARIANTs with NULLs find the peers that upstream finds
 (`test/window/peers_of_variants.test`), and the ASCII bytes at the start of a text are counted sixteen at a time.
+
+## 2027-01-02, afternoon: a window fault, the benchmark program, unit tests of whole queries natively
+
+**A fault in every shell before 12:22 UTC on Jan 2** (and in the library and the test runner built before): a windowed
+aggregate with DISTINCT over a large partition could write one place past a vector of 2,048 states, and then crash or
+damage what came after. Found by running the unit tests' queries natively; fixed, with
+`test/window/distinct_runs_that_fill_a_vector.test`. The shell of 12:22 has the fix, passes its checks and leaks nothing.
+
+Also in it: EXPORT_STATE refuses the aggregates that upstream refuses, `equi_width_bins` with bounds beyond 64 bits, a
+NaN as the quantile of `reservoir_quantile`, windows ordered by VARIANTs with NULLs.
+
+**E24.38, the benchmark program** (`tools/benchmark/program`) is built and compared with upstream's (one thread):
+
+| Benchmark | Times DuckDB's |
+| --- | --- |
+| Appender, one column, in memory, on disk, with a primary key | 1.7, 1.5, 1.0 |
+| COPY of 100,000 numbers, the same | 2.0, 2.0, 1.1 |
+| Prepared INSERT, the same | 2.2, 2.1, 2.0 |
+| INSERT statements, the same, and each in its own transaction | 2.8, 2.9, 3.1, 3.0 |
+| Appender of 10 million mixed rows | 17: in the source, NULL and numbers of another type go into the chunk at once |
+| DELETE and UPDATE of many rows | 1.3, 1.7 |
+| Casts of dates, times and timestamps to text | 0.6 to 0.8 |
+| IN and NOT IN with 1 to 2,048 values | 0.3 to 1.3 |
+| `SELECT 1`, in memory and on disk | 1.9, 1.8 |
+
+Not in a shell yet: statements that run at once are not copied for a second binding, the optimizer's rules are made when
+the first expression needs them, and plans that only compute values have no join order.
+
+Two new random generators beside the repository, for windows, groups, joins and sorts over 2,048 to 33,333 rows and for
+changes of tables whose sizes stand at the limits of vectors and row groups, with checkpoints and new openings: 400
+scripts with 17,000 statements of the latter give DuckDB's results, and file sizes of the same spread.
