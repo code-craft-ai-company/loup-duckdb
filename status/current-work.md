@@ -2018,3 +2018,13 @@ the first expression needs them, and plans that only compute values have no join
 Two new random generators beside the repository, for windows, groups, joins and sorts over 2,048 to 33,333 rows and for
 changes of tables whose sizes stand at the limits of vectors and row groups, with checkpoints and new openings: 400
 scripts with 17,000 statements of the latter give DuckDB's results, and file sizes of the same spread.
+
+**All 244 unit test files as one native program** (`tests/unit/native.loup -- --together`, 52 minutes to build): every
+query file passes; 20 tests in 13 files did not. Most of them were tests that had not followed the code. Faults in the
+code, fixed in the source: the names of the tables of a query with EXCLUDE or REPLACE (`getTableNames`), EXPORT_STATE of
+`first` and `any_value` of texts, `duckdb_api` of a program that only opens a database ("cpp"), an error as JSON of a
+pending statement, and a log storage of a program that keeps no rows, which ended the program. The program takes the
+number of a last file too, to find the file that leaves objects behind.
+
+Also in the source: `list_reduce` of lists of one length, sorts of up to one block of keys (most of them in ordered
+aggregates), and lists of 4 and 8 byte values.
