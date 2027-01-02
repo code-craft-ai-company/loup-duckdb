@@ -1965,3 +1965,15 @@ own time, which hashed 300 million values one by one. The runner of 07:37 hashes
 
 In the source, not in a shell yet: JSON into columns without a list for each, `url_encode` by one loop, `last_day` from
 the day of the month, the Jaro functions with one memory for a chunk.
+
+The shell of 08:07 UTC on Jan 2 has all of that, writes objects without members as it should, passes its checks and leaks
+nothing. 3,000 damaged or random statements and files and 400 random queries: no new difference.
+
+Small statements are the largest gap left: with one connection and one thread ours take 1.9 to 3.0 times as long as
+DuckDB (`select 1` 117 and 48 µs, an insert of a row 542 and 241, a lookup by primary key 321 and 107, a small aggregate
+515 and 176, a join of two tables 965 and 429). In the source, not in a shell yet, against this: the rewrite rules are
+made for a class of expressions when one is met, catalogs remember the last 16 names that were asked for, no join graph
+without joins, sketches counted without a list, numbers of `json_object` written from a plan of the columns.
+
+`loup run tests/unit/native.loup -- --together FILE…` builds many unit test files as one native program: a build of the
+size of the engine for all instead of one for each.
