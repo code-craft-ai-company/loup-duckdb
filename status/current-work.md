@@ -1920,3 +1920,14 @@ row of a `try_cast` from VARCHAR to a UNION that fails leaves the tags of the wh
 passes the regress files and leaks nothing. Its builds take 31 minutes instead of 35 to 50. It checks the stack at the
 entry of 29,097 of our 32,915 functions, which costs 3 to 13% of a query; ask A30 describes it, and our builds leave the
 check out. Two fields that redeclared an inherited one with another type got names of their own, which it asks for.
+
+The shell of 02:32 UTC on Jan 2, built without that check, passes the regress files and leaks nothing, and is as fast as
+those of the old toolchain. New in it: texts in sort keys, casts between FLOAT and DOUBLE, divisions of UBIGINT, parts
+and pieces of texts and maps by loops of their own. 1,200 random queries, 700 damaged or odd SQL and CSV inputs, 300
+JSON and 200 Parquet ones and 24 other random programs found no new difference. Of the calls of functions only last
+digits of maths (A5) and internal errors differ.
+
+31,000 of the program's 163,000 tests for an exception stand behind calls that cannot throw. Without them TPC-H 9 and 18
+take 6 and 8% fewer instructions, with the same results: ask A31. In the source, not in a shell yet: small functions
+over raw memory that cannot throw, short texts searched 16 places at a time, runs of values in segment trees, negation
+and times by whole chunks, and answers of regular expressions from known states.
