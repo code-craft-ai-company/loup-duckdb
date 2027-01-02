@@ -1942,3 +1942,9 @@ takes the even one as it should, and glibc the other (A5).
 The shell of 03:51 UTC on Jan 2 has that correction, passes the regress files and leaks nothing. Instructions per row
 before and now: a pattern that is only matched 1,015 and 549, the three least doubles of each group 301 and 174, a
 negation 113 and 12. Seven of upstream's test configurations showed nothing new but the lists above.
+
+The library of 04:39 UTC on Jan 2 is the first of the new toolchain. Python, Go, Ruby, Rust and Node clients, upstream's
+C++ and ADBC tests pass as before; a call costs 15 to 60% less than in the library of 20:51 on Jan 1, and none makes the
+process grow. It has the two corrections that one lacked (regression functions behind a FILTER, nested texts with NULL).
+All eleven of upstream's test configurations show nothing new. Windows over nested and other types: 900 random scripts,
+no difference.
