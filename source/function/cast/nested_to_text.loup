@@ -5,6 +5,7 @@
 # Upstream: ListToVarcharCast, ArrayToVarcharCast, StructToVarcharCast, MapToVarcharCast and UnionToVarcharCast of
 # src/function/cast/{list_casts,array_casts,struct_cast,map_cast,union_casts}.cpp.
 
+from common.allocator import (AllocatedData, defaultAllocator);
 from common.enum_util import (LOGICAL_TYPE_ID_ARRAY, LOGICAL_TYPE_ID_BOOLEAN, LOGICAL_TYPE_ID_DECIMAL,
     LOGICAL_TYPE_ID_LIST, LOGICAL_TYPE_ID_MAP, LOGICAL_TYPE_ID_STRUCT, LOGICAL_TYPE_ID_UNION,
     LOGICAL_TYPE_ID_VARCHAR);
@@ -13,16 +14,17 @@ from common.string_util import (characterIsSpace);
 from common.types.logical_type import (arraySize, isUnnamedStruct, LogicalType, structInfo, unionMemberCount);
 from common.types.nested_vector import (mapKeys, mapValues, unionMember, unionTags);
 from common.types.selection_vector import (selectedRow);
-from common.types.string_type import (copyString, stringData, stringSize);
+from common.types.string_type import (copyString, INLINE_LENGTH, setString, stringData, stringSize);
 from common.types.validity_mask import (areAllValid, entryCount, rowIsValid);
-from common.types.vector import (addString, arrayChild, constantIsNull, flatSetNull, listBuffer, structChild, UnifiedVectorFormat,
-    Vector);
+from common.types.vector import (addString, arrayChild, constantIsNull, flatSetNull, listBuffer, stringBuffer,
+    structChild, UnifiedVectorFormat, Vector);
 from common.vector_size import (STANDARD_VECTOR_SIZE);
 from function.cast.child_caster import (ChildCaster);
 from function.cast.default_casts import (CastParameters);
 from function.cast.vector_cast_helpers import (escapedNestedText, needsQuotes);
 from lib.fmt.text_buffer import (TextBuffer);
-from os.memory import (fillMemory, freeSmall, getSmall, load64, load8, store16, store64, store8);
+from os.memory import (copyMemory, fillMemory, freeSmall, getSmall, load32, load64, load8, store16, store32, store64,
+    store8, storeString);
 from os.string_loops import (joinNestedTexts, joinShortTexts);
 from platform.allocator import (allocateBytes, freeBytes);
 
@@ -57,10 +59,10 @@ class InnerTexts implements Finalizable {
     let texts: Vector;
     pub let format: UnifiedVectorFormat;
     ## Whether a text may need quotes: not when it is one of a nested value or of a number.
-    let isEscaped: bool;
+    pub let isEscaped: bool;
     pub let isNested: bool;
     ## The three numbers and the table of joinNestedTexts.
-    let state: int;
+    pub let state: int;
 
     pub func constructor(caster: ChildCaster, source: Vector, count: int, parameters: CastParameters,
         isEscaped: bool = true) {
@@ -261,6 +263,140 @@ func arrayToText(caster: ChildCaster, source: Vector, result: Vector, rows: int,
     freeSmall(state, 16);
 }
 
+## The size of what StructRows keeps of a field: its texts (data, rows, words), its name with what stands before it
+## (address, size), and the state for joinNestedTexts, or 0 for a text that never gets quotes.
+const FIELD_SIZE: int = 48;
+## Chunks whose texts may need more than this are written one by one.
+const MOST_AT_ONCE: int = 1048576;
+const NULL_BYTES: int = 1280070990;
+
+## Writes the texts of the structs of a chunk one behind the other to where they stay.
+class StructRows implements Finalizable {
+    let count: int;
+    let plan: int;
+    ## The names, each with room for 16 bytes more.
+    let names: list[AllocatedData];
+    ## The most bytes that all rows can need.
+    pub let room: int;
+
+    pub func constructor(fields: list[InnerTexts], names: list[string], rows: int) {
+        let count = fields.length();
+        let plan = allocateBytes(count * FIELD_SIZE);
+        var held: list[AllocatedData] = [];
+        var room = 64;
+        for (i in 0..count) {
+            let field = fields[i];
+            let at = plan + i * FIELD_SIZE;
+            let size = names[i].byteLength();
+            let name = defaultAllocator().newData(size + 16);
+            storeString(name.address, names[i]);
+            store64(at, field.format.data);
+            store64(at + 8, field.format.rows);
+            store64(at + 16, field.format.validity.words);
+            store64(at + 24, name.address);
+            store64(at + 32, size);
+            store64(at + 40, if (field.isEscaped) { field.state } else { 0 });
+            held.push(name);
+            let bytes = bytesOfTexts(field.format.data, field.format.rows, field.format.validity.words, rows);
+            room = room + rows * (size + 26) + bytes * 2;
+        }
+        this.count = count;
+        this.plan = plan;
+        this.names = held;
+        this.room = room;
+    }
+
+    pub func finalize() { freeBytes(this.plan, this.count * FIELD_SIZE); }
+
+    ## The text of a row without its last byte, at `place`; gives where it ends.
+    pub func write(row: int, first: int, end: int): int {
+        var place = first;
+        var at = this.plan;
+        let last = at + this.count * FIELD_SIZE;
+        while (at < last) {
+            let name = load64(at + 24);
+            let size = load64(at + 32);
+            var i = 0;
+            while (i < size) {
+                store64(place + i, load64(name + i));
+                store64(place + i + 8, load64(name + i + 8));
+                i = i + 16;
+            }
+            place = place + size;
+            let state = load64(at + 40);
+            let data = load64(at);
+            let rows = load64(at + 8);
+            let words = load64(at + 16);
+            at = at + FIELD_SIZE;
+            if (state != 0) {
+                store64(state, row);
+                store64(state + 8, place);
+                store64(state + 16, end);
+                joinNestedTexts(state, data, rows, words, row, row + 1, state + 24);
+                place = load64(state + 8);
+                continue;
+            }
+            let own = selectedRow(rows, row);
+            if (not rowIsValid(words, own)) {
+                store32(place, NULL_BYTES);
+                place = place + 4;
+                continue;
+            }
+            let text = data + own * 16;
+            let n = load32(text);
+            if (n <= INLINE_LENGTH) {
+                store64(place, load64(text + 4));
+                store32(place + 8, load32(text + 12));
+            } else {
+                copyMemory(place, load64(text + 8), n);
+            }
+            place = place + n;
+        }
+        return place;
+    }
+}
+
+## The sizes of the strings that are there, added up.
+func bytesOfTexts(data: int, rows: int, words: int, count: int): int {
+    var out = 0;
+    for (i in 0..count) {
+        let row = selectedRow(rows, i);
+        if (rowIsValid(words, row)) {
+            out = out + load32(data + row * 16);
+        }
+    }
+    return out;
+}
+
+func writeStructs(from_: StructRows, structs: UnifiedVectorFormat, result: Vector, count: int, closing: int) {
+    let arena = stringBuffer(result).heap.arena;
+    let room = from_.room;
+    var first = 0;
+    safe { first = arena.allocate(room); }
+    let end = first + room;
+    let rows = structs.rows;
+    let words = structs.validity.words;
+    var place = first;
+    for (row in 0..count) {
+        if (not rowIsValid(words, selectedRow(rows, row))) {
+            flatSetNull(result, row);
+            continue;
+        }
+        let last = from_.write(row, place, end);
+        store8(last, closing);
+        let n = last + 1 - place;
+        let a = result.data + row * 16;
+        if (n <= INLINE_LENGTH) {
+            setString(a, place, n);
+        } else {
+            store64(a, n | (load32(place) << 32));
+            store64(a + 8, place);
+            place = place + n;
+        }
+    }
+    safe { arena.shrinkHead(end - place); }
+}
+
 func structToText(caster: ChildCaster, source: Vector, result: Vector, rows: int, parameters: CastParameters) {
     let info = structInfo(source.valueType);
     let isUnnamed = isUnnamedStruct(source.valueType);
@@ -272,7 +408,12 @@ func structToText(caster: ChildCaster, source: Vector, result: Vector, rows: int
         let texts = InnerTexts(caster, field, rows, parameters);
         fields.push(texts);
         let name = if (isUnnamed) { "" } else { escapedNestedText(info.childNames[i], true) + ": " };
-        names.push(if (i > 0) { COMMA_SPACE + name } else { name });
+        names.push((if (i > 0) { COMMA_SPACE } else if (isUnnamed) { "(" } else { "{" }) + name);
+    }
+    let all = StructRows(fields, names, rows);
+    if (all.room <= MOST_AT_ONCE) {
+        writeStructs(all, structs, result, rows, if (isUnnamed) { 41 } else { CLOSE_CURLY });
+        return;
     }
     let out = TextBuffer();
     for (row in 0..rows) {
@@ -281,7 +422,6 @@ func structToText(caster: ChildCaster, source: Vector, result: Vector, rows: int
             continue;
         }
         out.clear();
-        out.addText(if (isUnnamed) { "(" } else { "{" });
         for (i in 0..fields.length()) {
             out.addText(names[i]);
             let field = fields[i];

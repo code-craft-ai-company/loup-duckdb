@@ -1948,3 +1948,6 @@ C++ and ADBC tests pass as before; a call costs 15 to 60% less than in the libra
 process grow. It has the two corrections that one lacked (regression functions behind a FILTER, nested texts with NULL).
 All eleven of upstream's test configurations show nothing new. Windows over nested and other types: 900 random scripts,
 no difference.
+
+Test runner of 05:16 UTC on Jan 2: `test/sql` 3,358 pass, 41 skipped, 14 fail (all accepted ones); own regress files all
+pass.
