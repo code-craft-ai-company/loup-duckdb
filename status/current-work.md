@@ -1915,3 +1915,8 @@ CSV file 0.14 s (0.14 s), a recursive CTE of 20,000 steps 0.28 s (0.21 s); Parqu
 text under a NULL, which is not initialized, and could end the program (`test/types/nulls_where_a_text_is_full.test`).
 Random recursive CTEs (1,300 queries) and the other random programs found no difference, but for one in upstream: the
 row of a `try_cast` from VARCHAR to a UNION that fails leaves the tags of the whole vector as the memory was.
+
+**The toolchain is Loup's main fba382eee** (1.36.3 to be, January 1). The first shell built with it, 00:57 UTC on Jan 2,
+passes the regress files and leaks nothing. Its builds take 31 minutes instead of 35 to 50. It checks the stack at the
+entry of 29,097 of our 32,915 functions, which costs 3 to 13% of a query; ask A30 describes it, and our builds leave the
+check out. Two fields that redeclared an inherited one with another type got names of their own, which it asks for.
