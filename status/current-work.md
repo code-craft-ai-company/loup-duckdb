@@ -1977,3 +1977,13 @@ without joins, sketches counted without a list, numbers of `json_object` written
 
 `loup run tests/unit/native.loup -- --together FILE…` builds many unit test files as one native program: a build of the
 size of the engine for all instead of one for each.
+
+The shell of 10:18 UTC on Jan 2 has these, and remembers the trees of the last statement shapes: a statement whose
+tokens were met before is not matched against the grammar again. It passes its checks and leaks nothing. Small
+statements take 1.5 to 2.5 times as long as DuckDB's now (`select 1` 86 and 47 µs, an insert 481 and 235, a lookup by
+key 258 and 106, a small aggregate 445 and 180, a join 885 and 431); what is left is mostly the runtime's small
+allocations (ask A32). The plans of all queries of upstream's tests are those of DuckDB. 136,000 random, damaged and
+repeated statements give the trees of upstream's parser.
+
+In the source, not in a shell yet: windows ordered by VARIANTs with NULLs find the peers that upstream finds
+(`test/window/peers_of_variants.test`), and the ASCII bytes at the start of a text are counted sixteen at a time.
