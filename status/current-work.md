@@ -1938,3 +1938,7 @@ crash. Corrected in the source; `test/window/aggregates_of_any_type_in_frames.te
 over 19 types. Nothing else in `test/sql` changed with the new toolchain. The same queries showed that `kurtosis` and
 `x ** 4` differ in last digits where the power is just above 2^53: 9751^4 lies in the middle between two doubles, Loup
 takes the even one as it should, and glibc the other (A5).
+
+The shell of 03:51 UTC on Jan 2 has that correction, passes the regress files and leaks nothing. Instructions per row
+before and now: a pattern that is only matched 1,015 and 549, the three least doubles of each group 301 and 174, a
+negation 113 and 12. Seven of upstream's test configurations showed nothing new but the lists above.
