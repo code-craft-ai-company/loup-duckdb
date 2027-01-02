@@ -1906,3 +1906,12 @@ are written and read a line at a time; Snappy compresses in one loop; numbers of
 elements, FSST rows, booleans of Roaring containers, integers divided by one number. The library of 20:51 UTC on Jan 1
 passes the tests of its clients and upstream's C++ tests as before. Upstream's partitioned COPY with 1,000 partitions
 spills as many blocks as ours, but compresses them with ZSTD, which waits for A8.
+
+Shell of 23:20 UTC on Jan 1 (test runner of 22:10 UTC: `test/sql` as before, all regress files pass): plain values of CSV
+files go by a plan in memory, texts of segments that are not compressed are appended and read by one loop each.
+Writing 300,000 rows of lineitem as CSV takes 0.19 s (the reference 0.29 s), as Parquet 0.25 s (0.23 s), reading the
+CSV file 0.14 s (0.14 s), a recursive CTE of 20,000 steps 0.28 s (0.21 s); Parquet files are read and written in 0.7 to
+1.6 times upstream's time. A mistake found on the way: the text of a nested value asked for room by the length of a
+text under a NULL, which is not initialized, and could end the program (`test/types/nulls_where_a_text_is_full.test`).
+Random recursive CTEs (1,300 queries) and the other random programs found no difference, but for one in upstream: the
+row of a `try_cast` from VARCHAR to a UNION that fails leaves the tags of the whole vector as the memory was.
